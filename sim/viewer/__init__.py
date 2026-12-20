@@ -11,6 +11,16 @@ from ..run import run
 
 HERE = Path(__file__).resolve().parent
 MAX_BYTES = 64 * 1024 * 1024
+# Keys identify normalized rule content. Paths and user-supplied labels do not prove provenance.
+PROFILES = {
+    'f78108ffa1e8861df764187050b287775558f6647a0fa1d6cd5e5069215e2fd4': '内置参考参数',
+    '24ddde3f958eca968e93975b2f2f37be3dfd255d7c7562459f721c00cb6d9583': '内置扩展示例',
+    '95514f8a1d7b4049c8109f4c6c197150ff1719f184c678ccf2ae66365916dadc': 'DAT 188329 · 常规转换档',
+    '47cbba905d7c676a6d6e90516b40ed56424673c489fbe20910a7f5934be9a6fd': 'DAT 188329 · 城堡基础档',
+    'ca2769c22bcd3995a75a60fc0bf3976955d19617fb7c5658d77db8172b15f052': 'DAT 188329 · 帝王基础档',
+    'ac24adb4f4a17bec107b9f743b16ebd1273afc032b1236f99f1b33f9f87fc6d8': 'DAT 188329 · 竞技场转换档',
+}
+
 
 
 def _point(pos):
@@ -40,9 +50,20 @@ def _stats(world, view):
     # Production and losses are cumulative, including changes between sampled frames.
     def totals(counts):
         return {name: int(n) for (owner, name), n in counts.items() if owner == view.owner and n}
+    types = world.players[view.owner].types
+
+    def fighter(spec):
+        return bool(not spec.footprint and spec.attack > 0 and not spec.gathers)
+
+    roster = [types[u.kind] for u in view.own]
+    mobile = [spec for spec in roster if fighter(spec)]
+    lost = totals(world.losses)
     return dict(owner=str(view.owner), team=world.players[view.owner].slot.team,
+                forces=len(mobile), fleet=sum(s.medium == 'water' for s in mobile),
+                workers=sum(bool(s.gathers) and not s.footprint for s in roster),
+                fallen=sum(n for name, n in lost.items() if name in types and fighter(types[name])),
                 stock=view.stock, age=view.age, pop=view.pop, cap=view.limit,
-                techs=view.techs, trained=totals(world.produced), lost=totals(world.losses),
+                techs=view.techs, trained=totals(world.produced), lost=lost,
                 pending=dict(Counter(item for u in view.own for item in u.queue)))
 
 
@@ -85,10 +106,11 @@ def frame(world, seat=None):
         nodes = _resources((kind, pos, count) for _, kind, pos, count, _, tick in view.resources
                            if tick == view.tick)
         entry = dict(units=mine+contacts, stats=[stats], nodes=nodes)
-        if world.routes[owner].forest:
-            entry['forest'] = _forest(world.routes[owner].forest)
+        # The frozen campaign runner predates dynamic trees.
+        if forest := getattr(world.routes[owner], 'forest', None):
+            entry['forest'] = _forest(forest)
         perspectives[str(owner)] = entry
-    if seat is None and world.grid.forest:
+    if seat is None and getattr(world.grid, 'forest', None):
         referee['forest'] = _forest(world.grid.forest)
     return dict(tick=world.tick, views=perspectives)
 
@@ -124,6 +146,8 @@ def capture(world, controllers=None, *, interval=1, until=None, every=1, seat=No
     record = dict(schema='sim.viewer.v1', mode=mode, hz=world.hz, interval=interval, every=every,
                   terrain=list(world.grid.rows), rules=world.rules.fingerprint,
                   frames=frames, stop=(world.outcome or {}).get('status', 'sample') if seat is None else 'sample')
+    if seat is None and world.outcome and world.outcome.get('winners'):
+        record['winners'] = [str(k) for k in world.outcome['winners']]
     if any(any(row) for row in world.grid.heights):
         record['heights'] = [list(row) for row in world.grid.heights]
     return record
@@ -172,6 +196,62 @@ def marked(record, markers):
     if extra:
         raise ValueError('every extra referee frame needs an event')
     return dict(record, markers=clean)
+
+
+def highlights(record):
+    """Mark the first sample satisfying each condition, not an inferred event time."""
+    frames = record['frames']
+    if not frames or 'ref' not in frames[0]['views']:
+        raise ValueError('highlights require a referee recording')
+    if 'markers' in record:
+        raise ValueError('keep existing event markers')
+    seen, marks = set(), {}
+
+    def mark(tick, label, note):
+        if label not in seen:
+            seen.add(label)
+            marks.setdefault(tick, []).append((label, note))
+
+    peak = None
+    start = frames[0]['tick']
+    mark(start, '开局', '关键点按采样帧标注，事件可能发生在上一次采样之后。')
+    first = {p['owner']: p for p in frames[0]['views']['ref']['stats']}
+    for f in frames:
+        tick, view = f['tick'], f['views']['ref']
+        if all('forces' in p for p in view['stats']):
+            n = sum(p['forces'] for p in view['stats'])
+            if peak is None or n > peak[0]:
+                peak = n, tick
+        if tick == start:
+            continue
+        for p in view['stats']:
+            old = first[p['owner']]
+            who = '席位 '+p['owner']
+            if p['age'] > old['age']:
+                age = {2: '封建时代', 3: '城堡时代', 4: '帝王时代'}.get(p['age'], '时代 '+str(p['age']))
+                mark(tick, age, f'首次采样到{who}已进入{age}。')
+            if p.get('fallen', 0) > old.get('fallen', 0):
+                mark(tick, '出现战损', f'首次采样到{who}损失作战单位。')
+            if p.get('fleet', 0) > old.get('fleet', 0):
+                mark(tick, '战船增加', f'首次采样到{who}战船数量超过开局。')
+        for u in view['units']:
+            who = '席位 '+u['owner']
+            if u.get('crew') and not u['size']:
+                mark(tick, '载具运兵', f'采样时{who}的运输单位载有乘员。')
+            if u['kind'] == 'dock' and u['finished']:
+                mark(tick, '船坞就绪', f'采样时{who}已有完工的船坞。')
+            if u['kind'] == 'ram':
+                mark(tick, '冲车出场', f'采样时{who}已有冲车在场。')
+    if peak and peak[0]:
+        mark(peak[1], '兵力峰值', f'全部席位合计作战单位 {peak[0]}，为采样峰值。')
+    mark(frames[-1]['tick'], '终局' if record['stop'] != 'sample' else '结束采样',
+         {'timeout': '达到对局时限，无胜者。', 'draw': '平局。', 'win': '已决出胜者。'}.get(
+             record['stop'], '已到最后一个采样时刻。'))
+    return marked(record, [
+        dict(tick=tick, label=' · '.join(k for k, _ in items)[:24].rstrip(),
+             note=''.join(note for _, note in items)[:96].rstrip())
+        for tick, items in sorted(marks.items())
+    ])
 
 
 def _validate_landscape(record):
@@ -229,7 +309,8 @@ def render(record):
     css = (HERE/'viewer.css').read_text(encoding='utf8')
     script = (HERE/'viewer.js').read_text(encoding='utf8')
     checksum = b64encode(sha256(script.encode()).digest()).decode('ascii')
-    payload = (_json(record).replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
+    tagged = dict(record, profile=PROFILES.get(record['rules'], '自定义规则 · 来源未核实'))
+    payload = (_json(tagged).replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
                .replace('\u2028', r'\u2028').replace('\u2029', r'\u2029'))
     return (template.replace('__STYLE__', css).replace('__HASH__', checksum)
             .replace('__SCRIPT__', script).replace('__DATA__', payload))
