@@ -227,7 +227,21 @@ def travel(w, u, dest, stop, moves):
         u.path.clear()
 
 
-def move(w, moves):
+def _sidestep(w, u, proposal, spec, facing):
+    """Move across the intended line only when soft contact has canceled forward progress."""
+    dx, dy = proposal[0] - u.x, proposal[1] - u.y
+    d = hypot(dx, dy)
+    if d < 1e-5:
+        return None
+    scale = min(spec.speed / w.hz, spec.radius, d) / d
+    for sign in (facing, -facing):
+        dest = (u.x - sign * dy * scale, u.y + sign * dx * scale)
+        if w.grid.straight(u.pos, dest, spec.medium):
+            return dest
+    return None
+
+
+def move(w, moves, *, sidestep=True):
     """Soft contact model. All steering is calculated against proposed positions."""
     if not moves:
         return
@@ -242,6 +256,7 @@ def move(w, moves):
         u = w.units[uid]
         s = w.spec(u)
         dx, dy = 0., 0.
+        nearest = None
         for i in range(int(x)-1, int(x)+2):
             for j in range(int(y)-1, int(y)+2):
                 for other, ox, oy, r in cells.get((i, j), ()):
@@ -249,6 +264,8 @@ def move(w, moves):
                         continue
                     dist = hypot(x-ox, y-oy)
                     if dist < r + s.radius:
+                        if nearest is None or (dist, other) < nearest:
+                            nearest = dist, other
                         # At sub-microtile separation, dividing by the distance
                         # can amplify mirrored route roundoff past our position
                         # grid. Resolve these contacts like coincident centers.
@@ -268,6 +285,17 @@ def move(w, moves):
             alt = u.x + k*(x+dx-u.x), u.y + k*(y+dy-u.y)
             if w.grid.straight(u.pos, alt, s.medium):
                 x, y = alt
+        if sidestep and nearest and hypot(x-u.x, y-u.y) < 1e-6:
+            # Pair orientation, shared even by opponents, yields opposite
+            # displacements for head-on traffic and reflects with the layout.
+            leader = w.units[min(uid, nearest[1])]
+            frame = w.players[leader.owner].slot.facing or 1
+            detour = _sidestep(w, u, moves[uid], s, frame)
+            if detour:
+                x, y = detour
+                u.path.clear()
+                u.path_goal = ()
+                w.event("sidestep", uid, pos=u.pos, destination=detour)
         if w.players[u.owner].slot.facing:
             # Project only after integration. Exact binary fractions prevent many
             # small mirror roundoff errors from growing during soft collisions.
