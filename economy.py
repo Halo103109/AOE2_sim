@@ -158,6 +158,21 @@ def _occupied(w):
     return {(floor(v.x), floor(v.y)) for v in w.units.values() if not v.inside}
 
 
+def _beach(w, ship):
+    """Landfall must begin on open land next to reachable shallow water."""
+    from .map import CARDINAL
+
+    edge = set()
+    for point in w.grid.around(ship.pos, 1.6, "water"):
+        if not w.grid.straight(ship.pos, point, "water"):
+            continue
+        x, y = floor(point[0]), floor(point[1])
+        for dx, dy in CARDINAL:
+            if w.grid.open(x+dx, y+dy, "land"):
+                edge.add((x+dx, y+dy))
+    return edge
+
+
 def _unload(w, u, dest):
     spec = w.spec(u)
     if not spec.transport and not spec.garrison:
@@ -167,10 +182,26 @@ def _unload(w, u, dest):
         return "too_far"
     count = 0
     taken = _occupied(w)
+    beach = _beach(w, u) if spec.transport else None
     for passenger in w.units.values():
         if passenger.inside != u.id:
             continue
         cells = w.grid.around(shore, 1.75+spec.footprint/2, w.spec(passenger).medium, taken)
+        if beach is not None:
+            # Prefer the shoreline, then a short contiguous step inland. A
+            # full wall, even one tile thick, cannot be vaulted by unloading.
+            candidates = {(floor(x),floor(y)) for x,y in w.grid.around(shore, 1.75, "land")}
+            reachable = candidates & beach
+            frontier = list(reachable)
+            from .map import CARDINAL
+            while frontier:
+                x,y = frontier.pop()
+                for dx,dy in CARDINAL:
+                    cell = x+dx, y+dy
+                    if cell in candidates and cell not in reachable:
+                        reachable.add(cell)
+                        frontier.append(cell)
+            cells = [p for p in cells if (floor(p[0]),floor(p[1])) in reachable]
         if cells:
             passenger.x, passenger.y = cells[0]
             passenger.inside = 0
@@ -235,6 +266,10 @@ def plan(w, u, moves):
         travel(w, u, host.pos, stop, moves)
         return
     if boarding:
+        if target.transport and (floor(u.x),floor(u.y)) not in _beach(w,host):
+            w.event("blocked", u.id, pos=u.pos, destination=host.pos)
+            u.assign(Order(u.id, "idle"))
+            return
         if host.capacity_used < (target.transport or target.garrison):
             host.capacity_used += 1
             u.inside = host.id

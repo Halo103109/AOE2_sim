@@ -167,6 +167,9 @@ class Player:
     age: int
     techs: list[str] = field(default_factory=list)
     visible: set[int] = field(default_factory=set)
+    # Referee IDs stay private. Handles are assigned in order of actual contact.
+    handles: dict[int, int] = field(default_factory=dict)
+    identities: dict[int, int] = field(default_factory=dict)
     memory: dict[int, Contact] = field(default_factory=dict)
     resources: dict[int, tuple] = field(default_factory=dict)
     totals: dict[str, list[int]] = field(default_factory=dict)

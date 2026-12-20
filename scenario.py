@@ -10,14 +10,18 @@ from .model import Order, Slot
 
 def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
     """Reset from a dict or JSON path. Return a fresh world with no caller-owned state."""
-    if not isinstance(scenario, dict):
+    if isinstance(scenario, (str, Path)):
         scenario = json.loads(Path(scenario).read_text(encoding="utf8"))
-    if scenario.get("schema") != "sim.scenario.v1":
+    if not isinstance(scenario,dict) or scenario.get("schema") != "sim.scenario.v1":
         raise ValueError("unsupported scenario format")
     unknown = set(scenario)-{"schema", "map", "slots", "seed", "hz", "victory", "limit_s",
                              "units", "nodes", "orders"}
     if unknown:
         raise ValueError(f"unknown scenario options: {sorted(unknown)}")
+    for section in ("slots","units","nodes","orders"):
+        rows = scenario.get(section, [])
+        if not isinstance(rows, (list,tuple)) or not all(isinstance(row,dict) for row in rows):
+            raise ValueError(f"expected a list of records for {section}")
     layout = scenario["map"]
     grid = Grid(layout) if isinstance(layout, list) else Grid.plain(**layout)
     slot_list = [Slot(**s) for s in scenario["slots"]] if slots is None else list(slots)
