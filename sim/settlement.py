@@ -38,7 +38,7 @@ def _harvest_config(book):
     return dict(harvest.sources), dict(harvest.farm_sources)
 
 
-def _gather_capacity(spec, unit_spec, role, kind, medium):
+def _gather_capacity(spec, unit_spec, role, kind, medium, *, civ="", techs=()):
     """Estimate carry capacity for ``role`` on a node, or ``None`` if disallowed."""
     if kind not in unit_spec.gathers:
         return None
@@ -51,7 +51,7 @@ def _gather_capacity(spec, unit_spec, role, kind, medium):
             return None
     elif medium != unit_spec.medium:
         return None
-    return spec.capacity_for(role, unit_spec.capacity)
+    return spec.capacity_for(role, unit_spec.capacity, civ=civ, techs=techs)
 
 
 class Governor:
@@ -195,7 +195,10 @@ class Decisions:
             role = self.book["worker" if medium == "land" else "fisher"]
             source_name = observed_sources.get(target)
             spec = sources.get(source_name) if source_name is not None else None
-            capacity = _gather_capacity(spec, self.types[role], role, kind, medium)
+            capacity = _gather_capacity(
+                spec, self.types[role], role, kind, medium,
+                civ=view.civ, techs=view.techs,
+            )
             if capacity is None:
                 continue
             self.nodes[medium, kind].append(node)
@@ -268,7 +271,10 @@ class Decisions:
         if (
             not supply
             or supply[0] != "food"
-            or _gather_capacity(farm_spec, self.types[worker], worker, supply[0], item.medium) is None
+            or _gather_capacity(
+                farm_spec, self.types[worker], worker, supply[0], item.medium,
+                civ=self.view.civ, techs=self.view.techs,
+            ) is None
             or item.medium != "land"
             or item.age > self.view.age
         ):
