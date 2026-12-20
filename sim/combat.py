@@ -100,6 +100,27 @@ def _launch(w, u, target, spec, them):
             aim=target.pos, flight_ticks=delay)
 
 
+def _pursue(w, u, target, spec, them, previous, d, moves):
+    """Track at most one step of observed retreat, using no opposing intents."""
+    goal = target.pos
+    stop = spec.reach+spec.radius+(them.footprint/2 if them.footprint else them.radius)
+    if previous is not None and not them.footprint:
+        dx, dy = target.x-previous[0], target.y-previous[1]
+        length = hypot(dx, dy)
+        if length > 1e-8:
+            # Keep the transverse component: a purely radial projection can
+            # strand a diagonal pursuit just outside reach for many ticks.
+            scale = min(1., spec.speed/(length*w.hz))
+            predicted = target.x+dx*scale, target.y+dy*scale
+            future = hypot(predicted[0]-u.x, predicted[1]-u.y)
+            if (future > max(stop, hypot(target.x-u.x, target.y-u.y)) + 1e-8
+                    and w.routes[u.owner].straight(goal, predicted, them.medium)):
+                goal = predicted
+    # travel() clears the order upon arrival. Do not call it for an in-range hold.
+    if d > spec.reach + 1e-8 or goal != target.pos:
+        travel(w, u, goal, stop, moves)
+
+
 def plan(w, u, moves, committed):
     spec = w.spec(u)
     order = u.order
@@ -118,6 +139,7 @@ def plan(w, u, moves, committed):
             else:
                 u.assign(Order(u.id, "idle"))
         return
+    previous = u.last_target if u.focus == target.id else None
     u.focus = target.id
     u.last_target = target.pos
     them = w.spec(target)
@@ -136,14 +158,15 @@ def plan(w, u, moves, committed):
                 y = max(.01, min(w.grid.height-.01, u.y+dy*reach))
                 travel(w, u, (x, y), 0., moves)
             else:
-                stop = spec.reach+spec.radius+(them.footprint/2 if them.footprint else them.radius)
-                travel(w, u, target.pos, stop, moves)
+                _pursue(w, u, target, spec, them, previous, d, moves)
         return
     if u.aiming != target.id:
         u.aiming = target.id
         u.windup = w.tick + w.ticks(spec.windup)
     if w.tick >= max(u.ready, u.windup):
         committed.append((u, target, spec, them))
+    elif spec.speed and order.verb != "guard" and previous is not None:
+        _pursue(w, u, target, spec, them, previous, d, moves)
 
 
 def travel(w, u, dest, stop, moves):
