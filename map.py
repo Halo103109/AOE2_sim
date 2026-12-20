@@ -12,18 +12,43 @@ from .rules import integer
 CARDINAL = ((1, 0), (0, 1), (-1, 0), (0, -1))
 DIAGONAL = ((1, 1), (-1, 1), (-1, -1), (1, -1))
 SYMBOL = {"land": ".", "water": "~"}
+TILES = frozenset(".~#=")
 
 
 class Grid:
-    def __init__(self, rows):
+    def __init__(self, rows, heights=None):
         self.rows = tuple(rows)
         if not self.rows or not self.rows[0] or any(
-                not isinstance(row, str) or len(row) != len(self.rows[0]) or set(row) - set(".~#")
+                not isinstance(row, str) or len(row) != len(self.rows[0]) or set(row) - TILES
                 for row in self.rows):
-            raise ValueError("map must be rectangular with '.', '~' or '#'")
+            raise ValueError("map must be rectangular with '.', '~', '#' or '='")
         self.width, self.height = len(self.rows[0]), len(self.rows)
+        if heights is None:
+            self.heights = tuple((0,) * self.width for _ in range(self.height))
+        else:
+            if isinstance(heights, (str, bytes)):
+                raise ValueError("heights must be a 2D grid of non-negative integers")
+            try:
+                raw_rows = tuple(heights)
+            except TypeError as exc:
+                raise ValueError("heights must be a 2D grid of non-negative integers") from exc
+            if len(raw_rows) != self.height:
+                raise ValueError("heights must match map dimensions")
+            parsed = []
+            for row in raw_rows:
+                if isinstance(row, (str, bytes)):
+                    raise ValueError("heights must be a 2D grid of non-negative integers")
+                try:
+                    values = tuple(integer(v) for v in row)
+                except TypeError as exc:
+                    raise ValueError("heights must be a 2D grid of non-negative integers") from exc
+                if len(values) != self.width:
+                    raise ValueError("heights must match map dimensions")
+                parsed.append(values)
+            self.heights = tuple(parsed)
         self.solid = {}
         self.walkable = set()
+        self.forest = frozenset()
         self.revision = 0
 
     @classmethod
@@ -40,10 +65,46 @@ class Grid:
                 and all(type(v) in (int, float) and isfinite(v) for v in point)
                 and 0 <= point[0] < self.width and 0 <= point[1] < self.height)
 
+    def elevation(self, point):
+        if not self.contains(point):
+            raise ValueError("point outside map")
+        return self.heights[floor(point[1])][floor(point[0])]
+
+    def set_forest(self, cells):
+        """Replace dynamic forest obstacles without touching solid or walkable structures."""
+        if isinstance(cells, (str, bytes, dict)):
+            raise ValueError("forest cells must be an iterable of (x, y) integer pairs")
+        try:
+            items = tuple(cells)
+        except TypeError as exc:
+            raise ValueError("forest cells must be an iterable of (x, y) integer pairs") from exc
+        parsed = set()
+        for cell in items:
+            if not isinstance(cell, (tuple, list)) or len(cell) != 2:
+                raise ValueError("each forest cell must be an (x, y) integer pair")
+            x, y = cell
+            if type(x) is not int or type(y) is not int:
+                raise ValueError("forest coordinates must be integers")
+            if not (0 <= x < self.width and 0 <= y < self.height):
+                raise ValueError("forest cell outside map")
+            if self.rows[y][x] != SYMBOL["land"]:
+                raise ValueError("forest cell must be on land")
+            parsed.add((x, y))
+        updated = frozenset(parsed)
+        if updated != self.forest:
+            self.forest = updated
+            self.revision += 1
+
     def open(self, x, y, medium):
-        return (0 <= x < self.width and 0 <= y < self.height and
-                self.rows[y][x] == SYMBOL[medium] and (
-                    (x, y) not in self.solid or self.solid[x,y] in self.walkable))
+        return (0 <= x < self.width and 0 <= y < self.height
+                and self.rows[y][x] in (SYMBOL[medium], "=")
+                and (x, y) not in self.forest
+                and ((x, y) not in self.solid or self.solid[x, y] in self.walkable))
+
+    def buildable(self, x, y, medium):
+        return (self.open(x, y, medium)
+                and self.rows[y][x] == SYMBOL[medium]
+                and (x, y) not in self.solid)
 
     def allows(self, point, medium):
         return self.open(floor(point[0]), floor(point[1]), medium)
@@ -58,7 +119,7 @@ class Grid:
 
     def place(self, point, spec, uid):
         tiles = self.footprint(point, spec.footprint)
-        if not all(self.open(x, y, spec.medium) and (x,y) not in self.solid for x, y in tiles):
+        if not all(self.buildable(x, y, spec.medium) for x, y in tiles):
             raise ValueError("illegal footprint")
         for tile in tiles:
             self.solid[tile] = uid
