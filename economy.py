@@ -9,7 +9,7 @@ from math import floor, hypot
 
 from .combat import separation, travel
 from .model import Job, Order
-from .rules import RESOURCES
+from .rules import RESOURCES, prerequisites, producers
 
 
 def _pay(p, price):
@@ -32,20 +32,16 @@ def _bundle(resource, amount):
 
 
 def unlocked(w, p, item):
-    if item.age > p.age:
+    if item.age > p.age or item.name in p.disabled or item.name in p.aliases:
         return False
-    if not item.requires:
+    if not (item.requires or item.requires_any):
         return True
     complete = {u.kind for u in w.units.values() if u.owner == p.slot.id and not u.builders_needed}
-    return set(item.requires) <= (complete | set(p.techs))
+    return prerequisites(item, complete | set(p.techs), p.aliases)
 
 
 def upgraded(w, p, name):
-    for key in p.techs:
-        upgrade = w.rules.techs[key].convert
-        if upgrade and upgrade[0] == name:
-            name = upgrade[1]
-    return name
+    return p.aliases.get(name, name)
 
 
 def _queue(w, p, u, order):
@@ -53,7 +49,7 @@ def _queue(w, p, u, order):
         return "queue_unavailable"
     name = order.item
     if order.verb == "research":
-        item = w.rules.techs.get(name)
+        item = p.definitions.get(name)
         if not item or (item.new_age and item.age != p.age):
             return "unknown_or_outdated_tech"
         if name in p.techs or any(u2.owner == u.owner and any(j.item == name for j in u2.queue)
@@ -65,7 +61,7 @@ def _queue(w, p, u, order):
         if not item or item.footprint or upgraded(w, p, name) != name:
             return "unknown_or_outdated_unit"
         pop = item.pop
-    if item.producer != u.kind or not unlocked(w, p, item):
+    if u.kind not in producers(item, p.aliases) or not unlocked(w, p, item):
         return "locked"
     if pop and p.pop + p.reserved + pop > p.limit:
         return "population"
@@ -291,7 +287,7 @@ def _collect(w, u, moves):
         u.assign(Order(u.id, "idle"))
         w.event("depleted", u.id, target=n.id)
         return
-    u.work += round(w.rules.rates[n.kind] * 1000000)
+    u.work += round(w.players[u.owner].rates[n.kind] * 1000000)
     units = min(n.amount, s.capacity - u.cargo, u.work // (w.hz * 1000000))
     if units:
         u.work -= units * w.hz * 1000000
@@ -338,7 +334,7 @@ def plan(w, u, moves):
         # Sowing costs time and resources. It does not repair structural damage.
         if host.builders_needed == 0:
             node = w.nodes[host.resource_id]
-            node.amount = w.rules.supplies[host.kind][1]
+            node.amount = w.players[host.owner].supplies[host.kind][1]
             host.renewing = False
             w.renewed[u.owner,host.kind] += 1
             w.event("renewed",host.id,owner=u.owner,kind_name=host.kind,amount=node.amount)
@@ -351,7 +347,7 @@ def plan(w, u, moves):
         w.event("constructed", host.id, owner=u.owner, kind_name=target.name, pos=host.pos)
         w.constructed[u.owner, host.kind] += 1
         if target.name in w.rules.supplies:
-            kind, amount = w.rules.supplies[target.name]
+            kind, amount = w.players[host.owner].supplies[target.name]
             nid = w.resource(kind, host.pos, amount, medium=target.medium, farm=host.id)
             if kind in w.spec(u).gathers and w.spec(u).medium == target.medium:
                 u.assign(Order(u.id, "gather", nid))
@@ -364,7 +360,7 @@ def plan(w, u, moves):
 def _complete_tech(w, p, tech):
     before = p.types
     p.techs.append(tech.name)
-    p.types = w.rules.apply(before, tech)
+    w._configure(p)
     if tech.new_age:
         p.age = tech.new_age
         w.ages[p.slot.id][p.age] = w.tick
@@ -376,6 +372,16 @@ def _complete_tech(w, p, tech):
             if old.hp != new.hp:
                 actor.hp = max(1, new.hp*actor.hp/old.hp)
             p.pop += new.pop-old.pop
+            if not actor.builders_needed:
+                p.housing += new.housing - old.housing
+            # A unit queued before this upgrade retains its paid cost and training time.
+            for job in actor.queue:
+                if job.item in p.types:
+                    job.item = upgraded(w, p, job.item)
+                    pop = p.types[job.item].pop
+                    p.reserved += pop - job.pop
+                    job.pop = pop
+    w.peak_pop[p.slot.id] = max(w.peak_pop[p.slot.id], p.pop)
     w.event("researched", 0, owner=p.slot.id, item=tech.name, age=p.age)
 
 
@@ -390,7 +396,7 @@ def produce(w):
         if job.ticks:
             continue
         if job.item in w.rules.techs:
-            _complete_tech(w, p, w.rules.techs[job.item])
+            _complete_tech(w, p, p.definitions[job.item])
         else:
             name = upgraded(w, p, job.item)
             item = p.types[name]

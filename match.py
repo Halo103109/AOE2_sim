@@ -28,12 +28,24 @@ class Match:
     cap: int = 100
     stock: tuple[int, ...] | None = None
     rotation: int = 0
+    civs: tuple[str, ...] = ()
+    ages: tuple[int, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, "teams", tuple(self.teams))
         object.__setattr__(self, "strategies", tuple(self.strategies))
         if self.strategies and len(self.strategies) != len(self.teams):
             raise ValueError("one strategy per seat is required")
+        for key in ("civs", "ages"):
+            values = getattr(self, key)
+            if (not isinstance(values, (tuple, list))
+                    or values and len(values) != len(self.teams)):
+                raise ValueError(f"expected {key} for every seat")
+            object.__setattr__(self, key, tuple(values))
+        if any(not isinstance(k, str) for k in self.civs):
+            raise ValueError("expected civilization names")
+        for age in self.ages:
+            integer(age, 1)
         if self.terrain not in TERRAINS:
             raise ValueError("unknown skirmish terrain")
         if self.stock is not None:
@@ -127,6 +139,8 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
     book = openings(book)
     plans = cfg.strategies or (book["default"],) * len(cfg.teams)
     _validate(book, rules, plans)
+    if cfg.ages and max(cfg.ages) > len(book["labor"]):
+        raise ValueError("opening does not support requested age")
     grid, homes = _layout(cfg, reverse, book)
 
     def inward(x):
@@ -139,6 +153,8 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
             stock=book["stock"] if cfg.stock is None else cfg.stock,
             cap=cfg.cap,
             facing=inward(homes[i][0]),
+            age=cfg.ages[i - 1] if cfg.ages else 1,
+            civ=cfg.civs[i - 1] if cfg.civs else "",
         )
         for i, team in enumerate(cfg.teams, 1)
     ]

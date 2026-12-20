@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from math import dist, floor, hypot
 from .map import Grid, CARDINAL
 from .model import Order
-from .rules import RESOURCES, integer
+from .rules import RESOURCES, integer, prerequisites, producers as production_sites
 
 
 class Governor:
@@ -40,6 +40,8 @@ class Governor:
         self.mobile_memory_s = integer(siting.get("mobile_memory_s", 0))
         self.retry_s = integer(siting.get("retry_s", 0))
         self.placements = {}
+        self._seat_key = None
+        self._profile = None
 
     def __call__(self, view):
         # The policy sees its own intents and the next View, never referee receipts.
@@ -65,7 +67,11 @@ class Decisions:
         self.gov, self.view = gov, view
         self.plan, self.book = gov.config, gov.book
         self.opts = self.book["tactics"]
-        self.types, self.techs = gov.rules.types, gov.rules.techs
+        key = (view.civ, view.techs)
+        if key != gov._seat_key:
+            gov._profile = gov.rules.profile(*key)
+            gov._seat_key = key
+        self.types, self.techs, _, self.supplies, self.aliases, self.disabled = gov._profile
         self.age = min(view.age, len(self.book["labor"])) - 1
         self.budget = list(view.stock)
         self.by_type = defaultdict(list)
@@ -177,7 +183,7 @@ class Decisions:
         """Find the next investment needed to cover the food workforce."""
         field = self.book["field"]
         item = self.types[field]
-        supply = self.gov.rules.supplies.get(field)
+        supply = self.supplies.get(field)
         if (
             not supply
             or supply[0] != "food"
@@ -215,7 +221,8 @@ class Decisions:
     def affordable(self, item):
         return (
             item.age <= self.view.age
-            and set(item.requires) <= self.complete
+            and item.name not in self.disabled and item.name not in self.aliases
+            and prerequisites(item, self.complete, self.aliases)
             and all(have >= need for have, need in zip(self.budget, item.cost))
         )
 
@@ -223,13 +230,15 @@ class Decisions:
         self.budget = [v - n for v, n in zip(self.budget, item.cost)]
 
     def queue(self, name):
+        name = self.aliases.get(name, name)
         tech = name in self.techs
         s = self.techs[name] if tech else self.types[name]
         if tech and (name in self.complete or self.items[name]):
             return False
         if not self.affordable(s) or (not tech and self.used + s.pop > self.view.limit):
             return False
-        for u in self.by_type[s.producer]:
+        available = (u for site in production_sites(s, self.aliases) for u in self.by_type[site])
+        for u in available:
             if u.finished and not u.queue and self.send(u, "research" if tech else "train", item=name):
                 self.pay(s)
                 if not tech:
@@ -379,7 +388,14 @@ class Decisions:
                 if all(dist(u.pos, pos) >= self.opts["camp_distance"] for u in self.by_type[depot]):
                     choices.append((depot, pos))
                     break
-        producers = Counter(self.types[name].producer for name in self.plan["army"][self.age])
+        producers = Counter()
+        for name in self.plan["army"][self.age]:
+            unit = self.types[self.aliases.get(name, name)]
+            if unit.name in self.disabled:
+                continue
+            sites = [s for s in production_sites(unit, self.aliases) if s not in self.disabled]
+            if sites:
+                producers[next((s for s in sites if self.items[s]), sites[0])] += 1
         for name in producers:
             if not self.items[name]:
                 choices.append((name, home))
@@ -390,6 +406,7 @@ class Decisions:
             if self.items[base] < 2 and self.budget[1] > 620:
                 choices.append((base, (home[0] + 9 * self.gov.facing, home[1] - 5)))
         for name, desired in choices:
+            name = self.aliases.get(name, name)
             s = self.types[name]
             if not self.affordable(s):
                 continue
@@ -535,9 +552,11 @@ class Decisions:
                                for v, n, m in zip(self.budget, self.siege.cost, site.cost)]
         if self.items[fisher] < self.plan["fish"] and self.gov.shore:
             self.queue(fisher)
-        promotion = next((t for t in self.techs.values() if t.new_age == self.view.age + 1), None)
+        promotion = next((t for t in self.techs.values()
+                          if t.new_age == self.view.age + 1 and t.name not in self.disabled), None)
         ready = self.items[worker] >= self.plan["workers"][age]
-        if promotion and ready and not self.items[promotion.name]:
+        if (promotion and ready and not self.items[promotion.name]
+                and prerequisites(promotion, self.complete, self.aliases)):
             if not self.queue(promotion.name):
                 self.budget = [max(v - n, 0) for v, n in zip(self.budget, promotion.cost)]
         for name in self.book["upgrades"]:
@@ -556,7 +575,8 @@ class Decisions:
             pending = self.pending_land + int(ordered) if key == "army" else 0
             if not names or len(units) + pending >= limit:
                 continue
-            weights = Counter(names)
+            weights = Counter(self.aliases.get(n, n) for n in names
+                              if self.aliases.get(n, n) not in self.disabled)
             for name in sorted(weights, key=lambda n: self.items[n] / weights[n]):
                 if (self.types[name].group == "siege"
                         and (self.items[name] >= self.opts["siege_cap"] or (ordered and key == "army"))):
