@@ -142,7 +142,13 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
     _validate(book, rules, plans)
     if cfg.ages and max(cfg.ages) > len(book["labor"]):
         raise ValueError("opening does not support requested age")
-    grid, homes = _layout(cfg, reverse, book)
+    if book.get("landscape") is not None:
+        from .landscape import layout
+        grid, homes, sites = layout(cfg, reverse, book, seed)
+        book = dict(book, terrain_kind=cfg.terrain)
+    else:
+        grid, homes = _layout(cfg, reverse, book)
+        sites = ()
 
     def inward(x):
         return 1 if (x < grid.width / 2 or (x == grid.width / 2 and not reverse)) else -1
@@ -186,6 +192,21 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         max(1, round(integer(row[3], 1) * w.rng("supply").uniform(1 - jitter, 1 + jitter)))
         for row in book["sites"]
     ]
+    sources = book.get("site_sources", [None] * len(amounts))
+    extra = book.get("landscape_sources", {})
+    if not isinstance(sources, (list, tuple)) or len(sources) != len(amounts):
+        raise ValueError("expected one optional harvest source per opening site")
+    if not isinstance(extra, dict) or set(extra) - set(RESOURCES):
+        raise ValueError("invalid generated resource sources")
+    for row, source in zip(book["sites"], sources):
+        if source is not None:
+            if w.harvest is None:
+                raise ValueError("opening sources require the harvest system")
+            w.harvest.check(source, row[0], row[4] if len(row) > 4 else "land")
+    for kind, source in extra.items():
+        if w.harvest is None:
+            raise ValueError("landscape sources require the harvest system")
+        w.harvest.check(source, kind, "land")
     for slot, plan in zip(slots, plans):
         k = slot.id
         x, y = homes[k]
@@ -195,7 +216,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         w.spawn(k, seat_book["base"], (x, y))
         for name, dx, dy in seat_book["start"]:
             w.spawn(k, name, (x + orient * dx, y + dy))
-        for row, amount in zip(book["sites"], amounts):
+        for row, amount, source in zip(book["sites"], amounts, sources):
             kind, dx, dy, _, *media = row
             medium = media[0] if media else "land"
             if medium == "water" and cfg.terrain == "open":
@@ -203,11 +224,14 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
             if medium == "water":
                 dy += shift_water
             shift = offset if abs(dx) >= 5 else 0
-            w.resource(kind, (x + orient * (dx + shift), y + dy), amount, medium=medium)
+            w.resource(kind, (x + orient * (dx + shift), y + dy), amount, medium=medium,
+                       source=source)
         rivals = [pos for i, pos in homes.items() if not w.allied(i, k)]
         rivals.sort(key=lambda pos: dist(pos, (x, y)))
         # Only public terrain, starting locations and rules cross the policy boundary.
         control[k] = policy(grid.rows, rules, seat_book, plan, homes[k], rivals, cfg.cap, orient)
+    for kind, pos, amount, medium, blocks in sites:
+        w.resource(kind, pos, amount, medium=medium, blocks=blocks, source=extra.get(kind))
     return w, control
 
 

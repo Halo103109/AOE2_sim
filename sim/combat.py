@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from math import cos, floor, hypot, sin
 
+from .map import accelerator
 from .model import Order, Shot
 
 
@@ -242,7 +243,7 @@ def travel(w, u, dest, stop, moves):
     else:
         ratio = spec.speed/(length*w.hz)
         x, y = u.x+dx*ratio, u.y+dy*ratio
-    if w.grid.straight(u.pos, (x, y), spec.medium):
+    if w.travel_grid(u.owner).straight(u.pos, (x, y), spec.medium):
         moves[u.id] = (x, y)
     else:
         u.path.clear()
@@ -257,7 +258,7 @@ def _sidestep(w, u, proposal, spec, facing):
     scale = min(spec.speed / w.hz, spec.radius, d) / d
     for sign in (facing, -facing):
         dest = (u.x - sign * dy * scale, u.y + sign * dx * scale)
-        if w.grid.straight(u.pos, dest, spec.medium):
+        if w.travel_grid(u.owner).straight(u.pos, dest, spec.medium):
             return dest
     return None
 
@@ -266,6 +267,20 @@ def move(w, moves, *, sidestep=True):
     """Soft contact model. All steering is calculated against proposed positions."""
     if not moves:
         return
+    api = accelerator()
+    if api is None:
+        changes = _steering(w, moves, sidestep)
+    else:
+        from .native.engine import steering
+        changes = steering(api, w, moves, sidestep)
+    for u, x, y in changes:
+        if not u.started and hypot(x-u.x, y-u.y) > 1e-7:
+            w.event("start", u.id, pos=u.pos, verb=u.order.verb)
+            u.started = True
+        u.x, u.y, u.blocked = x, y, 0
+
+
+def _steering(w, moves, sidestep):
     cells = defaultdict(list)
     for u in w.units.values():
         s = w.spec(u)
@@ -304,7 +319,7 @@ def move(w, moves, *, sidestep=True):
             length = hypot(x+dx-u.x, y+dy-u.y)
             k = min(1, s.speed / w.hz / max(length, 1e-8))
             alt = u.x + k*(x+dx-u.x), u.y + k*(y+dy-u.y)
-            if w.grid.straight(u.pos, alt, s.medium):
+            if w.travel_grid(u.owner).straight(u.pos, alt, s.medium):
                 x, y = alt
         if sidestep and nearest and hypot(x-u.x, y-u.y) < 1e-6:
             # Pair orientation, shared even by opponents, yields opposite
@@ -326,14 +341,10 @@ def move(w, moves, *, sidestep=True):
             # cell in both orientations. Resolve it in the seat's local frame.
             if zx.is_integer():
                 zx += w.players[u.owner].slot.facing / q
-            if w.grid.straight(u.pos, (zx,zy), s.medium):
+            if w.travel_grid(u.owner).straight(u.pos, (zx,zy), s.medium):
                 x,y = zx,zy
         changes.append((u, x, y))
-    for u, x, y in changes:
-        if not u.started and hypot(x-u.x, y-u.y) > 1e-7:
-            w.event("start", u.id, pos=u.pos, verb=u.order.verb)
-            u.started = True
-        u.x, u.y, u.blocked = x, y, 0
+    return changes
 
 
 def resolve(w):
