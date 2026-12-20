@@ -746,8 +746,25 @@ class Decisions:
                 if (self.types[name].group == "siege"
                         and (self.items[name] >= self.opts["siege_cap"] or (ordered and key == "army"))):
                     continue
-                if self.queue(name):
+                if self.queue(name) or (self.use_progression and self.queue_line(name)):
                     break
+
+    def queue_line(self, name):
+        """Train an earlier unit of the same upgrade line while the upgrade is still unresearched."""
+        spec = self.types[name]
+        if prerequisites(spec, self.complete, self.aliases):
+            return False
+        seen, pending = {name}, [name]
+        while pending:
+            after = pending.pop(0)
+            for tech in self.techs.values():
+                for before, upgraded in tech.upgrades:
+                    if upgraded == after and before not in seen and before not in self.disabled:
+                        seen.add(before)
+                        pending.append(before)
+                        if self.queue(before):
+                            return True
+        return False
 
     def release_workers(self, host):
         """Use observed occupancy to free a real doorway. Never revoke a worker's paid trip."""
