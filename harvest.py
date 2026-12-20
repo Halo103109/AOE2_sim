@@ -22,7 +22,7 @@ MICRO = 1_000_000
 MEDIA = ("land", "water")
 DECAY_STARTS = ("none", "on_register", "on_harvest", "after_prep")
 
-_CONFIG_KEYS = frozenset({"schema", "label", "sources"})
+_CONFIG_KEYS = frozenset({"schema", "label", "sources", "scale_existing_supplies"})
 _SOURCE_KEYS = frozenset({
     "kind",
     "kinds",
@@ -60,6 +60,7 @@ _NODE_STATE_KEYS = frozenset({
     "tick_prep_start",
     "tick_decay_armed",
 })
+_OPTIONAL_NODE_STATE_KEYS = frozenset({"ripe", "upgraded"})
 
 
 def _to_fraction(value: int | float) -> Fraction:
@@ -92,6 +93,11 @@ def _parse_bool(raw, label: str) -> bool:
     if type(raw) is not bool:
         raise ValueError(f"expected bool for {label}")
     return raw
+
+
+def _scale_half_up(amount: int, new_total: int, old_total: int) -> int:
+    """Deterministic integer proportional scaling with round-half-up (uncalibrated)."""
+    return (2 * amount * new_total + old_total) // (2 * old_total)
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +223,7 @@ class _NodeState:
     medium: str
     initial_amount: int
     renewed: int = 0
+    upgraded: int = 0
     collected: int = 0
     collected_by_owner: dict[int, int] = field(default_factory=dict)
     decayed: int = 0
@@ -235,7 +242,7 @@ class _NodeState:
     ripe: Ripe | None = None
 
     def export(self) -> dict:
-        return {
+        row = {
             "id": self.id,
             "source": self.source,
             "kind": self.kind,
@@ -262,6 +269,9 @@ class _NodeState:
             "tick_decay_armed": self.tick_decay_armed,
             **({"ripe": self.ripe.export()} if self.ripe is not None else {}),
         }
+        if self.upgraded:
+            row["upgraded"] = self.upgraded
+        return row
 
 
 def _parse_source(name: str, raw: dict) -> SourceSpec:
@@ -431,6 +441,10 @@ class Harvest:
         label = config.get("label", CONFIG_SCHEMA)
         if not isinstance(label, str) or not label:
             raise ValueError("label must be a non-empty string")
+        scale_existing = _parse_bool(
+            config.get("scale_existing_supplies", False),
+            "scale_existing_supplies",
+        )
         raw_sources = config.get("sources")
         if not isinstance(raw_sources, dict):
             raise ValueError("sources must be a dict")
@@ -439,6 +453,7 @@ class Harvest:
             parsed[name] = _parse_source(name, raw_sources[name])
         self.label = label
         self.sources = MappingProxyType(parsed)
+        self.scale_existing_supplies = scale_existing
         self.fingerprint = digest(self.export())
         # Field structure kind -> source. Parsed apart from the source config (see from_settings).
         self.farm_sources = MappingProxyType({})
@@ -448,14 +463,16 @@ class Harvest:
     @classmethod
     def from_settings(cls, settings: dict | None) -> Harvest:
         """World ``systems["harvest"]`` entry: a ``sim.harvest.v1`` config plus an optional
-        ``farm_sources`` mapping. ``None``, ``{}`` or only ``farm_sources`` select
-        :func:`default_config`. Never reads files."""
+        ``farm_sources`` mapping. ``None``, ``{}``, or only ``farm_sources`` /
+        ``scale_existing_supplies`` select :func:`default_config`. Never reads files."""
         if settings is None:
             settings = {}
         if not isinstance(settings, dict):
             raise ValueError("harvest settings must be a JSON dict")
         config = {k: v for k, v in settings.items() if k != "farm_sources"}
-        inst = cls(config or default_config())
+        if not config or set(config) == {"scale_existing_supplies"}:
+            config = {**default_config(), **config}
+        inst = cls(config)
         farms = settings.get("farm_sources", {})
         if not isinstance(farms, dict):
             raise ValueError("farm_sources must map field structure kinds to source names")
@@ -502,11 +519,14 @@ class Harvest:
         return inst
 
     def export(self) -> dict:
-        return {
+        data = {
             "schema": CONFIG_SCHEMA,
             "label": self.label,
             "sources": {name: spec.export() for name, spec in self.sources.items()},
         }
+        if self.scale_existing_supplies:
+            data["scale_existing_supplies"] = True
+        return data
 
     def register(self, w, node: Node, source: str) -> None:
         """Associate an already-created ``Node`` in ``w`` with a configured source."""
@@ -680,6 +700,79 @@ class Harvest:
         entry.tick_prep_start = Fraction(0)
         entry.tick_decay_armed = False
 
+    def on_supply_upgrade(
+        self,
+        w,
+        p,
+        tech: str,
+        before_supplies: dict[str, tuple[str, int]],
+        after_supplies: dict[str, tuple[str, int]],
+    ) -> tuple[dict, ...]:
+        """Scale remaining stock on this player's live registered renewable supply nodes."""
+        if not self.scale_existing_supplies or p.defeated:
+            return ()
+        scales: dict[str, tuple[str, int, int]] = {}
+        for kind, after_pair in after_supplies.items():
+            before_pair = before_supplies.get(kind)
+            if before_pair is None:
+                continue
+            old_res, old_total = before_pair
+            new_res, new_total = after_pair
+            if old_res != new_res or old_total <= 0 or new_total <= old_total:
+                continue
+            scales[kind] = (new_res, old_total, new_total)
+        if not scales:
+            return ()
+
+        owner = p.slot.id
+        emitted: list[dict] = []
+        for node_id in sorted(self._nodes):
+            entry = self._nodes[node_id]
+            if entry.depleted:
+                continue
+            node = w.nodes.get(node_id)
+            if node is None or node.amount <= 0 or not node.farm:
+                continue
+            field = w.units.get(node.farm)
+            if (
+                field is None
+                or field.owner != owner
+                or field.builders_needed
+                or field.renewing
+                or field.resource_id != node.id
+            ):
+                continue
+            scale = scales.get(field.kind)
+            if scale is None:
+                continue
+            res_kind, old_total, new_total = scale
+            if node.kind != res_kind or entry.kind != res_kind:
+                continue
+            before = node.amount
+            after = _scale_half_up(before, new_total, old_total)
+            added = after - before
+            if added <= 0:
+                continue
+            node.amount = after
+            entry.upgraded += added
+            w._dirty = True
+            payload = {
+                "owner": owner,
+                "farm": field.id,
+                "kind_name": field.kind,
+                "tech": tech,
+                "source": entry.source,
+                "resource": node.kind,
+                "old_supply": old_total,
+                "new_supply": new_total,
+                "before": before,
+                "after": after,
+                "added": added,
+            }
+            w.event("harvest_supply_upgraded", node.id, **payload)
+            emitted.append({"tick": w.tick, "event": "harvest_supply_upgraded", "node": node.id, **payload})
+        return tuple(emitted)
+
     def on_destroy(self, w, node: Node, lost: int) -> None:
         """Optional host callback when a registered supply site is destroyed and loses ``lost`` units."""
         lost = integer(lost, 0)
@@ -806,13 +899,17 @@ class Harvest:
                 raise AssertionError(f"negative accumulator on node {node_id}")
             if sum(entry.collected_by_owner.values()) != entry.collected:
                 raise AssertionError(f"per-owner collection mismatch on node {node_id}")
-            supply = entry.initial_amount + entry.renewed
+            if type(entry.upgraded) is not int or entry.upgraded < 0:
+                raise AssertionError(f"invalid upgraded amount on node {node_id}")
+            supply = entry.initial_amount + entry.renewed + entry.upgraded
             accounted = node.amount + entry.collected + entry.decayed + entry.destroyed
             if supply != accounted:
                 raise AssertionError(
                     f"conservation mismatch on node {node_id} ({entry.source}): "
-                    f"supply={supply} != remaining({node.amount}) + collected({entry.collected}) "
-                    f"+ decayed({entry.decayed}) + destroyed({entry.destroyed})"
+                    f"supply={supply} (initial={entry.initial_amount}, renewed={entry.renewed}, "
+                    f"upgraded={entry.upgraded}) != remaining({node.amount}) "
+                    f"+ collected({entry.collected}) + decayed({entry.decayed}) "
+                    f"+ destroyed({entry.destroyed})"
                 )
 
     def state(self) -> dict:
@@ -847,7 +944,8 @@ class Harvest:
         for key, row in raw_nodes.items():
             if not isinstance(key, str) or not isinstance(row, dict):
                 raise ValueError("invalid node state entry")
-            if set(row).difference({"ripe"}) != _NODE_STATE_KEYS:
+            row_keys = set(row)
+            if not _NODE_STATE_KEYS <= row_keys or row_keys - (_NODE_STATE_KEYS | _OPTIONAL_NODE_STATE_KEYS):
                 raise ValueError(f"invalid keys in node state {key!r}")
             node_id = row["id"]
             if type(node_id) is not int or str(node_id) != key:
@@ -884,6 +982,7 @@ class Harvest:
                 medium=medium,
                 initial_amount=integer(row["initial_amount"], 0),
                 renewed=integer(row["renewed"], 0),
+                upgraded=integer(row["upgraded"], 0) if "upgraded" in row else 0,
                 collected=collected,
                 collected_by_owner=by_owner,
                 decayed=integer(row["decayed"], 0),
@@ -914,7 +1013,14 @@ class Harvest:
             if ("ripe" in row) != (spec.growth is not None):
                 raise ValueError(f"growth state missing or unexpected for node {node_id}")
             if spec.growth is not None:
-                remaining = entry.initial_amount + entry.renewed - entry.collected - entry.decayed - entry.destroyed
+                remaining = (
+                    entry.initial_amount
+                    + entry.renewed
+                    + entry.upgraded
+                    - entry.collected
+                    - entry.decayed
+                    - entry.destroyed
+                )
                 entry.ripe = Ripe.load(spec.growth, row["ripe"], remaining, last_finish_tick)
             restored[node_id] = entry
 
@@ -926,6 +1032,7 @@ class Harvest:
         memo[id(self)] = clone
         clone.label = self.label
         clone.sources = self.sources
+        clone.scale_existing_supplies = self.scale_existing_supplies
         clone.fingerprint = self.fingerprint
         clone.farm_sources = self.farm_sources
         clone._nodes = deepcopy(self._nodes, memo)
