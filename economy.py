@@ -250,19 +250,209 @@ def _occupied(w):
             if not v.inside and not w.spec(v).footprint}
 
 
-def _beach(w, ship):
+def _beach(w, ship, grid=None):
     """Landfall must begin on open land next to reachable shallow water."""
     from .map import CARDINAL
 
+    grid = w.grid if grid is None else grid
     edge = set()
-    for point in w.grid.around(ship.pos, 1.6, "water"):
-        if not w.grid.straight(ship.pos, point, "water"):
+    for point in grid.around(ship.pos, 1.6, "water"):
+        if not grid.straight(ship.pos, point, "water"):
             continue
         x, y = floor(point[0]), floor(point[1])
         for dx, dy in CARDINAL:
-            if w.grid.open(x+dx, y+dy, "land"):
+            if grid.open(x+dx, y+dy, "land"):
                 edge.add((x+dx, y+dy))
     return edge
+
+
+def _beach_goal(cell, host_pos, max_dist):
+    """Interior point in ``cell`` within ``max_dist`` of ``host_pos``, else None."""
+    cx, cy = cell
+    limit = round(max_dist, 9)
+    center = (cx + 0.5, cy + 0.5)
+    if round(hypot(center[0] - host_pos[0], center[1] - host_pos[1]), 9) <= limit:
+        return center
+    eps = 1 / 1024
+    px = min(cx + 1.0 - eps, max(cx + eps, host_pos[0]))
+    py = min(cy + 1.0 - eps, max(cy + eps, host_pos[1]))
+    if round(hypot(px - host_pos[0], py - host_pos[1]), 9) <= limit:
+        return (px, py)
+    return None
+
+
+def _path_length(start, path):
+    total = 0.0
+    prev = start
+    for point in path:
+        total += hypot(point[0] - prev[0], point[1] - prev[1])
+        prev = point
+    return total
+
+
+def _trim_beach_path(start, path, goals, host_pos, max_dist, routes):
+    limit = round(max_dist, 9)
+    for idx, pt in enumerate(path):
+        if (
+            (floor(pt[0]), floor(pt[1])) in goals
+            and round(hypot(pt[0] - host_pos[0], pt[1] - host_pos[1]), 9) <= limit
+        ):
+            trimmed = path[: idx + 1]
+            goal = trimmed[-1]
+            if routes.straight(start, goal, "land"):
+                return [goal], goal
+            return trimmed, goal
+    goal = path[-1]
+    if routes.straight(start, goal, "land"):
+        return [goal], goal
+    return path, goal
+
+
+def _beach_groups(goals):
+    from .map import CARDINAL
+
+    seen = set()
+    groups = []
+    for cell in goals:
+        if cell in seen:
+            continue
+        seen.add(cell)
+        stack = [cell]
+        group = []
+        while stack:
+            cx, cy = stack.pop()
+            group.append((cx, cy))
+            for dx, dy in CARDINAL:
+                nxt = (cx + dx, cy + dy)
+                if nxt in goals and nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        groups.append(group)
+    return groups
+
+
+def _visible_crowd(w, u, goals):
+    """Count visible non-footprint units occupying candidate shore cells."""
+    p = w.players[u.owner]
+    counts = {}
+    for v in w.units.values():
+        if v.id == u.id or v.inside:
+            continue
+        if v.owner != u.owner and v.id not in p.visible:
+            continue
+        if w.spec(v).footprint:
+            continue
+        cell = (floor(v.x), floor(v.y))
+        if cell in goals:
+            counts[cell] = counts.get(cell, 0) + 1
+    return counts
+
+
+def _board_transport(w, u, host, moves):
+    spec = w.spec(u)
+    target = w.spec(host)
+    if host.capacity_used >= target.transport:
+        w.event("full", u.id, carrier=host.id)
+        u.assign(Order(u.id, "idle"))
+        return
+    physical = w.travel_grid(u.owner)
+    if separation(u, host, spec, target) <= .9 and (floor(u.x), floor(u.y)) in _beach(w, host, physical):
+        host.capacity_used += 1
+        u.inside = host.id
+        w.event("boarded", u.id, carrier=host.id)
+        u.assign(Order(u.id, "idle"))
+        return
+
+    routes = w.routes[u.owner]
+    facing = w.players[u.owner].slot.facing or 1
+    max_dist = .9 + spec.radius + target.radius - 1e-6
+    limit = round(max_dist, 9)
+    goals = {}
+    for cell in _beach(w, host, routes):
+        pt = _beach_goal(cell, host.pos, max_dist)
+        if pt is not None:
+            goals[cell] = pt
+    if not goals:
+        w.event("blocked", u.id, pos=u.pos, destination=host.pos)
+        u.assign(Order(u.id, "idle"))
+        return
+
+    crowd = _visible_crowd(w, u, goals)
+    min_crowd = min(crowd.get(cell, 0) for cell in goals)
+    ordered = sorted(
+        goals.items(),
+        key=lambda item: (round(hypot(u.x - item[1][0], u.y - item[1][1]), 9), item[1][0] * facing, item[1][1]),
+    )
+    nearest_cell, nearest_pt = ordered[0]
+    if crowd.get(nearest_cell, 0) == min_crowd and routes.straight(u.pos, nearest_pt, "land"):
+        travel(w, u, nearest_pt, 0., moves)
+        return
+
+    if u.path and len(u.path_goal) == 4 and u.path_goal[2] == 0. and u.path_goal[3] == routes.revision:
+        gx, gy = u.path_goal[0], u.path_goal[1]
+        gcell = (floor(gx), floor(gy))
+        if gcell in goals and round(hypot(gx - host.x, gy - host.y), 9) <= limit:
+            cg = crowd.get(gcell, 0)
+            if not cg or not any(
+                crowd.get(c, 0) < cg
+                for group in _beach_groups(goals)
+                if gcell in group
+                for c in group
+            ):
+                travel(w, u, (gx, gy), 0., moves)
+                return
+
+    best = None
+    best_cost = float("inf")
+    direct_cells = set()
+    for cell, pt in ordered:
+        dist = hypot(u.x - pt[0], u.y - pt[1])
+        if dist >= best_cost + 1e-9:
+            break
+        if routes.straight(u.pos, pt, "land"):
+            direct_cells.add(cell)
+            score = dist + 2.0 * crowd.get(cell, 0)
+            rank = (round(score, 9), pt[0] * facing, pt[1])
+            if best is None or rank < best[0]:
+                best = (rank, pt, [pt])
+                best_cost = score
+
+    groups = []
+    for group in _beach_groups(goals):
+        ranked = sorted(
+            (round(hypot(u.x - goals[c][0], u.y - goals[c][1]), 9), goals[c][0] * facing, goals[c][1], c)
+            for c in group
+        )
+        groups.append(ranked)
+    groups.sort(key=lambda item: item[0][:3])
+
+    for ranked in groups:
+        if ranked[0][0] >= best_cost + 1e-9:
+            continue
+        for dist_r, _, _, cell in ranked:
+            if cell in direct_cells or dist_r >= best_cost + 1e-9:
+                continue
+            path = routes.route(u.pos, goals[cell], "land", 0., facing)
+            if not path:
+                break
+            trimmed, goal = _trim_beach_path(u.pos, path, goals, host.pos, max_dist, routes)
+            gcell = (floor(goal[0]), floor(goal[1]))
+            score = _path_length(u.pos, trimmed) + 2.0 * crowd.get(gcell, 0)
+            rank = (round(score, 9), goal[0] * facing, goal[1])
+            if best is None or rank < best[0]:
+                best = (rank, goal, trimmed)
+                best_cost = score
+
+    if best is None:
+        w.event("blocked", u.id, pos=u.pos, destination=host.pos)
+        u.assign(Order(u.id, "idle"))
+        return
+
+    _, goal, precomputed = best
+    u.path = list(precomputed)
+    u.path_goal = (goal[0], goal[1], 0., routes.revision)
+    u.blocked = 0
+    travel(w, u, goal, 0., moves)
 
 
 def _unload(w, u, dest):
@@ -376,6 +566,9 @@ def plan(w, u, moves):
         u.assign(Order(u.id, "idle"))
         return
     target = w.spec(host)
+    if boarding and target.transport:
+        _board_transport(w, u, host, moves)
+        return
     if boarding and not target.transport and w.spec(u).medium == "water" and target.medium == "water":
         if select_water_dropoff(w, u, [host], moves, reach=0.9) is None:
             return
@@ -384,10 +577,6 @@ def plan(w, u, moves):
         travel(w, u, host.pos, stop, moves)
         return
     if boarding:
-        if target.transport and (floor(u.x),floor(u.y)) not in _beach(w,host):
-            w.event("blocked", u.id, pos=u.pos, destination=host.pos)
-            u.assign(Order(u.id, "idle"))
-            return
         if host.capacity_used < (target.transport or target.garrison):
             host.capacity_used += 1
             u.inside = host.id
