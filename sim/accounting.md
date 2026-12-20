@@ -43,7 +43,8 @@ json.dumps(report, allow_nan=False)
 4. **载具与驻军**：
    - 跟踪 `boarded`/`unloaded`、`currently_inside`、沉船或被毁载具导致的 `carrier_lost` 伤亡及对应载具记录，并校验 `capacity_used`。
 5. **闲置与卡阻（未知项明示）**：
-   - 终局快照精确报告 `end_idle_units`（细分工人与军事单位）、`end_blocked_units`（含连续阻塞拍数/秒数 `blocked_ticks`/`blocked_s`）、无人继续施工的 `end_stalled_foundations` 和无交付点的 `end_stranded_gatherers`，完整 trace 下另附 `blocked`/`sidestep`/`depleted`/`rejected` 事件计数。
+   - 终局快照精确报告 `end_idle_units`（细分工人与军事单位）、`end_blocked_units`（含连续阻塞拍数/秒数 `blocked_ticks`/`blocked_s`）、无人继续施工的 `end_stalled_foundations` 和无可达交付点的 `end_stranded_gatherers`（及对应 `end_stranded_gatherer_ids`），完整 trace 下另附 `blocked`/`sidestep`/`depleted`/`rejected` 事件计数。
+   - `end_stranded_gatherers` 仅统计当前席位、非在载具/驻军内、处于 `gather` 返程且 `cargo > 0` 的采集单位：在裁判侧只读物理通行网格（综合地形、浅滩 `=`、阻挡森林、实体建筑与当前席已生效的 `relations` 门禁授权）上，复用 `sim/dropoff.adjacent_berths` 与 `Grid` 连通性判断是否存在至少一座本席、同媒介、可收该携货品种且已完工的可达交付点；仅有跨岛、隔陆、隔墙完全封闭、未完工地基或他席仓库时均记滞留，而浅滩/获准门连通、可绕行、在船内乘员或仅短暂单位拥挤不误报。该检查仅在 `summarize()` 后验执行，不修改 `World` 状态也不向玩家泄露迷雾信息。
    - 由于引擎存在不写事件的静默转闲置路径（如完工后工人转 `idle`、攻击目标脱离记忆、建筑目标消失）且 `blocked` 仅记录起阻时刻，整局累计 `idle_time` 与 `blocked_time_total` 在 `tick > 0` 时显式标为 `status: "unknown"`（数值为 `null`），并记入顶层 `unknowns`，绝不猜测。无法确定来源的伤害或死亡同理标为 `"unknown"`。
 6. **阵营与队伍结算**：
    - `players` 以字符串席位 ID 为键；`teams` 按固定队伍 `team:<id>` 或独立席位 `solo:<id>` 聚合胜负、淘汰、经济、实体、HP、伤害、伤亡与终局闲置/卡阻，支持任意人数与非连续席位 ID。
