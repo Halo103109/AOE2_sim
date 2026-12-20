@@ -153,6 +153,9 @@ def _is_valid_berth_goal(routes, drops, w, goal, medium):
     for depot in drops:
         width = w.spec(depot).footprint
         if not width:
+            # A zero-footprint (possibly mobile) depot: the goal is its current cell.
+            if cell == (floor(depot.x), floor(depot.y)):
+                return True
             continue
         left = int(depot.x - width / 2)
         top = int(depot.y - width / 2)
@@ -181,7 +184,8 @@ def _truncate_at_berth(start, path, berths, routes, medium):
 
 
 def _blocked_key(drops, routes, u):
-    drop_ids = tuple(sorted(v.id for v in drops))
+    # Depot cells are part of the key so a moved zero-footprint depot retests.
+    drop_ids = tuple(sorted((v.id, floor(v.x), floor(v.y)) for v in drops))
     return ("dropoff_blocked", drop_ids, routes.revision, floor(u.x), floor(u.y))
 
 
@@ -221,6 +225,10 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
         if separation(u, depot, spec, building) <= reach and can_deliver_local(
             physical, u.pos, depot, building, spec.medium
         ):
+            # Delivery succeeds here: drop any blocked or cached-route state.
+            u.blocked = 0
+            u.path_goal = ()
+            u.path.clear()
             return depot
 
     # 2. Reuse cached unreachable state until known obstacles or available depots change.
@@ -271,16 +279,20 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
             continue
         building = w.spec(depot)
         if not building.footprint:
+            # Route into the depot's own cell without a stop radius: A* forbids
+            # corner cuts, so a cell merely near the depot (behind a wall or
+            # across a diagonal) never counts. Delivery happens en route.
             stop = 0.8 + spec.radius
             if hypot(u.x - depot.x, u.y - depot.y) - stop >= best_cost + 1e-9:
                 continue
-            path = routes.route(u.pos, depot.pos, spec.medium, stop, facing)
+            path = routes.route(u.pos, depot.pos, spec.medium, 0.0, facing)
             if not path:
                 continue
-            cost = path_length(u.pos, path)
+            cost = max(0.0, path_length(u.pos, path) - stop)
+            goal = (floor(depot.x) + 0.5, floor(depot.y) + 0.5)
             rank = (round(cost, 9), depot.x * facing, depot.y, depot.id)
             if best is None or rank < best[0]:
-                best = (rank, depot.pos, stop, path)
+                best = (rank, goal, 0.0, path)
                 best_cost = cost
             continue
 
