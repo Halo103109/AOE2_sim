@@ -321,7 +321,7 @@ def _collect(w, u, moves):
         u.assign(Order(u.id, "idle"))
         w.event("depleted", u.id, target=n.id)
         return
-    base = round(w.players[u.owner].rates[n.kind] * 1000000)
+    base = round(w.players[u.owner].rates[n.kind] * s.work_multiplier * 1000000)
     u.work += base if harvest is None else harvest.work(w, u, n, base)
     units = min(n.amount, capacity - u.cargo, u.work // (w.hz * 1000000))
     if units:
