@@ -351,9 +351,7 @@ def timeline(frames, *, mode="full"):
             else:
                 total_rejected += 1
                 rejected_reasons[receipt["reason"]] += 1
-        for note in changes.get("contacts_discovered", ()):
-            if note["enemy"]:
-                seen_enemies.add(note["id"])
+        seen_enemies.update(changes.get("enemies_visible", ()))
         rediscovered_count += len(changes.get("contacts_rediscovered", ()))
         lost_count += len(changes.get("contacts_disappeared", ()))
         construction = changes.get("construction", {})
