@@ -17,8 +17,10 @@ __all__ = [
     "age_techs",
     "next_actions",
     "next_age_plan",
+    "plan_step",
     "plan_target",
     "prepare",
+    "progression_enabled",
     "reachable_items",
 ]
 
@@ -46,6 +48,19 @@ def _has_extensions(rules: Rules) -> bool:
             for item in (*rules.types.values(), *rules.techs.values())
         )
     )
+
+
+def progression_enabled(rules: Rules, book: dict, civ: str = "") -> bool:
+    """Return whether runtime progression guidance is enabled for this opening and rules."""
+    cfg = book.get("progression")
+    if cfg is not None:
+        if not isinstance(cfg, dict) or set(cfg) - {"enabled"}:
+            raise ValueError("invalid progression settings")
+        if "enabled" in cfg:
+            if type(cfg["enabled"]) is not bool:
+                raise ValueError("expected boolean progression.enabled")
+            return cfg["enabled"]
+    return bool(civ) or _has_extensions(rules)
 
 
 def _add_cost(a: Cost, b: Cost) -> Cost:
@@ -150,7 +165,7 @@ def _is_actionable_now(
         return False
     if name in techs:
         tech = techs[name]
-        if tech.age > current_age:
+        if tech.age > current_age or (tech.new_age and tech.age != current_age):
             return False
         if not prerequisites(tech, complete, aliases):
             return False
@@ -1081,8 +1096,8 @@ def prepare(rules: Rules, book: dict, civ: str = "") -> dict:
         )
     adapted["house"] = house_name
 
-    # 3. Resolve depots (including different-footprint drop-off buildings).
-    depot_substitutions: dict[str, str] = {}
+    # 3. Resolve depots (including different-footprint drop-off buildings and stone/wood/gold coverage).
+    depot_substitutions: dict[str, list[str]] = {}
     new_depots: dict[str, str] = {}
     for resource, orig_depot in adapted["depots"].items():
         resolved = aliases.get(orig_depot, orig_depot)
@@ -1096,7 +1111,9 @@ def prepare(rules: Rules, book: dict, civ: str = "") -> dict:
         if valid_existing:
             new_depots[resource] = resolved
             if resolved != orig_depot:
-                depot_substitutions[orig_depot] = resolved
+                subs = depot_substitutions.setdefault(orig_depot, [])
+                if resolved not in subs:
+                    subs.append(resolved)
         else:
             cand = _find_depot_candidate(
                 resource,
@@ -1111,7 +1128,51 @@ def prepare(rules: Rules, book: dict, civ: str = "") -> dict:
             )
             if cand is not None:
                 new_depots[resource] = cand
-                depot_substitutions[orig_depot] = cand
+                subs = depot_substitutions.setdefault(orig_depot, [])
+                if cand not in subs:
+                    subs.append(cand)
+    for resource in RESOURCES:
+        if resource in new_depots:
+            continue
+        configured, cands = _fallback_list(fallbacks, "depots", resource)
+        if configured:
+            for raw in cands:
+                resolved = aliases.get(raw, raw)
+                spec = types.get(resolved)
+                if (
+                    spec
+                    and resolved not in disabled
+                    and resolved not in aliases
+                    and resolved in reach_land_max
+                    and resolved != base_name
+                    and resolved not in supplies
+                    and spec.footprint > 0
+                    and spec.medium == "land"
+                    and resource in spec.accepts
+                ):
+                    new_depots[resource] = resolved
+                    break
+            continue
+        shared = next(
+            (d for d in new_depots.values() if resource in types[d].accepts),
+            None,
+        )
+        if shared is not None:
+            new_depots[resource] = shared
+        else:
+            cand = _find_depot_candidate(
+                resource,
+                "",
+                types,
+                supplies,
+                aliases,
+                disabled,
+                reach_land_max,
+                base_name,
+                fallbacks,
+            )
+            if cand is not None:
+                new_depots[resource] = cand
     adapted["depots"] = new_depots
 
     # 4. Resolve starting entities (disabled scout fallback / cost guard / omission).
@@ -1299,22 +1360,33 @@ def prepare(rules: Rules, book: dict, civ: str = "") -> dict:
         for raw_name in row:
             if raw_name == orig_house and free_housing and orig_house in disabled:
                 continue
-            mapped = depot_substitutions.get(raw_name, aliases.get(raw_name, raw_name))
-            if mapped in disabled or mapped not in reach_land:
-                configured, cands = _fallback_list(fallbacks, "types", raw_name)
-                found = None
-                if configured:
-                    for cand in cands:
-                        rc = aliases.get(cand, cand)
-                        if rc in reach_land and _is_building(rc, types) and types[rc].medium == "land":
-                            found = rc
-                            break
-                if found is None:
+            mapped_list = depot_substitutions.get(raw_name)
+            if mapped_list is None:
+                mapped_list = [aliases.get(raw_name, raw_name)]
+            for mapped in mapped_list:
+                if mapped in disabled or mapped not in reach_land:
+                    configured, cands = _fallback_list(fallbacks, "types", raw_name)
+                    found = None
+                    if configured:
+                        for cand in cands:
+                            rc = aliases.get(cand, cand)
+                            if rc in reach_land and _is_building(rc, types) and types[rc].medium == "land":
+                                found = rc
+                                break
+                    if found is None:
+                        continue
+                    mapped = found
+                if not _is_building(mapped, types):
                     continue
-                mapped = found
-            if not _is_building(mapped, types):
+                add_building_with_prereqs(mapped)
+
+        for res_idx, resource in enumerate(RESOURCES):
+            if labor[res_idx] <= 0 or resource not in new_depots:
                 continue
-            add_building_with_prereqs(mapped)
+            depot = new_depots[resource]
+            if depot in reach_land and depot not in guaranteed and depot not in out_row:
+                if resource not in types[base_name].accepts or resource not in book["depots"]:
+                    add_building_with_prereqs(depot)
 
         guaranteed.update(out_row)
 
@@ -1385,42 +1457,36 @@ def _overlaps_cost(item_cost: Cost, reserve: Cost) -> bool:
     return any(need > 0 and reserved > 0 for need, reserved in zip(item_cost, reserve))
 
 
-def next_age_plan(
+def _next_age_plan_from_profile(
     view,
-    rules: Rules,
-    book: dict | None = None,
-    *,
-    naval: bool | None = None,
-    prefer: tuple[str, ...] | set[str] | frozenset[str] = (),
+    types: dict[str, Spec],
+    techs: dict[str, Tech],
+    aliases: dict[str, str],
+    disabled: frozenset[str],
+    completed_techs: frozenset[str],
+    completed_buildings: frozenset[str],
+    pending_buildings: frozenset[str],
+    pending_techs: frozenset[str],
+    allow_water: bool,
+    labor,
+    prefer: frozenset[str],
 ) -> DependencyPlan | None:
-    """Return the DependencyPlan for the next reachable age transition, or None if done/in-flight/unreachable."""
-    types, techs, _, _, aliases, profile_disabled = rules.profile(view.civ, view.techs)
-    disabled = profile_disabled | frozenset(view.disabled)
-    completed_techs = frozenset(view.techs)
-    completed_buildings = frozenset(
-        u.kind for u in view.own if u.finished and _is_building(u.kind, types)
-    )
-    pending_buildings = frozenset(
-        u.kind for u in view.own if not u.finished and _is_building(u.kind, types)
-    )
-    pending_techs = frozenset(
-        item for u in view.own for item in u.queue if item in techs
-    )
     complete = completed_techs | completed_buildings
     pending = pending_buildings | pending_techs
     planned = complete | pending
 
-    candidates = age_techs(rules, view.age, civ=view.civ, researched=view.techs, disabled=view.disabled)
+    candidates = tuple(
+        tech
+        for name, tech in sorted(techs.items())
+        if tech.new_age == view.age + 1
+        and tech.age == view.age
+        and name not in disabled
+        and name not in aliases
+    )
     if not candidates:
         return None
     if any(t.name in completed_techs or t.name in pending_techs for t in candidates):
         return None
-
-    allow_water = _detect_naval(view, types) if naval is None else bool(naval)
-    labor = None
-    if book and "labor" in book and book["labor"]:
-        idx = max(0, min(view.age, len(book["labor"])) - 1)
-        labor = book["labor"][idx]
 
     best: tuple[tuple, Tech, tuple[str, ...]] | None = None
     for tech in candidates:
@@ -1435,7 +1501,7 @@ def next_age_plan(
             allow_water,
             labor=labor,
             stock=view.stock,
-            prefer=frozenset(prefer),
+            prefer=prefer,
         )
         if steps is None:
             continue
@@ -1447,7 +1513,7 @@ def next_age_plan(
                 techs,
                 labor=labor,
                 stock=view.stock,
-                prefer=frozenset(prefer),
+                prefer=prefer,
             ),
             sum(tech.cost),
             round(tech.seconds, 6),
@@ -1478,36 +1544,17 @@ def next_age_plan(
     return DependencyPlan(tech.name, steps, actionable, total_cost, total_seconds)
 
 
-def next_actions(
+def next_age_plan(
     view,
     rules: Rules,
-    book: dict,
-    plan: str | None = None,
+    book: dict | None = None,
     *,
     naval: bool | None = None,
-) -> tuple[str, ...]:
-    """Return deterministic tuple of currently buildable buildings or researchable techs to add next.
-
-    Reads only the seat's public `view`, `rules`, `book` and strategy `plan` name.
-    Distinguishes completed vs in-flight items, repairs missing/destroyed prerequisites,
-    supports naval transition when water is observed, and avoids prematurely consuming
-    resources needed for an upcoming age transition.
-    """
-    plan_name = book["default"] if plan is None else plan
-    if plan_name not in book["plans"]:
-        raise ValueError(f"unknown strategy {plan_name!r}")
-    plan_cfg = book["plans"][plan_name]
-
-    types, techs, _, supplies, aliases, profile_disabled = rules.profile(view.civ, view.techs)
+    prefer: tuple[str, ...] | set[str] | frozenset[str] = (),
+) -> DependencyPlan | None:
+    """Return the DependencyPlan for the next reachable age transition, or None if done/in-flight/unreachable."""
+    types, techs, _, _, aliases, profile_disabled = rules.profile(view.civ, view.techs)
     disabled = profile_disabled | frozenset(view.disabled)
-    faction = rules.civilizations.get(view.civ) if view.civ else None
-    free_housing = bool(faction and faction.free_housing)
-    fallbacks = book.get("fallbacks", {}) if isinstance(book.get("fallbacks"), dict) else {}
-
-    age_idx = max(0, min(view.age, len(book["labor"]), len(book["develop"])) - 1)
-    labor = book["labor"][age_idx]
-    allow_water = _detect_naval(view, types) if naval is None else bool(naval)
-
     completed_techs = frozenset(view.techs)
     completed_buildings = frozenset(
         u.kind for u in view.own if u.finished and _is_building(u.kind, types)
@@ -1518,6 +1565,52 @@ def next_actions(
     pending_techs = frozenset(
         item for u in view.own for item in u.queue if item in techs
     )
+    allow_water = _detect_naval(view, types) if naval is None else bool(naval)
+    labor = None
+    if book and "labor" in book and book["labor"]:
+        idx = max(0, min(view.age, len(book["labor"])) - 1)
+        labor = book["labor"][idx]
+    return _next_age_plan_from_profile(
+        view,
+        types,
+        techs,
+        aliases,
+        disabled,
+        completed_techs,
+        completed_buildings,
+        pending_buildings,
+        pending_techs,
+        allow_water,
+        labor,
+        frozenset(prefer),
+    )
+
+
+def _compile_plan(
+    view,
+    rules: Rules,
+    book: dict,
+    plan_cfg: dict,
+    types: dict[str, Spec],
+    techs: dict[str, Tech],
+    supplies: dict[str, tuple[str, int]],
+    aliases: dict[str, str],
+    disabled: frozenset[str],
+    free_housing: bool,
+    age_idx: int,
+    labor,
+    allow_water: bool,
+    completed_techs: frozenset[str],
+    completed_buildings: frozenset[str],
+    pending_buildings: frozenset[str],
+    pending_techs: frozenset[str],
+    workers_ready: bool,
+    worker_trainable: bool,
+    needs_house: bool,
+    missing_dropoffs: frozenset[str],
+) -> tuple[str | None, Cost | None, bool, bool, int, tuple[tuple[str, str], ...]]:
+    """Compile the structural progression plan for a single structural state key."""
+    fallbacks = book.get("fallbacks", {}) if isinstance(book.get("fallbacks"), dict) else {}
     complete = completed_techs | completed_buildings
     pending = pending_buildings | pending_techs
     planned = complete | pending
@@ -1527,18 +1620,7 @@ def next_actions(
     port_name = aliases.get(book["port"], book["port"])
     fisher_name = aliases.get(book["fisher"], book["fisher"])
     house_name = aliases.get(book["house"], book["house"])
-
-    worker_count = sum(1 for u in view.own if u.kind == worker_name) + sum(
-        1 for u in view.own for item in u.queue if item == worker_name
-    )
     worker_target = plan_cfg["workers"][age_idx]
-    worker_trainable = (
-        worker_name in types
-        and worker_name not in disabled
-        and worker_name not in aliases
-        and types[worker_name].age <= view.age
-    )
-    workers_ready = worker_count >= worker_target or not worker_trainable
 
     # Preferred buildings from current develop, active depots and army plan break cost ties cleanly.
     prefer_buildings: set[str] = set()
@@ -1559,34 +1641,38 @@ def next_actions(
                 if site not in disabled:
                     prefer_buildings.add(site)
 
-    age_plan = next_age_plan(
+    age_plan = _next_age_plan_from_profile(
         view,
-        rules,
-        book,
-        naval=allow_water,
-        prefer=frozenset(prefer_buildings),
+        types,
+        techs,
+        aliases,
+        disabled,
+        completed_techs,
+        completed_buildings,
+        pending_buildings,
+        pending_techs,
+        allow_water,
+        labor,
+        frozenset(prefer_buildings),
     )
-    promo_tech = techs[age_plan.target] if age_plan is not None else None
-    promo_reserve: Cost | None = (
-        promo_tech.cost if (promo_tech is not None and workers_ready) else None
-    )
-    surplus = (
-        [max(0, have - need) for have, need in zip(view.stock, promo_reserve)]
-        if promo_reserve is not None
-        else None
-    )
+    promo_name = age_plan.target if age_plan is not None else None
+    promo_cost = techs[promo_name].cost if promo_name is not None else None
+    promo_ready_to_save = bool(age_plan is not None and age_plan.steps == (age_plan.target,))
 
-    actions: list[str] = []
-    emitted: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    reach_now: frozenset[str] | None = None
 
     def can_emit_now(name: str, *, allow_existing_building: bool = False) -> bool:
-        if name in emitted or name in disabled or name in aliases:
+        if name in disabled or name in aliases:
             return False
         if name in techs:
             if name in complete or name in pending:
                 return False
             tech = techs[name]
-            if tech.age > view.age or not prerequisites(tech, complete, aliases):
+            if tech.age > view.age or (tech.new_age and tech.age != view.age):
+                return False
+            if not prerequisites(tech, complete, aliases):
                 return False
             sites = producers(tech, aliases)
             return any(s in completed_buildings and s not in disabled for s in sites)
@@ -1601,21 +1687,15 @@ def next_actions(
             return False
         return prerequisites(spec, complete, aliases)
 
-    def try_emit(name: str, *, protect_promo: bool, allow_existing_building: bool = False) -> bool:
+    def add_candidate(name: str, mode: str, *, allow_existing_building: bool = False) -> None:
+        if (name, mode) in seen_pairs:
+            return
         if not can_emit_now(name, allow_existing_building=allow_existing_building):
-            return False
-        obj = _item(name, types, techs)
-        if protect_promo and promo_reserve is not None and surplus is not None:
-            if _overlaps_cost(obj.cost, promo_reserve):
-                if any(need > rem for need, rem in zip(obj.cost, surplus)):
-                    return False
-                for i, need in enumerate(obj.cost):
-                    surplus[i] = max(0, surplus[i] - need)
-        emitted.add(name)
-        actions.append(name)
-        return True
+            return
+        seen_pairs.add((name, mode))
+        candidates.append((name, mode))
 
-    def emit_target(target_name: str, *, protect_promo: bool) -> None:
+    def emit_target(target_name: str, *, mode: str) -> None:
         resolved = aliases.get(target_name, target_name)
         steps = _resolve_steps(
             resolved,
@@ -1633,15 +1713,246 @@ def next_actions(
         if not steps:
             return
         for step in steps:
-            try_emit(step, protect_promo=protect_promo)
+            add_candidate(step, mode)
 
-    # 1. Core base and worker production prerequisites (never blocked by age-up reserve).
+    # 1. Core base, urgent missing resource drop-offs (wood first), and worker production prerequisites.
     if base_name in types and base_name not in disabled and base_name not in planned:
-        emit_target(base_name, protect_promo=False)
-    if worker_target > 0 and worker_count < worker_target and worker_trainable:
-        emit_target(worker_name, protect_promo=False)
+        emit_target(base_name, mode="none")
+    accepted_planned = frozenset(
+        res for b in (completed_buildings | pending_buildings) for res in types[b].accepts
+    )
+    for resource in ("wood", "food", "gold", "stone"):
+        res_idx = RESOURCES.index(resource)
+        if resource in accepted_planned:
+            continue
+        if resource not in missing_dropoffs and labor[res_idx] <= 0:
+            continue
+        orig_depot = book["depots"].get(resource, "")
+        depot = aliases.get(orig_depot, orig_depot) if orig_depot else ""
+        if not depot or depot in disabled or depot not in types or resource not in types[depot].accepts:
+            if reach_now is None:
+                reach_now = _reachable_at_age(rules, view.civ, view.age, allow_water=False, base=base_name)
+            depot = _find_depot_candidate(
+                resource, orig_depot, types, supplies, aliases, disabled, reach_now, base_name, fallbacks
+            )
+        if depot and depot not in planned:
+            emit_target(depot, mode="none")
+    if worker_target > 0 and not workers_ready and worker_trainable:
+        emit_target(worker_name, mode="none")
 
     # 2. Housing when approaching population limit (skip free_housing or disabled house with no replacement).
+    if needs_house and not free_housing:
+        cand_house = house_name
+        if cand_house in disabled or cand_house not in types or types[cand_house].housing <= 0:
+            if reach_now is None:
+                reach_now = _reachable_at_age(rules, view.civ, view.age, allow_water=False, base=base_name)
+            cand_house = _find_house_candidate(
+                book["house"],
+                types,
+                supplies,
+                aliases,
+                disabled,
+                reach_now,
+                base_name,
+                free_housing,
+                fallbacks,
+            )
+        if (
+            cand_house in types
+            and cand_house not in disabled
+            and types[cand_house].housing > 0
+        ):
+            add_candidate(cand_house, "promo", allow_existing_building=True)
+
+    # 3. Age-up prerequisites and age-up tech itself.
+    if age_plan is not None:
+        for step in age_plan.actionable:
+            if step == age_plan.target:
+                if workers_ready:
+                    add_candidate(step, "none")
+            else:
+                add_candidate(step, "none")
+
+    # 4. Current-age develop buildings & active-resource depots (covers destroyed depots and stone/wood/gold).
+    for raw_name in book["develop"][age_idx]:
+        resolved = aliases.get(raw_name, raw_name)
+        if resolved in disabled:
+            continue
+        if _is_building(resolved, types):
+            emit_target(resolved, mode="promo")
+
+    for res_idx, resource in enumerate(RESOURCES):
+        urgent = resource in missing_dropoffs
+        if labor[res_idx] <= 0 and not urgent:
+            continue
+        orig_depot = book["depots"].get(resource, "")
+        depot = aliases.get(orig_depot, orig_depot) if orig_depot else ""
+        if not depot or depot in disabled or depot not in types or resource not in types[depot].accepts:
+            if not urgent and any(resource in types[b].accepts for b in (completed_buildings | pending_buildings) if b != base_name):
+                continue
+            if reach_now is None:
+                reach_now = _reachable_at_age(rules, view.civ, view.age, allow_water=False, base=base_name)
+            depot = _find_depot_candidate(
+                resource,
+                orig_depot,
+                types,
+                supplies,
+                aliases,
+                disabled,
+                reach_now,
+                base_name,
+                fallbacks,
+            )
+        if depot and depot not in planned:
+            emit_target(depot, mode="none" if urgent else "promo")
+
+    # 5. Naval transition (port, fisher, fleet units, optional island transport).
+    if allow_water:
+        fleet_row = plan_cfg["fleet"][age_idx]
+        crossing = book.get("crossing", {})
+        crossing_active = (
+            isinstance(crossing, dict)
+            and crossing.get("enabled", False)
+            and view.age >= crossing.get("min_age", 2)
+        )
+        if (plan_cfg["fish"] > 0 or fleet_row or crossing_active) and port_name not in disabled:
+            emit_target(port_name, mode="promo")
+        if plan_cfg["fish"] > 0 and fisher_name not in disabled:
+            emit_target(fisher_name, mode="promo")
+        for ship_name in fleet_row:
+            resolved = aliases.get(ship_name, ship_name)
+            if resolved not in disabled and resolved in types:
+                emit_target(resolved, mode="promo")
+        if crossing_active:
+            carrier = aliases.get(crossing.get("carrier", "transport"), crossing.get("carrier", "transport"))
+            if carrier not in disabled and carrier in types:
+                emit_target(carrier, mode="promo")
+
+    # 6. Current-age military roster producers and required unit techs (including optional requires_any).
+    for unit_name in plan_cfg["army"][age_idx]:
+        resolved = aliases.get(unit_name, unit_name)
+        if resolved not in disabled and resolved in types:
+            emit_target(resolved, mode="promo")
+
+    # 7. Optional upgrades from book["upgrades"] (defer when saving for an upcoming age transition).
+    active_roster = {
+        aliases.get(n, n)
+        for n in (*plan_cfg["army"][age_idx], *(plan_cfg["fleet"][age_idx] if allow_water else ()))
+    }
+    for raw_tech in book["upgrades"]:
+        resolved = aliases.get(raw_tech, raw_tech)
+        tech = techs.get(resolved)
+        if tech is None or resolved in disabled or resolved in planned:
+            continue
+        if tech.upgrades and not any(after in active_roster for _, after in tech.upgrades):
+            continue
+        add_candidate(resolved, "optional")
+
+    return promo_name, promo_cost, promo_ready_to_save, workers_ready, view.age, tuple(candidates)
+
+
+def _filter_actions(
+    compiled: tuple[str | None, Cost | None, bool, bool, int, tuple[tuple[str, str], ...]],
+    types: dict[str, Spec],
+    techs: dict[str, Tech],
+    stock: Cost,
+) -> tuple[str, ...]:
+    promo_name, promo_cost, _, workers_ready, age, candidates = compiled
+    promo_reserve = promo_cost if (promo_cost is not None and workers_ready) else None
+    surplus = (
+        [max(0, have - need) for have, need in zip(stock, promo_reserve)]
+        if promo_reserve is not None
+        else None
+    )
+    optional_surplus = (
+        surplus
+        if surplus is not None
+        else (
+            [max(0, have - need) for have, need in zip(stock, promo_cost)]
+            if promo_cost is not None
+            else None
+        )
+    )
+    actions: list[str] = []
+    emitted: set[str] = set()
+    for name, mode in candidates:
+        if name in emitted:
+            continue
+        obj = _item(name, types, techs)
+        if obj is None:
+            continue
+        if mode == "promo" and promo_reserve is not None and surplus is not None:
+            if _overlaps_cost(obj.cost, promo_reserve):
+                if any(need > rem for need, rem in zip(obj.cost, surplus)):
+                    continue
+                for i, need in enumerate(obj.cost):
+                    surplus[i] = max(0, surplus[i] - need)
+        elif mode == "optional" and promo_name is not None and promo_cost is not None and (age < 3 or workers_ready):
+            if _overlaps_cost(obj.cost, promo_cost) and optional_surplus is not None:
+                if any(need > have for need, have in zip(obj.cost, optional_surplus)):
+                    continue
+                for i, need in enumerate(obj.cost):
+                    optional_surplus[i] = max(0, optional_surplus[i] - need)
+        emitted.add(name)
+        actions.append(name)
+    return tuple(actions)
+
+
+def plan_step(
+    view,
+    rules: Rules,
+    book: dict,
+    plan: str | None = None,
+    *,
+    naval: bool | None = None,
+    profile=None,
+    cache=None,
+) -> tuple[tuple[str, ...], str | None, bool, tuple]:
+    """Compute (actions, age_target, age_ready_to_save, next_cache) using controller-local caching.
+
+    `cache` is an opaque immutable tuple owned by the caller's controller (never global state),
+    safe under deepcopy and deterministic replay.
+    """
+    plan_name = book["default"] if plan is None else plan
+    if plan_name not in book["plans"]:
+        raise ValueError(f"unknown strategy {plan_name!r}")
+    plan_cfg = book["plans"][plan_name]
+
+    types, techs, _, supplies, aliases, profile_disabled = (
+        profile if profile is not None else rules.profile(view.civ, view.techs)
+    )
+    disabled = profile_disabled | frozenset(view.disabled)
+    faction = rules.civilizations.get(view.civ) if view.civ else None
+    free_housing = bool(faction and faction.free_housing)
+
+    age_idx = max(0, min(view.age, len(book["labor"]), len(book["develop"])) - 1)
+    labor = book["labor"][age_idx]
+    allow_water = _detect_naval(view, types) if naval is None else bool(naval)
+
+    completed_techs = frozenset(view.techs)
+    completed_buildings = frozenset(
+        u.kind for u in view.own if u.finished and _is_building(u.kind, types)
+    )
+    pending_buildings = frozenset(
+        u.kind for u in view.own if not u.finished and _is_building(u.kind, types)
+    )
+    pending_techs = frozenset(
+        item for u in view.own for item in u.queue if item in techs
+    )
+
+    worker_name = aliases.get(book["worker"], book["worker"])
+    worker_count = sum(1 for u in view.own if u.kind == worker_name) + sum(
+        1 for u in view.own for item in u.queue if item == worker_name
+    )
+    worker_target = plan_cfg["workers"][age_idx]
+    worker_trainable = (
+        worker_name in types
+        and worker_name not in disabled
+        and worker_name not in aliases
+        and types[worker_name].age <= view.age
+    )
+    workers_ready = worker_count >= worker_target or not worker_trainable
+
     if not free_housing:
         pending_pop = sum(
             types[item].pop for u in view.own for item in u.queue if item in types
@@ -1657,122 +1968,89 @@ def next_actions(
             needs_house = projected_limit < cap and projected_limit - used <= max(1, view.age)
         else:
             needs_house = projected_limit <= used
-        if needs_house and (worker_count < worker_target or plan_cfg["force"][age_idx] > 0):
-            cand_house = house_name
-            if cand_house in disabled or cand_house not in types or types[cand_house].housing <= 0:
-                reach_now = _reachable_at_age(rules, view.civ, view.age, allow_water=False, base=base_name)
-                cand_house = _find_house_candidate(
-                    book["house"],
-                    types,
-                    supplies,
-                    aliases,
-                    disabled,
-                    reach_now,
-                    base_name,
-                    free_housing,
-                    fallbacks,
-                )
-            if (
-                cand_house in types
-                and cand_house not in disabled
-                and types[cand_house].housing > 0
-            ):
-                try_emit(cand_house, protect_promo=True, allow_existing_building=True)
+        needs_house = bool(needs_house and (worker_count < worker_target or plan_cfg["force"][age_idx] > 0))
+    else:
+        needs_house = False
 
-    # 3. Age-up prerequisites and age-up tech itself.
-    if age_plan is not None:
-        for step in age_plan.actionable:
-            if step == age_plan.target:
-                if workers_ready:
-                    try_emit(step, protect_promo=False)
-            else:
-                try_emit(step, protect_promo=False)
+    accepted_now = frozenset(res for b in completed_buildings for res in types[b].accepts)
+    missing_dropoffs_set: set[str] = set()
+    if len(accepted_now) < len(RESOURCES):
+        known_res: dict[int, str] | None = None
+        for u in view.own:
+            if u.cargo and u.cargo_kind and u.cargo_kind not in accepted_now:
+                missing_dropoffs_set.add(u.cargo_kind)
+            elif u.order.verb == "gather" and u.order.target:
+                if known_res is None:
+                    known_res = {row[0]: row[1] for row in view.resources if row[4] == "land"}
+                kind = known_res.get(u.order.target)
+                if kind and kind not in accepted_now:
+                    missing_dropoffs_set.add(kind)
+    missing_dropoffs = frozenset(missing_dropoffs_set)
 
-    # 4. Current-age develop buildings & active-resource depots (covers destroyed depots/prereqs).
-    for raw_name in book["develop"][age_idx]:
-        resolved = aliases.get(raw_name, raw_name)
-        if resolved in disabled:
-            continue
-        if _is_building(resolved, types):
-            emit_target(resolved, protect_promo=True)
-
-    for res_idx, resource in enumerate(RESOURCES):
-        if labor[res_idx] <= 0 or resource not in book["depots"]:
-            continue
-        orig_depot = book["depots"][resource]
-        depot = aliases.get(orig_depot, orig_depot)
-        if depot in disabled or depot not in types:
-            reach_now = _reachable_at_age(rules, view.civ, view.age, allow_water=False, base=base_name)
-            depot = _find_depot_candidate(
-                resource,
-                orig_depot,
-                types,
-                supplies,
-                aliases,
-                disabled,
-                reach_now,
-                base_name,
-                fallbacks,
-            )
-        if depot and depot not in planned:
-            emit_target(depot, protect_promo=True)
-
-    # 5. Naval transition (port, fisher, fleet units, optional island transport).
-    if allow_water:
-        fleet_row = plan_cfg["fleet"][age_idx]
-        crossing = book.get("crossing", {})
-        crossing_active = (
-            isinstance(crossing, dict)
-            and crossing.get("enabled", False)
-            and view.age >= crossing.get("min_age", 2)
-        )
-        if (plan_cfg["fish"] > 0 or fleet_row or crossing_active) and port_name not in disabled:
-            emit_target(port_name, protect_promo=True)
-        if plan_cfg["fish"] > 0 and fisher_name not in disabled:
-            emit_target(fisher_name, protect_promo=True)
-        for ship_name in fleet_row:
-            resolved = aliases.get(ship_name, ship_name)
-            if resolved not in disabled and resolved in types:
-                emit_target(resolved, protect_promo=True)
-        if crossing_active:
-            carrier = aliases.get(crossing.get("carrier", "transport"), crossing.get("carrier", "transport"))
-            if carrier not in disabled and carrier in types:
-                emit_target(carrier, protect_promo=True)
-
-    # 6. Current-age military roster producers and required unit techs (including optional requires_any).
-    for unit_name in plan_cfg["army"][age_idx]:
-        resolved = aliases.get(unit_name, unit_name)
-        if resolved not in disabled and resolved in types:
-            emit_target(resolved, protect_promo=True)
-
-    # 7. Optional upgrades from book["upgrades"] (defer when saving for an upcoming age transition).
-    active_roster = {
-        aliases.get(n, n)
-        for n in (*plan_cfg["army"][age_idx], *(plan_cfg["fleet"][age_idx] if allow_water else ()))
-    }
-    optional_surplus = (
-        surplus
-        if surplus is not None
-        else (
-            [max(0, h - n) for h, n in zip(view.stock, promo_tech.cost)]
-            if promo_tech is not None
-            else None
-        )
+    unfunded_stock = tuple(
+        view.stock[i] if labor[i] <= 0 else -1 for i in range(len(RESOURCES))
     )
-    for raw_tech in book["upgrades"]:
-        resolved = aliases.get(raw_tech, raw_tech)
-        tech = techs.get(resolved)
-        if tech is None or resolved in disabled or resolved in planned:
-            continue
-        if tech.upgrades and not any(after in active_roster for _, after in tech.upgrades):
-            continue
-        # Do not prematurely spend age-up resources on optional stat upgrades before age-up is queued.
-        if promo_tech is not None and (view.age < 3 or workers_ready):
-            if _overlaps_cost(tech.cost, promo_tech.cost) and optional_surplus is not None:
-                if any(need > have for need, have in zip(tech.cost, optional_surplus)):
-                    continue
-                for i, need in enumerate(tech.cost):
-                    optional_surplus[i] = max(0, optional_surplus[i] - need)
-        try_emit(resolved, protect_promo=False)
+    key = (
+        plan_name,
+        view.civ,
+        view.age,
+        view.techs,
+        view.disabled,
+        completed_buildings,
+        pending_buildings,
+        pending_techs,
+        workers_ready,
+        needs_house,
+        missing_dropoffs,
+        allow_water,
+        unfunded_stock,
+    )
+    if cache is not None and cache[0] == key:
+        compiled = cache[1]
+    else:
+        compiled = _compile_plan(
+            view,
+            rules,
+            book,
+            plan_cfg,
+            types,
+            techs,
+            supplies,
+            aliases,
+            disabled,
+            free_housing,
+            age_idx,
+            labor,
+            allow_water,
+            completed_techs,
+            completed_buildings,
+            pending_buildings,
+            pending_techs,
+            workers_ready,
+            worker_trainable,
+            needs_house,
+            missing_dropoffs,
+        )
+        cache = (key, compiled)
 
-    return tuple(actions)
+    actions = _filter_actions(compiled, types, techs, view.stock)
+    return actions, compiled[0], compiled[2], cache
+
+
+def next_actions(
+    view,
+    rules: Rules,
+    book: dict,
+    plan: str | None = None,
+    *,
+    naval: bool | None = None,
+) -> tuple[str, ...]:
+    """Return deterministic tuple of currently buildable buildings or researchable techs to add next.
+
+    Reads only the seat's public `view`, `rules`, `book` and strategy `plan` name.
+    Distinguishes completed vs in-flight items, repairs missing/destroyed prerequisites,
+    supports naval transition when water is observed, and avoids prematurely consuming
+    resources needed for an upcoming age transition.
+    """
+    actions, _, _, _ = plan_step(view, rules, book, plan, naval=naval)
+    return actions

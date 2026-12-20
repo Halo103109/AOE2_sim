@@ -1,6 +1,6 @@
 # 多文明开局适配与升代依赖推进
 
-[实现](progression.py) · [测试](tests/test_progression.py) · [文明与科技](profiles.md) · [模拟器](README.md)
+[实现](progression.py) · [测试](tests/test_progression.py) · [对局集成测试](tests/test_progression_match.py) · [文明与科技](profiles.md) · [模拟器](README.md)
 
 `sim/progression.py` 为扩展规则和自定义文明提供完全数据驱动的开局册适配与运行时前置规划。模块仅使用 Python 3.10+ 标准库与 `sim/` 既有接口，不写死任何文明或兵种名称，不读取裁判内部状态，也不修改输入规则或原始开局配置。
 
@@ -12,7 +12,7 @@
 
 - **不可变性与旧配置兼容**：始终深拷贝 `book`，绝不修改原始字典或 `rules`。当 `civ == ""` 且规则不含文明、效果或 `requires_any`/`bypass_any`/`producers` 扩展（如内置 `reference.json`）时，直接返回与原配置完全一致的深拷贝。
 - **替换与禁用**：先通过 `rules.profile(civ)` 解析 `replacements`（别名链）与 `disabled`，再按可达性处理 `base`、`worker`、`house`、`port`、`fisher`、`field`、`depots`、`start`、`develop`、`upgrades`、`plans` 和可选岛屿 `crossing`。
-- **不同占地的可交付建筑**：当 `mill`、`lumber_camp`、`mining_camp` 等被禁用且无法写入同占地 `replacements` 时，自动按 `accepts`、陆地建筑、时代、成本和占地筛选可替代交付建筑（如占地 3 的粮仓或合并仓），同步更新 `depots` 与 `develop`。
+- **不同占地的可交付建筑与四资源覆盖**：当 `mill`、`lumber_camp`、`mining_camp` 等被禁用且无法写入同占地 `replacements` 时，自动按 `accepts`、陆地建筑、时代、成本和占地筛选可替代交付建筑（如占地 3 的粮仓或合并仓），并补全 `food`/`wood`/`gold`/`stone`（含石料）在 `depots` 与活跃 `labor` 对应 `develop` 中的可交付映射。
 - **无房屋与免费人口**：若文明提供 `free_housing=True` 且禁用房屋，或存在替代人口建筑，自动替换或避免在开局中保留无效禁用建筑名，同时保持 `match._validate` 合法。
 - **同类生产地与兵线回退**：若某兵种主生产建筑被禁用但 `producers` 中存在其他可达生产地，保留该兵种；若因升级科技被禁用导致高阶兵不可达，沿 `tech.upgrades` 逆向回退到可达基础兵线（如 `war_galley -> galley`）；若整个时代编成被清空，自动补入可达同介质作战单位。
 - **禁用侦察兵与防高价赠兵**：当初始 `start` 中的非工人单位（如 `scout`）被禁用时：
@@ -47,6 +47,8 @@
 | 符号 | 用途 |
 |---|---|
 | `DependencyPlan` | 不可变数据类，包含 `target`、`steps`（全部缺失建筑/科技）、`actionable`（此刻可立即建造/研究的子集）、`cost`、`seconds` |
+| `plan_step(view, rules, book, plan=None, *, naval=None, profile=None, cache=None)` | 控制器本地缓存版决策接口，返回 `(actions, age_target, age_ready_to_save, next_cache)`；缓存为纯不可变元组，仅存于控制器实例，不影响 `deepcopy` 与会话复现 |
+| `progression_enabled(rules, book, civ="")` | 按 `book["progression"]["enabled"]`（若显式配置）或是否启用文明/扩展规则判断是否激活运行时推进逻辑 |
 | `plan_target(target, rules, *, civ="", researched=(), disabled=(), complete=(), pending=(), max_age=1, allow_water=True, labor=None, stock=None, prefer=())` | 为任意建筑、兵种或科技求解最低成本的可达前置链；无路径或成环时返回 `None` |
 | `next_age_plan(view, rules, book=None, *, naval=None, prefer=())` | 基于 `View` 求解下一时代升代科技的 `DependencyPlan`；已满时代、已在途或无可达路径时返回 `None` |
 | `age_techs(rules, age, *, civ="", researched=(), disabled=())` | 按确定顺序返回从 `age` 升至 `age + 1` 的全部未禁用升代科技 |
@@ -80,81 +82,32 @@
 - 将某初始单位映射为 `[]` 或 `null` 表示显式省去该初始单位。
 - `start_cost_ratio`（默认 `1.1`）与 `start_max_age`（默认原初始单位时代）约束 `start` 回退候选，防止赠予高价或高时代兵种。
 
-## 在 `setup` 与 `Decisions` 中接入
+## 常规对局接入与开关（`book["progression"]`）
 
-以下示例展示主控或后续主线整合时如何分别在开局阶段与单步决策阶段调用本模块，且保持席位之间完全隔离：
+`sim/match.py` 与 `sim/settlement.py` 已内置常规局接入，并保持原版 `openings.json` 与基础 `reference.json` 行为逐事件/摘要完全不变：
 
-### 1. 在 `match.setup` 中按席位准备开局册
-
-```python
-from sim.match import _validate, openings
-from sim.progression import prepare
-
-base_book = openings(book)
-for slot, plan in zip(slots, plans):
-    # 每个席位单独深拷贝并适配，不污染 base_book 与其他席位。
-    seat_book = prepare(rules, base_book, slot.civ)
-    _validate(seat_book, rules, [plan])
-
-    k = slot.id
-    x, y = homes[k]
-    orient = slot.facing
-    w.spawn(k, seat_book["base"], (x, y))
-    for name, dx, dy in seat_book["start"]:
-        w.spawn(k, name, (x + orient * dx, y + dy))
-    # ... 布置资源点后，将 seat_book 交给本席位控制器：
-    control[k] = policy(grid.rows, rules, seat_book, plan, homes[k], rivals, cfg.cap, orient)
-```
-
-### 2. 在 `Governor` / `Decisions` 中调用 `next_actions`
-
-```python
-from sim.progression import next_actions
-from sim.settlement import Decisions, Governor
-
-
-class ProgressionDecisions(Decisions):
-    def __init__(self, gov, view):
-        super().__init__(gov, view)
-        # 仅传入公开 View、规则、本席位开局册与策略名；shore 可作为可选提示。
-        self.suggestions = next_actions(
-            view,
-            gov.rules,
-            self.book,
-            gov.name,
-            naval=bool(gov.shore),
-        )
-
-    def build(self):
-        # 将建议中缺失或被击毁的建筑前置并入当前时代候选。
-        extra = [n for n in self.suggestions if n in self.types and n not in self.book["develop"][self.age]]
-        if extra:
-            self.book = {**self.book, "develop": list(self.book["develop"])}
-            self.book["develop"][self.age] = [*self.book["develop"][self.age], *extra]
-        super().build()
-
-    def produce(self):
-        # 优先尝试队列建议中的升代科技与单位解锁科技（已包含升代资源保护）。
-        for name in self.suggestions:
-            if name in self.techs:
-                self.queue(name)
-        super().produce()
-
-
-class ProgressionGovernor(Governor):
-    def __call__(self, view):
-        return ProgressionDecisions(self, view).orders()
-```
+1. **逐席位开局适配（`sim/match.py`）**：`match.setup` 对每个席位独立调用 `seat_book = prepare(rules, book, slot.civ)` 深拷贝适配，校验后按 `seat_book["base"]` 与 `seat_book["start"]` 出生初始单位，并将 `seat_book` 传给该席位控制器（包括 `Governor` 与岛屿派生类 `IslandGovernor`）。原始 `book` 不被修改，不同席位互不串扰。
+2. **运行时决策开关（`book["progression"]["enabled"]`）**：
+   - 未配置 `progression` 时，仅在席位指定了 `civ` 或 `rules` 含文明/扩展依赖（`extended`、`requires_any`、`bypass_any`、`producers`）时自动启用；基础无扩展 `reference.json` 且 `civ=""` 时保持关闭并走原有逻辑。
+   - 可在开局册中显式配置 `{"progression": {"enabled": true}}` 在基础规则上主动启用，或 `{"progression": {"enabled": false}}` 显式关闭。不写死任何文明名。
+3. **控制器内缓存与低开销（`sim/settlement.py`）**：
+   - `Decisions.__init__` 复用控制器已缓存的 `gov._profile`，并通过 `plan_step(..., cache=gov._progression_cache)` 在控制器实例内缓存结构化规划结果，仅在建筑完工/在建集合、科技/时代、工人达标、住房需求或未覆资源状态变化时重算，普通经济帧只做 O(候选数) 的预算过滤，避免每拍重算科技树。
+   - 不使用全局缓存；缓存仅含不可变元组/集合，安全支持 `deepcopy`、`Session.save`/`load`/`fork` 与确定性重放，且不改动 `Governor.__init__` 签名与成员初始化。
+4. **建造与研究优先级**：
+   - `Decisions.build()` 启用时以 `progression` 替代初始 `develop` 列表，优先补齐缺失核心基地、紧急未覆资源交付点（木/食/金/石）、升代前置与当前时代建筑/营地，避免对已建、在建地基或前置未完工建筑重复下单。
+   - `Decisions.produce()` 启用时按可达升代目标（而非仅按固定扫描首个升代科技）尝试队列升代并在前置就绪/在建时预留资源；按优先级尝试研究单位解锁科技与升级，不会因不可达升代阻塞当期升级或反复发出资源/前置不足的无效指令。
 
 ## 验证与已知限制
 
-运行专项离线测试（独立于私有目录与训练代码）：
+运行专项离线测试与完整模拟器测试（独立于私有目录与训练代码）：
 
 ```bash
 python3 -E -S -B -m unittest discover -s sim/tests -p 'test_progression*.py' -v
+python3 -E -S -B -m unittest discover -s sim/tests -q
 ```
 
 已知边界：
-- 本模块只负责数据驱动的开局适配与建筑/科技前置规划，不改变建筑选址寻路、战斗微操或物理内核。
-- 当自定义规则把全部陆地升代路径禁用且仅保留昂贵石料 `bypass_any`（如 `castle`）时，规划器会如实选择该唯一可达路径，但是否额外调整 `labor` 的石料采集权重仍由调用方开局策略决定。
-- `next_actions` 只读取单帧公开 `View`，无法预知对手隐藏动作，也不会读取裁判回执。
+- 本模块与接入改动仅覆盖逐席位开局适配和建筑/科技前置规划，不改动建筑选址、海岸判定、营地扩张距离、战斗微操或物理内核。
+- 当规则把全部陆地升代路径禁用且仅保留需石料的 `bypass_any`（如 `castle`）时，规划器会选择该唯一可达路径并保证石料交付建筑可用，但是否分配石料采集权重仍由开局册 `labor` 决定。
+- `IslandGovernor` 的渡海编组仍沿用 `islands.py` 既有逻辑；若自定义文明禁用全部运输船且显式配置了 `crossing`，`prepare` 会自动关闭渡海以避免无效造船。
+- `next_actions` / `plan_step` 仅读取单帧公开 `View`，不读取裁判内部状态或未见信息。
