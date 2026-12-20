@@ -59,8 +59,11 @@ class Arena:
     hz: int = 4
     gap: int = 3
     jitter: float = 0
+    systems: dict | None = None     # optional sim.systems settings; None keeps the old engine
 
     def __post_init__(self):
+        if self.systems is not None and not isinstance(self.systems, dict):
+            raise ValueError("arena systems must be a mapping or None")
         number(self.distance, 1)
         integer(self.limit_s, 1)
         integer(self.hz, 1)
@@ -135,6 +138,14 @@ def _fighter(tactic, rally, types, width, height):
     return controller
 
 
+def settings(arena):
+    """Plain record of an Arena. An unset ``systems`` is omitted so old records stay equal."""
+    data = asdict(arena)
+    if data["systems"] is None:
+        del data["systems"]
+    return data
+
+
 def setup(arena, *, seed=0, rules=None, reverse=False, trace=True):
     """Logical players retain their roster and RNG when their physical ends swap."""
     rules = rules or Rules.load()
@@ -143,7 +154,7 @@ def setup(arena, *, seed=0, rules=None, reverse=False, trace=True):
     slots = [Slot(i, age=a.age, techs=a.techs, civ=a.civ, facing=1 if (i == 1) != reverse else -1)
              for i, a in enumerate(sides, 1)]
     w = World(grid, slots, seed=seed, rules=rules, hz=arena.hz, limit_s=arena.limit_s,
-              victory="last_standing", trace=trace)
+              victory="last_standing", trace=trace, systems=arena.systems)
     controllers = {}
     mid = grid.height//2
     for owner, army in enumerate(sides, 1):
@@ -182,7 +193,7 @@ def setup(arena, *, seed=0, rules=None, reverse=False, trace=True):
 def play(arena, *, seed=0, rules=None, reverse=False, trace=False, sample=None):
     w, controllers = setup(arena, seed=seed, rules=rules, reverse=reverse, trace=trace)
     result = run(w, controllers, interval=arena.interval, sample=sample)
-    result.update(mode="arena", reverse=reverse, settings=asdict(arena))
+    result.update(mode="arena", reverse=reverse, settings=settings(arena))
     if trace:
         result["trace"] = w.events
     return result
