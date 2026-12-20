@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from math import dist, floor
+from math import dist, floor, hypot
 from .map import Grid, CARDINAL
 from .model import Order
 from .rules import RESOURCES, integer
@@ -24,9 +24,34 @@ class Governor:
         }
         self.woodcutters = integer(economy.get("recovery_woodcutters", 3), 1)
         self.shore = next((i for i, row in enumerate(terrain) if "~" in row), None)
+        siting = book.get("siting", {})
+        flags = ("remember_structures", "avoid_fire", "avoid_harvest_fire")
+        if (not isinstance(siting, dict)
+                or set(siting) - set(flags) - {"mobile_memory_s", "retry_s"}
+                or any(type(siting.get(k, False)) is not bool for k in flags)):
+            raise ValueError("invalid siting settings")
+        self.remember_structures, self.avoid_fire, self.avoid_harvest_fire = (
+            siting.get(k, False) for k in flags
+        )
+        self.mobile_memory_s = integer(siting.get("mobile_memory_s", 0))
+        self.retry_s = integer(siting.get("retry_s", 0))
+        self.placements = {}
 
     def __call__(self, view):
-        return Decisions(self, view).orders()
+        # The policy sees its own intents and the next View, never referee receipts.
+        # A missing foundation might equally mean it was destroyed before observation.
+        if self.retry_s:
+            installed = {(u.kind, u.pos) for u in view.own if self.rules.types[u.kind].footprint}
+            self.placements[view.owner] = {
+                key: tick for key, tick in self.placements.get(view.owner, {}).items()
+                if key not in installed and 0 <= view.tick - tick < self.retry_s * view.hz
+            }
+        orders = Decisions(self, view).orders()
+        if self.retry_s:
+            for order in orders:
+                if order.verb == "build":
+                    self.placements[view.owner][order.item, order.point] = view.tick
+        return orders
 
 
 class Decisions:
@@ -45,6 +70,11 @@ class Decisions:
         self.items = Counter()
         self.sent = {}
         self.enemies = [v for v in view.visible if v.owner not in view.allies]
+        self.defenses = [
+            (u.pos, self.types[u.kind]) for u in (*view.visible, *view.memory)
+            if u.owner not in view.allies and self.types[u.kind].footprint
+            and self.types[u.kind].attack and self.types[u.kind].reach >= 1
+        ] if gov.avoid_fire or gov.avoid_harvest_fire else []
         self.land = []
         self.ships = []
         self.nodes = defaultdict(list)
@@ -68,6 +98,8 @@ class Decisions:
         for node in view.resources:
             target, kind, _, amount, medium, _ = node
             if not amount or (target in self.fields and not self.fields[target].finished):
+                continue
+            if medium == "land" and gov.avoid_harvest_fire and self.exposed(node[2]):
                 continue
             role = self.book["worker" if medium == "land" else "fisher"]
             if kind not in self.types[role].gathers:
@@ -162,6 +194,16 @@ class Decisions:
                 return True
         return False
 
+    def exposed(self, point, width=0):
+        """Potential fixed fire. Garrison strength is not observable."""
+        for pos, spec in self.defenses:
+            edges = (spec.footprint + width) / 2
+            dx = max(0, abs(point[0] - pos[0]) - edges)
+            dy = max(0, abs(point[1] - pos[1]) - edges)
+            if hypot(dx, dy) <= spec.reach:
+                return True
+        return False
+
     def site(self, name, center):
         """Leave at least a one-tile aisle between buildings when possible."""
         grid, spec = self.gov.grid, self.types[name]
@@ -178,6 +220,16 @@ class Decisions:
             else:
                 occupied.add((floor(u.pos[0]), floor(u.pos[1])))
         occupied.update((floor(x), floor(y)) for _, _, (x, y), n, *_ in self.view.resources if n)
+        for u in self.view.memory:
+            block = self.types[u.kind].footprint
+            if block and self.gov.remember_structures:
+                occupied.update(grid.footprint(u.pos, block))
+            if (not block and self.gov.mobile_memory_s
+                    and self.view.tick - u.tick <= self.gov.mobile_memory_s * self.view.hz):
+                occupied.add((floor(u.pos[0]), floor(u.pos[1])))
+        for (kind, point), tick in self.gov.placements.get(self.view.owner, {}).items():
+            if tick < self.view.tick:
+                occupied.update(grid.footprint(point, self.types[kind].footprint))
         cx, cy = center
         candidates = []
         shift = width % 2 / 2
@@ -194,6 +246,8 @@ class Decisions:
                 if spec.medium == "water" and not any(
                     grid.open(x + dx, y + dy, "land") for x, y in cells for dx, dy in CARDINAL
                 ):
+                    continue
+                if self.gov.avoid_fire and self.exposed(p, width):
                     continue
                 if any(
                     dist(p, e.pos) < self.opts["danger"]
@@ -239,6 +293,8 @@ class Decisions:
         pending = [u for u in self.view.own if not u.finished]
         for f in pending:
             if f.id not in working:
+                if self.gov.avoid_fire and self.exposed(f.pos, self.types[f.kind].footprint):
+                    continue
                 self.send(self.builder(available, f.pos), "finish", f.id)
                 return
         if len(pending) >= max(1, len(self.workers) // 8):
@@ -317,6 +373,8 @@ class Decisions:
                     if sites:
                         desired = sites[0][2]
                         break
+            if self.gov.avoid_fire and name in self.book["depots"].values() and self.exposed(desired):
+                continue
             p, occupied = self.site(name, desired)
             if not p:
                 continue

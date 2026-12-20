@@ -50,13 +50,15 @@ class SettlementTests(unittest.TestCase):
         self.assertGreater(result["players"]["3"]["built"]["farm"], 0)
         self.assertEqual(result["players"]["3"]["renewed"], {})
         self.assertFalse(w.counts["rejected"])
-        self.assertTrue(all(w.nodes[n].amount for n in fields))
+        amounts = {row[0]: row[3] for row in w.observe(3).resources}
+        self.assertTrue(all(amounts[n] for n in fields))
 
     def test_wood_shortage_into_reseeding_and_new_fields(self):
         w, bot = homestead(remaining=0, wood=35, timber=500)
         first = bot(w.observe(3))
         self.assertEqual(len(first), bot.book["economy"]["workers_per_site"])
-        self.assertTrue(all(o.verb == "gather" and w.nodes[o.target].kind == "wood" for o in first))
+        kinds = {row[0]: row[1] for row in w.observe(3).resources}
+        self.assertTrue(all(o.verb == "gather" and kinds[o.target] == "wood" for o in first))
         result = run(w, {3: bot}, interval=3, until=240)
         row = result["players"]["3"]
         self.assertEqual(row["renewed"], {"farm": 3})
@@ -78,7 +80,8 @@ class SettlementTests(unittest.TestCase):
             count=4, fields=1, remaining=0, wood=35, timber=500, gold=500, mill=False, book=book
         )
         first = bot(w.observe(3))
-        self.assertEqual(Counter(w.nodes[o.target].kind for o in first), {"wood": 2, "gold": 2})
+        kinds = {row[0]: row[1] for row in w.observe(3).resources}
+        self.assertEqual(Counter(kinds[o.target] for o in first), {"wood": 2, "gold": 2})
         row = run(w, {3: bot}, interval=3, until=330)["players"]["3"]
         self.assertEqual(row["built"]["mill"], 1)
         self.assertEqual(row["renewed"], {"farm": 1})
@@ -104,7 +107,7 @@ class SettlementTests(unittest.TestCase):
         w.spawn(3, "villager", (18, 22))
         w.advance({3: [Order(farmer, "gather", field.resource_id)]}, until=6.5)
         self.assertEqual(w.units[farmer].cargo, 2)
-        self.assertEqual(w.nodes[field.resource_id].amount, 0)
+        self.assertEqual(w.nodes[w.units[field.id].resource_id].amount, 0)
         self.assertEqual(bot(w.observe(3)), [])
         result = run(w, {3: bot}, interval=0.5, until=50)
         self.assertEqual(result["players"]["3"]["renewed"], {"farm": 1})

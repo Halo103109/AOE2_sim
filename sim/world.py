@@ -211,22 +211,34 @@ class World:
         known = self.players[owner].memory.get(actor)
         return known.id if known else None
 
+    def resource_handle(self, owner, node):
+        """Translate a referee node to this seat's negative, first-sight handle."""
+        self._refresh()
+        return next((-i for i, key in enumerate(self.players[owner].resources, 1)
+                     if key == node), None)
+
     def observe(self, owner):
         self._refresh()
         p = self.players[owner]
+        # The insertion order of known nodes is append-only. A hidden prefix
+        # in the map, or a farm in another base, cannot shift these handles.
+        sites = {node: -i for i, node in enumerate(p.resources, 1)}
+
         def public_order(u):
             if u.order.verb == "attack":
                 return Order(u.id, "attack", p.handles[u.order.target])
+            if u.order.verb == "gather":
+                return Order(u.id, "gather", sites[u.order.target])
             return u.order
 
         own = tuple(Own(u.id, u.kind, u.pos, u.hp, public_order(u), u.ready, u.inside, u.capacity_used,
-                        not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind, u.resource_id)
+                        not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind, sites.get(u.resource_id, 0))
                     for u in self.units.values() if u.owner == owner)
         return View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
                     tuple(p.stock), p.age, p.pop, p.limit, tuple(p.techs), own,
                     tuple(p.memory[k] for k in sorted(p.visible, key=p.handles.__getitem__)),
                     tuple(c for k, c in p.memory.items() if k not in p.visible),
-                    tuple(p.resources.values()))
+                    tuple((sites[node], *row[1:]) for node, row in p.resources.items()))
 
     def _install(self, owner, order):
         p = self.players[owner]
@@ -263,6 +275,7 @@ class World:
         for owner, orders in intents.items():
             if owner not in self.players:
                 raise ValueError(f"unknown player {owner}")
+            sites = None
             for o in orders:
                 if not isinstance(o, Order):
                     raise TypeError("expected Order")
@@ -270,6 +283,12 @@ class World:
                     o = Order(o.actor, o.verb, o.target, tuple(o.point), o.item)
                 if o.verb == "attack" and o.target in self.players[owner].identities:
                     o = Order(o.actor, o.verb, self.players[owner].identities[o.target], o.point, o.item)
+                if o.verb == "gather":
+                    if sites is None:
+                        sites = tuple(self.players[owner].resources)
+                    target = (sites[-o.target - 1] if type(o.target) is int
+                              and -len(sites) <= o.target < 0 else 0)
+                    o = Order(o.actor, o.verb, target, o.point, o.item)
                 pending.append((owner, o))
         counts = Counter((owner, o.actor) for owner, o in pending)
         result = []
@@ -371,7 +390,7 @@ class World:
                                          seq=p.next_id, pop=p.pop, housing=p.housing, reserved=p.reserved,
                                          handles=p.handles, path_revision=self.routes[p.slot.id].revision,
                                          memory=[asdict(c) for c in p.memory.values()], defeated=p.defeated,
-                                         resources=p.resources, totals=p.totals)
+                                         resources=p.resources, site_order=list(p.resources), totals=p.totals)
                                     for p in self.players.values()],
                            completed=sorted(self.constructed.items()), renewed=sorted(self.renewed.items()),
                            ages=self.ages,
