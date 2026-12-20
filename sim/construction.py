@@ -416,6 +416,19 @@ class Construction:
         w.event("cancelled", u.id, item=job.item, index=idx, refund=job.spent)
         return ""
 
+    def _finish_repair(self, w, host, moves: dict | None = None) -> None:
+        """Close the active repair ledger for ``host`` and idle all same-seat repairers."""
+        self._repair.pop(host.id, None)
+        for worker in w.units.values():
+            if (
+                worker.owner == host.owner
+                and worker.order.verb == "repair"
+                and worker.order.target == host.id
+            ):
+                worker.assign(Order(worker.id, "idle"))
+                if moves is not None:
+                    moves.pop(worker.id, None)
+
     def plan(self, w, u, moves: dict) -> None:
         """Advance a worker's repair order: move into range, pay ceiling cost, heal."""
         if u.order.verb != "repair":
@@ -435,8 +448,7 @@ class Construction:
             return
         if host.hp >= target.hp - 1e-9:
             host.hp = float(target.hp)
-            self._repair.pop(host.id, None)
-            u.assign(Order(u.id, "idle"))
+            self._finish_repair(w, host, moves)
             return
 
         worker_spec = w.spec(u)
@@ -481,8 +493,7 @@ class Construction:
         missing = max_hp - ledger.hp_exact
         if missing <= 0:
             host.hp = float(target.hp)
-            self._repair.pop(host.id, None)
-            u.assign(Order(u.id, "idle"))
+            self._finish_repair(w, host, moves)
             return
 
         if step_hp >= missing:
@@ -520,9 +531,8 @@ class Construction:
         if paid_now:
             w.event("repair_paid", u.id, owner=u.owner, worker=u.id, target=host.id, cost=due)
         if finishing:
-            self._repair.pop(host.id, None)
+            self._finish_repair(w, host, moves)
             w.event("repaired", host.id, owner=host.owner, worker=u.id, hp=host.hp)
-            u.assign(Order(u.id, "idle"))
 
     def trained(self, w, producer, unit) -> None:
         """Issue rally movement order to a newly produced unit if producer has a rally point."""
