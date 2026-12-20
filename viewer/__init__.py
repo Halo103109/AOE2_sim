@@ -60,6 +60,10 @@ def _resources(items):
     return result
 
 
+def _forest(cells):
+    return [[x, y] for x, y in sorted(cells, key=lambda cell: (cell[1], cell[0]))]
+
+
 def frame(world, seat=None):
     """All views for a local referee, or a single projection with no referee payload."""
     perspectives = {}
@@ -80,7 +84,12 @@ def frame(world, seat=None):
         contacts = [_piece(c, c.owner, f'c{c.id}', world.rules.types[c.kind]) for c in view.visible]
         nodes = _resources((kind, pos, count) for _, kind, pos, count, _, tick in view.resources
                            if tick == view.tick)
-        perspectives[str(owner)] = dict(units=mine+contacts, stats=[stats], nodes=nodes)
+        entry = dict(units=mine+contacts, stats=[stats], nodes=nodes)
+        if world.routes[owner].forest:
+            entry['forest'] = _forest(world.routes[owner].forest)
+        perspectives[str(owner)] = entry
+    if seat is None and world.grid.forest:
+        referee['forest'] = _forest(world.grid.forest)
     return dict(tick=world.tick, views=perspectives)
 
 
@@ -112,9 +121,12 @@ def capture(world, controllers=None, *, interval=1, until=None, every=1, seat=No
         frames.append(row)
 
     run(world, controllers, interval=interval, until=until, sample=sample)
-    return dict(schema='sim.viewer.v1', mode=mode, hz=world.hz, interval=interval, every=every,
-                terrain=list(world.grid.rows), rules=world.rules.fingerprint,
-                frames=frames, stop=(world.outcome or {}).get('status', 'sample') if seat is None else 'sample')
+    record = dict(schema='sim.viewer.v1', mode=mode, hz=world.hz, interval=interval, every=every,
+                  terrain=list(world.grid.rows), rules=world.rules.fingerprint,
+                  frames=frames, stop=(world.outcome or {}).get('status', 'sample') if seat is None else 'sample')
+    if any(any(row) for row in world.grid.heights):
+        record['heights'] = [list(row) for row in world.grid.heights]
+    return record
 
 
 def marked(record, markers):
@@ -162,10 +174,57 @@ def marked(record, markers):
     return dict(record, markers=clean)
 
 
+def _validate_landscape(record):
+    has_heights = 'heights' in record
+    frames = record.get('frames', ())
+    has_forest = any(
+        isinstance(frame_data, dict) and isinstance(frame_data.get('views'), dict)
+        and any(isinstance(view, dict) and 'forest' in view
+                for view in frame_data['views'].values())
+        for frame_data in frames
+    )
+    if not has_heights and not has_forest:
+        return
+    terrain = record.get('terrain')
+    if (not isinstance(terrain, (list, tuple)) or not terrain
+            or not all(isinstance(row, str) and row and len(row) == len(terrain[0])
+                       for row in terrain)):
+        raise ValueError('terrain must be a non-empty rectangular grid')
+    width, height = len(terrain[0]), len(terrain)
+    if has_heights:
+        heights = record['heights']
+        if not isinstance(heights, (list, tuple)) or len(heights) != height:
+            raise ValueError('heights must match map dimensions')
+        for row in heights:
+            if not isinstance(row, (list, tuple)) or len(row) != width:
+                raise ValueError('heights must match map dimensions')
+            for value in row:
+                if type(value) is not int or not 0 <= value <= 2**53-1:
+                    raise ValueError('heights must be non-negative integers')
+    if has_forest:
+        for frame_data in frames:
+            if not isinstance(frame_data, dict) or not isinstance(frame_data.get('views'), dict):
+                continue
+            for view in frame_data['views'].values():
+                if not isinstance(view, dict) or 'forest' not in view:
+                    continue
+                cells = view['forest']
+                if not isinstance(cells, (list, tuple)):
+                    raise ValueError('forest must be a sequence of [x, y] pairs')
+                for cell in cells:
+                    if not isinstance(cell, (list, tuple)) or len(cell) != 2:
+                        raise ValueError('each forest cell must be an [x, y] integer pair')
+                    x, y = cell
+                    if (type(x) is not int or type(y) is not int
+                            or not (0 <= x < width and 0 <= y < height)):
+                        raise ValueError('forest cell outside map')
+
+
 def render(record):
     """Self-contained HTML. Script hashes are for the bundled UI, never supplied data."""
     if 'markers' in record:
         record = marked(record, record['markers'])
+    _validate_landscape(record)
     template = (HERE/'page.html').read_text(encoding='utf8')
     css = (HERE/'viewer.css').read_text(encoding='utf8')
     script = (HERE/'viewer.js').read_text(encoding='utf8')

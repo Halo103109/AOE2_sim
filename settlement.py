@@ -5,7 +5,24 @@ from collections import Counter, defaultdict
 from math import dist, floor, hypot
 from .map import Grid, CARDINAL
 from .model import Order
+from .progression import plan_step, progression_enabled
 from .rules import RESOURCES, integer, prerequisites, producers as production_sites
+
+
+def _detect_shore(terrain, terrain_kind, home):
+    if terrain_kind == "open":
+        return None
+    if terrain_kind == "islands":
+        start = max(1, floor(home[1]) + 1)
+        below = next((i for i in range(start, len(terrain)) if set(terrain[i]) == {"~"}), None)
+        if below is not None:
+            return below
+    first = next((i for i, row in enumerate(terrain) if "~" in row), None)
+    if first is None or first == 0:
+        return None
+    if terrain_kind == "coast" or all(set(row) == {"~"} for row in terrain[first:]):
+        return first
+    return None
 
 
 class Governor:
@@ -27,7 +44,13 @@ class Governor:
         if type(self.siege_reserve) is not bool:
             raise ValueError("expected boolean siege_reserve")
         self.siege_site_extra = integer(economy.get("siege_site_extra", 0))
-        self.shore = next((i for i, row in enumerate(terrain) if "~" in row), None)
+        terrain_kind = book.get("terrain_kind")
+        if terrain_kind is not None and (
+            type(terrain_kind) is not str or terrain_kind not in ("open", "coast", "islands")
+        ):
+            raise ValueError("invalid terrain_kind")
+        self.terrain_kind = terrain_kind
+        self.shore = _detect_shore(terrain, terrain_kind, home)
         siting = book.get("siting", {})
         flags = ("remember_structures", "avoid_fire", "avoid_harvest_fire",
                  "clear_exits", "survey_building")
@@ -68,10 +91,31 @@ class Decisions:
         self.plan, self.book = gov.config, gov.book
         self.opts = self.book["tactics"]
         key = (view.civ, view.techs)
-        if key != gov._seat_key:
+        if key != gov._seat_key or not hasattr(gov, "_progression_enabled"):
             gov._profile = gov.rules.profile(*key)
             gov._seat_key = key
+            gov._progression_enabled = progression_enabled(gov.rules, self.book, view.civ)
         self.types, self.techs, _, self.supplies, self.aliases, self.disabled = gov._profile
+        self.use_progression = gov._progression_enabled
+        if self.use_progression:
+            (
+                self.progression,
+                self.age_target,
+                self.age_ready_to_save,
+                gov._progression_cache,
+            ) = plan_step(
+                view,
+                gov.rules,
+                self.book,
+                gov.name,
+                naval=bool(gov.shore),
+                profile=gov._profile,
+                cache=getattr(gov, "_progression_cache", None),
+            )
+        else:
+            self.progression = ()
+            self.age_target = None
+            self.age_ready_to_save = False
         self.age = min(view.age, len(self.book["labor"])) - 1
         self.budget = list(view.stock)
         self.by_type = defaultdict(list)
@@ -288,12 +332,13 @@ class Decisions:
         shift = width % 2 / 2
         r = (12 if name == self.book["field"] else 8) + extra
         origin = floor(cx * self.gov.facing)
+        buildable = getattr(grid, "buildable", grid.open)
         for i in range(origin - r, origin + r + 1):
             for j in range(floor(cy) - r, floor(cy) + r + 1):
                 p = (i + shift) * self.gov.facing, j + shift
                 cells = grid.footprint(p, width)
                 if not occupied.isdisjoint(cells) or not all(
-                    grid.open(x, y, spec.medium) for x, y in cells
+                    buildable(x, y, spec.medium) for x, y in cells
                 ):
                     continue
                 if spec.medium == "water" and not any(
@@ -333,6 +378,38 @@ class Decisions:
 
         return min(available, key=rank)
 
+    def _unsafe_node(self, pos):
+        if (self.gov.avoid_fire or self.gov.avoid_harvest_fire) and self.exposed(pos):
+            return True
+        return any(
+            dist(pos, e.pos) < self.opts["danger"]
+            and self.types[e.kind].attack
+            and not self.types[e.kind].gathers
+            for e in self.enemies
+        )
+
+    def _patch_remaining(self, start, candidates):
+        by_cell = defaultdict(list)
+        for node in candidates:
+            by_cell[floor(node[2][0]), floor(node[2][1])].append(node)
+        root = floor(start[2][0]), floor(start[2][1])
+        seen = {root}
+        stack = [root]
+        total = 0
+        while stack:
+            cx, cy = stack.pop()
+            for node in by_cell.get((cx, cy), ()):
+                total += node[3]
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nb = (cx + dx, cy + dy)
+                    if nb in by_cell and nb not in seen:
+                        seen.add(nb)
+                        stack.append(nb)
+        return total
+
     def build(self):
         base, house = self.book["base"], self.book["house"]
         field = self.book["field"]
@@ -369,25 +446,50 @@ class Decisions:
         capacity = self.view.limit + sum(self.types[u.kind].housing for u in pending)
         if capacity < self.gov.cap and capacity - self.used <= max(1, self.view.age):
             choices.append((house, home))
-        for name in self.book["develop"][self.age]:
-            if not self.items[name]:
-                choices.append((name, home))
+        if self.use_progression:
+            seen = {name for name, _ in choices}
+            for name in self.progression:
+                spec = self.types.get(name)
+                if not spec or not spec.footprint or name in seen:
+                    continue
+                if spec.medium == "water":
+                    if not shore:
+                        continue
+                    desired = (home[0], shore + 1.5)
+                else:
+                    desired = home
+                choices.append((name, desired))
+                seen.add(name)
+        else:
+            for name in self.book["develop"][self.age]:
+                if not self.items[name]:
+                    choices.append((name, home))
         if shore and not self.items[self.book["port"]]:
             choices.append((self.book["port"], (home[0], shore + 1.5)))
         # Expand when the working patch moves beyond the previous drop-offs.
+        camp_dist = self.opts["camp_distance"]
         for kind, depot in self.book["depots"].items():
             if not self.items[depot]:
                 continue
-            for target, _, pos, amount, *_ in self.nodes["land", kind]:
-                if (
-                    target in self.fields
-                    or target not in self.claims
-                    or amount < self.opts["min_remaining"]
-                ):
+            depots = self.by_type[depot]
+            uncovered = [
+                node for node in self.nodes["land", kind]
+                if node[0] not in self.fields
+                and node[3] > 0
+                and not self._unsafe_node(node[2])
+                and all(dist(u.pos, node[2]) >= camp_dist for u in depots)
+            ]
+            for node in uncovered:
+                target, _, pos, amount, *_ = node
+                if target not in self.claims:
                     continue
-                if all(dist(u.pos, pos) >= self.opts["camp_distance"] for u in self.by_type[depot]):
-                    choices.append((depot, pos))
-                    break
+                remaining = amount
+                if remaining < self.opts["min_remaining"]:
+                    remaining = self._patch_remaining(node, uncovered)
+                if remaining < self.opts["min_remaining"]:
+                    continue
+                choices.append((depot, pos))
+                break
         producers = Counter()
         for name in self.plan["army"][self.age]:
             unit = self.types[self.aliases.get(name, name)]
@@ -552,19 +654,39 @@ class Decisions:
                                for v, n, m in zip(self.budget, self.siege.cost, site.cost)]
         if self.items[fisher] < self.plan["fish"] and self.gov.shore:
             self.queue(fisher)
-        promotion = next((t for t in self.techs.values()
-                          if t.new_age == self.view.age + 1 and t.name not in self.disabled), None)
-        ready = self.items[worker] >= self.plan["workers"][age]
-        if (promotion and ready and not self.items[promotion.name]
-                and prerequisites(promotion, self.complete, self.aliases)):
-            if not self.queue(promotion.name):
-                self.budget = [max(v - n, 0) for v, n in zip(self.budget, promotion.cost)]
-        for name in self.book["upgrades"]:
-            t = self.techs[name]
-            if t.convert and t.convert[1] not in self.plan["army"][age]:
-                continue
-            if (not promotion or self.view.age >= 3 or self.items[promotion.name]) and self.queue(name):
-                break
+        if self.use_progression:
+            promo = self.techs[self.age_target] if self.age_target else None
+            worker_spec = self.types.get(worker)
+            worker_trainable = (
+                worker_spec is not None
+                and worker not in self.disabled
+                and worker not in self.aliases
+                and worker_spec.age <= self.view.age
+            )
+            ready = self.items[worker] >= self.plan["workers"][age] or not worker_trainable
+            if promo and ready and not self.items[promo.name]:
+                if promo.name in self.progression:
+                    if not self.queue(promo.name):
+                        self.budget = [max(v - n, 0) for v, n in zip(self.budget, promo.cost)]
+                elif self.age_ready_to_save:
+                    self.budget = [max(v - n, 0) for v, n in zip(self.budget, promo.cost)]
+            for name in self.progression:
+                if name in self.techs and name != self.age_target and self.queue(name):
+                    break
+        else:
+            promotion = next((t for t in self.techs.values()
+                              if t.new_age == self.view.age + 1 and t.name not in self.disabled), None)
+            ready = self.items[worker] >= self.plan["workers"][age]
+            if (promotion and ready and not self.items[promotion.name]
+                    and prerequisites(promotion, self.complete, self.aliases)):
+                if not self.queue(promotion.name):
+                    self.budget = [max(v - n, 0) for v, n in zip(self.budget, promotion.cost)]
+            for name in self.book["upgrades"]:
+                t = self.techs[name]
+                if t.convert and t.convert[1] not in self.plan["army"][age]:
+                    continue
+                if (not promotion or self.view.age >= 3 or self.items[promotion.name]) and self.queue(name):
+                    break
         force = self.plan["force"][age]
         fleet_size = force // 3 if self.gov.shore else 0
         for units, limit, key in (
@@ -698,7 +820,11 @@ class Decisions:
                     offsets = [(0, -3.5), (8, -5), (-8, 0), (0, 4), (-5, -8)]
                     dx, dy = offsets[(sweep // len(self.gov.opponents)) % len(offsets)]
                     dx *= self.gov.facing
-                    point = (x + dx, self.gov.shore + 4.5) if sea else (x + dx, y + dy)
+                    point = (
+                        (x + dx, self.gov.shore + 4.5)
+                        if sea and self.gov.shore is not None
+                        else (x + dx, y + dy)
+                    )
                     memories = [
                         e
                         for e in self.view.memory

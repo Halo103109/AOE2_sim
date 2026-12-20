@@ -39,19 +39,19 @@ from sim.session import Session
 cfg = Match(teams=(4, 4, 8), limit_s=90)
 program = parse("(defrule (can-train villager) => (train villager))")
 w, bots = setup(cfg, seed=9)
-bots[3] = for_match(program, cfg, 3)
+bots[3] = for_match(program, cfg, 3, seed=9)
 report = run(w, bots, interval=cfg.interval)
 print(report["players"]["3"]["produced"])
 
 # 手动提交前两席命令。新一局使用独立寄存器。
-bot = for_match(program, cfg, 3, humans=(1, 2), numbers={1: 3, 2: 1, 3: 2})
+bot = for_match(program, cfg, 3, seed=9, humans=(1, 2), numbers={1: 3, 2: 1, 3: 2})
 game = Session.match(cfg, manual=(1, 2), policies={3: bot}, seed=9)
 game.step({1: [], 2: []})
 print(game.frame(3).orders, game.receipts(3))
 branch = game.fork()
 ```
 
-用 `load(path)` 读取单份 UTF-8 PER，或给 `parse` 传字符串或字节。编译后的 `Program` 可共享。每个席位独享一个控制器。自选规则、开局或镜像时，给 `setup`、`Session.match` 及 `for_match` 传同一组 `rules`、`book` 和 `reverse`。会话复制回调及寄存器，分叉各自演进。会话保存的是可重放的外部命令。恢复历史命令不等于恢复 PER 的内部记忆。
+用 `load(path)` 读取单份 UTF-8 PER，或给 `parse` 传字符串或字节。编译后的 `Program` 可共享。每个席位独享一个控制器。自选规则、开局或镜像时，给 `setup`、`Session.match` 及 `for_match` 传同一组 `rules`、`book`、`seed` 和 `reverse`。地图生成使用同一种子，只给脚本公开地形与出生点。可采资源仍通过每席观察发现。会话复制回调及寄存器，分叉各自演进。会话保存的是可重放的外部命令。恢复历史命令不等于恢复 PER 的内部记忆。
 
 竞技场或手工地图直接使用 `Controller(program, Seat(owner, terrain_rows, starts, teams=teams), rules=rules)`。调用方提供公共地形和出生点。 `starts`、`teams` 均按模拟器席位号索引，允许不连续正整数，队号 `None` 表示独立席。省略 `teams` 时依据每次 `View.allies` 判断关系。地图起点和地形属于此接口约定的公共信息，无法用于要求隐藏出生点的评估。只把本席观察传给控制器，主机随后将返回值交给 `World.issue` 或 `World.advance`。避免重复提交同一拍的结果。
 

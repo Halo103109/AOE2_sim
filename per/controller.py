@@ -6,7 +6,8 @@ from copy import copy, deepcopy
 from math import dist
 import operator
 
-from ..match import _layout, openings
+from ..landscape import layout
+from ..match import openings
 from ..model import View
 from ..rules import RESOURCES, Rules
 from ..settlement import Governor
@@ -270,10 +271,14 @@ class Controller:
         return orders
 
 
-def for_match(program, config, owner, *, reverse=False, book=None, numbers=None, humans=(), civ="", **options):
+def for_match(program, config, owner, *, reverse=False, book=None, seed=0, numbers=None,
+              humans=(), civ="", **options):
     """Bind using the same public map generator as match.setup, with no live-world access."""
     book = openings(book)
-    terrain, starts = _layout(config, reverse, book)
+    terrain, starts, _ = layout(config, reverse, book, seed)
+    # The seed determines the public terrain, never expose resource spawns
+    # or the referee's dynamic obstacle layer to the script.
+    book = dict(book, terrain_kind=config.terrain)
     if owner not in starts:
         raise ValueError("unknown seat in match")
     if config.civs and config.civs[owner-1]:

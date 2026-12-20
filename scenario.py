@@ -6,6 +6,35 @@ from pathlib import Path
 from .world import World
 from .map import Grid
 from .model import Order, Slot
+from .relations import DIPLOMACY
+from .rules import integer
+
+
+# Seat ids, relic ids and queue indices are public numbers. All entity
+# references in a scenario use labels, even when a referee knows an id.
+_NUMBERED = DIPLOMACY | {"gate_allow", "gate_revoke", "gate_lock", "gate_unlock",
+                         "tribute", "resign", "cancel_job", "take_relic"}
+
+
+def _label(ids, name):
+    if not isinstance(name, str) or name not in ids:
+        raise ValueError(f"unknown scenario label {name!r}")
+    return ids[name]
+
+
+def _target(w, ids, owner, verb, ref):
+    if verb in _NUMBERED:
+        return integer(ref)
+    key = _label(ids, ref)
+    if verb == "gather":
+        handle = w.resource_handle(owner, key)
+    elif verb in ("attack", "trade", "heal") and key in w.units and w.units[key].owner != owner:
+        handle = w.contact_id(owner, key)
+    else:
+        return key
+    if handle is None:
+        raise ValueError("illegal starting order: target outside this seat's observation")
+    return handle
 
 
 def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
@@ -23,7 +52,10 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
         if not isinstance(rows, (list,tuple)) or not all(isinstance(row,dict) for row in rows):
             raise ValueError(f"expected a list of records for {section}")
     layout = scenario["map"]
-    grid = Grid(layout) if isinstance(layout, list) else Grid.plain(**layout)
+    if isinstance(layout, dict) and "rows" in layout:
+        grid = Grid(**layout)
+    else:
+        grid = Grid(layout) if isinstance(layout, list) else Grid.plain(**layout)
     slot_list = [Slot(**s) for s in scenario["slots"]] if slots is None else list(slots)
     w = World(grid, slot_list, rules=rules, trace=trace,
               seed=scenario.get("seed", 0) if seed is None else seed, hz=scenario.get("hz", 4),
@@ -40,12 +72,13 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
     orders = {}
     for row in scenario.get("orders", []):
         data = row.copy()
-        data["actor"] = ids[data["actor"]]
+        owner = integer(data.pop("owner"), 1)
+        if owner not in w.players:
+            raise ValueError("unknown scenario seat")
+        data["actor"] = _label(ids, data["actor"])
         if "target" in data:
-            data["target"] = ids[data["target"]]
-            if data["verb"] == "gather":
-                data["target"] = w.resource_handle(data["owner"], data["target"]) or 0
-        orders.setdefault(data.pop("owner"), []).append(Order(**data))
+            data["target"] = _target(w, ids, owner, data["verb"], data["target"])
+        orders.setdefault(owner, []).append(Order(**data))
     if orders and any(reason for owner, key, reason in w.issue(orders)):
         raise ValueError(f"illegal starting order: {w.events[-1:]}")
     return w

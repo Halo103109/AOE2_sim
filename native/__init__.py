@@ -236,9 +236,13 @@ class NativeAPI:
             self._masks[grid] = entry
         cached = entry[1].get(medium)
         if cached is None:
-            open_cell = grid.open
-            mask = bytearray([1 if open_cell(x, y, medium) else 0
-                              for y in range(height) for x in range(width)])
+            from ..map import Grid
+            if type(grid) is Grid and "open" not in vars(grid):
+                mask = grid.navigation_mask(medium)
+            else:
+                # Custom maps may override the terrain rules.
+                mask = bytearray(grid.open(x, y, medium)
+                                 for y in range(height) for x in range(width))
             cached = (mask, _u8_ptr(mask), nc, width, height)
             entry[1][medium] = cached
         return cached

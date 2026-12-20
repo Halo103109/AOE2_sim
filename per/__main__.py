@@ -97,7 +97,7 @@ def execute(args):
             raise ValueError("use distinct non-human seats with ID=SOURCE")
         program, checksum = _source(source, args.archive_sha256)
         bot = for_match(program, cfg, seat, rules=rules, book=book, numbers=numbers, humans=humans,
-                        aliases=aliases, reverse=args.reverse, auto_gather=not args.no_auto_gather,
+                        aliases=aliases, reverse=args.reverse, seed=args.seed, auto_gather=not args.no_auto_gather,
                         allow_partial=check or args.allow_partial)
         bots[seat] = bot
         entries[str(seat)] = dict(source_sha256=program.digest, archive_sha256=checksum,
