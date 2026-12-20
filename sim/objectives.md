@@ -1,8 +1,8 @@
 # 地图据点与圣物目标模块
 
-[实现](objectives.py) · [测试](tests/test_objectives.py) · [模拟器](README.md)
+[实现](objectives.py) · [系统分派](systems.md) · [测试](tests/test_objectives.py) · [目标整合测试](tests/test_integrated_goals.py) · [模拟器](README.md)
 
-离线可配置的地图目标模块，负责地图据点占领与争夺、圣物拾取/运送/存放/放下与丢失，以及持续控制计时和可选被动资源收入。普通胜负、奇观与最终结局优先级由外层 `World` / 裁判模块决定；本模块永不改写 `w.outcome`，仅在 `finish(w)` 返回本拍达标的 `slot.side` 集合。
+离线可配置的地图目标模块，负责地图据点占领与争夺、圣物拾取、运送、存放、放下与丢失，以及持续控制计时和可选被动资源收入。已通过 `World(..., systems={"objectives": config})` 接入 `World`、`Session` 与 `economy.audit`（未显式配置 `endgame` 时会自动挂接 `Endgame({})`）。普通胜负、奇观与最终结局优先级由外层 `World` 和 `Endgame` 决定，本模块永不改写 `w.outcome`，仅在 `finish(w)` 返回本拍达标的 `slot.side` 集合。
 
 ## 快速复现
 
@@ -84,41 +84,27 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_objectives*.py' -v
 
 ## 公开接口与订单协议
 
-- `Objectives(config)`：校验并深拷贝 JSON 配置字典；外部后续修改原字典不影响实例。
-- `command(w, u, order) -> str`：校验并安装目标订单，接受返回 `""`，拒绝返回非空拒因：
-  - `Order(actor, "take_relic", target=relic_id)`：`relic_id` 为正整数。仅接受本席当前可见或地面记忆中的圣物；未见圣物与不存在编号均返回 `"unknown_relic"`，避免探测泄露。
-  - `Order(actor, "store_relic", target=building_id)`：`building_id` 须为**本方已完成**（`owner == u.owner` 且 `builders_needed == 0`）且属于 `depositories` 的建筑 ID。
-  - `Order(actor, "drop_relic", point=None)`：放下当前所持圣物；`point` 为 `None` 时原地放下，给出坐标时先通过 `combat.travel` 走到目标点再放下。
-- `plan(w, u, moves)`：在移动规划阶段调用，对 `take_relic`、`store_relic`、`drop_relic` 基于 `w.grid` 与 `combat.travel` 规划真实位移。对于仅在战争迷雾记忆中的圣物，单位只朝上次记忆位置移动，直到视野重新覆盖该点确认遗失后才转 `idle`。
-- `on_death(w, u, source=0)`：载体或存放建筑阵亡/损毁时，将其所持全部圣物确定性放下到附近开放陆地格（含运输船沉没时回落至最近陆地）。支持幂等重复调用。
-- `finish(w) -> set[int]`：每拍在移动、战斗结算与生产之后调用。结算放下/交付/同拍争抢拾取、更新据点归属/争夺与持续计时、按需发放被动收入，并刷新各席目标记忆。返回本拍达标的 `slot.side` 集合（支持同拍多阵营同时达标；无则空集），**绝不修改 `w.outcome`**。
-- `state() -> dict` 与 `Objectives.from_state(data)`：返回全量纯 JSON 可序列化状态字典（含规范化配置、据点与圣物实时状态、计时器、定点收入累计器、各席迷雾记忆与行进目标），并支持反序列化完整恢复。配合 `deepcopy` 与 `World.snapshot()`/`fork()` 可多世界独立分支演化。
-- `observe(w, owner) -> ObjectiveView`：返回冻结只读的 `ObjectiveView`（嵌套 `SiteView`、`RelicView` 与元组）：
-  - 不泄露未观察的地面圣物、未观察的敌方/盟友运输者、装入运输船内的隐蔽圣物、未观察的敌方存放建筑，以及未观察据点上的敌方动态。
+- `Objectives(config)` 校验并深拷贝 JSON 配置字典，顶层或子节出现未知键、越界值、非法类型或自相矛盾设置时抛出 `ValueError`，外部后续修改原字典不影响实例。
+- `validate(w)` 对照规则与地图校验配置（`World(systems=...)` 在建立席位后由 `Systems.bind` 自动调用），若 `unit_kinds`、`carriers`、`depositories` 不合法，或据点、圣物越界，或圣物不在陆地 `.` 格上，则抛出 `ValueError`。
+- `command(w, u, order) -> str` 校验并安装目标订单，非 `Order` 对象抛出 `TypeError`，接受返回 `""`，拒绝返回非空拒因。行动者无效或已出局返回 `"unavailable"`，未知动词返回 `"unknown"`。
+  - `Order(actor, "take_relic", target=relic_id)` 中 `relic_id` 为正整数，仅接受本席当前可见或地面记忆中的圣物，未见圣物与不存在编号均返回 `"unknown_relic"`（避免探测泄露），其余拒因包括 `"not_a_carrier"`、`"already_carrying"`、`"relic_unavailable"` 与 `"immobile"`。
+  - `Order(actor, "store_relic", target=building_id)` 要求 `building_id` 为**本方已完成**（`owner == u.owner` 且 `builders_needed == 0`）且属于 `depositories` 的建筑 ID，拒因包括 `"no_relic"`、`"invalid_depository"`、`"depository_full"` 与 `"immobile"`。
+  - `Order(actor, "drop_relic", point=None)` 放下当前所持圣物，`point` 为 `None` 时原地放下，给出坐标时先通过 `combat.travel` 走到目标点再放下，拒因包括 `"no_relic"`、`"invalid_destination"` 与 `"immobile"`。
+  - 在 `Session` 启用 `objectives` 时，手工命令进入 `World` 前会先检查 `take_relic` 的 `target > 0` 以及 `store_relic` 的 `target` 属于本方单位，不合格直接抛出 `ValueError`。
+- `plan(w, u, moves)` 在移动规划阶段调用，对 `take_relic`、`store_relic`、`drop_relic` 基于 `w.grid` 与 `combat.travel` 规划真实位移。对于仅在战争迷雾记忆中的圣物，单位只朝上次记忆位置移动，直到视野重新覆盖该点确认遗失后才转 `idle`。
+- `on_death(w, u, source=0)` 在载体或存放建筑阵亡、损毁或被清除时，将其所持全部圣物确定性放下到附近开放陆地格（含运输船沉没时回落至最近陆地），支持幂等重复调用。
+- `finish(w) -> set[int]` 每拍在移动、战斗结算与生产之后仅运行一次，同拍重复调用会抛出 `ValueError`。本方法结算放下、交付与同拍争抢拾取，更新据点归属、争夺与持续计时，按需发放被动收入并刷新各席目标记忆，返回本拍达标的 `slot.side` 集合（支持同拍多阵营同时达标，无则空集），**绝不修改 `w.outcome`**。
+- `sync(w)` 在拍末淘汰与外交提交后按最新视野幂等刷新各席目标记忆，确保后续 `observe` 不改变状态。
+- `state() -> dict` 与 `Objectives.from_state(data)` 返回全量纯 JSON 可序列化状态字典（schema 为 `sim.objectives.state.v1`，含规范化配置、据点与圣物实时状态、计时器、定点收入累计器、各席迷雾记忆与行进目标），反序列化非法结构时抛出 `ValueError`。配合 `deepcopy` 与 `World.snapshot()`、`World.fork()` 可多世界独立分支演化。
+- `observe(w, owner) -> ObjectiveView` 返回冻结只读的 `ObjectiveView`（嵌套 `SiteView`、`RelicView` 与元组）。
+  - 不泄露未观察的地面圣物、未观察的敌方或盟友运输者、装入运输船内的隐蔽圣物、未观察的敌方存放建筑，以及未观察据点上的敌方动态。
   - 当前可见的其他席位运输者与存放建筑只暴露本席 `p.handles[uid]`（与 `World.observe(owner).visible` 的 `Contact.id` 一致），绝不暴露裁判原始 ID。
 
-## World 与 audit 接线说明
+## World 与 audit 接线现状
 
-主控接线时无需改动本模块接口，按如下 5 处接入即可（可参考 [测试桩 ObjectiveWorld](tests/test_objectives.py)）：
+本模块已通过 [sim/systems.py](systems.py) 接入 `World`、`Session` 与 `economy.audit`（独立单测仍可直接以 [测试桩 ObjectiveWorld](tests/test_objectives.py) 驱动）。
 
-1. **挂载与快照**：在 `World.__init__` 可选接收 `objectives: Objectives | None = None` 并存为 `self.objectives`。由于 `Objectives` 内部只含纯数据与可深拷贝结构，`World.snapshot()` / `World.fork()` 自动同步快照；若需纳入 `World.checksum()`，将 `self.objectives.state()` 加入摘要字典即可。
-2. **命令分发（`World._install`）**：
-   ```python
-   from .objectives import OBJECTIVE_VERBS
-
-   if kind in OBJECTIVE_VERBS:
-       return self.objectives.command(self, u, order) if self.objectives else "unknown"
-   ```
-3. **移动规划（`World.step`）**：在 `economy.plan` 与 `combat.plan` 分支之间加入：
-   ```python
-   elif self.objectives and u.order.verb in OBJECTIVE_VERBS:
-       self.objectives.plan(self, u, moves)
-   ```
-4. **死亡回调（`World.kill`）**：在 `economy.on_death(self, unit, source)` 后调用：
-   ```python
-   if self.objectives:
-       self.objectives.on_death(self, unit, source)
-   ```
-5. **每拍结算与审计算术（`World._finish` 与 `economy.audit`）**：
-   - 在 `World._finish()`（`self._dirty = True` 之后）调用 `objective_winners = self.objectives.finish(self)`，由主控按既定胜负优先级与歼灭/奇观/超时逻辑统一写入 `self.outcome`（例如多阵营同拍达标可判 `draw` 或按主控规则仲裁）。
-   - 若开启被动供金（`income` 非零），本模块在入库时同时调用 `p.log_cost("objective_in", delta)`；主控在 `sim/economy.py` 的 `audit(w)` 库存守恒式中增加 `+ metric("objective_in")` 即可保持复式账平。默认不供金时不写该项，现有 `economy.audit(w)` 无需改动即可通过。
+1. **挂载、校验与快照**。`World(..., systems={"objectives": config})` 挂载 `w.objectives`（指向 `w.systems.objectives`），并在建立席位后经 `Systems.bind` 调用 `validate(w)`。若未显式配置 `endgame`，系统自动挂接 `Endgame({})` 承接目标胜负（沙盒模式仍不提前结束）。`World.snapshot()`、`World.fork()` 与 `World.checksum()` 已自动包含目标状态，`World.observe(owner)` 返回的 `SystemsView.objectives` 即为 `ObjectiveView`。
+2. **命令分发与移动规划**。`World._install` 经 `Systems.command` 路由 `take_relic`、`store_relic`、`drop_relic`，`World.step` 经 `Systems.plan` 驱动三类命令的位移规划。
+3. **移除回调**。`World.kill`、终局清除与取消地基统一经 `World.on_removed` 与 `Systems.on_removed` 调用 `Objectives.on_death`，确保携带或存放中的圣物就地落下。
+4. **每拍结算与审计算术**。`World._finish` 先经 `Systems.settle` 调用 `Objectives.finish(w)` 并把本拍达标阵营写入 `w.goal_sides`，再由 `Endgame.finish(w)` 按既定优先级裁决胜负，最后经 `Systems.finish` 调用 `Objectives.sync(w)` 刷新各席记忆。开启被动供金（`income` 非零）时入库记为 `objective_in`，`sim/economy.py` 的 `audit(w)` 库存守恒式已包含 `+ metric("objective_in")`。
