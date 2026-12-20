@@ -22,7 +22,7 @@ python3 -E -S -B -m sim scenario sim/examples/coastal_landing.json
 
 ## 快速运行、会话交互与手动接管
 
-`coastal.session()` 通过 `Session.create("coastal-v1", ..., factories=coastal.FACTORIES)` 创建会话，支持单步推进、保存恢复、分叉与手动接管；`coastal.advance()` 是可复用的有界前进函数。
+`coastal.session()` 通过 `Session.create("coastal-v1", ..., factories=coastal.factories(limits), limits=limits)` 创建会话，支持单步推进、保存恢复、分叉与手动接管；`coastal.advance()` 是可复用的有界前进函数。保留 `coastal.FACTORIES`（默认使用 `Limits()`）兼容既有脚本。
 
 ```python
 from sim import Order, coastal
@@ -62,6 +62,30 @@ coastal.advance(game, until=30.0)
 ```
 
 需要脱离 `Session` 批量运行 `World` 时，直接组合 `world, bots = coastal.setup(cfg)` 与 `sim.run.run(world, bots, interval=cfg.interval_s)`。
+
+## 加载前规模与预算检查
+
+在展开地图网格、编队循环或构造 `World` 之前，`check_limits()`（由 `build_scenario()`、`controllers()`、`setup()`、`factory()`、`make_factory()` 与 `session()` 调用）会基于 `sim.session.Limits` 执行保守上界检查，超预算立即抛出 `ReplayError`：
+
+- **地图规模** (`limits.cells`)：按实际生效网格（显式 `map_rows` 尺寸，否则解析后的 `width × height`）校验格数并检查矩形一致性。
+- **席位、编队、造船与合计** (`limits.entities`)：校验 `slots`（进攻/防守席位总数）、`offense_count` / `defense_count` / `train_count`，以及各模式按每席与合计展开的保守实体上界：
+  - `lure`：席位 + 岸堡（`threat=True`）+ 进攻/防守舰船组。
+  - `blockade`：席位 + 每防守席（1 船坞 + 所需住房 + 计划造船数 `train_count`）× 防守席位数 + 封锁舰队（`threat=True`）。
+  - `landing`：席位 + 3 座岸防/补给建筑 + 守军陆军 + 运输船 + 登船编队 + 炮舰（`threat=True`）+ 额外进攻席护航舰。
+- **初始指令数** (`limits.orders`)：校验各模式初始 `orders` 总数。
+
+自定义预算的创建与重载示例：
+
+```python
+from sim import coastal
+from sim.session import Limits, Session
+
+budget = Limits(cells=4096, entities=64, orders=1000)
+game = coastal.session(coastal.preset("blockade"), limits=budget)
+restored = Session.loads(game.dumps(), factories=coastal.factories(budget), limits=budget)
+```
+
+默认 `coastal.FACTORIES` 等价于使用 `Limits()` 的工厂注册表；如需将海岸模式并入自定义工厂字典，可使用 `coastal.make_factory(budget)`。
 
 ## 常见参数调整方式
 
