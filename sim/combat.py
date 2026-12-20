@@ -2,10 +2,24 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from math import cos, floor, hypot, sin
+from math import cos, floor, hypot, sin, ulp
 
 from .map import accelerator
 from .model import Order, Shot
+
+_Q = 1 << 28
+
+
+def _step_x(x, delta, axis, width):
+    """Resolve near-half-tick x increments in the shared local frame."""
+    if axis:
+        xq = x * _Q
+        if xq.is_integer():
+            local = axis * delta * _Q
+            if abs(local - floor(local) - 0.5) <= ulp(float(width)) * _Q:
+                nx = (int(xq) + axis * round(local)) / _Q
+                return nx + axis / _Q if nx.is_integer() else nx
+    return x + delta
 
 
 def damage(a, b):
@@ -244,7 +258,7 @@ def travel(w, u, dest, stop, moves):
         u.path.pop(0)
     else:
         ratio = spec.speed/(length*w.hz)
-        x, y = u.x+dx*ratio, u.y+dy*ratio
+        x, y = _step_x(u.x, dx*ratio, axis, w.grid.width), u.y+dy*ratio
     if w.travel_grid(u.owner).straight(u.pos, (x, y), spec.medium):
         moves[u.id] = (x, y)
     else:
