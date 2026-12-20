@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .map import Grid
 from .model import Slot
+from .progression import prepare
 from .rules import Rules, RESOURCES, cost, digest, integer, number
 from .run import run
 from .settlement import Governor
@@ -188,8 +189,10 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         k = slot.id
         x, y = homes[k]
         orient = slot.facing
-        w.spawn(k, book["base"], (x, y))
-        for name, dx, dy in book["start"]:
+        seat_book = prepare(rules, book, slot.civ)
+        _validate(seat_book, rules, [plan])
+        w.spawn(k, seat_book["base"], (x, y))
+        for name, dx, dy in seat_book["start"]:
             w.spawn(k, name, (x + orient * dx, y + dy))
         for row, amount in zip(book["sites"], amounts):
             kind, dx, dy, _, *media = row
@@ -203,7 +206,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         rivals = [pos for i, pos in homes.items() if not w.allied(i, k)]
         rivals.sort(key=lambda pos: dist(pos, (x, y)))
         # Only public terrain, starting locations and rules cross the policy boundary.
-        control[k] = policy(grid.rows, rules, book, plan, homes[k], rivals, cfg.cap, orient)
+        control[k] = policy(grid.rows, rules, seat_book, plan, homes[k], rivals, cfg.cap, orient)
     return w, control
 
 

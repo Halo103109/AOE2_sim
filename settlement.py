@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from math import dist, floor, hypot
 from .map import Grid, CARDINAL
 from .model import Order
+from .progression import plan_step, progression_enabled
 from .rules import RESOURCES, integer, prerequisites, producers as production_sites
 
 
@@ -68,10 +69,31 @@ class Decisions:
         self.plan, self.book = gov.config, gov.book
         self.opts = self.book["tactics"]
         key = (view.civ, view.techs)
-        if key != gov._seat_key:
+        if key != gov._seat_key or not hasattr(gov, "_progression_enabled"):
             gov._profile = gov.rules.profile(*key)
             gov._seat_key = key
+            gov._progression_enabled = progression_enabled(gov.rules, self.book, view.civ)
         self.types, self.techs, _, self.supplies, self.aliases, self.disabled = gov._profile
+        self.use_progression = gov._progression_enabled
+        if self.use_progression:
+            (
+                self.progression,
+                self.age_target,
+                self.age_ready_to_save,
+                gov._progression_cache,
+            ) = plan_step(
+                view,
+                gov.rules,
+                self.book,
+                gov.name,
+                naval=bool(gov.shore),
+                profile=gov._profile,
+                cache=getattr(gov, "_progression_cache", None),
+            )
+        else:
+            self.progression = ()
+            self.age_target = None
+            self.age_ready_to_save = False
         self.age = min(view.age, len(self.book["labor"])) - 1
         self.budget = list(view.stock)
         self.by_type = defaultdict(list)
@@ -369,9 +391,24 @@ class Decisions:
         capacity = self.view.limit + sum(self.types[u.kind].housing for u in pending)
         if capacity < self.gov.cap and capacity - self.used <= max(1, self.view.age):
             choices.append((house, home))
-        for name in self.book["develop"][self.age]:
-            if not self.items[name]:
-                choices.append((name, home))
+        if self.use_progression:
+            seen = {name for name, _ in choices}
+            for name in self.progression:
+                spec = self.types.get(name)
+                if not spec or not spec.footprint or name in seen:
+                    continue
+                if spec.medium == "water":
+                    if not shore:
+                        continue
+                    desired = (home[0], shore + 1.5)
+                else:
+                    desired = home
+                choices.append((name, desired))
+                seen.add(name)
+        else:
+            for name in self.book["develop"][self.age]:
+                if not self.items[name]:
+                    choices.append((name, home))
         if shore and not self.items[self.book["port"]]:
             choices.append((self.book["port"], (home[0], shore + 1.5)))
         # Expand when the working patch moves beyond the previous drop-offs.
@@ -552,19 +589,39 @@ class Decisions:
                                for v, n, m in zip(self.budget, self.siege.cost, site.cost)]
         if self.items[fisher] < self.plan["fish"] and self.gov.shore:
             self.queue(fisher)
-        promotion = next((t for t in self.techs.values()
-                          if t.new_age == self.view.age + 1 and t.name not in self.disabled), None)
-        ready = self.items[worker] >= self.plan["workers"][age]
-        if (promotion and ready and not self.items[promotion.name]
-                and prerequisites(promotion, self.complete, self.aliases)):
-            if not self.queue(promotion.name):
-                self.budget = [max(v - n, 0) for v, n in zip(self.budget, promotion.cost)]
-        for name in self.book["upgrades"]:
-            t = self.techs[name]
-            if t.convert and t.convert[1] not in self.plan["army"][age]:
-                continue
-            if (not promotion or self.view.age >= 3 or self.items[promotion.name]) and self.queue(name):
-                break
+        if self.use_progression:
+            promo = self.techs[self.age_target] if self.age_target else None
+            worker_spec = self.types.get(worker)
+            worker_trainable = (
+                worker_spec is not None
+                and worker not in self.disabled
+                and worker not in self.aliases
+                and worker_spec.age <= self.view.age
+            )
+            ready = self.items[worker] >= self.plan["workers"][age] or not worker_trainable
+            if promo and ready and not self.items[promo.name]:
+                if promo.name in self.progression:
+                    if not self.queue(promo.name):
+                        self.budget = [max(v - n, 0) for v, n in zip(self.budget, promo.cost)]
+                elif self.age_ready_to_save:
+                    self.budget = [max(v - n, 0) for v, n in zip(self.budget, promo.cost)]
+            for name in self.progression:
+                if name in self.techs and name != self.age_target and self.queue(name):
+                    break
+        else:
+            promotion = next((t for t in self.techs.values()
+                              if t.new_age == self.view.age + 1 and t.name not in self.disabled), None)
+            ready = self.items[worker] >= self.plan["workers"][age]
+            if (promotion and ready and not self.items[promotion.name]
+                    and prerequisites(promotion, self.complete, self.aliases)):
+                if not self.queue(promotion.name):
+                    self.budget = [max(v - n, 0) for v, n in zip(self.budget, promotion.cost)]
+            for name in self.book["upgrades"]:
+                t = self.techs[name]
+                if t.convert and t.convert[1] not in self.plan["army"][age]:
+                    continue
+                if (not promotion or self.view.age >= 3 or self.items[promotion.name]) and self.queue(name):
+                    break
         force = self.plan["force"][age]
         fleet_size = force // 3 if self.gov.shore else 0
         for units, limit, key in (
