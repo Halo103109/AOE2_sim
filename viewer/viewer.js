@@ -12,6 +12,11 @@
     transport:'运输船', town_center:'城镇中心', castle:'城堡', house:'民居', farm:'农田', mill:'磨坊',
     dock:'船坞', lumber_camp:'伐木场', mining_camp:'采矿场', stable:'马厩', barracks:'兵营',
     range:'靶场', workshop:'攻城武器厂', smith:'铁匠铺', market:'市场', tower:'箭塔', wall:'城墙',
+    settlement:'聚落', folwark:'庄园', eagle_scout:'鹰斥候', wonder:'奇观',
+    monastery:'修道院', university:'大学', gate:'城门', monk:'僧侣', mangonel:'轻型投石车',
+    war_galley:'中型战船', swordsman:'剑士', cavalier:'重装骑士', heavy_fire_ship:'重型喷火船',
+    trade_cart:'贸易马车', trade_ship:'贸易船', scale:'锁鳞甲', pikes:'长枪兵升级', crossbows:'弩手升级',
+    heal:'治疗', trade:'贸易', repair:'修理', renew:'补种', unload:'卸载', convert:'转化',
     wood:'木材', gold:'黄金', stone:'石料', food:'食物',
     idle:'待命', attack:'攻击', assault:'攻击移动', move:'移动', guard:'原地防守',
     gather:'采集', build:'建造', finish:'施工', board:'登乘', train:'训练', research:'研究',
@@ -356,6 +361,11 @@
         if (u.owner===player.owner && !u.size) roster[u.kind]=(roster[u.kind]||0)+1;
       }
       if (data.mode!=='arena' || player.stock.some(n=>n)) panel.append(stock);
+      if (player.forces!==undefined) {
+        panel.append(node('p','兵力 '+player.forces+'　战船 '+player.fleet+'　采集单位 '+player.workers,'summary'));
+      }
+      const aboard=cargo(player,view,false), inside=cargo(player,view,true);
+      if (aboard || inside) panel.append(node('p','船内 '+aboard+'　建筑驻军 '+inside,'note'));
       if (count(roster)) panel.append(node('p','在场 · '+tally(roster),'note roster'));
       const counters=node('div','','counters');
       for(const [label,field] of [['训练','trained'],['排队','pending'],['损失','lost']]) {
@@ -374,10 +384,205 @@
     $('stats').replaceChildren(...panels);
   }
 
+  const cargo = (p,v,building) => v.units.reduce((n,u)=>
+    n+(u.owner===p.owner && Boolean(u.size)===building ? u.crew||0 : 0),0);
+  const metrics = [
+    ['forces','兵力','有攻击力的非采集机动单位，含战船和驻留部队。',p=>p.forces],
+    ['fleet','战船','兵力中的水上单位。运输船和渔船在兵种明细中另列。',p=>p.fleet],
+    ['workers','采集单位','包括村民和渔船，空闲和驻留时也计入。',p=>p.workers],
+    ['fallen','战损','累计损失的作战单位，按兵力的统计范围计数。',p=>p.fallen],
+    ['pop','人口','当前人口占用，个别单位可能占用多个名额。',p=>p.pop],
+    ...orders.map((name,i)=>[name,translate(name),'库存随采集、生产和交易变化。',p=>p.stock[i]]),
+    ['trained','训练','累计完成训练的单位数量。',p=>count(p.trained)],
+    ['lost','总损失','累计损失的全部单位和建筑。',p=>count(p.lost)],
+    ['pending','队列','采样时尚在生产或研究队列中的项目。',p=>count(p.pending)],
+    ['aboard','船内','运输单位中已占用的舱位，按采样时刻计。',(p,v)=>cargo(p,v,false)],
+    ['inside','驻军','建筑中已占用的驻留位置，按采样时刻计。',(p,v)=>cargo(p,v,true)],
+    ['age','时代','1 黑暗　2 封建　3 城堡　4 帝王',p=>p.age],
+    ['techs','科技','当前席位拥有的科技数量，包含开局科技。',p=>p.techs.length]
+  ];
+  let analytics=false, fields=[], series=[], layout=null;
+
+  function resetPlot() {
+    layout=null;
+    series=[];
+    for (const name of ['series','columns','values','trendChart','chartTip']) $(name).replaceChildren();
+    $('chartTip').hidden=true;
+    $('atTime').textContent='';
+    const v=frames[0].views[$('view').value], choice=$('metric').value;
+    fields=metrics.filter(([, , ,get])=>v.stats.every(p=>Number.isFinite(get(p,v))));
+    $('metric').replaceChildren(...fields.map(([id,label])=>new Option(label,id)));
+    if (fields.some(f=>f[0]===choice)) $('metric').value=choice;
+    else if (data.mode==='arena' && !fields.some(f=>f[0]==='forces')) $('metric').value='lost';
+  }
+
+  function preparePlot() {
+    const id=$('view').value, key=$('metric').value;
+    const [,name,note,get]=fields.find(f=>f[0]===key);
+    $('chartTitle').textContent=name+'变化';
+    $('metricNote').textContent=note;
+    $('chartTip').hidden=true;
+    layout=null;
+    const row=node('tr');
+    row.append(node('th','席位'));
+    for (const [k,label,info] of fields) {
+      const th=node('th'), b=node('button',label);
+      b.setAttribute('aria-pressed',k===key);
+      b.title=info;
+      b.onclick=()=>{
+        $('metric').value=k;
+        preparePlot();
+        renderTrend();
+        $('columns').querySelector('[aria-pressed=true]').focus({preventScroll:true});
+      };
+      th.append(b);
+      row.append(th);
+    }
+    $('columns').replaceChildren(row);
+    // Only read the active seat's projection and its own sampling clock.
+    const owners=frames[0].views[id].stats.map(p=>p.owner);
+    const byOwner=new Map(owners.map(owner=>[owner,[]]));
+    for (const frame of frames) {
+      const view=frame.views[id];
+      for (const p of view.stats) byOwner.get(p.owner).push(get(p,view));
+    }
+    series=owners.map(owner=>({owner,values:byOwner.get(owner),ink:color(owner)}));
+  }
+
+  function drawPlot() {
+    const chart=$('trendChart'), w=chart.clientWidth, h=chart.clientHeight;
+    if (!analytics || w<80 || h<64) return;
+    if (layout && w===layout.w && h===layout.h) return;
+    const start=frames[0].tick, stop=frames[frames.length-1].tick;
+    let peak=1;
+    for (const s of series) for (const n of s.values) peak=Math.max(peak,n);
+    const rows=h<165?3:5, scale=10**Math.floor(Math.log10(peak/rows));
+    const unit=Math.max(1,([1,2,3,5,10].find(n=>n*scale*rows>=peak)||10)*scale);
+    const divisions=Math.ceil(peak/unit), ceiling=divisions*unit;
+    const left=15+7*String(ceiling).length, right=w-12, top=12, bottom=h-28;
+    const span=stop-start, x=t=>left+(right-left)*(span?(t-start)/span:.5);
+    const y=v=>bottom-(bottom-top)*v/ceiling;
+    const label=(v,pos,base,align)=>{
+      const el=svg('text',{x:pos,y:base,'text-anchor':align});
+      el.textContent=v;
+      chart.append(el);
+    };
+    chart.replaceChildren();
+    chart.setAttribute('viewBox','0 0 '+w+' '+h);
+    for (let j=0;j<=divisions;j++) {
+      const value=j*unit, pos=y(value);
+      chart.append(svg('line',{x1:left,y1:pos,x2:right,y2:pos,stroke:'#354848'}));
+      label(value,left-9,pos+4,'end');
+    }
+    const minStep=span/data.hz/Math.max(1,Math.floor((right-left)/75));
+    const step=([1,2,5,10,15,20,30,60,120,180,300,600,900,1200,1800,3600]
+      .find(n=>n>=minStep) || Math.ceil(minStep/3600)*3600)*data.hz;
+    const ticks=[start];
+    for (let t=start+step; t<stop; t+=step) {
+      if (Math.min(x(stop)-x(t),x(t)-x(start))>65) ticks.push(t);
+    }
+    if (span) ticks.push(stop);
+    for (const t of ticks) {
+      const pos=x(t);
+      chart.append(svg('line',{x1:pos,y1:top,x2:pos,y2:bottom,stroke:'#304142','stroke-dasharray':'2 4'}));
+      label(fmt(t),pos,bottom+20,!span?'middle':t===start?'start':t===stop?'end':'middle');
+    }
+    for (const s of series) {
+      const d=s.values.map((v,i)=>(i?'L':'M')+x(frames[i].tick).toFixed(2)+' '+y(v).toFixed(2)).join('');
+      chart.append(svg('path',{d,fill:'none',stroke:s.ink,'stroke-width':2,'stroke-linejoin':'round',
+        'data-owner':s.owner,'stroke-opacity':.94}));
+    }
+    const needle=svg('g');
+    chart.append(needle);
+    layout={w,h,start,span,left,right,top,bottom,x,y,needle};
+  }
+
+  function renderTrend() {
+    if (!series.length) preparePlot();
+    const tick=frames[cursor].tick, view=frames[cursor].views[$('view').value];
+    drawPlot();
+    if (layout) {
+      const {x,y,top,bottom,needle}=layout, pos=x(tick);
+      needle.replaceChildren(svg('line',{x1:pos,x2:pos,y1:top,y2:bottom,stroke:'#c5d5ce','stroke-opacity':.75}));
+      for (const s of series) needle.append(svg('circle',{cx:pos,cy:y(s.values[cursor]),r:4.6,
+        fill:s.ink,stroke:'#142423','stroke-width':2}));
+    }
+    $('series').replaceChildren(...series.map(s=>{
+      const chip=badge(s.owner), value=node('b',s.values[cursor]);
+      value.style.color=s.ink;
+      chip.append(value);
+      return chip;
+    }));
+    const end=ending();
+    if (end) $('series').append(node('strong',end,'result'));
+    $('atTime').textContent=fmt(tick);
+    $('values').replaceChildren(...view.stats.map(p=>{
+      const row=node('tr'), label=node('th');
+      label.scope='row';
+      label.append(badge(p.owner));
+      row.append(label);
+      for (const [k,,,get] of fields) {
+        const td=node('td',get(p,view),$('metric').value===k?'chosen':'');
+        td.dataset.metric=k;
+        row.append(td);
+      }
+      return row;
+    }));
+  }
+
+  function nearest(clientX) {
+    const {start,span,left,right}=layout;
+    const pos=clientX-$('plot').getBoundingClientRect().left;
+    const t=start+clamp((pos-left)/(right-left),0,1)*span;
+    let a=0,b=frames.length-1;
+    while (a<b) {
+      const i=Math.floor((a+b)/2);
+      if (frames[i].tick<t) a=i+1; else b=i;
+    }
+    return a>0 && t-frames[a-1].tick<=frames[a].tick-t ? a-1 : a;
+  }
+
+  function changePage(active) {
+    analytics=active;
+    $('showTrends').setAttribute('aria-pressed',active);
+    $('showMap').setAttribute('aria-pressed',!active);
+    $('trends').hidden=!active;
+    document.querySelector('main').classList.toggle('analytics',active);
+    $('chartTip').hidden=true;
+    update();
+  }
+
+  function ending() {
+    if (cursor!==frames.length-1) return '';
+    if ($('view').value!=='ref') return '采样结束';
+    if (data.stop==='win' && data.winners?.length) return '席位 '+data.winners.join('、')+' 获胜';
+    return {timeout:'达到时限',win:'胜负已定',draw:'平局',sample:'采样结束'}[data.stop]||'已结束';
+  }
+
+  $('showMap').onclick=()=>changePage(false);
+  $('showTrends').onclick=()=>changePage(true);
+  $('metric').onchange=()=>{preparePlot();renderTrend();};
+  $('trendChart').onclick=e=>{
+    if (layout) jump(nearest(e.clientX));
+    $('chartTip').hidden=true;
+  };
+  $('trendChart').onpointermove=e=>{
+    if (!layout || e.pointerType==='touch') return;
+    const i=nearest(e.clientX), tick=frames[i].tick, tip=$('chartTip');
+    tip.replaceChildren(node('strong',fmt(tick)));
+    for (const s of series) tip.append(line(badge(s.owner),node('b',s.values[i])));
+    tip.hidden=false;
+    const x=layout.x(tick);
+    tip.style.left=clamp(x>layout.w/2 ? x-tip.offsetWidth-14 : x+14,0,layout.w-tip.offsetWidth)+'px';
+  };
+  $('trendChart').onpointerleave=()=>{ $('chartTip').hidden=true; };
+  new ResizeObserver(()=>{if (analytics) renderTrend();}).observe($('plot'));
+
   function timeline(tick) {
     const id=$('view').value, ref=id==='ref', rail=$('markers');
     // Exact event frames belong to the referee. Do not reveal their timing in a seat.
     frames=data.frames.filter(f=>Object.hasOwn(f.views,id));
+    resetPlot();
     cursor=0;
     while (cursor+1<frames.length && frames[cursor+1].tick<=tick) cursor++;
     chapters=[];
@@ -472,7 +677,7 @@
         ref ? '当前帧动态树木阻挡格（共 '+forest.length+' 格）'
             : '本席已知树木阻挡记忆格（共 '+forest.length+' 格，视野外为暗色）'));
     }
-    const end=cursor===frames.length-1 ? ({timeout:'达到时限',win:'胜负已定',draw:'平局',sample:'采样结束'}[ref?data.stop:'sample']||'已结束') : '';
+    const end=ending();
     const key=node('span',(end ? end+' · ' : '')+(ref?'全场信息':'仅当前可见'),'key');
     $('legend').replaceChildren(...[...owners].map(badge),...mapLegend,key);
     $('hint').textContent=zoom===1?'点选单位或资源':'拖动平移 · 全图复位';
@@ -481,6 +686,7 @@
     showDetails(unit);
     showStats(view);
     syncChapters();
+    if (analytics) renderTrend();
   }
 
   function pause() {
@@ -604,6 +810,13 @@
   $('terrain').textContent=W+' × '+H;
   $('notice').textContent='离线模拟 · 未经实机校准 · '+(views.includes('ref')?'文件含裁判信息':'文件仅含指定席位视图');
   terrain();
-  timeline(frames[0].tick);
-  update();
+  $('profile').textContent=data.profile||'来源未标注';
+  $('profile').title='规则指纹 '+data.rules;
+  if (data.interval*data.every>=3) {
+    const pace=Math.max(4,Math.min(128,2**Math.round(Math.log2(data.interval*data.every*4))));
+    $('speed').value=pace;
+  }
+  const startStats=location.hash==='#stats' || (data.startPage==='stats' && location.hash!=='#map');
+  timeline(frames[startStats?frames.length-1:0].tick);
+  changePage(startStats);
 })();
