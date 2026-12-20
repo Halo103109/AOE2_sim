@@ -1,0 +1,205 @@
+# CORE-06 · 多目标攻城伤害、地势与战地治疗
+
+[实现](battlefield.py) · [测试](tests/test_battlefield.py) · [模拟器](README.md)
+
+独立的可配置战场规则扩展，仅依赖 Python 3.10+ 标准库与现有 `sim/` 代码。主控通过 `w.battlefield = Battlefield(config)` 挂载；未传入配置（`None` 或 `{}`）时全部机制保持静默，不改变既有模拟行为。
+
+## 主控调用点
+
+| 方法 | 推荐调用点 | 职责与副作用 |
+|---|---|---|
+| `adjust(w, source, target, damage)` | `sim.combat._launch` 计算单发基础伤害后 | 读取 `w.grid.elevation(point)`（无此 API 时默认 `0`），按高低地修正伤害；`damage <= 0` 或未启用地势时原样返回 |
+| `splash(w, shot)` | `sim.combat.resolve` 结算到期弹丸时（与主目标命中/落空判定并列） | 以 `shot.aim` 为落点返回额外 `tuple[Shot, ...]`（按 `target` 升序）；绝不重复 `shot.target`、排除 `inside` 驻扎者、逐目标计算防御，**不直接扣血**，由主控合并到同一拍 `due[extra.target]` |
+| `command(w, u, order)` | `World._install` 处理 `order.verb == "heal"` 时 | 校验施治者、公开句柄与目标合法性；返回 `""` 表示接单，否则返回拒绝原因；`u.order` 一律保存公开句柄 `Order(u.id, "heal", handle)` |
+| `plan(w, u, moves)` | `World.step` 规划阶段处理 `u.order.verb == "heal"` 时 | 校验目标有效性与视野；超出治疗距离时调用 `combat.travel` 靠近，进入距离后逐拍治疗至满血并自动切回 `idle` |
+| `state()` | `World.checksum()` 或快照序列化时 | 返回可 JSON 序列化的持久状态字典；本实现无额外运行时状态，返回 `{}` |
+
+主控接线示意：
+
+```python
+# 1. sim/combat.py -> _launch
+base = damage(spec, them) if hit else 0
+if base and getattr(w, "battlefield", None):
+    base = w.battlefield.adjust(w, u, target, base)
+
+# 2. sim/combat.py -> resolve
+if getattr(w, "battlefield", None):
+    for extra in w.battlefield.splash(w, shot):
+        due[extra.target].append(extra)
+
+# 3. sim/world.py -> _install
+if kind == "heal":
+    return self.battlefield.command(self, u, order) if getattr(self, "battlefield", None) else "unknown"
+
+# 4. sim/world.py -> step
+elif u.order.verb == "heal" and getattr(self, "battlefield", None):
+    self.battlefield.plan(self, u, moves)
+```
+
+> `World.observe()` 对非 `attack`/`gather` 订单原样透出 `u.order`。因此 `command()` 接收并写入 `u.order` 的目标始终是公开句柄（己方单位用本方 `Own.id`，同队盟友用 `View.visible` 中的 `Contact.id`），不会暴露其他席位的内部裁判编号。
+
+## 配置字段
+
+顶层为 JSON 对象，允许键：`schema`（可选，须为 `"sim.battlefield.v1"`）、`weapons`、`elevation`、`healers`。任意未知键、类型错误、布尔值冒充数字、非有限数（`NaN`/`Inf`）或自相矛盾的参数都会在构造时抛出 `ValueError`。
+
+### `weapons.<kind>`（范围伤害武器）
+
+键名匹配 `Shot.kind`（即 `Unit.kind`）。
+
+| 字段 | 类型 | 必填 | 默认值 | 约束与说明 |
+|---|---|---|---|---|
+| `radius` | `float` | 是 | — | 须 `> 0`。以 `shot.aim` 到受害者碰撞体边缘的最大溅射半径（格） |
+| `inner_radius` | `float` | 否 | `0.0` | `0 <= inner_radius <= radius`。核心满效半径，范围内不衰减 |
+| `falloff` | `str` | 否 | `"linear"` | `"flat"` / `"linear"` / `"quadratic"` |
+| `scale` | `float` | 否 | `1.0` | 须 `> 0`。核心区溅射倍率 |
+| `edge_scale` | `float` | 否 | `flat` 或 `inner_radius == radius` 时为 `scale`，否则 `0.0` | `0 <= edge_scale <= scale`。外缘 `d = radius` 处倍率；`flat` 或无衰减带时若显式提供须等于 `scale` |
+| `friendly_fire` | `str` | 否 | `"none"` | `"none"`（仅敌方）/ `"own"`（敌方+本席单位）/ `"all"`（敌方+本席与同队盟友） |
+| `friendly_scale` | `float` | 否 | `none` 时 `0.0`，否则 `1.0` | 友伤倍率；`none` 时禁止 `> 0`，开启友伤时须 `> 0` |
+| `self_damage` | `bool` | 否 | `false` | 是否允许溅射到发射者自身；为 `true` 时要求 `friendly_fire != "none"` |
+| `on_miss` | `str` | 否 | `"none"` | 武器命中检定落空（`shot.damage <= 0`）策略：`"none"`（无溅射）或 `"splash"`（按 `miss_scale` 产生偏射溅射） |
+| `miss_scale` | `float` | 否 | `none` 时 `0.0`，`splash` 时 `1.0` | `on_miss="none"` 时禁止 `> 0`，`"splash"` 时须 `> 0` |
+| `min_damage` | `float` | 否 | `0.0` | 须 `>= 0`。当衰减系数 `> 0` 时的最低溅射伤害下限 |
+
+### `elevation`（高低地修正）
+
+可省略或设为 `null`（等价关闭）。
+
+| 字段 | 类型 | 必填 | 默认值 | 约束与说明 |
+|---|---|---|---|---|
+| `high_multiplier` | `float` | 否 | `1.0` | 须 `>= 1.0`。高打低伤害倍率 |
+| `low_multiplier` | `float` | 否 | `1.0` | 须 `0 < v <= 1.0`。低打高伤害倍率 |
+| `threshold` | `float` | 否 | `0.0` | 须 `>= 0.0`。高差阈值，仅当 `|Δh| > threshold` 时生效 |
+| `min_damage` | `float` | 否 | `1.0` | 须 `>= 0.0`。触发高差修正且原始伤害 `> 0` 时的最低伤害下限 |
+
+### `healers.<kind>`（战地治疗者）
+
+键名匹配 `Unit.kind`。
+
+| 字段 | 类型 | 必填 | 默认值 | 约束与说明 |
+|---|---|---|---|---|
+| `range` | `float` | 否/是 | 必填 | 须 `>= 0.0`。治疗边缘距离（格），按 `combat.separation` 判定 |
+| `rate` | `float` | 是 | — | 须 `> 0.0`。每秒回复生命值（HP/s），每拍回复 `rate / w.hz` |
+| `self_heal` | `bool` | 否 | `false` | 是否允许治疗自身 |
+| `exclude_groups` | `list[str]` | 否 | `[]` | 额外禁止治疗的兵种分组；`"building"` 与 `"siege"` 始终强制禁止 |
+| `exclude_kinds` | `list[str]` | 否 | `[]` | 额外禁止治疗的具体单位名 |
+
+## 计算公式与判定规则
+
+### 1. 地势修正 `adjust(w, source, target, damage)`
+
+记高程函数 $h(p) = \text{w.grid.elevation}(p)$（若 `w.grid` 不存在可调用的 `elevation`，则 $h(p) = 0$），高差 $\Delta h = h(\text{source.pos}) - h(\text{target.pos})$：
+
+- 若 `damage <= 0`、未配置 `elevation`，或 `high_multiplier == 1` 且 `low_multiplier == 1`：原样返回 `damage`。
+- 若 $|\Delta h| \le \text{threshold}$：原样返回 `damage`。
+- 否则取倍率 $m = \text{high\_multiplier}$（当 $\Delta h > \text{threshold}$）或 $m = \text{low\_multiplier}$（当 $\Delta h < -\text{threshold}$），返回：
+  $$\text{damage}' = \max(\text{min\_damage},\ \text{round}(\text{damage} \cdot m,\ 9))$$
+
+### 2. 范围伤害 `splash(w, shot)`
+
+1. **落空判定**：
+   - 武器未在 `weapons` 配置：返回 `()`。
+   - 命中检定落空（`shot.damage <= 0`）：若 `on_miss == "none"` 返回 `()`；若 `on_miss == "splash"`，取 $m_{\text{miss}} = \text{miss\_scale}$。
+   - 若 `shot.damage > 0`（含原目标躲开 `shot.radius`、原目标提前阵亡或驻扎、发射者在飞行中阵亡）：取 $m_{\text{miss}} = 1.0$，炮弹仍在 `shot.aim` 引爆。
+2. **发射者属性查找**：优先取 `w.players[shot.owner].types[shot.kind]`（回退 `w.rules.types[shot.kind]`），即使发射者已在飞行中阵亡，仍保留其所属席位已研究的攻击科技。
+3. **候选过滤**：
+   - 排除 `v.id == shot.target`（绝不重复原目标）。
+   - 排除 `v.inside != 0`（驻扎者免疫溅射）与 `v.hp <= 0`。
+   - 排除 `v.id == shot.source`（除非 `self_damage=True`）。
+   - 按 `friendly_fire` 与 `w.allied(shot.owner, v.owner)` 过滤友军并确定友伤倍率 $m_{\text{ff}}$。
+   - 遵循 `combat.can_target(attacker, vspec)`（陆上近战溅射不可隔岸命中移动船只；远程攻城可跨岸溅射）。
+4. **落点边缘距离**：对瞄准落点 $a = (a_x, a_y)$ 与单位 $v = (v_x, v_y)$，记 $dx = |v_x - a_x|,\ dy = |v_y - a_y|$：
+   - 建筑（`footprint > 0`，半宽 $w_h = \text{footprint}/2$）：$d = \sqrt{\max(0, dx - w_h)^2 + \max(0, dy - w_h)^2}$
+   - 移动单位（`footprint == 0`）：$d = \max(0,\ \sqrt{dx^2 + dy^2} - \text{radius}_v)$
+5. **衰减系数 $f(d)$**：
+   - $d > R + 10^{-9}$：$f(d) = 0$（未命中）。
+   - `falloff == "flat"` 或 $d \le r_{\text{in}} + 10^{-9}$：$f(d) = \text{scale}$。
+   - 否则记 $t = \text{clamp}\big(\frac{d - r_{\text{in}}}{R - r_{\text{in}}},\ 0,\ 1\big)$：
+     - `linear`：$f(d) = \text{scale} + (\text{edge\_scale} - \text{scale}) \cdot t$
+     - `quadratic`：$f(d) = \text{edge\_scale} + (\text{scale} - \text{edge\_scale}) \cdot (1 - t)^2$
+6. **防御与伤害**：当 $f(d) > 0$ 时调用 `combat.damage(attacker, vspec)`（同时支持简单护甲/护盾/克制加成与成对 `attacks`/`armors` 类别），得到：
+   $$\text{dmg} = \text{round}(\text{raw} \cdot f(d) \cdot m_{\text{ff}} \cdot m_{\text{miss}},\ 9)$$
+   若 `min_damage > 0`，再取 $\max(\text{min\_damage}, \text{dmg})$。仅当 `dmg > 0` 时生成 `Shot(shot.due, shot.source, shot.owner, shot.kind, v.id, dmg, shot.aim, -1.0)`。返回列表按 `target` 升序排列，保证确定性与左右镜像对称。
+
+### 3. 战地治疗 `command(w, u, order)` 与 `plan(w, u, moves)`
+
+- **目标句柄解析**：
+  1. 若 `order.target` 是本席存活单位的 `Own.id`，直接命中该单位。
+  2. 否则在 `w.players[u.owner].identities` 查找同席公开接触句柄 `Contact.id`，且对应的真实单位必须当前位于 `p.visible` 且存活。传入其他席位的内部裁判 ID、未见单位或仅剩迷雾记忆的句柄均统一拒绝为 `"no_visible_target"`，不泄露隐藏信息。
+- **拒绝原因**：
+  - `"unknown"`：非 `Order` 或 `verb != "heal"`。
+  - `"unavailable"`：施治者不匹配、已阵亡、驻扎、未建成或所属玩家已败北。
+  - `"cannot_heal"`：该兵种未在 `healers` 中配置。
+  - `"invalid_target"`：目标句柄不是整数（拒绝布尔值）。
+  - `"no_visible_target"`：目标不存在、已阵亡、未在视野中、处于迷雾记忆，或非法使用他方内部 ID。
+  - `"enemy_target"`：目标属于敌方席位（含混战中其他独立玩家）。
+  - `"garrisoned"`：己方目标处于驻扎状态（盟友驻扎不在视野内，返回 `"no_visible_target"`）。
+  - `"self_target"`：目标为施治者自身且 `self_heal=False`。
+  - `"ineligible_target"`：目标为建筑（含地基）、攻城类（`group == "siege"`）或位于 `exclude_groups` / `exclude_kinds`。
+- **靠近、治疗与打断**：
+  - 接单时若 `u.order != Order(u.id, "heal", handle)` 则调用 `u.assign(...)`；重复下达相同治疗命令不清空已有路径。
+  - 每拍 `plan` 重新校验目标合法性与当前视野；一旦目标阵亡、驻扎、脱离视野进入迷雾或已满血，立即切换为 `Order(u.id, "idle")`，绝不追踪迷雾位置。
+  - 当 `combat.separation(u, target, uspec, tspec) > range + 1e-8` 时，调用 `combat.travel(w, u, target.pos, stop, moves)` 靠近（`stop = range + my_extent + target_radius`）。
+  - 进入范围后每拍回复 $\Delta\text{hp} = \min(\text{tspec.hp} - \text{target.hp},\ \text{rate} / w.\text{hz})$，封顶于 `tspec.hp`，发出事件 `w.event("heal", u.id, target=target.id, amount=healed, hp=target.hp)`；满血当拍自动切回 `idle`。
+
+## 简化与边界
+
+- 地势修正采用单级阶梯倍率，不按高差层数线性叠加，也不提供坡面视线遮挡或射程变化。
+- 现有 `Shot` 不携带发射点坐标与发射高程，因此地势修正仅通过 `adjust()` 作用于主弹丸；`splash()` 不从存活发射者反推高程，确保发射者飞行中移动或阵亡均不影响溅射结果。
+- 范围伤害按瞄准落点 `shot.aim` 结算，不模拟偏射随机落点偏移、障碍物遮挡或三维抛物线弹道。
+- 治疗按每拍固定速率 `rate / w.hz` 结算，未模拟多治疗者同目标递减、治疗冷却蓄力、自动索敌回血或修理建筑/攻城器械。
+- 仅使用可配置的离线研究参数，未与真实游戏数值逐帧校准。
+
+## JSON 配置样例
+
+```json
+{
+  "schema": "sim.battlefield.v1",
+  "weapons": {
+    "mangonel": {
+      "radius": 1.5,
+      "inner_radius": 0.5,
+      "falloff": "linear",
+      "scale": 1.0,
+      "edge_scale": 0.25,
+      "friendly_fire": "all",
+      "friendly_scale": 0.5,
+      "self_damage": false,
+      "on_miss": "none",
+      "min_damage": 0.0
+    },
+    "heavy_mortar": {
+      "radius": 2.0,
+      "inner_radius": 0.0,
+      "falloff": "quadratic",
+      "scale": 1.0,
+      "edge_scale": 0.0,
+      "friendly_fire": "own",
+      "friendly_scale": 0.5,
+      "on_miss": "splash",
+      "miss_scale": 0.5,
+      "min_damage": 1.0
+    }
+  },
+  "elevation": {
+    "high_multiplier": 1.25,
+    "low_multiplier": 0.75,
+    "threshold": 0.0,
+    "min_damage": 1.0
+  },
+  "healers": {
+    "monk": {
+      "range": 4.0,
+      "rate": 4.0,
+      "self_heal": false,
+      "exclude_groups": ["ship"],
+      "exclude_kinds": []
+    }
+  }
+}
+```
+
+## 独立验证
+
+```bash
+python3 -E -S -B -m unittest discover -s sim/tests -p 'test_battlefield*.py' -v
+```
