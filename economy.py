@@ -8,6 +8,7 @@ from __future__ import annotations
 from math import floor, hypot
 
 from .combat import separation, travel
+from .dropoff import adjacent_berths, select_water_dropoff
 from .model import Job, Order
 from .rules import RESOURCES, prerequisites, producers
 
@@ -274,6 +275,11 @@ def _unload(w, u, dest):
     count = 0
     taken = _occupied(w)
     beach = _beach(w, u) if spec.transport else None
+    berths = (
+        adjacent_berths(w.grid, u, spec, "water", include_footprint=u.id not in w.units)
+        if not spec.transport and spec.medium == "water" and spec.footprint
+        else None
+    )
     for passenger in w.units.values():
         if passenger.inside != u.id:
             continue
@@ -293,6 +299,8 @@ def _unload(w, u, dest):
                         reachable.add(cell)
                         frontier.append(cell)
             cells = [p for p in cells if (floor(p[0]),floor(p[1])) in reachable]
+        elif berths is not None and w.spec(passenger).medium == "water":
+            cells = [p for p in cells if (floor(p[0]), floor(p[1])) in berths]
         if cells:
             passenger.x, passenger.y = cells[0]
             passenger.inside = 0
@@ -320,11 +328,16 @@ def _collect(w, u, moves):
                  and w.spec(v).medium == s.medium and u.cargo_kind in w.spec(v).accepts]
         if not drops:
             return
-        depot = min(drops, key=lambda v: separation(u, v, s, w.spec(v)))
-        building = w.spec(depot)
-        if separation(u, depot, s, building) > .85:
-            travel(w, u, depot.pos, .8 + s.radius + building.footprint/2, moves)
-            return
+        if s.medium == "water":
+            depot = select_water_dropoff(w, u, drops, moves)
+            if depot is None:
+                return
+        else:
+            depot = min(drops, key=lambda v: separation(u, v, s, w.spec(v)))
+            building = w.spec(depot)
+            if separation(u, depot, s, building) > .85:
+                travel(w, u, depot.pos, .8 + s.radius + building.footprint/2, moves)
+                return
         _credit(w.players[u.owner], _bundle(u.cargo_kind, u.cargo), "delivered")
         w.event("delivery", u.id, target=depot.id, resource=u.cargo_kind, amount=u.cargo)
         u.cargo, u.cargo_kind, u.returning = 0, "", False
@@ -370,7 +383,10 @@ def plan(w, u, moves):
         u.assign(Order(u.id, "idle"))
         return
     target = w.spec(host)
-    if separation(u, host, w.spec(u), target) > .9:
+    if boarding and not target.transport and w.spec(u).medium == "water" and target.medium == "water":
+        if select_water_dropoff(w, u, [host], moves, reach=0.9) is None:
+            return
+    elif separation(u, host, w.spec(u), target) > .9:
         stop = .8 + w.spec(u).radius + (target.footprint/2 or target.radius)
         travel(w, u, host.pos, stop, moves)
         return
@@ -492,7 +508,11 @@ def produce(w):
             item = p.types[name]
             if p.pop + item.pop > p.limit:
                 continue
-            cells = w.grid.around(u.pos, 2.5+w.spec(u).footprint/2, item.medium, _occupied(w), p.slot.facing or 1)
+            host_spec = w.spec(u)
+            cells = w.grid.around(u.pos, 2.5+host_spec.footprint/2, item.medium, _occupied(w), p.slot.facing or 1)
+            if host_spec.medium == "water" and host_spec.footprint and item.medium == "water":
+                berths = adjacent_berths(w.grid, u, host_spec, item.medium)
+                cells = [pt for pt in cells if (floor(pt[0]), floor(pt[1])) in berths]
             if not cells:
                 continue
             uid = w.spawn(u.owner, name, cells[0])
