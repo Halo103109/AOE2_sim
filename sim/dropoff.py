@@ -87,6 +87,18 @@ def _berth_map(grid, depot, building, medium):
     return berths, left, top, right, bottom
 
 
+def adjacent_berths(grid, depot, building, medium, *, include_footprint=False):
+    """Open cardinal cells adjacent to ``depot``'s footprint (optionally plus freed footprint)."""
+    berths, left, top, right, bottom = _berth_map(grid, depot, building, medium)
+    cells = set(berths)
+    if include_footprint:
+        for y in range(top, bottom):
+            for x in range(left, right):
+                if grid.open(x, y, medium):
+                    cells.add((x, y))
+    return cells
+
+
 def _berth_groups(grid, depot, building, medium):
     """Partition open berth cells into locally connected components around the dock."""
     berths, left, top, right, bottom = _berth_map(grid, depot, building, medium)
@@ -120,9 +132,9 @@ def _berth_groups(grid, depot, building, medium):
     return groups, berths
 
 
-def _direct_approach(routes, u, depot, spec, building):
+def _direct_approach(routes, u, depot, spec, building, reach=0.85):
     """Return ``(cost, stop)`` if ``u`` has a direct unobstructed straight delivery path."""
-    if separation(u, depot, spec, building) <= 0.85:
+    if separation(u, depot, spec, building) <= reach:
         return None
     stop = _direct_stop(spec, building)
     end = _approach_point(u.pos, depot.pos, stop)
@@ -168,7 +180,7 @@ def _truncate_at_berth(start, path, berths, routes, medium):
     return path, goal
 
 
-def select_water_dropoff(w, u, drops, moves):
+def select_water_dropoff(w, u, drops, moves, *, reach=0.85):
     """Deliver immediately if locally unobstructed, else steer toward the best reachable dock.
 
     Returns the ``depot`` unit when immediate delivery is permitted, or ``None``
@@ -192,7 +204,7 @@ def select_water_dropoff(w, u, drops, moves):
     # 1. Immediate delivery check against real physical local passability.
     for depot in ordered:
         building = w.spec(depot)
-        if separation(u, depot, spec, building) <= 0.85 and can_deliver_local(
+        if separation(u, depot, spec, building) <= reach and can_deliver_local(
             physical, u.pos, depot, building, spec.medium
         ):
             return depot
@@ -206,7 +218,7 @@ def select_water_dropoff(w, u, drops, moves):
 
     # 3. Fast path: Euclidean-nearest dock is directly reachable in open water.
     nearest = ordered[0]
-    nearest_direct = _direct_approach(routes, u, nearest, spec, w.spec(nearest))
+    nearest_direct = _direct_approach(routes, u, nearest, spec, w.spec(nearest), reach=reach)
     if nearest_direct is not None:
         travel(w, u, nearest.pos, nearest_direct[1], moves)
         return None
@@ -220,7 +232,7 @@ def select_water_dropoff(w, u, drops, moves):
         for depot in ordered:
             building = w.spec(depot)
             if (gx, gy) == depot.pos and gstop == _direct_stop(spec, building):
-                if _direct_approach(routes, u, depot, spec, building) is not None:
+                if _direct_approach(routes, u, depot, spec, building, reach=reach) is not None:
                     travel(w, u, depot.pos, gstop, moves)
                     return None
                 break
@@ -232,7 +244,7 @@ def select_water_dropoff(w, u, drops, moves):
 
     for depot in ordered:
         building = w.spec(depot)
-        direct = _direct_approach(routes, u, depot, spec, building)
+        direct = _direct_approach(routes, u, depot, spec, building, reach=reach)
         if direct is None:
             continue
         direct_ids.add(depot.id)
