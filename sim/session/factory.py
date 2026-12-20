@@ -102,8 +102,24 @@ def _budget_arena(cfg, limits):
 
 def _budget_match(cfg, book, limits):
     n = len(cfg.teams)
-    require(n * (2 + len(book["start"]) + len(book["sites"])) <= limits.entities,
-            "opening exceeds entity budget")
+    count = n * (2 + len(book["start"]) + len(book["sites"]))
+    require(count <= limits.entities, "opening exceeds entity budget")
+    raw = book.get("landscape")
+    if raw is not None:
+        from ..landscape import _parse_config
+        terrain = _parse_config(raw, n)
+        if terrain.enabled:
+            f, m, h, r = terrain.forests, terrain.minerals, terrain.hills, terrain.river
+            count += f.groves * f.max_size + (m.gold + m.stone) * m.cluster_size
+            require(count <= limits.entities, "landscape exceeds entity budget")
+            require(h.count + h.cliffs <= limits.cells, "landscape exceeds map budget")
+            if h.count:
+                require(h.radius <= limits.radius, "hill radius exceeds budget")
+            if r.enabled:
+                require(r.meander <= limits.radius and r.ford_width <= limits.cells,
+                        "river exceeds budget")
+            if raw:
+                require(terrain.safe_radius <= limits.radius, "safe radius exceeds budget")
     if cfg.terrain == "islands":
         islands = book.get("islands", {})
         half, edge = islands.get("half_width", 11), islands.get("edge_water", 5)
@@ -124,6 +140,9 @@ def _budget_scenario(cfg, limits):
             "scenario exceeds entity budget")
     require(len(cfg.get("orders", [])) <= limits.orders, "too many initial orders")
     layout = cfg["map"]
+    if isinstance(layout, dict) and "rows" in layout:
+        layout = layout["rows"]
+        require(isinstance(layout, list), "expected rows as a list")
     if isinstance(layout, list):
         limits.grid(len(layout[0]) if layout else 0, len(layout))
     else:

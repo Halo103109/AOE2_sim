@@ -8,6 +8,17 @@
 
 [文明与科技](profiles.md) · [手动接管、保存和分叉](session/README.md) · [本地 PER 子集](per/README.md)
 
+## 选择入口
+
+| 使用方式 | 入口 |
+|---|---|
+| 完整开局、资源消耗、施工、科研、组队和终局 | [常规对局](#常规对局)和[综合开局](combined.json) |
+| 两军对战或任意人数、队伍、编成和初始阵地 | [竞技场](arena.py)、[多方战斗](armies.md)、[编队](formations.md) |
+| 墙、前置城镇中心、固定地形和指定命令 | [攻城案例](breach.md)、[自定义场景](scenario.py) |
+| 多人输入、席位交接、分支与故障复现 | [会话](session/README.md)、[逐席导出](perspectives.md)、[比较存档](reproduce.md) |
+| 批量运行、地图换边、检查资源和伤亡 | [批次](batch.md)、[对照矩阵](matrix.md)、[裁判账本](accounting.md) |
+| 选用本机 Rust 实现并对照 Python | [构建和逐拍验证](native/binding.md) |
+
 ## 常规对局
 
 ```powershell
@@ -19,6 +30,18 @@ py -3.11 -m sim match --openings sim/openings.json --stock 200,200,100,150 --int
 ```
 
 `--teams` 每个位置对应一位玩家。相同数字为同队，`-` 各自为战。省略时默认两人单挑。`open` 在环上布置基地，`coast` 沿连续海岸排列，有共同陆路和海路。`--spacing` 控制相邻基地间距，`--rotation` 循环换位，`--reverse` 左右镜像开局。种子影响矿位和资源量。初始地形和出生区域公开，各方仅能用本席位视野确定敌人是否仍在原地。内陆、海岸同用 `conquest`，超时没有赢家。单条海岸的中间与两端并不等价。
+
+### 综合开局
+
+使用 [standard.json](standard.json) 与 [combined.json](combined.json) 可以在同一局启用[七个可选模块](systems.md)、[生成地形](landscape.md)和按来源区分的采集规则。下例用两个同队席位对一个独立席位，地图与席位可换。默认开局继续使用原有的简化参数。
+
+```powershell
+py -3.11 -E -S -B -m sim match --rules sim/standard.json --openings sim/combined.json --teams 1,1,2 --strategies rush,balanced,boom --terrain coast --seed 17 --seconds 300
+```
+
+`site_sources` 依次对应 `sites` 中的资源点，`landscape_sources` 把生成的资源类型映射到来源。森林通过 `World.resource("wood", pos, amount, blocks=True)` 注册。砍完后物理障碍立即消失，其他席位要重新侦察才知道通道已打开。城门依通行权和锁定状态分别处理路径和碰撞。
+
+手写场景可用 `map: {"rows": [...], "heights": [[...]]}` 设地势。初始命令用标签引用本方实体、已知资源和可见目标，解析时按本席观察换算。外交、贡品、遗物和队列序号使用对应的数字标识。示例见[初始命令测试](tests/test_scene_inputs.py)。
 
 [开局册](openings.json) 控制资源点、初始成员、建筑和兵种名、工人比例、各时代生产上限、集结规模与驻守阈值。`rush`、`balanced`、`boom` 都是可替换的研究对照。新规则的采集建筑产出在 `supplies` 写成建筑名到 `[资源名, 总量]` 的映射。`--rules` 决定实际可用的对象、时代前置、生产时间和成本。规则与开局的名字必须对应。任意手工地形与开局可使用 `scenario` 或 `World`。
 

@@ -9,10 +9,26 @@ import heapq
 from math import floor, hypot, ceil, isfinite, isclose
 from .rules import integer
 
+try:
+    from .native import current as accelerator
+except ModuleNotFoundError as exc:
+    # A reduced Python-only distribution may omit the optional package.
+    if exc.name != __package__ + ".native":
+        raise
+
+    def accelerator():
+        return None
+
 CARDINAL = ((1, 0), (0, 1), (-1, 0), (0, -1))
 DIAGONAL = ((1, 1), (-1, 1), (-1, -1), (1, -1))
 SYMBOL = {"land": ".", "water": "~"}
 TILES = frozenset(".~#=")
+
+
+# Build both terrain masks with one byte translation per cell. Keep the
+# overlay sparse when a new structure changes only a few tiles.
+_PASSABLE = {name: bytes(int(chr(i) in (symbol, "=")) for i in range(256))
+             for name, symbol in SYMBOL.items()}
 
 
 class Grid:
@@ -106,6 +122,17 @@ class Grid:
                 and self.rows[y][x] == SYMBOL[medium]
                 and (x, y) not in self.solid)
 
+    def navigation_mask(self, medium):
+        """Dense, row-major equivalent of open() for the optional native engine."""
+        width = self.width
+        mask = bytearray("".join(self.rows), "ascii").translate(_PASSABLE[medium])
+        for (x, y), uid in self.solid.items():
+            if uid not in self.walkable and 0 <= x < width and 0 <= y < self.height:
+                mask[y * width + x] = 0
+        for x, y in self.forest:
+            mask[y * width + x] = 0
+        return mask
+
     def allows(self, point, medium):
         return self.open(floor(point[0]), floor(point[1]), medium)
 
@@ -134,6 +161,9 @@ class Grid:
         """Supercover traversal. Check both neighbors when crossing a corner."""
         x, y = floor(a[0]), floor(a[1])
         ex, ey = floor(b[0]), floor(b[1])
+        # Very short checks cost less in Python than crossing the ABI.
+        if abs(x-ex) + abs(y-ey) > 3 and (api := accelerator()) is not None and self.contains(a):
+            return api.straight(self, a, b, medium)
         dx, dy = b[0] - a[0], b[1] - a[1]
         sx, sy = (1 if dx >= 0 else -1), (1 if dy >= 0 else -1)
         while (x, y) != (ex, ey):
@@ -154,6 +184,13 @@ class Grid:
 
     def route(self, start, end, medium, radius, facing=1):
         """A* to any valid cell within reach, including the shore of a water tile."""
+        if (api := accelerator()) is not None and self.contains(start):
+            path = api.route(self, start, end, medium, radius, facing)
+            # A path reaching the goal cell ends in the original order's
+            # point. In particular, preserve integer coordinates in replays.
+            if path and path[-1] == tuple(end):
+                path[-1] = end
+            return path
         sx, sy = floor(start[0]), floor(start[1])
         ex, ey = floor(end[0]), floor(end[1])
         if not self.open(ex, ey, medium):
