@@ -22,6 +22,8 @@ STATE_SCHEMA = "sim.harvest.state.v1"
 MICRO = 1_000_000
 MEDIA = ("land", "water")
 DECAY_STARTS = ("none", "on_register", "on_harvest", "after_prep")
+LABOR_BASES = ("carried", "consumed")
+YIELD_LIMIT = 1000
 
 _CONFIG_KEYS = frozenset({"schema", "label", "sources", "scale_existing_supplies"})
 _SOURCE_KEYS = frozenset({
@@ -37,7 +39,10 @@ _SOURCE_KEYS = frozenset({
     "worker_effects",
     "decay_start",
     "decay_rate",
+    "yield_ratios",
 })
+_YIELD_KEYS = frozenset({"consumed", "carried", "labor"})
+_YIELD_STATE_KEYS = frozenset({"carried", "owed", "settled", "written_off"})
 _WORKER_EFFECT_KEYS = frozenset({"civilizations", "technologies"})
 _MODIFIER_KEYS = frozenset({"rate", "add_capacity", "multiply_capacity"})
 _STATE_KEYS = frozenset({"schema", "config_fingerprint", "last_finish_tick", "nodes"})
@@ -64,7 +69,7 @@ _NODE_STATE_KEYS = frozenset({
     "tick_prep_start",
     "tick_decay_armed",
 })
-_OPTIONAL_NODE_STATE_KEYS = frozenset({"ripe", "upgraded"})
+_OPTIONAL_NODE_STATE_KEYS = frozenset({"ripe", "upgraded", "yield"})
 
 
 def _to_fraction(value: int | float) -> Fraction:
@@ -123,6 +128,35 @@ def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError(f"duplicate JSON key {key!r}")
         out[key] = val
     return out
+
+
+@dataclass(frozen=True, slots=True)
+class YieldRatio:
+    """Integer conversion for one worker kind on one source: ``consumed`` site units become
+    ``carried`` cargo units. ``labor`` names the side the worker's work clock pays for."""
+
+    consumed: int = 1
+    carried: int = 1
+    labor: str = "carried"
+
+    def __post_init__(self):
+        for label in ("consumed", "carried"):
+            value = getattr(self, label)
+            if type(value) is not int or not 1 <= value <= YIELD_LIMIT:
+                raise ValueError(f"yield ratio {label} must be an integer in 1..{YIELD_LIMIT}")
+        if self.labor not in LABOR_BASES:
+            raise ValueError(f"yield ratio labor must be one of {LABOR_BASES}")
+
+    @property
+    def cost(self) -> Fraction:
+        """Site units used per carried unit."""
+        return Fraction(self.consumed, self.carried)
+
+    def export(self) -> dict:
+        return {"consumed": self.consumed, "carried": self.carried, "labor": self.labor}
+
+
+NEUTRAL_YIELD = YieldRatio()
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +252,7 @@ class SourceSpec:
     decay_rate: float = 0.0
     growth: Growth | None = None
     worker_effects: tuple[tuple[str, WorkerEffects], ...] = ()
+    yield_ratios: tuple[tuple[str, YieldRatio], ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
@@ -289,6 +324,22 @@ class SourceSpec:
                     f"worker_effects capacity modifier for {self.name!r}:{g_name!r} "
                     "requires gatherer_capacities entry"
                 )
+        if not isinstance(self.yield_ratios, tuple):
+            raise ValueError(f"invalid yield_ratios for source {self.name!r}")
+        seen_yield = set()
+        for entry in self.yield_ratios:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError(f"invalid yield_ratios entry {entry!r} for source {self.name!r}")
+            g_name, ratio = entry
+            if not isinstance(g_name, str) or not g_name or g_name in seen_yield:
+                raise ValueError(f"invalid yield_ratios key {g_name!r} for source {self.name!r}")
+            if not isinstance(ratio, YieldRatio):
+                raise ValueError(f"invalid yield_ratios value for {self.name!r}:{g_name!r}")
+            seen_yield.add(g_name)
+            if self.gatherers is not None and g_name not in self.gatherers:
+                raise ValueError(f"yield_ratios for disallowed unit {g_name!r} in {self.name!r}")
+        if self.yield_ratios and self.growth is not None:
+            raise ValueError(f"yield_ratios cannot be combined with growth in {self.name!r}")
         if self.decay_start not in DECAY_STARTS:
             raise ValueError(f"invalid decay_start {self.decay_start!r} for source {self.name!r}")
         number(self.decay_rate, 0)
@@ -304,6 +355,13 @@ class SourceSpec:
     @property
     def decay_per_second(self) -> Fraction:
         return _to_fraction(self.decay_rate)
+
+    def ratio_for(self, unit_kind: str) -> YieldRatio:
+        """Configured yield ratio for ``unit_kind``; 1:1 when the kind has no entry."""
+        for name, ratio in self.yield_ratios:
+            if name == unit_kind:
+                return ratio
+        return NEUTRAL_YIELD
 
     def _modifiers_for(
         self,
@@ -403,7 +461,41 @@ class SourceSpec:
             row["gatherer_capacities"] = {k: v for k, v in self.gatherer_capacities}
         if self.worker_effects:
             row["worker_effects"] = {k: fx.export() for k, fx in self.worker_effects}
+        if self.yield_ratios:
+            row["yield_ratios"] = {k: r.export() for k, r in self.yield_ratios}
         return row
+
+
+@dataclass(slots=True)
+class _Yield:
+    """Conversion ledger of a node whose source has ``yield_ratios``.
+
+    ``carried[owner][kind]`` counts cargo handed out. ``owed`` is site stock already
+    converted but not yet removed as a whole unit, always in ``[0, 1)`` and backed by
+    ``node.amount``. ``settled`` whole units left the site without becoming cargo; their
+    unconverted part accumulates in ``written_off``."""
+
+    carried: dict[int, dict[str, int]] = field(default_factory=dict)
+    owed: Fraction = field(default_factory=lambda: Fraction(0))
+    settled: int = 0
+    written_off: Fraction = field(default_factory=lambda: Fraction(0))
+
+    def converted(self, spec: SourceSpec) -> Fraction:
+        return sum(
+            (n * spec.ratio_for(kind).cost for row in self.carried.values() for kind, n in row.items()),
+            Fraction(0),
+        )
+
+    def export(self) -> dict:
+        return {
+            "carried": {
+                str(owner): dict(sorted(self.carried[owner].items()))
+                for owner in sorted(self.carried)
+            },
+            "owed": _pair(self.owed),
+            "settled": self.settled,
+            "written_off": _pair(self.written_off),
+        }
 
 
 @dataclass(slots=True)
@@ -431,6 +523,7 @@ class _NodeState:
     tick_prep_start: Fraction = field(default_factory=lambda: Fraction(0))
     tick_decay_armed: bool = False
     ripe: Ripe | None = None
+    yld: _Yield | None = None
 
     def export(self) -> dict:
         row = {
@@ -462,6 +555,8 @@ class _NodeState:
         }
         if self.upgraded:
             row["upgraded"] = self.upgraded
+        if self.yld is not None:
+            row["yield"] = self.yld.export()
         return row
 
 
@@ -521,6 +616,14 @@ def _parse_source(name: str, raw: dict) -> SourceSpec:
             raise ValueError(f"worker_effects keys must be strings for source {name!r}")
         w_fx = tuple((k, _parse_worker_effects(name, k, w_fx_raw[k])) for k in sorted(w_fx_raw))
 
+    y_raw = raw.get("yield_ratios")
+    if y_raw is None:
+        yields = ()
+    else:
+        if not isinstance(y_raw, dict) or not all(isinstance(k, str) for k in y_raw):
+            raise ValueError(f"yield_ratios must map worker kinds for source {name!r}")
+        yields = tuple((k, _parse_yield(name, k, y_raw[k])) for k in sorted(y_raw))
+
     return SourceSpec(
         name=name,
         kinds=kinds,
@@ -534,7 +637,16 @@ def _parse_source(name: str, raw: dict) -> SourceSpec:
         decay_rate=raw.get("decay_rate", 0),
         growth=Growth.parse(raw["growth"]) if "growth" in raw else None,
         worker_effects=w_fx,
+        yield_ratios=yields,
     )
+
+
+def _parse_yield(source: str, unit_kind: str, raw) -> YieldRatio:
+    if not isinstance(raw, dict) or set(raw) != _YIELD_KEYS:
+        raise ValueError(
+            f"yield_ratios[{unit_kind!r}] for source {source!r} needs exactly {sorted(_YIELD_KEYS)}"
+        )
+    return YieldRatio(consumed=raw["consumed"], carried=raw["carried"], labor=raw["labor"])
 
 
 def _parse_modifier(source: str, unit_kind: str, section: str, key: str, raw) -> WorkerModifier:
@@ -679,6 +791,35 @@ def default_config() -> dict:
     }
 
 
+def _load_yield(raw, node_id: int) -> _Yield:
+    if not isinstance(raw, dict) or set(raw) != _YIELD_STATE_KEYS:
+        raise ValueError(f"invalid yield state for node {node_id}")
+    carried_raw = raw["carried"]
+    if not isinstance(carried_raw, dict):
+        raise ValueError(f"invalid carried yield for node {node_id}")
+    carried: dict[int, dict[str, int]] = {}
+    for key, row in carried_raw.items():
+        if not isinstance(key, str) or not key.isdigit() or str(int(key)) != key or int(key) < 1:
+            raise ValueError(f"invalid yield owner {key!r} for node {node_id}")
+        if not isinstance(row, dict) or not row:
+            raise ValueError(f"invalid yield owner row for node {node_id}")
+        out = {}
+        for kind, n in row.items():
+            if not isinstance(kind, str) or not kind:
+                raise ValueError(f"invalid yield worker kind for node {node_id}")
+            out[kind] = integer(n, 1)
+        carried[int(key)] = out
+    owed = _parse_pair(raw["owed"], "owed")
+    if owed >= 1:
+        raise ValueError(f"owed yield must be below one unit for node {node_id}")
+    return _Yield(
+        carried=carried,
+        owed=owed,
+        settled=integer(raw["settled"], 0),
+        written_off=_parse_pair(raw["written_off"], "written_off"),
+    )
+
+
 class Harvest:
     """Independent harvest source, preparation, decay and accounting engine."""
 
@@ -809,6 +950,7 @@ class Harvest:
             skip_decay_tick=w.tick if active else None,
             depleted=(amount == 0),
             depleted_tick=w.tick if amount == 0 else None,
+            yld=_Yield() if spec.yield_ratios else None,
         )
 
     def source(self, node_id: int) -> str | None:
@@ -894,6 +1036,11 @@ class Harvest:
 
         player = w.players[u.owner]
         eff = round(base * spec.multiplier_for(u.kind, civ=player.slot.civ, techs=player.techs))
+        if entry.yld is not None:
+            ratio = spec.ratio_for(u.kind)
+            if ratio.labor == "consumed":
+                # Work counts site units; the host's work counter counts carried units.
+                eff = eff * ratio.carried // ratio.consumed
         dt = Fraction(1, w.hz)
         if entry.prep_left >= dt:
             # Preparation is person-seconds: each worker present this tick spends dt of it.
@@ -921,6 +1068,66 @@ class Harvest:
             entry.decay_started_tick = w.tick
             entry.tick_decay_armed = True
 
+    def yields(self, node: Node) -> bool:
+        """Whether ``node`` converts site stock to cargo through :meth:`draw`."""
+        entry = self._nodes.get(node.id) if isinstance(node, Node) else None
+        return entry is not None and entry.yld is not None
+
+    def draw(self, w, u, node: Node, wanted: int) -> int:
+        """Load up to ``wanted`` cargo units for ``u`` from a yield node and return the count.
+
+        Removes whole site units from ``node.amount`` and records the conversion. The host
+        adds the result to ``u.cargo`` and spends that much work; it never deducts the node
+        itself nor calls :meth:`on_collect`. Stock too small to give this worker a whole
+        carried unit is written off once the worker has a full unit of work for it."""
+        wanted = integer(wanted, 0)
+        entry = self._nodes.get(node.id) if isinstance(node, Node) else None
+        if entry is None or entry.yld is None:
+            raise ValueError("draw needs a registered node with yield_ratios")
+        if wanted == 0 or node.amount <= 0:
+            return 0
+        y = entry.yld
+        ratio = self.sources[entry.source].ratio_for(u.kind)
+        free = (node.amount - y.owed) / ratio.cost
+        units = min(wanted, free.numerator // free.denominator)
+        if units == 0:
+            self._settle(w, entry, node, node.amount, "stranded")
+            return 0
+        owed = y.owed + units * ratio.cost
+        whole = owed.numerator // owed.denominator
+        y.owed = owed - whole
+        row = y.carried.setdefault(u.owner, {})
+        row[u.kind] = row.get(u.kind, 0) + units
+        if whole:
+            node.amount -= whole
+            entry.collected += whole
+            entry.collected_by_owner[u.owner] = entry.collected_by_owner.get(u.owner, 0) + whole
+        return units
+
+    @staticmethod
+    def _settle(w, entry: _NodeState, node: Node, units: int, cause: str) -> None:
+        """Remove ``units`` whole site units that will never become cargo. Any owed fraction
+        rides on the first of them; the rest of each unit is written off."""
+        y = entry.yld
+        if units < 1 or units > node.amount:
+            raise AssertionError(f"invalid settlement on node {node.id}")
+        residue = units - y.owed
+        node.amount -= units
+        y.settled += units
+        y.written_off += residue
+        y.owed = Fraction(0)
+        w._dirty = True
+        w.event(
+            "harvest_yield_written_off",
+            node.id,
+            source=entry.source,
+            resource=node.kind,
+            cause=cause,
+            amount=units,
+            residue=_pair(residue),
+            remaining=node.amount,
+        )
+
     def on_collect(self, w, u, node: Node, units: int) -> None:
         """Optional host callback after deducting ``units`` from ``node.amount`` for accounting."""
         units = integer(units, 0)
@@ -933,6 +1140,8 @@ class Harvest:
         entry = self._nodes.get(node.id)
         if entry is None:
             return
+        if entry.yld is not None:
+            raise ValueError(f"node {node.id} is collected through draw, not on_collect")
         if entry.ripe is not None:
             if entry.ripe.amount < units:
                 raise AssertionError("harvest exceeds ripe stock")
@@ -949,6 +1158,8 @@ class Harvest:
         if entry is None:
             return
         spec = self.sources[entry.source]
+        if entry.yld is not None and entry.yld.owed:
+            raise AssertionError(f"owed yield on renewed node {node.id}")
         entry.renewed += added
         entry.ripe = Ripe.start(spec.growth, w.tick, node.amount)
         entry.depleted = False
@@ -1045,6 +1256,13 @@ class Harvest:
         entry = self._nodes.get(node.id)
         if entry is None:
             return
+        if entry.yld is not None and entry.yld.owed:
+            # The owed fraction was already carried away; its unit is not destroyed stock.
+            if lost < 1 or node.amount:
+                raise AssertionError(f"owed yield on node {node.id} without backing stock")
+            lost -= 1
+            node.amount = 1
+            self._settle(w, entry, node, 1, "destroyed")
         entry.destroyed += lost
         if entry.ripe is not None:
             entry.ripe.advance(self.sources[entry.source].growth, w, node)
@@ -1071,6 +1289,7 @@ class Harvest:
 
             spec = self.sources[entry.source]
             decayed_this_tick = 0
+            settled_by_decay = False
             if node.amount > 0 and entry.decay_active and spec.decay_rate > 0:
                 if entry.skip_decay_tick == w.tick:
                     decay_dt = Fraction(0)
@@ -1084,6 +1303,13 @@ class Harvest:
                 if decay_dt > 0:
                     entry.decay_acc += spec.decay_per_second * decay_dt
                     whole = int(entry.decay_acc)
+                    if whole > 0 and entry.yld is not None and entry.yld.owed and whole >= node.amount:
+                        # Decay reaching the partly carried unit settles it, never re-sells it.
+                        self._settle(w, entry, node, 1, "decay")
+                        settled_by_decay = True
+                        if not node.amount:
+                            entry.decay_acc = Fraction(0)
+                            whole = 0
                     if whole > 0:
                         lost = min(node.amount, whole)
                         node.amount -= lost
@@ -1115,7 +1341,7 @@ class Harvest:
                 entry.depleted = True
                 entry.depleted_tick = w.tick
                 entry.decay_acc = Fraction(0)
-                cause = "decay" if decayed_this_tick > 0 else "harvest"
+                cause = "decay" if decayed_this_tick > 0 or settled_by_decay else "harvest"
                 w.event(
                     "harvest_depleted",
                     node.id,
@@ -1167,6 +1393,13 @@ class Harvest:
                 raise AssertionError(f"invalid upgraded amount on node {node_id}")
             supply = entry.initial_amount + entry.renewed + entry.upgraded
             accounted = node.amount + entry.collected + entry.decayed + entry.destroyed
+            y = entry.yld
+            if y is not None:
+                accounted += y.settled
+                if not 0 <= y.owed < 1 or y.owed > node.amount or y.written_off < 0:
+                    raise AssertionError(f"invalid yield accumulator on node {node_id}")
+                if entry.collected + y.settled + y.owed != y.converted(self.sources[entry.source]) + y.written_off:
+                    raise AssertionError(f"yield conversion mismatch on node {node_id}")
             if supply != accounted:
                 raise AssertionError(
                     f"conservation mismatch on node {node_id} ({entry.source}): "
@@ -1174,6 +1407,7 @@ class Harvest:
                     f"upgraded={entry.upgraded}) != remaining({node.amount}) "
                     f"+ collected({entry.collected}) + decayed({entry.decayed}) "
                     f"+ destroyed({entry.destroyed})"
+                    + (f" + settled({y.settled})" if y is not None else "")
                 )
 
     def state(self) -> dict:
@@ -1274,6 +1508,20 @@ class Harvest:
                 or (entry.depleted != (entry.depleted_tick is not None))
             ):
                 raise ValueError(f"inconsistent harvest state for node {node_id}")
+            if ("yield" in row) != bool(spec.yield_ratios):
+                raise ValueError(f"yield state missing or unexpected for node {node_id}")
+            if spec.yield_ratios:
+                entry.yld = _load_yield(row["yield"], node_id)
+                rest = (
+                    entry.initial_amount + entry.renewed + entry.upgraded - entry.collected
+                    - entry.decayed - entry.destroyed - entry.yld.settled
+                )
+                if (
+                    rest < entry.yld.owed
+                    or entry.collected + entry.yld.settled + entry.yld.owed
+                    != entry.yld.converted(spec) + entry.yld.written_off
+                ):
+                    raise ValueError(f"inconsistent yield ledger for node {node_id}")
             if ("ripe" in row) != (spec.growth is not None):
                 raise ValueError(f"growth state missing or unexpected for node {node_id}")
             if spec.growth is not None:
@@ -1284,6 +1532,7 @@ class Harvest:
                     - entry.collected
                     - entry.decayed
                     - entry.destroyed
+                    - (entry.yld.settled if entry.yld is not None else 0)
                 )
                 entry.ripe = Ripe.load(spec.growth, row["ripe"], remaining, last_finish_tick)
             restored[node_id] = entry
