@@ -535,14 +535,18 @@ def _collect(w, u, moves):
         return
     base = round(w.players[u.owner].rates[n.kind] * s.work_multiplier * 1000000)
     u.work += base if harvest is None else harvest.work(w, u, n, base, space=capacity - u.cargo)
-    units = min(n.amount, capacity - u.cargo, u.work // (w.hz * 1000000))
+    # A yield node converts site stock to cargo itself; ``collected`` stays the cargo loaded.
+    converts = harvest is not None and harvest.yields(n)
+    units = min(capacity - u.cargo, u.work // (w.hz * 1000000))
+    units = harvest.draw(w, u, n, units) if converts else min(n.amount, units)
     if units:
         u.work -= units * w.hz * 1000000
         u.cargo_kind = n.kind
         u.cargo += units
-        n.amount -= units
+        if not converts:
+            n.amount -= units
         w.players[u.owner].log_cost("collected", _bundle(n.kind, units))
-        if harvest is not None:
+        if harvest is not None and not converts:
             harvest.on_collect(w, u, n, units)
 
 
