@@ -124,10 +124,21 @@ class Harness:
         return self.w.checksum(), json.dumps(self.ex.state(), sort_keys=True)
 
 
-def world(slots=None, width=64, rules=RULES, **config):
+class PartnerWorld(World):
+    """A World with an explicit trade agreement table, separate from alliances."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.deals = set()
+
+    def partner(self, a, b):
+        return frozenset((a, b)) in self.deals
+
+
+def world(slots=None, width=64, rules=RULES, kind=World, **config):
     slots = slots or [Slot(1, team=1, stock=RICH, age=2), Slot(2, team=1, stock=RICH, age=2),
                       Slot(3, team=2, stock=RICH, age=2)]
-    w = World(Grid.plain(width, 24, water_y=16), slots, rules=rules, limit_s=5000)
+    w = kind(Grid.plain(width, 24, water_y=16), slots, rules=rules, limit_s=5000)
     return Harness(w, Exchange(config))
 
 
@@ -136,9 +147,9 @@ class Base(unittest.TestCase):
         for h in getattr(self, "audited", ()):
             h.audit()
 
-    def setup_land(self, **config):
+    def setup_land(self, kind=World, **config):
         """Player 1 trades with ally 2. Player 3 is the opponent."""
-        h = world(**config)
+        h = world(kind=kind, **config)
         self.audited = [h]
         w = h.w
         self.home = w.spawn(1, "market", (6, 6))
@@ -265,7 +276,7 @@ class MarketTests(Base):
             (Order(self.home, "sell", item="wood"), "resources"),
             (Order(self.home, "tribute", 2, item="wood"), "resources"),
             (Order(self.home, "tribute", 1, item="food"), "self_tribute"),
-            (Order(self.home, "tribute", 3, item="food"), "not_allied"),
+            (Order(self.home, "tribute", 3, item="food"), "not_partner"),
             (Order(self.home, "tribute", 9, item="food"), "unknown_player"),
             (Order(self.home, "tribute", "2", item="food"), "unknown_player"),
             (Order(self.home, "tribute", 2, item="iron"), "unknown_item"),
@@ -299,9 +310,9 @@ class TributeTests(Base):
         self.assertEqual(w.players[2].totals["trade_in"], [0, 0, 112, 0])
         self.assertEqual(h.ex.metrics[1]["tribute_tax"], [0, 0, 38, 0])
         self.assertEqual(h.order(2, Order(m[2], "tribute", 1, item="stone")), "")
-        self.assertEqual(h.order(3, Order(m[3], "tribute", 1, item="food")), "not_allied")
+        self.assertEqual(h.order(3, Order(m[3], "tribute", 1, item="food")), "not_partner")
         # Two solo slots are separate sides even though both have team=None.
-        self.assertEqual(h.order(4, Order(m[4], "tribute", 5, item="food")), "not_allied")
+        self.assertEqual(h.order(4, Order(m[4], "tribute", 5, item="food")), "not_partner")
         w.players[2].defeated = True
         self.assertEqual(h.order(1, Order(m[1], "tribute", 2, item="food")), "defeated_player")
         self.assertEqual(h.ex.command(w, w.units[m[2]], Order(m[2], "tribute", 1, item="food")),
@@ -411,7 +422,7 @@ class RouteTests(Base):
             (Order(self.cart, "trade", self.ally), "no_visible_station"),
             (Order(self.cart, "trade", self.enemy), "no_visible_station"),
             (Order(self.cart, "trade", self.home), "no_visible_station"),
-            (Order(self.cart, "trade", hd[self.enemy]), "not_allied"),
+            (Order(self.cart, "trade", hd[self.enemy]), "not_partner"),
             (Order(self.cart, "trade", hd[house]), "not_station"),
             (Order(self.cart, "trade", hd[found]), "not_station"),
             (Order(self.cart, "trade", hd[near]), "too_close"),
@@ -488,10 +499,13 @@ class RouteTests(Base):
         sight = RULES.types["trade_cart"].sight
         from math import hypot
         ticks = 0
-        while True:
+        limit = int(120 * alive.w.hz)  # about 40 s of travel are expected
+        for ticks in range(limit + 1):
             a, b = alive.w.units[self.cart], razed.w.units[self.cart]
             if hypot(a.x - 50, a.y - 6) <= sight:
                 break  # from here on the owner can see the site itself
+            if ticks == limit:
+                self.fail(f"cart did not come within sight of the site in {limit} ticks: {a.pos}")
             # Everything the owner or its cart can observe or do is identical.
             self.assertEqual((a.pos, a.order, a.path, a.path_goal, alive.ex.routes.get(self.cart)),
                              (b.pos, b.order, b.path, b.path_goal, razed.ex.routes.get(self.cart)))
@@ -502,7 +516,6 @@ class RouteTests(Base):
             self.assertEqual(alive.order(1, other), razed.order(1, other))
             alive.step()
             razed.step()
-            ticks += 1
         self.assertGreater(ticks / alive.w.hz, 25)
         self.assertIn(self.cart, razed.ex.routes)
         razed.step()
@@ -532,6 +545,193 @@ class RouteTests(Base):
         h.step()
         self.assertEqual(u.order.verb, "idle")
         h.ex.plan(h.w, h.w.units[self.home], {})  # non-trade orders are ignored
+
+
+class PermissionTests(Base):
+    def test_defeated_partner_stops_routes_and_new_trade(self):
+        h = self.setup_land()
+        w, p = h.w, h.w.players[1]
+        h.order(1, Order(self.cart, "trade", self.handle))
+        h.until(lambda: h.ex.routes[self.cart]["phase"] == "back")
+        w.players[2].defeated = True
+        h.step()
+        self.assertNotIn(self.cart, h.ex.routes)
+        self.assertEqual(w.units[self.cart].order.verb, "idle")
+        self.assertEqual(h.ex.metrics[1]["route_lost"], [0, 0, 30, 0])
+        before = h.frozen()
+        self.assertEqual(h.order(1, Order(self.cart, "trade", self.handle)), "defeated_player")
+        self.assertEqual(h.order(1, Order(self.home, "tribute", 2, item="gold")), "defeated_player")
+        self.assertEqual(h.frozen(), before)
+        h.run(120)
+        self.assertEqual(p.stock[2], 5000)
+
+    def test_partner_method_overrides_alliance(self):
+        h = self.setup_land(kind=PartnerWorld)
+        w = h.w
+        self.assertTrue(w.allied(1, 2))
+        w.spawn(1, "scout", (22.5, 8.5))
+        h.step()
+        enemy = h.handle(1, self.enemy)
+        before = h.frozen()
+        # Allied without a trade agreement: a truce or alliance is not commerce.
+        self.assertEqual(h.order(1, Order(self.home, "tribute", 2, item="food")), "not_partner")
+        self.assertEqual(h.order(1, Order(self.cart, "trade", self.handle)), "not_partner")
+        self.assertEqual(h.frozen(), before)
+        # Not allied but with an agreement.
+        w.deals.add(frozenset((1, 3)))
+        self.assertEqual(h.order(1, Order(self.home, "tribute", 3, item="food")), "")
+        self.assertEqual(w.players[3].stock[0], 5070)
+        self.assertEqual(h.order(1, Order(self.cart, "trade", enemy)), "")
+        h.run(5)
+        w.deals.clear()
+        h.step()
+        self.assertNotIn(self.cart, h.ex.routes)
+        self.assertEqual(w.units[self.cart].order.verb, "idle")
+        w.deals.add(frozenset((1, 2)))
+        self.assertEqual(h.order(1, Order(self.cart, "trade", self.handle)), "")
+        h.until(lambda: h.ex.counts[1].get("trips"))
+        self.assertEqual(w.players[1].stock[2], 5030)
+
+    def test_tribute_conservation_is_checked_per_resource(self):
+        h = self.setup_land()
+        h.order(1, Order(self.home, "tribute", 2, item="food"))
+        h.ex.check(h.w)
+        h.ex.metrics[1]["tribute_tax"] = [0, 30, 0, 0]  # same total, wrong resource
+        with self.assertRaisesRegex(AssertionError, "tribute not conserved for food"):
+            h.ex.check(h.w)
+        h.ex.metrics[1]["tribute_tax"] = [30, 0, 0, 0]
+
+
+class RestoreTests(Base):
+    def loaded(self):
+        h = self.setup_land()
+        h.order(1, Order(self.cart, "trade", self.handle))
+        h.order(1, Order(self.home, "tribute", 2, item="wood"))
+        h.until(lambda: h.ex.routes[self.cart]["phase"] == "back")
+        h.run(3)
+        return h, json.loads(json.dumps(h.ex.state()))
+
+    def attach(self, h, state):
+        return Harness(deepcopy(h.w), Exchange.restore(state))
+
+    def test_round_trip_binds_and_continues_identically(self):
+        h, state = self.loaded()
+        route = state["routes"][0]
+        self.assertEqual((route["phase"], route["cargo"]), ("back", 30))
+        self.assertEqual(route["anchor"], [50, 6])
+        copy = self.attach(h, state)
+        copy.ex.bind(copy.w)
+        self.audited = [h, copy]
+        for x in (h, copy):
+            x.until(lambda: x.ex.counts[1].get("trips"))
+        self.assertEqual(h.frozen(), copy.frozen())
+
+    def test_forged_structure_is_rejected_on_restore(self):
+        h, state = self.loaded()
+        self.audited = [h]
+
+        def edit(fn):
+            s = deepcopy(state)
+            fn(s)
+            return s
+
+        route = lambda s: s["routes"][0]
+        forged = [
+            lambda s: route(s).update(cargo=31),
+            lambda s: route(s).update(cargo=True),
+            lambda s: route(s).update(cargo=30.0),
+            lambda s: route(s).update(cargo=-1),
+            lambda s: route(s).update(phase="out"),
+            lambda s: route(s).update(phase="fly"),
+            lambda s: route(s).update(span=1e9),
+            lambda s: route(s).update(span=float("inf")),
+            lambda s: route(s).update(anchor=[50]),
+            lambda s: route(s).update(anchor="50,6"),
+            lambda s: route(s).pop("anchor"),
+            lambda s: route(s).update(extra=1),
+            lambda s: route(s).update(owner=2),
+            lambda s: route(s).update(home=self.ally),
+            lambda s: route(s).update(dest=self.home),
+            lambda s: route(s).update(handle=self.ally),
+            lambda s: route(s).update(own=True, handle=route(s)["dest"]),
+            lambda s: route(s).update(ship=1),
+            lambda s: route(s).update(unit=5),
+            lambda s: s["routes"].append(deepcopy(route(s))),
+            lambda s: s.update(routes={}),
+            lambda s: s["prices"].update(food=10 ** 6),
+            lambda s: s["prices"].update(gold=1),
+            lambda s: s.update(extra=1),
+            lambda s: s.pop("counts"),
+            lambda s: s["metrics"]["1"].update(route_income=[0, 0, -5, 0]),
+            lambda s: s["metrics"]["1"].update(free_gold=[0, 0, 5, 0]),
+            lambda s: s["metrics"]["1"].update(route_lost=[0, 0, 5]),
+            lambda s: s["metrics"].update({"01": {}}),
+            lambda s: s["metrics"].update({"x": {}}),
+            lambda s: s["counts"]["1"].update(trips=-1),
+            lambda s: s["counts"]["1"].update(bonus=1),
+            lambda s: s["config"].update(lot=0),
+        ]
+        for i, fn in enumerate(forged):
+            with self.assertRaises(ValueError, msg=f"forgery {i}"):
+                Exchange.restore(edit(fn))
+
+    def test_forged_binding_is_rejected_before_any_change(self):
+        h, state = self.loaded()
+        self.audited = [h]
+        w = h.w
+        far = w.spawn(1, "trade_cart", (30.5, 2.5))
+        other = w.spawn(1, "market", (24, 2))
+        state = json.loads(json.dumps(h.ex.state()))
+        hd = self.handle + 1
+
+        def moved(s, dx):
+            r = s["routes"][0]
+            r["anchor"] = [50 + dx, 6]
+            r["span"] = ((50 + dx - 6) ** 2) ** .5
+            r["cargo"] = h.ex.route_value(r["span"])
+
+        def span_only(s):
+            r = s["routes"][0]
+            r["span"] = 60.0
+            r["cargo"] = h.ex.route_value(60.0)
+
+        forged = [
+            ("trader", lambda s: s["routes"][0].update(unit=far)),
+            ("trader", lambda s: s["routes"][0].update(unit=self.scout)),
+            ("trader", lambda s: s["routes"][0].update(unit=(1 << 32) + 999)),
+            ("home", lambda s: s["routes"][0].update(home=other)),
+            ("home", lambda s: s["routes"][0].update(home=self.scout)),
+            ("handle", lambda s: s["routes"][0].update(dest=self.enemy)),
+            ("order", lambda s: s["routes"][0].update(handle=hd)),
+            ("cargo", lambda s: moved(s, 6)),
+            ("cargo", span_only),
+            ("ledger", lambda s: s["metrics"]["1"].update(route_income=[0, 0, 500, 0])),
+            ("ledger", lambda s: s["metrics"]["2"].update(tribute_received=[0, 100, 0, 0])),
+            ("player", lambda s: s["counts"].update({"9": {"trips": 1}})),
+        ]
+        for label, fn in forged:
+            s = deepcopy(state)
+            fn(s)
+            ex = Exchange.restore(s)
+            copy = Harness(deepcopy(w), ex)
+            before = copy.frozen()
+            with self.assertRaises(ValueError, msg=label):
+                ex.bind(copy.w)
+            # First use binds lazily: every entry point refuses the same way.
+            cart = copy.w.units[self.cart]
+            for call in (lambda: ex.plan(copy.w, cart, {}),
+                         lambda: ex.command(copy.w, cart, Order(self.cart, "trade", self.handle)),
+                         lambda: ex.cancel(copy.w, cart), lambda: ex.check(copy.w)):
+                self.assertRaises(ValueError, call)
+            self.assertEqual(copy.frozen(), before, label)
+
+    def test_first_use_from_on_death_binds_the_dying_trader(self):
+        h, state = self.loaded()
+        copy = self.attach(h, state)
+        self.audited = [copy]
+        copy.kill(self.cart)
+        self.assertEqual(copy.ex.routes, {})
+        self.assertEqual(copy.ex.metrics[1]["route_lost"], [0, 0, 30, 0])
 
 
 class SeaAndNamesTests(Base):

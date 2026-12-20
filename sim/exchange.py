@@ -10,8 +10,12 @@ Accounting uses two positive vectors per player: ``trade_in`` (credited) and
 ``trade_out`` (debited). Stock = start + delivered + refund - spent + trade_in
 - trade_out. Finer metrics live in :meth:`Exchange.state` only.
 
+Trade permission. If the World offers ``partner(a, b)`` it decides tribute and
+route permission. Otherwise ``w.allied`` is used. A defeated partner can
+neither receive tribute nor keep a route running.
+
 Fog rules. A route target is a seat-local contact handle of a currently
-visible allied station. While travelling, the destination is read from the
+visible partner station. While travelling, the destination is read from the
 seat's memory, never from referee state, so a station destroyed out of sight
 changes nothing until the owner sees its position again.
 """
@@ -33,6 +37,9 @@ REAL_ID = 1 << 32           # referee IDs are (owner << 32) + sequence
 REACH = .85                 # same edge contact as a drop-off in sim.economy
 VERBS = ("buy", "sell", "tribute", "trade")
 PHASES = ("home", "out", "back")
+ROUTE_KEYS = frozenset(("unit", "owner", "home", "dest", "handle", "own", "ship", "phase",
+                        "cargo", "anchor", "span"))
+STATE_KEYS = frozenset(("schema", "config", "prices", "routes", "metrics", "counts"))
 
 DEFAULTS = {
     "market": "market",
@@ -139,6 +146,25 @@ def _bundle(index, amount):
     return tuple(amount if i == index else 0 for i in range(len(RESOURCES)))
 
 
+def partner(w, a, b):
+    """Trade permission between two seats. A truce is not a trade agreement."""
+    rule = getattr(w, "partner", None)
+    if callable(rule):
+        return bool(rule(a, b))
+    return w.allied(a, b)
+
+
+def _finite(v, minimum=None):
+    return (type(v) in (int, float) and isfinite(v)
+            and (minimum is None or v >= minimum))
+
+
+def _player_key(key):
+    if not isinstance(key, str) or not key.isdigit() or str(int(key)) != key or int(key) < 1:
+        raise ValueError(f"invalid player key {key!r}")
+    return int(key)
+
+
 class Exchange:
     """Shared market prices, tribute, and per-unit trade routes. Plain data only."""
 
@@ -148,6 +174,7 @@ class Exchange:
         self.routes = {}       # trader uid -> route record
         self.metrics = {}      # player -> {name: [food, wood, gold, stone]}
         self.counts = {}       # player -> {name: int}
+        self._unbound = False  # restored state not yet checked against a World
 
     # ----- public read-only views -------------------------------------------------
 
@@ -180,55 +207,169 @@ class Exchange:
 
     @classmethod
     def restore(cls, state):
-        """Inverse of :meth:`state`, e.g. after ``json.loads``."""
-        if not isinstance(state, dict) or state.get("schema") != SCHEMA:
+        """Inverse of :meth:`state`, e.g. after ``json.loads``.
+
+        Checks structure, types, ranges and internal consistency here, and the
+        binding to units, stations, handles and the World ledger in
+        :meth:`bind`, which runs on first use with a World. This is not origin
+        authentication: there is no signature, and a forged state that is
+        consistent with the World it is applied to is accepted.
+        """
+        if not isinstance(state, dict) or state.get("schema") != SCHEMA or set(state) != STATE_KEYS:
             raise ValueError(f"expected {SCHEMA} state")
         ex = cls(state["config"])
+        c = ex.config
         prices = state["prices"]
-        if set(prices) != set(GOODS) or any(
-                type(v) is not int or not ex.config["price_min"] <= v <= ex.config["price_max"]
+        if not isinstance(prices, dict) or set(prices) != set(GOODS) or any(
+                type(v) is not int or not c["price_min"] <= v <= c["price_max"]
                 for v in prices.values()):
             raise ValueError("invalid prices")
         ex.prices = dict(prices)
+        if not isinstance(state["routes"], list):
+            raise ValueError("routes must be a list")
         for row in state["routes"]:
-            row = dict(row)
-            uid = row.pop("unit")
-            if type(uid) is not int or row.get("phase") not in PHASES or uid in ex.routes:
-                raise ValueError("invalid route")
-            ex.routes[uid] = row
-        ex.metrics = {int(k): {n: list(v) for n, v in m.items()} for k, m in state["metrics"].items()}
-        ex.counts = {int(k): dict(m) for k, m in state["counts"].items()}
+            uid, route = ex._route_row(row)
+            if uid in ex.routes:
+                raise ValueError("duplicate route")
+            ex.routes[uid] = route
+        for name in ("metrics", "counts"):
+            if not isinstance(state[name], dict):
+                raise ValueError(f"{name} must be a mapping")
+        for key, m in state["metrics"].items():
+            if not isinstance(m, dict) or set(m) - set(VECTORS):
+                raise ValueError("invalid metrics")
+            for vector in m.values():
+                if (not isinstance(vector, list) or len(vector) != len(RESOURCES)
+                        or any(type(v) is not int or v < 0 for v in vector)):
+                    raise ValueError("invalid metric vector")
+            ex.metrics[_player_key(key)] = {n: list(v) for n, v in m.items()}
+        for key, m in state["counts"].items():
+            if not isinstance(m, dict) or set(m) - set(COUNTS) or any(
+                    type(v) is not int or v < 0 for v in m.values()):
+                raise ValueError("invalid counts")
+            ex.counts[_player_key(key)] = dict(m)
+        ex._unbound = True
         return ex
+
+    def _route_row(self, row):
+        c = self.config
+        if not isinstance(row, dict) or set(row) != ROUTE_KEYS:
+            raise ValueError("route fields")
+        for key in ("unit", "owner", "home", "dest", "handle", "cargo"):
+            if type(row[key]) is not int:
+                raise ValueError(f"route {key} must be an integer")
+        for key in ("own", "ship"):
+            if type(row[key]) is not bool:
+                raise ValueError(f"route {key} must be boolean")
+        uid, owner, home, dest = row["unit"], row["owner"], row["home"], row["dest"]
+        if (owner < 1 or min(uid, home, dest) < REAL_ID or uid >> 32 != owner
+                or home >> 32 != owner or len({uid, home, dest}) != 3):
+            raise ValueError("route identities")
+        if row["own"]:
+            if not c["own_routes"] or dest >> 32 != owner or row["handle"] != dest:
+                raise ValueError("own route")
+        elif dest >> 32 == owner or not 0 < row["handle"] < REAL_ID:
+            raise ValueError("partner route")
+        if not c["trade_ship" if row["ship"] else "trade_cart"]:
+            raise ValueError("route for a disabled trader")
+        if row["phase"] not in PHASES or row["cargo"] < 0:
+            raise ValueError("route phase")
+        if row["phase"] == "back":
+            anchor, span = row["anchor"], row["span"]
+            if (not isinstance(anchor, list) or len(anchor) != 2 or not all(map(_finite, anchor))
+                    or not _finite(span, 0) or row["cargo"] != self.route_value(span, row["ship"])):
+                raise ValueError("route cargo")
+        elif row["anchor"] is not None or row["span"] is not None or row["cargo"]:
+            raise ValueError("cargo outside the return leg")
+        route = {k: (list(v) if k == "anchor" and v is not None else v)
+                 for k, v in row.items() if k != "unit"}
+        return uid, route
+
+    def bind(self, w, gone=None):
+        """Check restored routes and ledgers against ``w``. Raises ValueError, changes nothing.
+
+        Uses referee data only to reject an inconsistent state. Nothing here is
+        returned to a policy. ``gone`` is a unit that was just removed and is
+        still checked as present, so a first use from on_death works.
+        """
+        c = self.config
+
+        def unit(uid):
+            found = w.units.get(uid)
+            return gone if found is None and gone is not None and gone.id == uid else found
+
+        for k in set(self.metrics) | set(self.counts):
+            if k not in w.players:
+                raise ValueError(f"unknown player {k}")
+        for uid, r in sorted(self.routes.items()):
+            owner = r["owner"]
+            u, home = unit(uid), unit(r["home"])
+            station = c["dock"] if r["ship"] else c["market"]
+            if (owner not in w.players or not u or u.owner != owner or u.inside
+                    or u.kind != c["trade_ship" if r["ship"] else "trade_cart"]):
+                raise ValueError(f"route {uid}: trader mismatch")
+            if u.order != Order(uid, "trade", r["handle"]):
+                raise ValueError(f"route {uid}: order mismatch")
+            if not home or home.owner != owner or home.kind != station or home.builders_needed:
+                raise ValueError(f"route {uid}: home station mismatch")
+            p = w.players[owner]
+            target = unit(r["dest"])
+            if r["own"]:
+                if not target or target.owner != owner or target.kind != station:
+                    raise ValueError(f"route {uid}: destination mismatch")
+            elif p.identities.get(r["handle"]) != r["dest"] or r["dest"] >> 32 not in w.players:
+                raise ValueError(f"route {uid}: handle mismatch")
+            if r["phase"] == "back":
+                ax, ay = r["anchor"]
+                known = p.memory.get(r["dest"])
+                if (not w.grid.contains((ax, ay))
+                        or abs(hypot(home.x - ax, home.y - ay) - r["span"]) > 1e-9
+                        or (known and tuple(known.pos) != (ax, ay))
+                        or (target and tuple(target.pos) != (ax, ay))):
+                    raise ValueError(f"route {uid}: cargo does not match the stations")
+        try:
+            self._ledger(w, gone)
+        except AssertionError as e:
+            raise ValueError(str(e)) from None
+        self._unbound = False
+
+    def _ensure(self, w, gone=None):
+        if self._unbound:
+            self.bind(w, gone)
 
     def check(self, w):
         """Ledger audit: player trade_in/trade_out must equal the detailed metrics."""
+        self._ensure(w)
+        self._ledger(w)
+
+    def _ledger(self, w, gone=None):
+        zero = (0, 0, 0, 0)
         for k, p in w.players.items():
             m = self.metrics.get(k, {})
             for i in range(len(RESOURCES)):
                 def get(name):
-                    return m.get(name, (0, 0, 0, 0))[i]
+                    return m.get(name, zero)[i]
                 credit = sum(get(n) for n in ("market_bought", "market_earned", "tribute_received",
                                                "route_income"))
                 debit = sum(get(n) for n in ("market_paid", "market_sold", "tribute_sent"))
-                totals = p.totals
-                if totals.get("trade_in", (0, 0, 0, 0))[i] != credit or \
-                        totals.get("trade_out", (0, 0, 0, 0))[i] != debit:
+                if (p.totals.get("trade_in", zero)[i] != credit
+                        or p.totals.get("trade_out", zero)[i] != debit):
                     raise AssertionError(f"exchange ledger mismatch for {k} {RESOURCES[i]}")
-        sent = sum(m.get("tribute_sent", (0, 0, 0, 0))[i]
-                   for m in self.metrics.values() for i in range(len(RESOURCES)))
-        kept = sum(m.get(n, (0, 0, 0, 0))[i] for m in self.metrics.values()
-                   for n in ("tribute_received", "tribute_tax") for i in range(len(RESOURCES)))
-        if sent != kept:
-            raise AssertionError("tribute not conserved")
+        for i, kind in enumerate(RESOURCES):
+            def total(name):
+                return sum(m.get(name, zero)[i] for m in self.metrics.values())
+            if total("tribute_sent") != total("tribute_received") + total("tribute_tax"):
+                raise AssertionError(f"tribute not conserved for {kind}")
         for uid, r in self.routes.items():
             u = w.units.get(uid)
-            if not u or u.owner != r["owner"]:
+            if (not u or u.owner != r["owner"]) and not (gone is not None and gone.id == uid):
                 raise AssertionError(f"stale route {uid}")
 
     # ----- commands ---------------------------------------------------------------
 
     def command(self, w, u, order):
         """Validate then apply. A non-empty reason means nothing was changed."""
+        self._ensure(w)
         if not isinstance(order, Order) or order.verb not in VERBS:
             return "unknown"
         if (u is None or w.units.get(u.id) is not u or order.actor != u.id or u.inside
@@ -275,8 +416,8 @@ class Exchange:
             return "unknown_player"
         if target == u.owner:
             return "self_tribute"
-        if not w.allied(u.owner, target):
-            return "not_allied"
+        if not partner(w, u.owner, target):
+            return "not_partner"
         if w.players[target].defeated:
             return "defeated_player"
         if order.item not in RESOURCES:
@@ -331,7 +472,8 @@ class Exchange:
             self._drop(w, u, "routes_cancelled", "replaced")
         at_home = self._at(w, u, home.pos, home.kind)
         self.routes[u.id] = dict(owner=u.owner, home=home.id, dest=dest, handle=order.target,
-                                 own=own, ship=ship, phase="out" if at_home else "home", cargo=0)
+                                 own=own, ship=ship, phase="out" if at_home else "home", cargo=0,
+                                 anchor=None, span=None)
         self._count(u.owner, "routes_started")
         u.assign(public)
         return ""
@@ -352,8 +494,10 @@ class Exchange:
         if dest is None or dest not in p.visible:
             return "no_visible_station"
         contact = p.memory[dest]
-        if not w.allied(u.owner, contact.owner):
-            return "not_allied"
+        if not partner(w, u.owner, contact.owner):
+            return "not_partner"
+        if w.players[contact.owner].defeated:
+            return "defeated_player"
         return dest, False, contact.kind, contact.pos, contact.finished
 
     def _home(self, w, u, station, dest):
@@ -372,6 +516,7 @@ class Exchange:
 
     def plan(self, w, u, moves):
         """Advance one trader by at most one phase change and one travel step."""
+        self._ensure(w)
         if u.order.verb != "trade":
             return
         r = self.routes.get(u.id)
@@ -384,6 +529,11 @@ class Exchange:
         home = w.units.get(r["home"])
         if not home or home.owner != u.owner or home.builders_needed:
             self._end(w, u, "home_lost")
+            return
+        other = r["dest"] >> 32
+        if not r["own"] and (w.players[other].defeated or not partner(w, u.owner, other)):
+            # Public diplomatic facts, not the station's fate: forfeit and stop.
+            self._end(w, u, "partner_lost")
             return
         if r["phase"] in ("home", "back"):
             if not self._at(w, u, home.pos, home.kind):
@@ -405,8 +555,10 @@ class Exchange:
         # One phase change per tick: loading always follows a separate tick.
         if not turned and visible and self._at(w, u, pos, kind):
             target = w.units.get(r["dest"])
-            if target and w.allied(u.owner, target.owner) and not target.builders_needed:
-                r["cargo"] = self.route_value(hypot(home.x - pos[0], home.y - pos[1]), r["ship"])
+            if target and target.owner == r["dest"] >> 32 and not target.builders_needed:
+                r["anchor"] = [pos[0], pos[1]]
+                r["span"] = hypot(home.x - pos[0], home.y - pos[1])
+                r["cargo"] = self.route_value(r["span"], r["ship"])
                 r["phase"] = "back"
                 u.path.clear()
                 u.path_goal = ()
@@ -447,7 +599,7 @@ class Exchange:
 
     def _settle(self, w, u, r, home):
         gold = r["cargo"]
-        r["cargo"] = 0
+        r["cargo"], r["anchor"], r["span"] = 0, None, None
         income = _bundle(GOLD, gold)
         if gold:
             self._transfer(w.players[u.owner], None, income)
@@ -459,11 +611,13 @@ class Exchange:
 
     def cancel(self, w, u):
         """Another command replaced the route. Undelivered goods are forfeited."""
+        self._ensure(w)
         if u.id in self.routes:
             self._drop(w, u, "routes_cancelled", "cancelled")
 
     def on_death(self, w, u):
         """Clean up after ``u`` was removed from ``w.units``."""
+        self._ensure(w, u)
         if u.id in self.routes:
             self._drop(w, u, "routes_ended", "trader_lost")
         c = self.config
