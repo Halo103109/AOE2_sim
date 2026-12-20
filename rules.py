@@ -81,7 +81,7 @@ class Spec:
     armors: tuple[tuple[int, float], ...] = ()
 
     def __post_init__(self):
-        if not self.name or self.medium not in ("land", "water"):
+        if not isinstance(self.name, str) or not self.name or self.medium not in ("land", "water"):
             raise ValueError("a named land/water type is required")
         for attr in ("hp", "age", "shots", "capacity"):
             integer(getattr(self, attr), 1)
@@ -102,7 +102,15 @@ class Spec:
             if not isinstance(k, str):
                 raise ValueError("invalid bonus type")
             number(v)
-        cost(self.cost)
+        for vector in (self.attacks, self.armors):
+            if len(dict(vector)) != len(vector):
+                raise ValueError("duplicate attack or armour class")
+            for key, value in vector:
+                integer(key)
+                number(value, -65536)
+        if type(self.pierce) is not bool or type(self.needs_crew) is not bool:
+            raise ValueError("pierce and needs_crew must be boolean")
+        object.__setattr__(self, "cost", cost(self.cost))
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +138,9 @@ class Tech:
             number(value)
         if len(self.convert) not in (0, 2):
             raise ValueError("conversion requires a pair of types")
-        cost(self.cost)
+        if not self.name or not self.producer:
+            raise ValueError("technology needs a name and producer")
+        object.__setattr__(self, "cost", cost(self.cost))
 
 
 def _definition(cls, name, row, defaults):
@@ -138,6 +148,9 @@ def _definition(cls, name, row, defaults):
     data["cost"] = cost(data.get("cost", FREE))
     for attr in ("gathers", "accepts", "requires", "groups", "convert"):
         if attr in data:
+            if not isinstance(data[attr], (list, tuple)) or not all(
+                    isinstance(x, str) and x for x in data[attr]):
+                raise ValueError(f"expected a list of names in {attr}")
             data[attr] = tuple(data[attr])
     for attr in ("bonus", "changes", "attacks", "armors"):
         if attr in data:
@@ -153,7 +166,9 @@ def _definition(cls, name, row, defaults):
 class Rules:
     """Shared immutable values. Every experiment can supply a separate rules document."""
 
-    def __init__(self, label, specs, techs=(), rates=None):
+    def __init__(self, label, specs, techs=(), rates=None, supplies=None):
+        if not isinstance(label, str) or not label or set(rates or {}) - set(RESOURCES):
+            raise ValueError("rules need a label and known resource rates")
         specs, techs = tuple(specs), tuple(techs)
         self.label = label
         self.types = MappingProxyType({s.name: s for s in specs})
@@ -169,6 +184,12 @@ class Rules:
             if set(t.convert) - self.types.keys():
                 raise ValueError("invalid upgrade line")
         self.rates = MappingProxyType({k: number((rates or {}).get(k, .35), .001) for k in RESOURCES})
+        fields = {}
+        for name, (kind, amount) in (supplies or {}).items():
+            if name not in self.types or not self.types[name].footprint or kind not in RESOURCES:
+                raise ValueError(f"invalid resource site {name}")
+            fields[name] = (kind, integer(amount, 1))
+        self.supplies = MappingProxyType(fields)
         self.fingerprint = digest(self.export())
 
     @classmethod
@@ -178,22 +199,26 @@ class Rules:
 
     @classmethod
     def from_dict(cls, data):
-        if data.get("schema") != "sim.rules.v1":
+        keys = {"schema", "label", "types", "techs", "rates", "supplies"}
+        if not isinstance(data, dict) or set(data) - keys or data.get("schema") != "sim.rules.v1":
             raise ValueError("expected sim.rules.v1")
         specs = []
         for name, values in data["types"].items():
             defaults = {"pop": 0, "group": "building"} if values.get("footprint") else {}
             specs.append(_definition(Spec, name, values, defaults))
         techs = [_definition(Tech, n, vals, {}) for n, vals in data.get("techs", {}).items()]
-        return cls(data["label"], specs, techs, data.get("rates"))
+        return cls(data["label"], specs, techs, data.get("rates"), data.get("supplies"))
 
     def export(self):
         def rows(items):
             return {key: {k: v for k, v in asdict(item).items() if k != "name"}
                     for key, item in items.items()}
 
-        return dict(schema="sim.rules.v1", label=self.label, types=rows(self.types),
-                    techs=rows(self.techs), rates=dict(self.rates))
+        result = dict(schema="sim.rules.v1", label=self.label, types=rows(self.types),
+                      techs=rows(self.techs), rates=dict(self.rates))
+        if self.supplies:
+            result["supplies"] = dict(self.supplies)
+        return result
 
     def apply(self, types, tech):
         """Return side-local definitions. Only flat modifiers are in the reference profile."""

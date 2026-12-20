@@ -131,6 +131,12 @@ def plan(w, u, moves):
 def travel(w, u, dest, stop, moves):
     """Plan movement, applying no state change to other units until the barrier."""
     spec = w.spec(u)
+    if u.order.verb == "assault" and not stop and not w.grid.allows(dest, spec.medium):
+        # An attack-move denotes an area. Buildings may have appeared at the
+        # ordered point since it was last scouted. Pure moves stay exact.
+        nearby = w.grid.around(dest, 5, spec.medium)
+        if nearby:
+            dest = nearby[0]
     distance = hypot(u.x-dest[0], u.y-dest[1])
     if distance <= stop + 1e-8:
         if u.order.verb in ("move", "assault", "attack"):
@@ -139,11 +145,14 @@ def travel(w, u, dest, stop, moves):
         return
     if not spec.speed:
         return
-    key = (floor(dest[0]), floor(dest[1]), round(stop, 3), w.grid.revision)
+    key = (dest[0], dest[1], stop, w.grid.revision)
     if u.path_goal != key or not u.path:
-        if u.path_goal == key and u.blocked and u.blocked % w.hz:
+        if u.path_goal == key and u.blocked:
+            # Mobile units are not part of A*. Retest when a structure or
+            # destination changes, not once per second on an identical grid.
             u.blocked += 1
             return
+        u.blocked = 0
         u.path_goal = key
         ratio = max(0, 1 - stop/distance)
         end = (u.x + (dest[0]-u.x)*ratio, u.y + (dest[1]-u.y)*ratio)

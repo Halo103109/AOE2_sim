@@ -2,6 +2,7 @@
   "schema":"sim.rules.v1",
   "label":"research-1 (illustrative, uncalibrated)",
   "rates":{"food":0.32,"wood":0.36,"gold":0.37,"stone":0.32},
+  "supplies":{"farm":["food",175]},
   "types":{
     "villager":{"hp":25,"speed":0.8,"attack":3,"sight":5,"group":"worker","gathers":["food","wood","gold","stone"],"producer":"town_center","cost":[50,0,0,0],"seconds":25},
     "militia":{"hp":40,"speed":0.9,"attack":4,"shield":1,"producer":"barracks","cost":[60,0,20,0],"seconds":21},

@@ -6,7 +6,7 @@ occupy a separate soft-collision layer. No diagonal corner cuts in tile paths.
 from __future__ import annotations
 
 import heapq
-from math import floor, hypot, ceil, isfinite
+from math import floor, hypot, ceil, isfinite, isclose
 from .rules import integer
 
 CARDINAL = ((1, 0), (0, 1), (-1, 0), (0, -1))
@@ -76,11 +76,14 @@ class Grid:
         while (x, y) != (ex, ey):
             vx = abs((x + (sx > 0) - a[0]) * dy) if x != ex else float("inf")
             vy = abs((y + (sy > 0) - a[1]) * dx) if y != ey else float("inf")
-            if vx == vy and not (self.open(x+sx, y, medium) and self.open(x, y+sy, medium)):
+            # Normalizing a diagonal by a fractional speed changes its final
+            # bits. A route and an individual step must agree about corners.
+            corner = isclose(vx, vy, rel_tol=1e-12, abs_tol=1e-12)
+            if corner and not (self.open(x+sx, y, medium) and self.open(x, y+sy, medium)):
                 return False
-            if vx <= vy:
+            if corner or vx < vy:
                 x += sx
-            if vy <= vx:
+            if corner or vy < vx:
                 y += sy
             if not self.open(x, y, medium):
                 return False
@@ -90,6 +93,9 @@ class Grid:
         """A* to any valid cell within reach, including the shore of a water tile."""
         sx, sy = floor(start[0]), floor(start[1])
         ex, ey = floor(end[0]), floor(end[1])
+        if not self.open(ex, ey, medium):
+            if not radius or not self.around(end, radius+.708, medium):
+                return []
         frontier = [(0., 0., sx, sy)]
         via = {(sx, sy): None}
         costs = {(sx, sy): 0.}
@@ -97,7 +103,11 @@ class Grid:
             _, score, x, y = heapq.heappop(frontier)
             if costs[x, y] < score:
                 continue
-            if (x == ex and y == ey) or hypot(end[0] - x - .5, end[1] - y - .5) <= radius:
+            # A short melee reach can extend into a free tile without touching
+            # its center. Approach the nearest interior point on that tile.
+            final = (min(x+.999999, max(x+.000001, end[0])),
+                     min(y+.999999, max(y+.000001, end[1])))
+            if (x == ex and y == ey) or hypot(end[0]-final[0], end[1]-final[1]) <= radius:
                 cell = (x, y)
                 path = []
                 while via[cell] is not None:
@@ -106,6 +116,12 @@ class Grid:
                 path.reverse()
                 if (x, y) == (ex, ey):
                     path.append(end)
+                elif hypot(end[0] - x - .5, end[1] - y - .5) > radius:
+                    path.append(final)
+                elif not path:
+                    # The center of our current tile is within reach but the actor
+                    # isn't necessarily there yet. An empty path would mean blocked.
+                    path.append((x+.5, y+.5))
                 return path
             for dx, dy in CARDINAL + DIAGONAL:
                 nx, ny = x + dx, y + dy

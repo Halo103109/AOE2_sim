@@ -39,6 +39,11 @@ class World:
         self.counts = Counter()
         self.losses = Counter()
         self.produced = Counter()
+        self.constructed = Counter()
+        self.ages = {}
+        self.peak_pop = Counter()
+        self._producers = frozenset(s.producer for s in self.rules.types.values() if s.producer)
+        self._next_node = 1
         self.streams = {}
         self._dirty = True
         for s in sorted(slots, key=lambda e: e.id):
@@ -46,6 +51,7 @@ class World:
                 raise ValueError("duplicate slot")
             p = Player(s, list(s.stock), dict(self.rules.types), s.age)
             self.players[s.id] = p
+            self.ages[s.id] = {s.age: 0}
             for name in s.techs:
                 tech = self.rules.techs[name]
                 if tech.new_age or name in p.techs:
@@ -100,6 +106,7 @@ class World:
         else:
             p.housing += spec.housing
         p.pop += spec.pop
+        self.peak_pop[owner] = max(self.peak_pop[owner], p.pop)
         self.event("spawn", uid, owner=owner, kind_name=kind, pos=tuple(pos), hp=hp,
                    garrison=garrison, foundation=foundation)
         return uid
@@ -109,8 +116,14 @@ class World:
             raise ValueError("bad resource")
         if not farm and not self.grid.allows(pos, medium):
             raise ValueError("resource on invalid terrain")
-        uid = -len(self.nodes)-1
+        # A hidden farm must not change IDs seen by another seat, including
+        # when both players complete a field on the same tick.
+        uid = -(1 << 64)-farm if farm else -self._next_node
+        if uid in self.nodes or (farm and farm not in self.units):
+            raise ValueError("invalid resource site")
         self.nodes[uid] = Node(uid, kind, tuple(pos), integer(amount, 1), medium, farm)
+        if not farm:
+            self._next_node += 1
         self._dirty = True
         return uid
 
@@ -125,25 +138,21 @@ class World:
             return
         buckets = {}
         for u in self.units.values():
-            if not u.inside:
-                buckets.setdefault((int(u.x//8), int(u.y//8)), []).append(
-                    (u.owner, u.x, u.y, self.spec(u).sight if not u.builders_needed else 2.))
-        reach = ceil(max((s.sight for p in self.players.values() for s in p.types.values()), default=1)/8)
-        sources = {}
-
-        def watchers(point):
-            x, y = point
-            cell = int(x//8), int(y//8)
-            if cell not in sources:
-                sources[cell] = [row for i in range(cell[0]-reach, cell[0]+reach+1)
-                                 for j in range(cell[1]-reach, cell[1]+reach+1)
-                                 for row in buckets.get((i, j), ())]
-            return sources[cell]
+            if u.inside:
+                continue
+            sight = self.spec(u).sight if not u.builders_needed else 2.
+            watch = u.x, u.y, sight*sight
+            for i in range(int((u.x-sight)//8), int((u.x+sight)//8)+1):
+                for j in range(int((u.y-sight)//8), int((u.y+sight)//8)+1):
+                    buckets.setdefault((u.owner, i, j), []).append(watch)
 
         def seen(owner, point):
             x, y = point
-            return any(player == owner and (x-ox)**2 + (y-oy)**2 <= sight*sight
-                       for player, ox, oy, sight in watchers(point))
+            for ox, oy, radius2 in buckets.get((owner, int(x//8), int(y//8)), ()):
+                dx, dy = x-ox, y-oy
+                if dx*dx + dy*dy <= radius2:
+                    return True
+            return False
 
         for owner, p in self.players.items():
             p.visible.clear()
@@ -242,7 +251,7 @@ class World:
             for u in self.units.values():
                 spec = self.spec(u)
                 if (self.victory == "last_standing" or not spec.footprint or
-                        (not u.builders_needed and any(t.producer == u.kind for t in self.rules.types.values()))):
+                        (not u.builders_needed and u.kind in self._producers)):
                     living.add(u.owner)
             for k, p in self.players.items():
                 if k not in living and not p.defeated:
@@ -311,4 +320,7 @@ class World:
                                          memory=[asdict(c) for c in p.memory.values()], defeated=p.defeated,
                                          resources=p.resources, totals=p.totals)
                                     for p in self.players.values()],
+                           completed=sorted(self.constructed.items()), ages=self.ages,
+                           produced=sorted(self.produced.items()), losses=sorted(self.losses.items()),
+                           peak=self.peak_pop, next_node=self._next_node,
                            rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome))

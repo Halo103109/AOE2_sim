@@ -41,7 +41,10 @@ def report(w):
         made = {kind: n for (owner, kind), n in w.produced.items() if owner == slot}
         # Value remaining uses surviving fractions of each unit's original investment.
         hp_value = sum(sum(p.types[u.kind].cost) * u.hp / p.types[u.kind].hp for u in living)
+        built = {kind: n for (owner, kind), n in w.constructed.items() if owner == slot}
+        eras = {age: tick/w.hz for age, tick in w.ages[slot].items()}
         rows[str(slot)] = dict(team=p.slot.team, alive=dict(Counter(u.kind for u in living)),
+                               built=built, era_s=eras, peak_pop=w.peak_pop[slot],
                                remaining_hp=dict(hp), hp_value=round(hp_value, 4),
                                lost=lost, loss_value=sum(sum(p.types[k].cost)*n for k, n in lost.items()),
                                produced=made, stock=tuple(p.stock), age=p.age, techs=tuple(p.techs),
