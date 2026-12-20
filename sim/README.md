@@ -4,6 +4,24 @@
 
 这是带有明确近似的实验模型。内置 `reference.json` 用于可复现的开发对照，包含简化的费用、前置、伤害、驻军和建造参数。未做决定版实机校准。报告同时给出规则标签与参数摘要。不要把模拟局数解释成真实比赛或官方 AI 的胜率。
 
+## 自选兵种对战
+
+```powershell
+py -3.11 -m sim list
+py -3.11 -m sim arena --left knight:10 --right pikeman:20 --distance 12
+py -3.11 -m sim arena --left knight:4,crossbowman:6 --left-ai focus --right spearman:9,archer:3 --right-ai kite --terrain choke --gap 3 --jitter 0.2 --pairs 4 --seed 66 --output build/pairs.json
+py -3.11 -m sim arena --left galley:5 --right fire_ship:3 --terrain water
+py -3.11 -m sim arena --left galley:4,knight:2 --right fire_ship:2,pikeman:2 --terrain shore
+py -3.11 -m sim scenario sim/examples/shore.json --trace
+```
+
+- 双方的列表顺序决定前后排，首排相距 `--distance` 格。玩家 1 为 left 编成，2 为 right。自动选择陆地或海面，混合时自动分配两条陆海通道。地形 `choke` 支持指定通道宽度。
+- `--left-ai`、`--right-ai` 各自可选 `charge`（接敌）、`focus`（优先射程内残血目标）、`kite`（冷却时拉开距离）和 `guard`（不移动）。控制器仅读取本方视野，双方均已知对方出生方向。静态驻军或指定坐标请使用[局面文件](examples/shore.json)。
+- `--left-tech fletching,forging` 与 `--right-tech` 分开设置起始属性科技。兵线升级直接指定最终单位。竞技场允许自由搭配，忽略训练建筑、费用与时代限制。常规对局按建造和训练前置检查。
+- 默认一次，`--pairs N` 对 N 个连续种子逐一左右镜像，每对保留逻辑席位与随机流。每局分别输出胜方、超时、各兵种剩余数量和生命、阵亡数量与资源价值。汇总单列换边结果不一致的对数。默认不随机改位置，`--jitter` 在 0 到 0.45 格内随机扰动初始坐标。确定性场景仅换种子可能得到完全一样的结果。
+- `--hz` 控制物理频率，`--interval` 控制策略重评间隔，`--seconds` 设置截止时间。单局可用 `--trace` 输出含时间、命令、命中与死亡的裁判事件。加 `--output` 写新文件，不覆盖旧记录。
+- 可选 `--rules path/to/my.rules.json` 替换内置参数。沿用 `sim.rules.v1`，兵种名来自当前配置。找不到的兵种、属性、地形与编成冲突均拒绝运行，禁止静默替换。Python 入口为 `sim.arena.Arena`、`Army`、`setup`、`play` 和 `series`。见[同一控制循环、镜像、战损和自定义兵种测试](tests/test_arena.py)。
+
 ## 共享内核
 
 ```python

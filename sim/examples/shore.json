@@ -1,0 +1,15 @@
+{
+  "schema":"sim.scenario.v1",
+  "map":{"width":48,"height":32,"water_y":16},
+  "slots":[{"id":2,"age":3},{"id":7,"age":3}],
+  "seed":41,"limit_s":60,
+  "units":[
+    {"label":"castle","owner":7,"kind":"castle","pos":[28,13]},
+    {"label":"patrol","owner":2,"kind":"galley","pos":[15.5,17.5]},
+    {"label":"lure","owner":7,"kind":"galley","pos":[20,17.5]}
+  ],
+  "orders":[
+    {"owner":2,"actor":"patrol","verb":"attack","target":"lure"},
+    {"owner":7,"actor":"lure","verb":"move","point":[28,17.5]}
+  ]
+}
