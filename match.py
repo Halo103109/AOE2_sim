@@ -153,10 +153,13 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         victory="conquest",
     )
     policy = Governor
+    shift_water = 0
     if cfg.terrain == "islands":
-        from .islands import IslandGovernor
+        from .islands import DEFAULT_SHORE_DISTANCE, IslandGovernor
 
         policy = IslandGovernor
+        shore = book.get("islands", {}).get("shore_distance", DEFAULT_SHORE_DISTANCE)
+        shift_water = shore - DEFAULT_SHORE_DISTANCE
     control = {}
     # A shared offset makes resource variation paired even under left-right reversal.
     offset = w.rng("sites").choice((-1, 0, 1))
@@ -177,6 +180,8 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
             medium = media[0] if media else "land"
             if medium == "water" and cfg.terrain == "open":
                 continue
+            if medium == "water":
+                dy += shift_water
             shift = offset if abs(dx) >= 5 else 0
             w.resource(kind, (x + orient * (dx + shift), y + dy), amount, medium=medium)
         rivals = [pos for i, pos in homes.items() if not w.allied(i, k)]
