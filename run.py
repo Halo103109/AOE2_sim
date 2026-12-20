@@ -53,4 +53,7 @@ def report(w):
         if p.slot.civ:
             rows[str(slot)]["civ"] = p.slot.civ
     result["players"] = rows
+    if w.systems is not None:
+        # Referee summary of attached modules: standings, prices, pacts.
+        result["systems"] = w.systems.report(w)
     return result

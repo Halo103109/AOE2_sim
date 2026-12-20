@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from types import FunctionType
 
 from ..model import Order
+from ..relations import DIPLOMACY
 from ..rules import integer, number
+
+
+# Module verb -> module that must be attached before its target must be an own unit.
+OWN_TARGET = {"repair": "construction", "store_relic": "objectives"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +73,10 @@ def prepare(view, batch, maximum):
         raise TypeError("expected a sequence of orders")
     own = {u.id for u in view.own}
     visible = {u.id for u in view.visible if u.owner not in view.allies}
+    seen = {u.id for u in view.visible}
+    others = set(view.active_players) - {view.owner}
     resources = {row[0] for row in view.resources}
+    modules = set(getattr(view, "modules", ()))
     output = []
     for raw in batch:
         if len(output) >= maximum:
@@ -86,5 +94,24 @@ def prepare(view, batch, maximum):
             raise ValueError(f"{o.verb} requires a point")
         if o.verb in ("train", "research", "build") and not o.item:
             raise ValueError(f"{o.verb} requires an item")
+        # Module verbs address seats by public seat number and stations by local handle.
+        if o.verb == "resign" and (o.target not in (0, view.owner) or o.point is not None
+                                   or o.item):
+            raise ValueError("resign may only name this seat")
+        if o.verb in ("tribute", *DIPLOMACY) and o.target not in others:
+            raise ValueError(f"{o.verb} requires another active seat")
+        if o.verb == "trade" and o.target not in seen and o.target not in own:
+            raise ValueError("trade requires a visible station handle")
+        if o.verb in ("buy", "sell", "tribute") and not o.item:
+            raise ValueError(f"{o.verb} requires an item")
+        # Attached modules only: without them these verbs stay plain engine rejections.
+        if OWN_TARGET.get(o.verb) in modules and o.target not in own:
+            raise ValueError(f"{o.verb} requires an own target")
+        if o.verb == "cancel_job" and "construction" in modules and o.target < 0:
+            raise ValueError("cancel_job requires a queue index")
+        if o.verb == "take_relic" and "objectives" in modules and o.target <= 0:
+            raise ValueError("take_relic requires a relic id")
+        if o.verb == "heal" and "battlefield" in modules and o.target not in own | seen:
+            raise ValueError("heal requires an own unit or a visible handle")
         output.append(o)
     return tuple(output)

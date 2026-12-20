@@ -42,7 +42,7 @@ def specification(mode, config, seed, reverse, interval, rules, book, limits):
         book = match.openings(book)
         config = asdict(game)
     elif mode == "arena":
-        config = asdict(config if isinstance(config, arena.Arena) else _arena(config))
+        config = arena.settings(config if isinstance(config, arena.Arena) else _arena(config))
     if isinstance(rules, (str, Path)):
         rules = read(rules, limits)
     if rules is None:
