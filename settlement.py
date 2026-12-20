@@ -740,20 +740,25 @@ class Decisions:
             pending = self.pending_land + int(ordered) if key == "army" else 0
             if not names or len(units) + pending >= limit:
                 continue
-            weights = Counter(self.aliases.get(n, n) for n in names
-                              if self.aliases.get(n, n) not in self.disabled)
+            weights = Counter()
+            for requested in names:
+                name = self.aliases.get(requested, requested)
+                if name not in self.disabled:
+                    # Count the actual unit and pending orders against this line's
+                    # weight. Otherwise an unavailable tier always looks empty.
+                    weights[self.available_tier(name) if self.use_progression else name] += 1
             for name in sorted(weights, key=lambda n: self.items[n] / weights[n]):
                 if (self.types[name].group == "siege"
                         and (self.items[name] >= self.opts["siege_cap"] or (ordered and key == "army"))):
                     continue
-                if self.queue(name) or (self.use_progression and self.queue_line(name)):
+                if self.queue(name):
                     break
 
-    def queue_line(self, name):
-        """Train an earlier unit of the same upgrade line while the upgrade is still unresearched."""
+    def available_tier(self, name):
+        """Resolve a locked tier before balancing the army. Budget is checked by queue()."""
         spec = self.types[name]
         if prerequisites(spec, self.complete, self.aliases):
-            return False
+            return name
         seen, pending = {name}, [name]
         while pending:
             after = pending.pop(0)
@@ -762,9 +767,11 @@ class Decisions:
                     if upgraded == after and before not in seen and before not in self.disabled:
                         seen.add(before)
                         pending.append(before)
-                        if self.queue(before):
-                            return True
-        return False
+                        base = self.types[before]
+                        if (before not in self.aliases and base.age <= self.view.age
+                                and prerequisites(base, self.complete, self.aliases)):
+                            return before
+        return name
 
     def release_workers(self, host):
         """Use observed occupancy to free a real doorway. Never revoke a worker's paid trip."""

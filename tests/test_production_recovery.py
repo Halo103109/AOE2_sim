@@ -63,6 +63,16 @@ class ProductionRecoveryTests(unittest.TestCase):
                 w, bot = scene(stock)
                 self.assertEqual(trained(bot(w.observe(1))), [])
 
+    def test_existing_base_units_count_towards_the_upgraded_line(self):
+        # Both units can be trained, but there is not enough for the upgrade.
+        for spears, expected in ((0, "spearman"), (1, "knight"), (2, "knight")):
+            with self.subTest(spears=spears):
+                w, bot = scene((115, 100, 80, 0), army=("pikeman", "knight"))
+                w.spawn(1, "stable", (17.5, 19.5))
+                for i in range(spears):
+                    w.spawn(1, "spearman", (7.5, 5.5 + i))
+                self.assertEqual(trained(bot(w.observe(1))), [expected])
+
     def test_researched_upgrade_trains_upgraded_unit(self):
         w, bot = scene((100, 100, 0, 0), techs=("pikes",))
         self.assertEqual(trained(bot(w.observe(1))), ["pikeman"])
