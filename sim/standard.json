@@ -1,0 +1,43 @@
+{
+  "schema":"sim.rules.v1",
+  "label":"research-standard-1 (illustrative, uncalibrated)",
+  "extends":"reference",
+  "types":{
+    "monastery":{"hp":1800,"footprint":3,"age":3,"cost":[0,175,0,0],"seconds":40},
+    "university":{"hp":2100,"footprint":4,"age":3,"cost":[0,200,0,0],"seconds":60},
+    "wonder":{"hp":4500,"footprint":5,"age":4,"cost":[0,1000,1000,1000],"seconds":1200,"shield":9},
+    "gate":{"hp":1300,"footprint":2,"age":2,"cost":[0,0,0,30],"seconds":35,"shield":7},
+    "monk":{"hp":30,"speed":0.7,"sight":10,"group":"support","age":3,"cost":[0,0,100,0],"producer":"monastery","seconds":51},
+    "trade_cart":{"hp":70,"speed":1,"sight":6,"group":"merchant","age":2,"cost":[0,100,50,0],"producer":"market","seconds":50},
+    "trade_ship":{"hp":80,"speed":1.3,"sight":7,"medium":"water","group":"merchant","age":2,"cost":[0,100,50,0],"producer":"dock","seconds":36},
+    "mangonel":{"hp":50,"speed":0.6,"sight":10,"reach":7,"minimum":3,"group":"siege","attack":40,"reload":6,"windup":0.5,"projectile":3.5,"age":3,"producer":"workshop","shield":6,"bonus":{"building":35},"cost":[0,160,135,0],"seconds":46},
+    "swordsman":{"hp":55,"attack":7,"armor":1,"shield":1,"speed":0.9,"age":2,"producer":"barracks","requires":["weapons_drill"],"cost":[60,0,20,0],"seconds":21},
+    "cavalier":{"hp":120,"speed":1.35,"attack":12,"armor":2,"shield":2,"radius":0.38,"group":"cavalry","age":4,"producer":"stable","requires":["cavalier_line"],"cost":[60,0,75,0],"seconds":30,"reload":1.8,"windup":0.4},
+    "war_galley":{"hp":135,"medium":"water","radius":0.45,"speed":1.43,"sight":9,"group":"ship","attack":7,"pierce":true,"shield":6,"bonus":{"ship":9},"reach":6,"projectile":7,"accuracy":0.95,"reload":3,"age":3,"producer":"dock","requires":["naval_drill"],"cost":[0,90,30,0],"seconds":36},
+    "heavy_fire_ship":{"hp":150,"medium":"water","radius":0.45,"speed":1.35,"sight":7,"group":"ship","attack":4,"pierce":true,"shield":7,"bonus":{"ship":4},"reach":2.5,"reload":0.5,"age":3,"producer":"dock","requires":["naval_drill"],"cost":[0,75,45,0],"seconds":36}
+  },
+  "techs":{
+    "feudal":{"requires":[],"requires_any":["mill","lumber_camp","mining_camp","barracks","dock"],"min_required":2},
+    "castle_age":{"requires":[],"requires_any":["stable","range","market","smith"],"min_required":2},
+    "imperial":{"requires":[],"requires_any":["monastery","university","workshop"],"min_required":2,"bypass_any":["castle"]},
+    "loom":{"producer":"town_center","age":1,"seconds":25,"cost":[0,0,50,0],"effects":[{"targets":["villager"],"add":{"hp":15,"armor":1,"shield":2}}]},
+    "wheelbarrow":{"producer":"town_center","age":2,"seconds":75,"cost":[175,50,0,0],"effects":[{"targets":["villager"],"multiply":{"speed":1.1,"capacity":1.25}}]},
+    "hand_cart":{"producer":"town_center","requires":["wheelbarrow"],"age":3,"seconds":55,"cost":[300,200,0,0],"effects":[{"targets":["villager"],"multiply":{"speed":1.1,"capacity":1.5}}]},
+    "horse_collar":{"producer":"mill","age":2,"seconds":20,"cost":[75,75,0,0],"supplies":{"farm":75}},
+    "double_bit_axe":{"producer":"lumber_camp","age":2,"seconds":25,"cost":[100,50,0,0],"rates":{"wood":1.2}},
+    "bow_saw":{"producer":"lumber_camp","age":3,"requires":["double_bit_axe"],"seconds":50,"cost":[150,100,0,0],"rates":{"wood":1.2}},
+    "gold_mining":{"producer":"mining_camp","age":2,"seconds":30,"cost":[100,75,0,0],"rates":{"gold":1.15}},
+    "stone_mining":{"producer":"mining_camp","age":2,"seconds":30,"cost":[100,75,0,0],"rates":{"stone":1.15}},
+    "bloodlines":{"producer":"stable","age":2,"seconds":50,"cost":[150,0,100,0],"effects":[{"targets":["group:cavalry"],"add":{"hp":20}}]},
+    "bodkin_arrow":{"producer":"smith","age":3,"requires":["fletching"],"seconds":35,"cost":[200,0,100,0],"effects":[{"targets":["group:archer","group:skirmisher","galley","war_galley","castle","tower"],"add":{"attack":1,"reach":1}}]},
+    "weapons_drill":{"producer":"barracks","age":2,"seconds":40,"cost":[100,0,40,0],"convert":["militia","swordsman"]},
+    "cavalier_line":{"producer":"stable","age":4,"seconds":100,"cost":[300,0,300,0],"convert":["knight","cavalier"]},
+    "naval_drill":{"producer":"dock","age":3,"seconds":55,"cost":[0,200,100,0],"conversions":[["galley","war_galley"],["fire_ship","heavy_fire_ship"]]},
+    "masonry":{"producer":"university","age":3,"seconds":45,"cost":[150,175,0,0],"effects":[{"targets":["group:building"],"multiply":{"hp":1.1},"add":{"armor":1}}]}
+  },
+  "civilizations":{
+    "agrarian":{"housing":5,"rates":{"food":1.1},"effects":[{"targets":["farm","mill"],"cost":{"wood":0.8}},{"targets":["wheelbarrow"],"multiply":{"seconds":0.8}}]},
+    "maritime":{"disabled":["bloodlines"],"effects":[{"targets":["group:ship","fishing_ship","trade_ship"],"multiply":{"speed":1.08}},{"targets":["dock"],"cost":{"wood":0.8}}]},
+    "cavalry":{"disabled":["naval_drill"],"effects":[{"targets":["group:cavalry"],"cost":{"gold":0.9}},{"targets":["stable"],"multiply":{"seconds":0.85}}]}
+  }
+}

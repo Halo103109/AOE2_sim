@@ -1,0 +1,172 @@
+"""Declarative game constructors. Extra mode names only resolve through host-owned callables."""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import asdict
+from math import ceil, pi, sin, sqrt
+from pathlib import Path
+from typing import Protocol
+
+from .. import arena, match, scenario, Rules, World
+from ..rules import integer, number
+from .codec import decode, encode, keys, read, require
+from .orders import copy_policy, seat_list
+
+
+class Factory(Protocol):
+    def __call__(self, config: dict, *, seed: int, rules: Rules, reverse: bool) -> tuple[World, dict]:
+        """Create a fresh trace-enabled world and optional native seat controllers."""
+        ...
+
+
+def _arena(data):
+    params = dict(data)
+    for key in ("left", "right"):
+        roster = params[key]
+        if not isinstance(roster, arena.Army):
+            params[key] = (arena.Army(**roster) if isinstance(roster, dict) and "roster" in roster
+                           else arena.Army(roster))
+    return arena.Arena(**params)
+
+
+def specification(mode, config, seed, reverse, interval, rules, book, limits):
+    """Only explicit Python/CLI inputs may name files. Everything persisted is inline."""
+    if isinstance(config, (str, Path)):
+        config = read(config, limits)
+    require(isinstance(config, (match.Match, arena.Arena, dict)), "expected a game definition")
+    require(mode == "match" or book is None, "opening books only apply to matches")
+    if mode == "match":
+        game = config if isinstance(config, match.Match) else match.Match(**config)
+        book = read(book, limits) if isinstance(book, (str, Path)) else book
+        require(book is None or isinstance(book, dict), "invalid opening book")
+        book = match.openings(book)
+        config = asdict(game)
+    elif mode == "arena":
+        config = asdict(config if isinstance(config, arena.Arena) else _arena(config))
+    if isinstance(rules, (str, Path)):
+        rules = read(rules, limits)
+    if rules is None:
+        rules = Rules.load()
+    if isinstance(rules, dict):
+        rules = Rules.from_dict(rules)
+    require(isinstance(rules, Rules), "invalid rules")
+    require(isinstance(config, dict), "mode and configuration disagree")
+    spec = dict(mode=mode, config=config,
+                seed=config.get("seed", 0) if seed is None else seed, reverse=reverse,
+                interval=config.get("interval", 1) if interval is None else interval,
+                rules=rules.export(), book=book)
+    return decode(encode(spec), limits)
+
+
+def _budget_rules(rules, limits):
+    # Bound repeated sight-bin and projectile allocation before constructing any world.
+    # Multiple civilizations are alternatives, never cumulative effects on one seat.
+    def amplified(value, key, modifiers):
+        # A mod's JSON order need not match research order. Count all positive
+        # additions before multiplication and allow for per-effect integer rounding.
+        factors = []
+        for effect in modifiers:
+            factor = max(1, dict(effect.multiply).get(key, 1))
+            gain = max(0, dict(effect.add).get(key, 0))
+            value += ceil(gain)
+            if factor > 1:
+                if factor % 1:
+                    value += 1
+                factors.append(factor)
+        for factor in factors:
+            value *= factor
+        return ceil(value)
+
+    def upper(key):
+        bound = max(getattr(u, key) for u in rules.types.values())
+        for_civ = (amplified(bound, key, v.effects) for v in rules.civilizations.values())
+        bound = max(for_civ, default=bound)
+        bound += sum(v for tech in rules.techs.values() for k, v in tech.changes if k == key)
+        return amplified(bound, key, (e for t in rules.techs.values() for e in t.effects))
+
+    require(upper("sight") <= limits.radius, "rule sight exceeds budget")
+    require(upper("shots") + max(upper("garrison"), upper("transport")) // 2 <= limits.shots,
+            "shot count exceeds budget")
+    for item in rules.types.values():
+        require(item.footprint**2 <= limits.cells, "rule geometry exceeds budget")
+
+
+def _budget_arena(cfg, limits):
+    counts = [sum(count for _, count in group.roster) for group in (cfg.left, cfg.right)]
+    require(sum(counts) + 2 <= limits.entities, "arena exceeds entity budget")
+    n = max(counts)
+    files = ceil(sqrt(2 * n))
+    margin = max(9, ceil(n / files) * 2 + 3)
+    limits.grid(2 * ceil(cfg.distance / 2 + margin), 2 * max(9, files + 3, cfg.gap))
+
+
+def _budget_match(cfg, book, limits):
+    n = len(cfg.teams)
+    require(n * (2 + len(book["start"]) + len(book["sites"])) <= limits.entities,
+            "opening exceeds entity budget")
+    if cfg.terrain == "islands":
+        islands = book.get("islands", {})
+        half, edge = islands.get("half_width", 11), islands.get("edge_water", 5)
+        limits.grid(2 * (integer(half) + integer(edge)) + (n-1) * cfg.spacing,
+                    integer(islands.get("depth", 18)) + integer(islands.get("north_water", 2))
+                    + integer(islands.get("south_water", 16)))
+    elif cfg.terrain == "coast":
+        limits.grid(32 + (n-1) * cfg.spacing, 36)
+    elif cfg.terrain == "open":
+        size = 2 * (ceil(cfg.spacing / (2 * sin(pi / n))) + 16)
+        limits.grid(size, size)
+    require(integer(book.get("economy", {}).get("siege_site_extra", 0)) <= limits.radius,
+            "search radius exceeds budget")
+
+
+def _budget_scenario(cfg, limits):
+    require(sum(len(cfg.get(k, [])) for k in ("slots", "units", "nodes")) <= limits.entities,
+            "scenario exceeds entity budget")
+    require(len(cfg.get("orders", [])) <= limits.orders, "too many initial orders")
+    layout = cfg["map"]
+    if isinstance(layout, list):
+        limits.grid(len(layout[0]) if layout else 0, len(layout))
+    else:
+        limits.grid(layout["width"], layout["height"])
+
+
+def construct(spec, factories, limits):
+    keys(spec, "mode", "config", "seed", "reverse", "rules", "book", "interval")
+    mode, cfg, book = spec["mode"], deepcopy(spec["config"]), deepcopy(spec["book"])
+    require(type(mode) is str and mode and type(cfg) is dict, "expected inline game settings")
+    require(type(spec["reverse"]) is bool, "reverse must be boolean")
+    require(type(book) is dict if mode == "match" else book is None, "invalid embedded openings")
+    require(type(spec["rules"]) is dict, "expected inline rules")
+    rules = Rules.from_dict(deepcopy(spec["rules"]))
+    _budget_rules(rules, limits)
+    options = dict(seed=integer(spec["seed"]), rules=rules)
+    reverse = spec["reverse"]
+    if mode == "match":
+        game = match.Match(**cfg)
+        _budget_match(game, book, limits)
+        w, native = match.setup(game, **options, book=book, reverse=reverse, trace=True)
+    elif mode == "arena":
+        game = _arena(cfg)
+        _budget_arena(game, limits)
+        w, native = arena.setup(game, **options, reverse=reverse, trace=True)
+    elif mode == "scenario":
+        require(not reverse, "reflect hand-authored scenarios explicitly")
+        _budget_scenario(cfg, limits)
+        w, native = scenario.reset(cfg, **options, trace=True), {}
+    else:
+        factory = (factories or {}).get(mode)
+        require(callable(factory), f"unknown game factory: {mode}")
+        w, native = factory(cfg, **options, reverse=reverse)
+        native = {seat: copy_policy(policy) for seat, policy in native.items()}
+    require(isinstance(w, World) and w.trace and w.tick == 0 and w.outcome is None,
+            "factory must return a fresh trace-enabled world")
+    require(w.rules.fingerprint == rules.fingerprint and w.seed == options["seed"],
+            "factory did not honor the embedded rules or seed")
+    limits.grid(w.grid.width, w.grid.height)
+    require(len(w.units) + len(w.nodes) + len(w.players) <= limits.entities, "too many entities")
+    seat_list(native, w.players)
+    seconds = number(spec["interval"], .000001)
+    interval = w.ticks(seconds)
+    require(interval >= 1 and abs(interval / w.hz - seconds) <= 1e-8,
+            "decision interval must align with ticks")
+    return w, native, interval

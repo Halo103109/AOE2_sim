@@ -35,10 +35,15 @@ class Army:
     roster: tuple
     tactic: str = "charge"
     techs: tuple[str, ...] = ()
+    civ: str = ""
+    age: int = 4
 
     def __post_init__(self):
         object.__setattr__(self, "roster", formation(self.roster))
         object.__setattr__(self, "techs", tuple(self.techs))
+        integer(self.age, 1)
+        if not isinstance(self.civ, str):
+            raise ValueError("civilization must be a string")
         if self.tactic not in TACTICS:
             raise ValueError(f"unknown tactic {self.tactic}")
 
@@ -135,7 +140,7 @@ def setup(arena, *, seed=0, rules=None, reverse=False, trace=True):
     rules = rules or Rules.load()
     grid, files, terrain = _layout(arena, rules)
     sides = (arena.left, arena.right)
-    slots = [Slot(i, age=4, techs=a.techs, facing=1 if (i == 1) != reverse else -1)
+    slots = [Slot(i, age=a.age, techs=a.techs, civ=a.civ, facing=1 if (i == 1) != reverse else -1)
              for i, a in enumerate(sides, 1)]
     w = World(grid, slots, seed=seed, rules=rules, hz=arena.hz, limit_s=arena.limit_s,
               victory="last_standing", trace=trace)

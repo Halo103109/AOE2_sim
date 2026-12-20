@@ -79,6 +79,10 @@ class Spec:
     # Optional paired attack and armour classes from a supplied rules adapter.
     attacks: tuple[tuple[int, float], ...] = ()
     armors: tuple[tuple[int, float], ...] = ()
+    requires_any: tuple[str, ...] = ()
+    min_required: int = 1
+    bypass_any: tuple[str, ...] = ()
+    producers: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name or self.medium not in ("land", "water"):
@@ -125,6 +129,18 @@ class Tech:
     groups: tuple[str, ...] = ()
     changes: tuple[tuple[str, float], ...] = ()
     convert: tuple[str, ...] = ()
+    conversions: tuple[tuple[str, str], ...] = ()
+    requires_any: tuple[str, ...] = ()
+    min_required: int = 1
+    bypass_any: tuple[str, ...] = ()
+    effects: tuple = ()
+    rates: tuple = ()
+    supplies: tuple = ()
+    producers: tuple[str, ...] = ()
+
+    @property
+    def upgrades(self):
+        return ((self.convert,) if self.convert else ()) + self.conversions
 
     def __post_init__(self):
         integer(self.age, 1)
@@ -138,6 +154,16 @@ class Tech:
             number(value)
         if len(self.convert) not in (0, 2):
             raise ValueError("conversion requires a pair of types")
+        if self.conversions:
+            if any(not isinstance(row, (tuple, list)) or len(row) != 2 or
+                   not all(isinstance(n, str) and n for n in row) for row in self.conversions):
+                raise ValueError("conversion requires pairs of names")
+            object.__setattr__(self, "conversions", tuple(tuple(row) for row in self.conversions))
+        if self.effects or self.rates or self.supplies:
+            from .civilizations import Effect, pairs
+            object.__setattr__(self, "effects", tuple(Effect.parse(e) for e in self.effects))
+            object.__setattr__(self, "rates", pairs(self.rates, RESOURCES))
+            object.__setattr__(self, "supplies", pairs(self.supplies, None, kind="supply"))
         if not self.name or not self.producer:
             raise ValueError("technology needs a name and producer")
         object.__setattr__(self, "cost", cost(self.cost))
@@ -152,7 +178,7 @@ def _damage_class(key):
 def _definition(cls, name, row, defaults):
     data = {**defaults, **row}
     data["cost"] = cost(data.get("cost", FREE))
-    for attr in ("gathers", "accepts", "requires", "groups", "convert"):
+    for attr in ("gathers", "accepts", "requires", "groups", "convert", "requires_any", "bypass_any", "producers"):
         if attr in data:
             if not isinstance(data[attr], (list, tuple)) or not all(
                     isinstance(x, str) and x for x in data[attr]):
@@ -164,15 +190,36 @@ def _definition(cls, name, row, defaults):
             pairs = pairs.items() if isinstance(pairs, dict) else pairs
             data[attr] = tuple((_damage_class(k) if attr in ("attacks", "armors") else k, v)
                                for k, v in pairs)
+    if cls is Tech:
+        for attr in ("effects", "conversions", "rates", "supplies"):
+            if attr in data and not data[attr]:
+                if not isinstance(data[attr], (dict, list, tuple)):
+                    raise ValueError(f"expected {attr} data")
+                data[attr] = ()
     if set(data) - {f.name for f in fields(cls)}:
         raise ValueError(f"unknown fields in {name}")
     return cls(name, **data)
 
 
+def prerequisites(item, complete, aliases=None):
+    """All fixed requirements plus distinct alternatives, or their explicit substitute."""
+    aliases = aliases or {}
+    def present(names):
+        return {aliases.get(n, n) for n in names if aliases.get(n, n) in complete}
+    return (all(aliases.get(n, n) in complete for n in item.requires)
+            and (not item.requires_any or len(present(item.requires_any)) >= item.min_required
+                 or bool(present(item.bypass_any))))
+
+
+def producers(item, aliases=None):
+    aliases = aliases or {}
+    return tuple(dict.fromkeys(aliases.get(name, name) for name in (item.producer, *item.producers) if name))
+
+
 class Rules:
     """Shared immutable values. Every experiment can supply a separate rules document."""
 
-    def __init__(self, label, specs, techs=(), rates=None, supplies=None):
+    def __init__(self, label, specs, techs=(), rates=None, supplies=None, civilizations=None):
         if not isinstance(label, str) or not label or set(rates or {}) - set(RESOURCES):
             raise ValueError("rules need a label and known resource rates")
         specs, techs = tuple(specs), tuple(techs)
@@ -184,10 +231,19 @@ class Rules:
             raise ValueError("empty or duplicate rules")
         names = set(self.types) | set(self.techs)
         for s in (*specs, *techs):
-            if set(s.requires) - names or (s.producer and s.producer not in self.types):
+            options = set(s.requires_any)
+            if len(options) != len(s.requires_any) or integer(s.min_required, 1) > max(1, len(options)):
+                raise ValueError(f"unsatisfiable optional requirements for {s.name}")
+            if s.bypass_any and not options:
+                raise ValueError("bypass requires a threshold")
+            if ((set(s.requires) | options | set(s.bypass_any)) - names
+                    or (s.producer and s.producer not in self.types)
+                    or set(s.producers) - self.types.keys() or len(set(s.producers)) != len(s.producers)):
                 raise ValueError(f"unresolved production dependency for {s.name}")
         for t in techs:
-            if set(t.convert) - self.types.keys():
+            if len(dict(t.upgrades)) != len(t.upgrades):
+                raise ValueError("two upgrades from the same unit")
+            if any(a == b or (set((a, b)) - self.types.keys()) for a, b in t.upgrades):
                 raise ValueError("invalid upgrade line")
         self.rates = MappingProxyType({k: number((rates or {}).get(k, .35), .001) for k in RESOURCES})
         fields = {}
@@ -196,10 +252,18 @@ class Rules:
                 raise ValueError(f"invalid resource site {name}")
             field = self.types[name]
             if (field.housing or field.garrison or field.transport or field.attack
-                    or any(s.producer == name for s in (*specs, *techs))):
+                    or any(s.producer == name or name in s.producers for s in (*specs, *techs))):
                 raise ValueError(f"harvest site must be a dedicated resource structure: {name}")
             fields[name] = (kind, integer(amount, 1))
         self.supplies = MappingProxyType(fields)
+        self.extended = bool(civilizations) or any(t.effects or t.rates or t.supplies or t.conversions
+                                                    for t in techs)
+        self.civilizations = MappingProxyType({})
+        if self.extended:
+            from .civilizations import Civilization, check
+            self.civilizations = MappingProxyType({k: Civilization.parse(k, value)
+                                                   for k, value in (civilizations or {}).items()})
+            check(self)
         self.fingerprint = digest(self.export())
 
     @classmethod
@@ -209,32 +273,69 @@ class Rules:
 
     @classmethod
     def from_dict(cls, data):
-        keys = {"schema", "label", "types", "techs", "rates", "supplies"}
+        keys = {"schema", "label", "types", "techs", "rates", "supplies", "civilizations", "extends"}
         if not isinstance(data, dict) or set(data) - keys or data.get("schema") != "sim.rules.v1":
             raise ValueError("expected sim.rules.v1")
-        for section in ("types", "techs", "rates", "supplies"):
+        for section in ("types", "techs", "rates", "supplies", "civilizations"):
             if not isinstance(data.get(section, {}), dict):
                 raise ValueError(f"expected a mapping for {section}")
         for section in ("types", "techs"):
             if not all(isinstance(row, dict) for row in data.get(section, {}).values()):
                 raise ValueError(f"expected records in {section}")
+        if "extends" in data:
+            # Only the installed public defaults can be inherited. Do not accept paths
+            # from scenarios or checkpoints. Exports always contain expanded values.
+            if data["extends"] != "reference":
+                raise ValueError("only the bundled reference can be extended")
+            base = json.loads(Path(__file__).with_name("reference.json").read_text(encoding="utf8"))
+            for section in ("types", "techs"):
+                rows = base.setdefault(section, {})
+                for name, row in data.get(section, {}).items():
+                    rows[name] = {**rows.get(name, {}), **row}
+            for section in ("rates", "supplies", "civilizations"):
+                base.setdefault(section, {}).update(data.get(section, {}))
+            base["label"] = data.get("label")
+            data = base
+        if "types" not in data or "label" not in data:
+            raise ValueError("missing type catalog or label")
         specs = []
         for name, values in data["types"].items():
             defaults = {"pop": 0, "group": "building"} if values.get("footprint") else {}
             specs.append(_definition(Spec, name, values, defaults))
         techs = [_definition(Tech, n, vals, {}) for n, vals in data.get("techs", {}).items()]
-        return cls(data["label"], specs, techs, data.get("rates"), data.get("supplies"))
+        return cls(data["label"], specs, techs, data.get("rates"), data.get("supplies"), data.get("civilizations"))
 
     def export(self):
         def rows(items):
-            return {key: {k: v for k, v in asdict(item).items() if k != "name"}
+            # Omit neutral optional keys so the original reference fingerprint is stable.
+            optional = {"requires_any": (), "min_required": 1, "bypass_any": (), "conversions": (),
+                        "effects": (), "rates": (), "supplies": (), "producers": ()}
+            return {key: {k: v for k, v in asdict(item).items() if k != "name" and
+                          (k not in optional or v != optional[k])}
                     for key, item in items.items()}
 
         result = dict(schema="sim.rules.v1", label=self.label, types=rows(self.types),
                       techs=rows(self.techs), rates=dict(self.rates))
         if self.supplies:
             result["supplies"] = dict(self.supplies)
+        if self.civilizations:
+            result["civilizations"] = {k: asdict(v) for k, v in self.civilizations.items()}
         return result
+
+    def profile(self, civ="", researched=()):
+        """Resolve both unit and technology definitions, income, supplies and legal lines."""
+        if self.extended or civ:
+            from .civilizations import derive
+            return derive(self, civ, researched)
+        types = dict(self.types)
+        lines = {}
+        for key in researched:
+            tech = self.techs[key]
+            types = self.apply(types, tech)
+            for a, b in tech.upgrades:
+                lines = {n: b if target == a else target for n, target in lines.items()}
+                lines[a] = b
+        return types, dict(self.techs), dict(self.rates), dict(self.supplies), lines, frozenset()
 
     def apply(self, types, tech):
         """Return side-local definitions. Only flat modifiers are in the reference profile."""
