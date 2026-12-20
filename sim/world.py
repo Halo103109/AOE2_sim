@@ -234,11 +234,13 @@ class World:
         own = tuple(Own(u.id, u.kind, u.pos, u.hp, public_order(u), u.ready, u.inside, u.capacity_used,
                         not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind, sites.get(u.resource_id, 0))
                     for u in self.units.values() if u.owner == owner)
+        building = tuple(sorted(p.handles[i] for i, site in p.work_seen.items()
+                                if i in p.visible and site in p.visible))
         return View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
                     tuple(p.stock), p.age, p.pop, p.limit, tuple(p.techs), own,
                     tuple(p.memory[k] for k in sorted(p.visible, key=p.handles.__getitem__)),
                     tuple(c for k, c in p.memory.items() if k not in p.visible),
-                    tuple((sites[node], *row[1:]) for node, row in p.resources.items()))
+                    tuple((sites[node], *row[1:]) for node, row in p.resources.items()), building)
 
     def _install(self, owner, order):
         p = self.players[owner]
@@ -342,6 +344,8 @@ class World:
         if intents:
             self.issue(intents)
         self.tick += 1
+        for p in self.players.values():
+            p.work_seen.clear()
         moves = {}
         committed = []
         for u in list(self.units.values()):
@@ -390,7 +394,8 @@ class World:
                                          seq=p.next_id, pop=p.pop, housing=p.housing, reserved=p.reserved,
                                          handles=p.handles, path_revision=self.routes[p.slot.id].revision,
                                          memory=[asdict(c) for c in p.memory.values()], defeated=p.defeated,
-                                         resources=p.resources, site_order=list(p.resources), totals=p.totals)
+                                         resources=p.resources, site_order=list(p.resources), totals=p.totals,
+                                         **({"work_seen": p.work_seen} if p.work_seen else {}))
                                     for p in self.players.values()],
                            completed=sorted(self.constructed.items()), renewed=sorted(self.renewed.items()),
                            ages=self.ages,
