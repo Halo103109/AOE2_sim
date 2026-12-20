@@ -39,13 +39,23 @@ def monument_rules():
 MONUMENTS = monument_rules()
 
 
-@dataclass(frozen=True, slots=True)
-class MultiSpec(Spec):
-    """Stand-in for a future Spec with extra production buildings."""
-    producers: tuple = ()
+NATIVE_PRODUCERS = "producers" in {f.name for f in fields(Spec)}
+
+if not NATIVE_PRODUCERS:
+    @dataclass(frozen=True, slots=True)
+    class MultiSpec(Spec):
+        """Stand-in for rules that predate Spec.producers."""
+        producers: tuple = ()
 
 
 def multi_rules(extra):
+    """Reference rules where some types name extra production buildings."""
+    if NATIVE_PRODUCERS:
+        cfg = Rules.load().export()
+        cfg["label"] = "multi-producer"
+        for name, sites in extra.items():
+            cfg["types"][name]["producers"] = list(sites)
+        return Rules.from_dict(cfg)
     base = Rules.load()
     specs = [MultiSpec(**{f.name: getattr(s, f.name) for f in fields(Spec)},
                        producers=tuple(extra.get(name, ()))) for name, s in base.types.items()]
