@@ -1,0 +1,330 @@
+"""Repeatable CPU batches with isolated worlds and optional serial parity checks."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from hashlib import sha256
+import json
+from multiprocessing import get_context
+import os
+from pathlib import Path
+import sys
+from time import perf_counter
+
+from .arena import Arena, Army, setup as arena_setup
+from .rules import RESOURCES, Rules, digest, integer
+from .run import run
+from .scenario import reset
+
+
+def _peak():
+    """Process lifetime peak working set. No third-party monitoring or cross-process reads."""
+    if sys.platform == "win32":
+        import ctypes as ct
+
+        class Counters(ct.Structure):
+            _fields_ = [("cb", ct.c_uint32), ("faults", ct.c_uint32),
+                        ("peak", ct.c_size_t), ("rest", ct.c_size_t * 7)]
+        info = Counters()
+        info.cb = ct.sizeof(info)
+        handle = ct.c_void_p(ct.windll.kernel32.GetCurrentProcess())
+        if ct.windll.psapi.GetProcessMemoryInfo(handle, ct.byref(info), info.cb):
+            return info.peak
+    elif sys.platform in ("linux", "darwin"):
+        from resource import RUSAGE_SELF, getrusage
+        return getrusage(RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    return None
+
+
+def _read(path):
+    return json.loads(Path(path).read_text(encoding="utf8"))
+
+
+def _profile(value):
+    if isinstance(value, Rules):
+        return value
+    if isinstance(value, (str, Path)):
+        value = _read(value)
+    if not isinstance(value, dict):
+        raise ValueError("expected a rules document, Rules or file path")
+    unknown = value.keys() - {"schema", "label", "types", "techs", "rates", "supplies"}
+    if unknown:
+        raise ValueError(f"unsupported rules fields: {sorted(unknown)}")
+    return Rules.from_dict(value)
+
+
+def _profiles(rules, profiles):
+    if "default" in profiles:
+        raise ValueError("use rules for the default profile")
+    sources = {}
+    for name, value in {"default": rules, **profiles}.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("nonempty profile names required")
+        try:
+            obj = Rules.load() if name == "default" and value is None else _profile(value)
+            # MappingProxyType cannot cross spawn. Serialize once per profile and
+            # rebuild immutable values once per worker, never once per game.
+            doc = obj.export()
+            if Rules.from_dict(doc).fingerprint != obj.fingerprint:
+                raise ValueError("rule fingerprint changed during serialization")
+            sources[name] = doc
+        except (ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            sources[name] = f"invalid profile {name!r}: {exc}"
+    return sources
+
+
+def _unpack(sources):
+    return {k: Rules.from_dict(v) if isinstance(v, dict) else v for k, v in sources.items()}
+
+
+def _army(value):
+    if isinstance(value, dict) and "roster" in value:
+        return Army(**value)
+    return Army(value)
+
+
+def _setup(job, profiles):
+    unknown = job.keys() - {"id", "mode", "config", "seed", "profile", "reverse", "book"}
+    if unknown:
+        raise ValueError(f"unsupported job options: {sorted(unknown)}")
+    name = job.get("profile", "default")
+    if name not in profiles:
+        raise ValueError(f"unknown profile {name!r}")
+    rules = profiles[name]
+    if isinstance(rules, str):
+        raise ValueError(rules)
+    mode, config = job["mode"], job["config"]
+    if not isinstance(config, dict):
+        raise ValueError("expected a configuration object")
+    if "book" in job and (mode != "match" or not isinstance(job["book"], dict)):
+        raise ValueError("use an inline openings document only in match mode")
+    reverse = job.get("reverse", False)
+    if type(reverse) is not bool:
+        raise ValueError("reverse must be boolean")
+    seed = integer(job.get("seed", config.get("seed", 0)))
+    if mode == "scenario":
+        if reverse:
+            raise ValueError("mirror scenario geometry explicitly")
+        return reset(config, seed=seed, rules=rules, trace=True), {}, 1
+    if mode == "arena":
+        options = dict(config)
+        spec = Arena(_army(options.pop("left")), _army(options.pop("right")), **options)
+        setup = arena_setup
+    elif mode == "match":
+        from .match import Match, setup
+        spec = Match(**config)
+    else:
+        raise ValueError(f"unsupported batch mode {mode!r}")
+    options = {"book": job["book"]} if "book" in job else {}
+    w, controllers = setup(spec, seed=seed, rules=rules, reverse=reverse, trace=True, **options)
+    return w, controllers, spec.interval
+
+
+class _Trajectory:
+    """Retain every event and decision-boundary position in a rolling digest."""
+
+    def __init__(self):
+        self.stream = sha256()
+        self.samples = 0
+        self.events = 0
+
+    def __call__(self, world):
+        state = [(u.id, u.kind, u.x, u.y, u.hp, u.inside, u.cargo) for u in world.units.values()]
+        self.stream.update(bytes.fromhex(digest([world.tick, state, world.events])))
+        self.samples += 1
+        self.events += len(world.events)
+        # The controller only sees View. Keep the counters but bound log memory
+        # to a single controller interval, even on very long games.
+        world.events.clear()
+
+
+def _one(job, profiles):
+    row = dict(id=job["id"])
+    started = False
+    try:
+        row["input"] = digest(job)
+        w, controllers, interval = _setup(job, profiles)
+        started = True
+        trajectory = _Trajectory()
+        result = run(w, controllers, interval=interval, sample=trajectory)
+        if trajectory.events != sum(result["events"].values()):
+            raise AssertionError("incomplete event trace")
+        row.update(status="ok", result=result, samples=trajectory.samples, events=trajectory.events,
+                   trajectory=trajectory.stream.hexdigest(), state=w.checksum())
+    except Exception as exc:
+        # A failed simulation must not become a loss or cancel unrelated jobs.
+        invalid = not started and isinstance(exc, (TypeError, KeyError, ValueError, ImportError))
+        row.update(status="unsupported" if invalid else "error", error=f"{type(exc).__name__}: {exc}")
+    return row, os.getpid(), _peak()
+
+
+def _init_worker(sources):
+    global _worker_profiles
+    _worker_profiles = _unpack(sources)
+
+
+def _worker(job):
+    return _one(job, _worker_profiles)
+
+
+def _index(rows):
+    by_id = {}
+    for row in rows:
+        key = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(key, str) or not key or key in by_id:
+            raise ValueError("each job needs a unique nonempty string id")
+        by_id[key] = row
+    if not by_id:
+        raise ValueError("empty batch")
+    return by_id
+
+
+def run_batch(jobs, *, workers=1, rules=None, profiles=None):
+    """Evaluate a sequence of JSON jobs in order. Each world has its own seed and slots."""
+    integer(workers, 1)
+    start = perf_counter()
+    jobs = list(_index(jobs).values())
+    if any(j.get("mode") == "match" and "book" not in j for j in jobs):
+        book = _read(Path(__file__).with_name("openings.json"))
+        jobs = [dict(j, book=book) if j.get("mode") == "match" and "book" not in j else j
+                for j in jobs]
+    sources = _profiles(rules, profiles or {})
+    rows, peaks = [], {}
+
+    def collect(results):
+        for row, pid, peak in results:
+            rows.append(row)
+            if peak is not None:
+                peaks[pid] = max(peaks.get(pid, 0), peak)
+
+    if workers == 1:
+        loaded = _unpack(sources)
+        collect(_one(job, loaded) for job in jobs)
+    else:
+        with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
+                                 initializer=_init_worker, initargs=(sources,)) as pool:
+            collect(pool.map(_worker, jobs, chunksize=1))
+    elapsed = perf_counter() - start
+    completed = [r["result"] for r in rows if r["status"] == "ok"]
+    ticks = sum(r["tick"] for r in completed)
+    summary = dict(workers=workers, counts=dict(Counter(row["status"] for row in rows)),
+                   elapsed_s=round(elapsed, 6), ticks=ticks,
+                   games_per_s=round(len(completed) / elapsed, 3),
+                   ticks_per_s=round(ticks / elapsed, 3),
+                   executor_peaks_bytes=sorted(peaks.values()), parent_peak_bytes=_peak())
+    return dict(schema="sim.batch.results.v1", summary=summary, rows=rows)
+
+
+def _player_errors(a, b):
+    hp, stock = 0, 0
+    empty = (0,) * len(RESOURCES)
+    for owner in a.keys() | b.keys():
+        left, right = a.get(owner, {}), b.get(owner, {})
+        x, y = left.get("remaining_hp", {}), right.get("remaining_hp", {})
+        hp = max([hp] + [abs(x.get(k, 0) - y.get(k, 0)) for k in x.keys() | y.keys()])
+        for i in range(len(RESOURCES)):
+            stock = max(stock, abs(left.get("stock", empty)[i] - right.get("stock", empty)[i]))
+    return hp, stock
+
+
+def compare(reference, candidate):
+    """Join by unique ID. An unsupported or missing game never counts as a match."""
+    if any(doc.get("schema") != "sim.batch.results.v1" for doc in (reference, candidate)):
+        raise ValueError("expected two sim.batch.results.v1 documents")
+    a, b = (_index(result["rows"]) for result in (reference, candidate))
+    checks = []
+    for key in dict.fromkeys([*a, *b]):
+        x, y = a.get(key, {}), b.get(key, {})
+        if x.get("status") != "ok" or y.get("status") != "ok":
+            checks.append(dict(id=key, status="uncompared", reference=x.get("status", "missing"),
+                               candidate=y.get("status", "missing")))
+            continue
+        left, right = x["result"], y["result"]
+        hp, stock = _player_errors(left["players"], right["players"])
+        same = dict(job=x["input"] == y["input"], rules=left["fingerprint"] == right["fingerprint"],
+                    outcome=all(left[k] == right[k] for k in ("status", "winners")),
+                    trajectory=all(x[k] == y[k] for k in ("trajectory", "events", "samples")),
+                    state=x["state"] == y["state"], report=digest(left) == digest(right))
+        checks.append(dict(id=key, status="match" if all(same.values()) else "mismatch",
+                           same=same, tick_error=abs(left["tick"]-right["tick"]),
+                           hp_error=hp, stock_error=stock))
+    counts = Counter(r["status"] for r in checks)
+    measured = [r for r in checks if r["status"] != "uncompared"]
+    worst = {k: max((row[k] for row in measured), default=None)
+             for k in ("tick_error", "hp_error", "stock_error")}
+    return dict(all_match=counts["match"] == len(checks), counts=dict(counts),
+                maximum=worst, rows=checks)
+
+
+def benchmark_jobs(repeats=1):
+    """Small mixed CPU workload. Seeds and geometry stay fixed across backends."""
+    shore = _read(Path(__file__).with_name("examples") / "shore.json")
+    arenas = {
+        "field": dict(left="knight:6", right="pikeman:8,crossbowman:2"),
+        "choke": dict(left=dict(roster="archer:8", tactic="focus"), right="militia:8",
+                      terrain="choke", gap=3),
+        "navy": dict(left="galley:5", right="fire_ship:4", terrain="water"),
+    }
+    jobs = []
+    for i in range(integer(repeats, 1)):
+        seed = 71+i
+        for name, settings in arenas.items():
+            for reverse in (False, True):
+                jobs.append(dict(id=f"{name}-{seed}-{int(reverse)}", mode="arena", seed=seed,
+                                 config=dict(settings, limit_s=90, jitter=.12), reverse=reverse))
+        jobs.append(dict(id=f"shore-{seed}", mode="scenario", seed=seed, config=shore))
+        config = dict(teams=[1, 1, 2], strategies=["rush", "balanced", "boom"],
+                      terrain="coast" if i % 2 else "open", limit_s=90, hz=2, interval=3)
+        jobs.append(dict(id=f"match-{seed}", mode="match", seed=seed, config=config))
+    return jobs
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("file", nargs="?", type=Path, help="sim.batch.v1 JSON, default: mixed benchmark")
+    cli.add_argument("--workers", type=int, default=1)
+    cli.add_argument("--rules", type=Path, help="default sim.rules.v1 profile")
+    cli.add_argument("--repeats", type=int, help="eight jobs per benchmark seed")
+    cli.add_argument("--verify", action="store_true", help="also execute and compare a serial reference")
+    cli.add_argument("--output", type=Path, help="new file for per-game results and comparisons")
+    args = cli.parse_args(argv)
+    try:
+        if args.output and args.output.exists():
+            raise FileExistsError(args.output)
+        if args.file is None:
+            jobs = benchmark_jobs(args.repeats if args.repeats is not None else 1)
+            profiles = {}
+        else:
+            if args.repeats is not None:
+                raise ValueError("use --repeats only with the built-in benchmark")
+            doc = _read(args.file)
+            if doc["schema"] != "sim.batch.v1" or doc.keys() - {"schema", "jobs", "profiles"}:
+                raise ValueError("expected sim.batch.v1 with jobs and optional profiles")
+            jobs = doc["jobs"]
+            profiles = {k: args.file.parent/v if isinstance(v, str) else v
+                        for k, v in doc.get("profiles", {}).items()}
+        options = dict(rules=args.rules, profiles=profiles)
+        serial = run_batch(jobs, **options) if args.verify else None
+        results = run_batch(jobs, workers=args.workers, **options)
+        if serial:
+            results["reference"] = serial["summary"]
+            results["comparison"] = compare(serial, results)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("x", encoding="utf8", newline="\n") as file:
+                json.dump(results, file, ensure_ascii=False, allow_nan=False)
+                file.write("\n")
+            results = {k: v for k, v in results.items() if k != "rows"}
+            if serial:
+                results["comparison"].pop("rows")
+        print(json.dumps(results, indent=2, allow_nan=False))
+        if set(results["summary"]["counts"]) != {"ok"} or (
+                serial and not results["comparison"]["all_match"]):
+            raise SystemExit(1)
+    except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+        cli.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

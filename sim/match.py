@@ -1,0 +1,179 @@
+"""Generate skirmishes. Seat count, relations, plans, map and rules are external inputs."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import json
+from math import cos, sin, tau, ceil, dist
+from pathlib import Path
+
+from .map import Grid
+from .model import Slot
+from .rules import Rules, RESOURCES, cost, digest, integer, number
+from .run import run
+from .settlement import Governor
+from .world import World
+
+TERRAINS = ("open", "coast")
+
+
+@dataclass(frozen=True)
+class Match:
+    teams: tuple[int | None, ...] = (None, None)
+    strategies: tuple[str, ...] = ()
+    terrain: str = "open"
+    spacing: int = 36
+    limit_s: int = 3000
+    hz: int = 2
+    interval: float = 3
+    cap: int = 100
+    stock: tuple[int, ...] | None = None
+    rotation: int = 0
+
+    def __post_init__(self):
+        object.__setattr__(self, "teams", tuple(self.teams))
+        object.__setattr__(self, "strategies", tuple(self.strategies))
+        if self.strategies and len(self.strategies) != len(self.teams):
+            raise ValueError("one strategy per seat is required")
+        if self.terrain not in TERRAINS:
+            raise ValueError("unknown skirmish terrain")
+        if self.stock is not None:
+            object.__setattr__(self, "stock", cost(self.stock))
+        integer(self.spacing, 25)
+        integer(self.rotation)
+        integer(self.hz, 1)
+        integer(self.cap, 1)
+        number(self.limit_s, 0.001)
+        number(self.interval, 0.001)
+        if not float(self.interval * self.hz).is_integer():
+            raise ValueError("policy interval must align with world steps")
+        sides = {Slot(i, team).side for i, team in enumerate(self.teams, 1)}
+        if len(sides) < 2:
+            raise ValueError("a match needs at least two sides")
+
+
+def openings(source=None):
+    """Allow either a path or an in-memory JSON document for experimental plans."""
+    if isinstance(source, dict):
+        return source
+    path = Path(source) if source else Path(__file__).with_name("openings.json")
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+def _validate(book, rules, plans):
+    if book["schema"] != "sim.openings.v1":
+        raise ValueError("expected sim.openings.v1")
+    groups = ("base", "worker", "house", "port", "fisher", "field")
+    names = {book[key] for key in groups} | set(book["depots"].values())
+    names.update(name for name, *_ in book["start"])
+    names.update(name for row in book["develop"] for name in row)
+    if number(book.get("site_variation", 0)) >= 1:
+        raise ValueError("site variation must be a fraction in [0,1)")
+    tactics = book["tactics"]
+    for name in ("min_remaining", "shelter", "siege_cap"):
+        integer(tactics[name])
+    for name in ("camp_distance", "danger", "search_s"):
+        number(tactics[name], 0.001)
+    ages = len(book["labor"])
+    if not ages or len(book["develop"]) != ages or set(book["depots"]) - set(RESOURCES):
+        raise ValueError("inconsistent resource or age definitions")
+    for weights in book["labor"]:
+        if not sum(cost(weights)):
+            raise ValueError("empty economic allocation")
+    for plan in plans:
+        if plan not in book["plans"]:
+            raise ValueError(f"unknown strategy {plan!r}")
+        cfg = book["plans"][plan]
+        integer(cfg["fish"])
+        integer(cfg["wave"], 1)
+        for column in ("army", "fleet", "workers", "force"):
+            if len(cfg[column]) != ages:
+                raise ValueError(f"expected {ages} age entries in {plan}.{column}")
+        for n in cfg["workers"] + cfg["force"]:
+            integer(n)
+        names.update(name for row in cfg["army"] + cfg["fleet"] for name in row)
+    if missing := names - rules.types.keys():
+        raise ValueError(f"missing types for this opening: {sorted(missing)}")
+    if missing := set(book["upgrades"]) - rules.techs.keys():
+        raise ValueError(f"missing upgrades: {sorted(missing)}")
+
+
+def _layout(cfg, reverse):
+    """Open ground on a ring, or a single continuous coast. No hidden spawn query."""
+    n = len(cfg.teams)
+    if cfg.terrain == "coast":
+        width = 32 + (n - 1) * cfg.spacing
+        grid = Grid.plain(width, 36, water_y=20)
+        points = [(16 + i * cfg.spacing, 15) for i in range(n)]
+    else:
+        r = cfg.spacing / (2 * sin(tau / (2 * n)))
+        size = ceil(r) + 16
+        grid = Grid.plain(2 * size, 2 * size)
+        points = [
+            (size - round(r * cos(i * tau / n)), size + round(r * sin(i * tau / n))) for i in range(n)
+        ]
+    homes = {}
+    for i in range(n):
+        x, y = points[(i + cfg.rotation) % n]
+        homes[i + 1] = (grid.width - x if reverse else x, y)
+    return grid, homes
+
+
+def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
+    rules = rules or Rules.load()
+    book = openings(book)
+    plans = cfg.strategies or (book["default"],) * len(cfg.teams)
+    _validate(book, rules, plans)
+    grid, homes = _layout(cfg, reverse)
+    slots = [
+        Slot(i, team, stock=book["stock"] if cfg.stock is None else cfg.stock, cap=cfg.cap)
+        for i, team in enumerate(cfg.teams, 1)
+    ]
+    w = World(
+        grid,
+        slots,
+        seed=seed,
+        rules=rules,
+        hz=cfg.hz,
+        trace=trace,
+        limit_s=cfg.limit_s,
+        victory="conquest",
+    )
+    control = {}
+    # A shared offset makes resource variation paired even under left-right reversal.
+    offset = w.rng("sites").choice((-1, 0, 1))
+    jitter = book.get("site_variation", 0)
+    amounts = [
+        max(1, round(integer(row[3], 1) * w.rng("supply").uniform(1 - jitter, 1 + jitter)))
+        for row in book["sites"]
+    ]
+    for slot, plan in zip(slots, plans):
+        k = slot.id
+        x, y = homes[k]
+        orient = 1 if (x < grid.width / 2 or (x == grid.width / 2 and not reverse)) else -1
+        w.spawn(k, book["base"], (x, y))
+        for name, dx, dy in book["start"]:
+            w.spawn(k, name, (x + orient * dx, y + dy))
+        for row, amount in zip(book["sites"], amounts):
+            kind, dx, dy, _, *media = row
+            medium = media[0] if media else "land"
+            if medium == "water" and cfg.terrain != "coast":
+                continue
+            shift = offset if abs(dx) >= 5 else 0
+            w.resource(kind, (x + orient * (dx + shift), y + dy), amount, medium=medium)
+        rivals = [pos for i, pos in homes.items() if not w.allied(i, k)]
+        rivals.sort(key=lambda pos: dist(pos, (x, y)))
+        # Only public terrain, starting locations and rules cross the policy boundary.
+        control[k] = Governor(grid.rows, rules, book, plan, homes[k], rivals, cfg.cap)
+    return w, control
+
+
+def play(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
+    book = openings(book)
+    w, bots = setup(cfg, seed=seed, rules=rules, book=book, trace=trace, reverse=reverse)
+    result = run(w, bots, interval=cfg.interval)
+    for k, bot in bots.items():
+        result["players"][str(k)]["strategy"] = bot.name
+    result.update(mode="match", config=asdict(cfg), openings=digest(book), reverse=reverse)
+    if trace:
+        result["trace"] = w.events
+    return result
