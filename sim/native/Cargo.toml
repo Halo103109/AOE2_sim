@@ -1,0 +1,23 @@
+[package]
+name = "aoes_native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Deterministic sight, routing and motion kernels for the AOE2_BOT simulator, with a stable C ABI"
+publish = false
+
+[lib]
+name = "aoes_native"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+# No dependencies and no build script: the crate builds from std alone.
+[dependencies]
+
+# The C ABI converts panics into error codes with catch_unwind, which needs the
+# default unwinding strategy. Do not switch these profiles to panic = "abort".
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"

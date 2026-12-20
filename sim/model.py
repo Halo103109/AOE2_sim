@@ -174,6 +174,22 @@ class View:
     disabled: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class SystemsView(View):
+    """A View with private module facts. Only worlds with ``systems`` return it, so
+    observation digests of the original engine never change."""
+    partners: tuple[int, ...] = ()          # full partners: tribute, trade, shared sight
+    vision: tuple[int, ...] = ()            # seats whose sight this seat uses
+    relations: object = None                # sim.relations.RelationView of this seat only
+    quotes: tuple = ()                      # public market prices (sim.exchange.Quote)
+    routes: tuple[tuple[int, int, str, int], ...] = ()   # own (trader, handle, phase, cargo)
+    resign_pending: bool = False
+    modules: tuple[str, ...] = ()           # attached system names (public match settings)
+    objectives: object = None               # sim.objectives.ObjectiveView of this seat only
+    # (own resource handle, source name) for nodes this seat has seen, newest handle last.
+    harvest_sources: tuple[tuple[int, str], ...] = ()
+
+
 @dataclass(slots=True)
 class Player:
     slot: Slot

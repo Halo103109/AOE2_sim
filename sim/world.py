@@ -7,24 +7,40 @@ from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from math import ceil, floor
 from random import Random
 
 from . import combat, economy
 from .map import Grid
-from .model import Contact, Node, Order, Own, Player, Unit, View
+from .model import Contact, Node, Order, Own, Player, SystemsView, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
+from .systems import Systems
 
 
 class World:
     def __init__(self, grid: Grid, slots, *, seed=0, rules=None, hz=4,
-                 victory="sandbox", limit_s=300, trace=True):
+                 victory="sandbox", limit_s=300, trace=True, systems=None):
         self.grid = deepcopy(grid)
         self.rules = rules or Rules.load()
         self.seed = integer(seed)
         self.hz = integer(hz, 1)
         self.tick = 0
+        # None or {} keeps the original engine. Otherwise the endgame, when present,
+        # owns the one effective victory mode and time limit.
+        self.systems = Systems.create(systems)
+        # Direct handles to the attached modules, None when disabled. The kernel itself
+        # dispatches only through self.systems, so reassigning these never adds hooks.
+        modules = self.systems
+        self.construction = modules.construction if modules is not None else None
+        self.harvest = modules.harvest if modules is not None else None
+        self.objectives = modules.objectives if modules is not None else None
+        self.battlefield = modules.battlefield if modules is not None else None
+        # Sides that met an objective this tick (Slot.side); rewritten every tick by Systems.
+        self.goal_sides = frozenset()
+        if self.systems is not None:
+            victory = self.systems.victory(victory)
+            limit_s = self.systems.limit_s(limit_s)
         self.limit = self.ticks(number(limit_s, .001))
         if victory not in ("sandbox", "last_standing", "conquest"):
             raise ValueError("unknown victory condition")
@@ -73,6 +89,8 @@ class World:
         if not self.players or (victory != "sandbox" and
                 len({p.slot.side for p in self.players.values()}) < 2):
             raise ValueError("competitive modes require at least two different sides")
+        if self.systems is not None:
+            self.systems.bind(self)
 
     def _configure(self, p):
         """Rebuild independent seat definitions from immutable inputs in research order."""
@@ -145,17 +163,34 @@ class World:
                    garrison=garrison, foundation=foundation)
         return uid
 
-    def resource(self, kind, pos, amount, *, medium="land", farm=0):
+    def resource(self, kind, pos, amount, *, medium="land", farm=0, source=None):
+        """Create a node. ``source`` names a harvest source (requires the harvest system);
+        a field without one takes ``farm_sources[structure kind]`` when configured. Every
+        check runs before anything is created, so a refused call leaves the world as it was."""
         if kind not in RESOURCES or not self.grid.contains(pos) or medium not in ("land", "water"):
             raise ValueError("bad resource")
         if not farm and not self.grid.allows(pos, medium):
             raise ValueError("resource on invalid terrain")
+        amount = integer(amount, 1)
         # A hidden farm must not change IDs seen by another seat, including
         # when both players complete a field on the same tick.
         uid = -(1 << 64)-farm if farm else -self._next_node
         if uid in self.nodes or (farm and farm not in self.units):
             raise ValueError("invalid resource site")
-        self.nodes[uid] = Node(uid, kind, tuple(pos), integer(amount, 1), medium, farm)
+        harvest = self.systems.harvest if self.systems is not None else None
+        if source is None and farm and harvest is not None:
+            source = harvest.farm_sources.get(self.units[farm].kind)
+        if source is not None:
+            if harvest is None:
+                raise ValueError("a resource source needs the harvest system")
+            harvest.check(source, kind, medium)
+        node = self.nodes[uid] = Node(uid, kind, tuple(pos), amount, medium, farm)
+        if source is not None:
+            try:
+                harvest.register(self, node, source)
+            except Exception:
+                del self.nodes[uid]
+                raise
         if not farm:
             self._next_node += 1
         else:
@@ -167,7 +202,17 @@ class World:
         return self.players[unit.owner].types[unit.kind]
 
     def allied(self, a, b):
+        """Combat protection: same Slot side, or a relations alliance or truce."""
+        if self.systems is not None and self.systems.relations is not None:
+            return self.systems.allied(self, a, b)
         return self.players[a].slot.side == self.players[b].slot.side
+
+    def partner(self, a, b):
+        """Full partner for tribute, trade and shared sight. A truce does not qualify."""
+        if self.systems is not None and self.systems.relations is not None:
+            return self.systems.partner(self, a, b)
+        # Without relations the two coincide; delegate so an overridden allied() stays consistent.
+        return self.allied(a, b)
 
     def _refresh(self):
         if not self._dirty:
@@ -182,12 +227,17 @@ class World:
                 for j in range(int((u.y-sight)//8), int((u.y+sight)//8)+1):
                     buckets.setdefault((u.owner, i, j), []).append(watch)
 
+        # Shared sight comes only from direct partners, never from a partner's partner.
+        sharers = ({k: self.systems.vision(self, k) for k in self.players}
+                   if self.systems is not None else {})
+
         def seen(owner, point):
             x, y = point
-            for ox, oy, radius2 in buckets.get((owner, int(x//8), int(y//8)), ()):
-                dx, dy = x-ox, y-oy
-                if dx*dx + dy*dy <= radius2:
-                    return True
+            for viewer in sharers.get(owner, (owner,)):
+                for ox, oy, radius2 in buckets.get((viewer, int(x//8), int(y//8)), ()):
+                    dx, dy = x-ox, y-oy
+                    if dx*dx + dy*dy <= radius2:
+                        return True
             return False
 
         for owner, p in self.players.items():
@@ -255,19 +305,35 @@ class World:
                     for u in self.units.values() if u.owner == owner)
         building = tuple(sorted(p.handles[i] for i, site in p.work_seen.items()
                                 if i in p.visible and site in p.visible))
-        return View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
+        view = View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
                     tuple(p.stock), p.age, p.pop, p.limit, tuple(p.techs), own,
                     tuple(p.memory[k] for k in sorted(p.visible, key=p.handles.__getitem__)),
                     tuple(c for k, c in p.memory.items() if k not in p.visible),
                     tuple((sites[node], *row[1:]) for node, row in p.resources.items()), building,
                     tuple(k for k, other in self.players.items() if not other.defeated),
                     p.slot.cap, p.slot.civ, tuple(sorted(p.disabled)))
+        if self.systems is None:
+            return view
+        base = {f.name: getattr(view, f.name) for f in fields(View)}
+        return SystemsView(**base, **self.systems.view(self, owner))
 
     def _install(self, owner, order):
         p = self.players[owner]
         u = self.units.get(order.actor)
         if not u or u.owner != owner or u.inside or p.defeated:
             return "unavailable"
+        if self.systems is None:
+            return self._command(owner, p, u, order)
+        before = u.order
+        if order.verb in self.systems.verbs:
+            reason = self.systems.command(self, u, order)
+        else:
+            reason = self._command(owner, p, u, order)
+        if not reason:
+            self.systems.replaced(self, u, before)
+        return reason
+
+    def _command(self, owner, p, u, order):
         kind = order.verb
         spec = self.spec(u)
         if kind in ("train", "research", "cancel", "gather", "build", "renew", "finish", "board", "unload"):
@@ -336,8 +402,29 @@ class World:
         del self.units[unit.id]
         economy.on_death(self, unit, source)
         self._dirty = True
+        # Class-level dispatch: a subclass may override the hook; deaths never reach a
+        # per-instance attribute that only endgame clearing looks up.
+        type(self).on_removed(self, unit)
+
+    def on_removed(self, unit):
+        """One hook for every unit leaving the world: deaths (World.kill) and endgame
+        clearing (sim.endgame, after economy.on_death). Dispatches to the systems."""
+        if self.systems is not None:
+            self.systems.on_removed(self, unit)
 
     def _finish(self):
+        systems = self.systems
+        if systems is not None:
+            # Harvest decay and objective timers feed this tick's outcome (w.goal_sides).
+            systems.settle(self)
+        if systems is not None and systems.endgame is not None:
+            systems.endgame.finish(self)
+        else:
+            self._settle()
+        if systems is not None:
+            systems.finish(self)
+
+    def _settle(self):
         if self.victory != "sandbox":
             living = set()
             for u in self.units.values():
@@ -374,6 +461,8 @@ class World:
                 continue
             if u.order.verb in ("gather", "finish", "board"):
                 economy.plan(self, u, moves)
+            elif self.systems is not None and u.order.verb in self.systems.planned:
+                self.systems.plan(self, u, moves)
             elif u.order.verb != "idle":
                 combat.plan(self, u, moves, committed)
         combat.move(self, moves)
@@ -423,4 +512,5 @@ class World:
                            ages=self.ages,
                            produced=sorted(self.produced.items()), losses=sorted(self.losses.items()),
                            peak=self.peak_pop, next_node=self._next_node,
-                           rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome))
+                           rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome,
+                           **({} if self.systems is None else {"systems": self.systems.state()})))

@@ -1,0 +1,860 @@
+"""Configurable harvest sources, preparation work, decay and conservation checks.
+
+Plugs into the existing sim resource-gathering loop without mutating ``Node``
+or exposing hidden map information to seat controllers. Standard library only.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+from fractions import Fraction
+import json
+from pathlib import Path
+from types import MappingProxyType
+
+from .model import Node
+from .rules import RESOURCES, digest, integer, number
+
+CONFIG_SCHEMA = "sim.harvest.v1"
+STATE_SCHEMA = "sim.harvest.state.v1"
+MICRO = 1_000_000
+MEDIA = ("land", "water")
+DECAY_STARTS = ("none", "on_register", "on_harvest", "after_prep")
+
+_CONFIG_KEYS = frozenset({"schema", "label", "sources"})
+_SOURCE_KEYS = frozenset({
+    "kind",
+    "kinds",
+    "medium",
+    "gatherers",
+    "prep_seconds",
+    "rate_multiplier",
+    "gatherer_multipliers",
+    "decay_start",
+    "decay_rate",
+})
+_STATE_KEYS = frozenset({"schema", "config_fingerprint", "last_finish_tick", "nodes"})
+_NODE_STATE_KEYS = frozenset({
+    "id",
+    "source",
+    "kind",
+    "medium",
+    "initial_amount",
+    "renewed",
+    "collected",
+    "collected_by_owner",
+    "decayed",
+    "destroyed",
+    "prep_left",
+    "decay_active",
+    "decay_started_tick",
+    "skip_decay_tick",
+    "decay_acc",
+    "depleted",
+    "depleted_tick",
+    "tick_work_tick",
+    "tick_work_calls",
+    "tick_prep_start",
+    "tick_decay_armed",
+})
+
+
+def _to_fraction(value: int | float) -> Fraction:
+    """Convert a validated finite non-negative number to exact micro-precision rational."""
+    return Fraction(round(value * MICRO), MICRO)
+
+
+def _pair(frac: Fraction) -> list[int]:
+    return [frac.numerator, frac.denominator]
+
+
+def _parse_pair(raw, label: str) -> Fraction:
+    if (
+        not isinstance(raw, (list, tuple))
+        or len(raw) != 2
+        or type(raw[0]) is not int
+        or type(raw[1]) is not int
+        or raw[0] < 0
+        or raw[1] < 1
+    ):
+        raise ValueError(f"invalid rational pair for {label}")
+    return Fraction(raw[0], raw[1])
+
+
+def _parse_optional_tick(raw) -> int | None:
+    return None if raw is None else integer(raw, 0)
+
+
+def _parse_bool(raw, label: str) -> bool:
+    if type(raw) is not bool:
+        raise ValueError(f"expected bool for {label}")
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSpec:
+    """Immutable definition for one harvestable resource source."""
+
+    name: str
+    kinds: tuple[str, ...]
+    medium: str = "land"
+    gatherers: tuple[str, ...] | None = None
+    prep_seconds: float = 0.0
+    rate_multiplier: float = 1.0
+    gatherer_multipliers: tuple[tuple[str, float], ...] = ()
+    decay_start: str = "none"
+    decay_rate: float = 0.0
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("source name must be a non-empty string")
+        if (
+            not isinstance(self.kinds, tuple)
+            or not self.kinds
+            or not all(isinstance(k, str) and k in RESOURCES for k in self.kinds)
+            or len(set(self.kinds)) != len(self.kinds)
+        ):
+            raise ValueError(f"invalid resource kinds for source {self.name!r}")
+        if self.medium not in MEDIA:
+            raise ValueError(f"invalid medium {self.medium!r} for source {self.name!r}")
+        if self.gatherers is not None:
+            if (
+                not isinstance(self.gatherers, tuple)
+                or not self.gatherers
+                or not all(isinstance(g, str) and g for g in self.gatherers)
+                or len(set(self.gatherers)) != len(self.gatherers)
+            ):
+                raise ValueError(f"invalid gatherers for source {self.name!r}")
+        number(self.prep_seconds, 0)
+        number(self.rate_multiplier, 0)
+        if self.rate_multiplier <= 0:
+            raise ValueError(f"rate_multiplier must be > 0 for source {self.name!r}")
+        if not isinstance(self.gatherer_multipliers, tuple):
+            raise ValueError(f"invalid gatherer_multipliers for source {self.name!r}")
+        seen_g = set()
+        for g_name, mult in self.gatherer_multipliers:
+            if not isinstance(g_name, str) or not g_name or g_name in seen_g:
+                raise ValueError(f"invalid gatherer_multipliers key {g_name!r} for source {self.name!r}")
+            seen_g.add(g_name)
+            number(mult, 0)
+            if mult <= 0:
+                raise ValueError(f"gatherer multiplier must be > 0 for {self.name!r}:{g_name!r}")
+            if self.gatherers is not None and g_name not in self.gatherers:
+                raise ValueError(f"gatherer multiplier for disallowed unit {g_name!r} in {self.name!r}")
+        if self.decay_start not in DECAY_STARTS:
+            raise ValueError(f"invalid decay_start {self.decay_start!r} for source {self.name!r}")
+        number(self.decay_rate, 0)
+        if self.decay_start == "none" and self.decay_rate > 0:
+            raise ValueError(f"decay_rate > 0 requires decay_start != 'none' for source {self.name!r}")
+        if self.decay_start != "none" and self.decay_rate == 0:
+            raise ValueError(f"decay_start {self.decay_start!r} requires decay_rate > 0 for source {self.name!r}")
+
+    @property
+    def prep_work(self) -> Fraction:
+        return _to_fraction(self.prep_seconds)
+
+    @property
+    def decay_per_second(self) -> Fraction:
+        return _to_fraction(self.decay_rate)
+
+    def multiplier_for(self, unit_kind: str) -> float:
+        for name, mult in self.gatherer_multipliers:
+            if name == unit_kind:
+                return mult
+        return self.rate_multiplier
+
+    def export(self) -> dict:
+        row = {
+            "kinds": list(self.kinds),
+            "medium": self.medium,
+            "prep_seconds": self.prep_seconds,
+            "rate_multiplier": self.rate_multiplier,
+            "decay_start": self.decay_start,
+            "decay_rate": self.decay_rate,
+        }
+        if self.gatherers is not None:
+            row["gatherers"] = list(self.gatherers)
+        if self.gatherer_multipliers:
+            row["gatherer_multipliers"] = {k: v for k, v in self.gatherer_multipliers}
+        return row
+
+
+@dataclass(slots=True)
+class _NodeState:
+    id: int
+    source: str
+    kind: str
+    medium: str
+    initial_amount: int
+    renewed: int = 0
+    collected: int = 0
+    collected_by_owner: dict[int, int] = field(default_factory=dict)
+    decayed: int = 0
+    destroyed: int = 0
+    prep_left: Fraction = field(default_factory=lambda: Fraction(0))
+    decay_active: bool = False
+    decay_started_tick: int | None = None
+    skip_decay_tick: int | None = None
+    decay_acc: Fraction = field(default_factory=lambda: Fraction(0))
+    depleted: bool = False
+    depleted_tick: int | None = None
+    tick_work_tick: int | None = None
+    tick_work_calls: int = 0
+    tick_prep_start: Fraction = field(default_factory=lambda: Fraction(0))
+    tick_decay_armed: bool = False
+
+    def export(self) -> dict:
+        return {
+            "id": self.id,
+            "source": self.source,
+            "kind": self.kind,
+            "medium": self.medium,
+            "initial_amount": self.initial_amount,
+            "renewed": self.renewed,
+            "collected": self.collected,
+            "collected_by_owner": {
+                str(owner): self.collected_by_owner[owner]
+                for owner in sorted(self.collected_by_owner)
+            },
+            "decayed": self.decayed,
+            "destroyed": self.destroyed,
+            "prep_left": _pair(self.prep_left),
+            "decay_active": self.decay_active,
+            "decay_started_tick": self.decay_started_tick,
+            "skip_decay_tick": self.skip_decay_tick,
+            "decay_acc": _pair(self.decay_acc),
+            "depleted": self.depleted,
+            "depleted_tick": self.depleted_tick,
+            "tick_work_tick": self.tick_work_tick,
+            "tick_work_calls": self.tick_work_calls,
+            "tick_prep_start": _pair(self.tick_prep_start),
+            "tick_decay_armed": self.tick_decay_armed,
+        }
+
+
+def _parse_source(name: str, raw: dict) -> SourceSpec:
+    if not isinstance(name, str) or not name:
+        raise ValueError("source name must be a non-empty string")
+    if not isinstance(raw, dict):
+        raise ValueError(f"source {name!r} must be a dict")
+    unknown = set(raw) - _SOURCE_KEYS
+    if unknown:
+        raise ValueError(f"unknown fields in source {name!r}: {sorted(unknown)}")
+    if "kind" in raw and "kinds" in raw:
+        raise ValueError(f"specify either 'kind' or 'kinds' for source {name!r}, not both")
+    if "kind" in raw:
+        if not isinstance(raw["kind"], str):
+            raise ValueError(f"kind must be a string for source {name!r}")
+        kinds = (raw["kind"],)
+    elif "kinds" in raw:
+        val = raw["kinds"]
+        if not isinstance(val, (list, tuple)):
+            raise ValueError(f"kinds must be a list for source {name!r}")
+        kinds = tuple(val)
+    else:
+        raise ValueError(f"source {name!r} requires 'kind' or 'kinds'")
+
+    gatherers = raw.get("gatherers")
+    if gatherers is not None:
+        if not isinstance(gatherers, (list, tuple)):
+            raise ValueError(f"gatherers must be a list for source {name!r}")
+        gatherers = tuple(gatherers)
+
+    g_mult_raw = raw.get("gatherer_multipliers")
+    if g_mult_raw is None:
+        g_mults = ()
+    else:
+        if not isinstance(g_mult_raw, dict):
+            raise ValueError(f"gatherer_multipliers must be a dict for source {name!r}")
+        g_mults = tuple((k, g_mult_raw[k]) for k in sorted(g_mult_raw))
+
+    return SourceSpec(
+        name=name,
+        kinds=kinds,
+        medium=raw.get("medium", "land"),
+        gatherers=gatherers,
+        prep_seconds=raw.get("prep_seconds", 0),
+        rate_multiplier=raw.get("rate_multiplier", 1.0),
+        gatherer_multipliers=g_mults,
+        decay_start=raw.get("decay_start", "none"),
+        decay_rate=raw.get("decay_rate", 0),
+    )
+
+
+def default_config() -> dict:
+    """Return a fresh illustrative, uncalibrated harvest configuration dict."""
+    return {
+        "schema": CONFIG_SCHEMA,
+        "label": "research-harvest-1 (illustrative, uncalibrated)",
+        "sources": {
+            "berry": {
+                "kinds": ["food"],
+                "medium": "land",
+                "gatherers": ["villager"],
+                "prep_seconds": 0,
+                "rate_multiplier": 0.9,
+                "decay_start": "none",
+                "decay_rate": 0,
+            },
+            "farm": {
+                "kinds": ["food"],
+                "medium": "land",
+                "gatherers": ["villager"],
+                "prep_seconds": 0,
+                "rate_multiplier": 1.0,
+                "decay_start": "none",
+                "decay_rate": 0,
+            },
+            "herd": {
+                "kinds": ["food"],
+                "medium": "land",
+                "gatherers": ["villager"],
+                "prep_seconds": 1.0,
+                "rate_multiplier": 1.05,
+                "decay_start": "after_prep",
+                "decay_rate": 0.25,
+            },
+            "hunt": {
+                "kinds": ["food"],
+                "medium": "land",
+                "gatherers": ["villager"],
+                "prep_seconds": 2.5,
+                "rate_multiplier": 1.28,
+                "decay_start": "after_prep",
+                "decay_rate": 0.4,
+            },
+            "shore_fish": {
+                "kinds": ["food"],
+                "medium": "water",
+                "gatherers": ["villager", "fishing_ship"],
+                "prep_seconds": 0,
+                "rate_multiplier": 1.25,
+                "gatherer_multipliers": {"villager": 1.15, "fishing_ship": 1.35},
+                "decay_start": "none",
+                "decay_rate": 0,
+            },
+            "deep_fish": {
+                "kinds": ["food"],
+                "medium": "water",
+                "gatherers": ["fishing_ship"],
+                "prep_seconds": 0,
+                "rate_multiplier": 1.5,
+                "decay_start": "none",
+                "decay_rate": 0,
+            },
+            "forest": {
+                "kinds": ["wood"],
+                "medium": "land",
+                "gatherers": ["villager"],
+                "prep_seconds": 2.0,
+                "rate_multiplier": 1.0,
+                "decay_start": "none",
+                "decay_rate": 0,
+            },
+            "gold_vein": {
+                "kinds": ["gold"],
+                "medium": "land",
+                "gatherers": ["villager"],
+                "prep_seconds": 0,
+                "rate_multiplier": 1.0,
+                "decay_start": "none",
+                "decay_rate": 0,
+            },
+            "stone_vein": {
+                "kinds": ["stone"],
+                "medium": "land",
+                "gatherers": ["villager"],
+                "prep_seconds": 0,
+                "rate_multiplier": 1.0,
+                "decay_start": "none",
+                "decay_rate": 0,
+            },
+        },
+    }
+
+
+class Harvest:
+    """Independent harvest source, preparation, decay and accounting engine."""
+
+    def __init__(self, config: dict):
+        if not isinstance(config, dict):
+            raise ValueError("config must be a JSON dict")
+        unknown = set(config) - _CONFIG_KEYS
+        if unknown:
+            raise ValueError(f"unknown harvest config keys: {sorted(unknown)}")
+        if config.get("schema") != CONFIG_SCHEMA:
+            raise ValueError(f"expected schema {CONFIG_SCHEMA!r}")
+        label = config.get("label", CONFIG_SCHEMA)
+        if not isinstance(label, str) or not label:
+            raise ValueError("label must be a non-empty string")
+        raw_sources = config.get("sources")
+        if not isinstance(raw_sources, dict):
+            raise ValueError("sources must be a dict")
+        parsed = {}
+        for name in sorted(raw_sources):
+            parsed[name] = _parse_source(name, raw_sources[name])
+        self.label = label
+        self.sources = MappingProxyType(parsed)
+        self.fingerprint = digest(self.export())
+        # Field structure kind -> source. Parsed apart from the source config (see from_settings).
+        self.farm_sources = MappingProxyType({})
+        self._nodes: dict[int, _NodeState] = {}
+        self._last_finish_tick: int | None = None
+
+    @classmethod
+    def from_settings(cls, settings: dict | None) -> Harvest:
+        """World ``systems["harvest"]`` entry: a ``sim.harvest.v1`` config plus an optional
+        ``farm_sources`` mapping. ``None``, ``{}`` or only ``farm_sources`` select
+        :func:`default_config`. Never reads files."""
+        if settings is None:
+            settings = {}
+        if not isinstance(settings, dict):
+            raise ValueError("harvest settings must be a JSON dict")
+        config = {k: v for k, v in settings.items() if k != "farm_sources"}
+        inst = cls(config or default_config())
+        farms = settings.get("farm_sources", {})
+        if not isinstance(farms, dict):
+            raise ValueError("farm_sources must map field structure kinds to source names")
+        parsed = {}
+        for kind in sorted(farms, key=str):
+            name = farms[kind]
+            if not isinstance(kind, str) or not kind:
+                raise ValueError("farm_sources keys must be non-empty structure kinds")
+            if not isinstance(name, str) or name not in inst.sources:
+                raise ValueError(f"farm_sources[{kind!r}] names unknown source {name!r}")
+            parsed[kind] = name
+        inst.farm_sources = MappingProxyType(parsed)
+        return inst
+
+    def bind(self, w) -> None:
+        """Check ``farm_sources`` against the world's rules: dedicated supply structures whose
+        resource and medium the source accepts."""
+        for kind, name in self.farm_sources.items():
+            if kind not in w.rules.supplies:
+                raise ValueError(f"farm_sources: {kind!r} is not a resource supply structure")
+            self.check(name, w.rules.supplies[kind][0], w.rules.types[kind].medium)
+
+    def check(self, source: str, kind: str, medium: str) -> None:
+        """Raise ``ValueError`` unless ``source`` may describe a node of ``kind``/``medium``.
+        Has no side effects, so a host can validate before creating the node."""
+        if not isinstance(source, str) or source not in self.sources:
+            raise ValueError(f"unknown harvest source {source!r}")
+        spec = self.sources[source]
+        if kind not in spec.kinds:
+            raise ValueError(f"node kind {kind!r} is incompatible with source {source!r} ({spec.kinds})")
+        if medium != spec.medium:
+            raise ValueError(
+                f"node medium {medium!r} is incompatible with source {source!r} ({spec.medium!r})"
+            )
+
+    @classmethod
+    def load(cls, path: str | Path) -> Harvest:
+        return cls(json.loads(Path(path).read_text(encoding="utf8")))
+
+    @classmethod
+    def from_state(cls, config: dict, state: dict) -> Harvest:
+        inst = cls(config)
+        inst.load_state(state)
+        return inst
+
+    def export(self) -> dict:
+        return {
+            "schema": CONFIG_SCHEMA,
+            "label": self.label,
+            "sources": {name: spec.export() for name, spec in self.sources.items()},
+        }
+
+    def register(self, w, node: Node, source: str) -> None:
+        """Associate an already-created ``Node`` in ``w`` with a configured source."""
+        if not isinstance(node, Node):
+            raise ValueError("node must be a Node instance")
+        if w.nodes.get(node.id) is not node:
+            raise ValueError(f"node {node.id} is not registered in world")
+        if node.id in self._nodes:
+            raise ValueError(f"node {node.id} is already registered")
+        self.check(source, node.kind, node.medium)
+        spec = self.sources[source]
+        amount = integer(node.amount, 0)
+        active = spec.decay_start == "on_register" and spec.decay_rate > 0 and amount > 0
+        self._nodes[node.id] = _NodeState(
+            id=node.id,
+            source=source,
+            kind=node.kind,
+            medium=node.medium,
+            initial_amount=amount,
+            prep_left=spec.prep_work,
+            decay_active=active,
+            decay_started_tick=w.tick if active else None,
+            skip_decay_tick=w.tick if active else None,
+            depleted=(amount == 0),
+            depleted_tick=w.tick if amount == 0 else None,
+        )
+
+    def source(self, node_id: int) -> str | None:
+        """Return configured source identifier for ``node_id``, or ``None`` if unregistered."""
+        if type(node_id) is not int:
+            return None
+        entry = self._nodes.get(node_id)
+        return entry.source if entry is not None else None
+
+    def observed_sources(self, w, owner: int) -> dict[int, str]:
+        """Seat-local handle -> source name for nodes already seen by ``owner`` only."""
+        w._refresh()
+        player = w.players[owner]
+        visible_map = {}
+        for idx, node_id in enumerate(player.resources, 1):
+            entry = self._nodes.get(node_id)
+            if entry is not None:
+                visible_map[-idx] = entry.source
+        return visible_map
+
+    def allowed(self, w, u, node: Node) -> bool:
+        """Return whether unit ``u`` is permitted to harvest ``node``."""
+        if not isinstance(node, Node):
+            return False
+        player = w.players.get(u.owner)
+        if player is None or player.defeated:
+            return False
+        unit_spec = player.types.get(u.kind)
+        if unit_spec is None or unit_spec.footprint or u.inside or u.builders_needed:
+            return False
+        if node.kind not in unit_spec.gathers:
+            return False
+        entry = self._nodes.get(node.id)
+        if entry is None:
+            return node.medium == unit_spec.medium
+        spec = self.sources[entry.source]
+        if node.kind not in spec.kinds or node.medium != spec.medium:
+            return False
+        if spec.gatherers is not None:
+            return u.kind in spec.gatherers
+        return node.medium == unit_spec.medium
+
+    def work(self, w, u, node: Node, base: int) -> int:
+        """Return non-negative integer micro-units contributed by ``u`` this tick.
+
+        The host converts accumulated work into integer units, deducts ``node.amount``,
+        and credits ``u.cargo``. This method never deducts inventory itself.
+        """
+        base = integer(base, 0)
+        if not isinstance(node, Node):
+            raise ValueError("node must be a Node instance")
+        if base == 0 or node.amount <= 0 or not self.allowed(w, u, node):
+            return 0
+        entry = self._nodes.get(node.id)
+        if entry is None:
+            return base
+        spec = self.sources[entry.source]
+        if entry.tick_work_tick != w.tick:
+            entry.tick_work_tick = w.tick
+            entry.tick_work_calls = 0
+            entry.tick_prep_start = entry.prep_left
+            entry.tick_decay_armed = False
+        entry.tick_work_calls += 1
+        if spec.decay_start == "on_harvest":
+            self._arm(w, entry)
+
+        eff = round(base * spec.multiplier_for(u.kind))
+        dt = Fraction(1, w.hz)
+        if entry.prep_left >= dt:
+            # Preparation is person-seconds: each worker present this tick spends dt of it.
+            entry.prep_left -= dt
+            if entry.prep_left == 0 and spec.decay_start == "after_prep":
+                self._arm(w, entry)
+            return 0
+        # Only the part of the tick left after preparation produces work.
+        share = (dt - entry.prep_left) / dt
+        entry.prep_left = Fraction(0)
+        if spec.decay_start == "after_prep":
+            self._arm(w, entry)
+        return (eff * share.numerator) // share.denominator
+
+    @staticmethod
+    def _arm(w, entry: _NodeState) -> None:
+        if not entry.decay_active:
+            entry.decay_active = True
+            entry.decay_started_tick = w.tick
+            entry.tick_decay_armed = True
+
+    def on_collect(self, w, u, node: Node, units: int) -> None:
+        """Optional host callback after deducting ``units`` from ``node.amount`` for accounting."""
+        units = integer(units, 0)
+        if not isinstance(node, Node):
+            raise ValueError("node must be a Node instance")
+        if node.amount < 0:
+            raise ValueError(f"negative remaining amount on node {node.id}")
+        if units == 0:
+            return
+        entry = self._nodes.get(node.id)
+        if entry is None:
+            return
+        entry.collected += units
+        entry.collected_by_owner[u.owner] = entry.collected_by_owner.get(u.owner, 0) + units
+
+    def on_renew(self, w, node: Node, added: int) -> None:
+        """Optional host callback after replenishing a registered supply node (e.g. farm)."""
+        added = integer(added, 1)
+        if not isinstance(node, Node):
+            raise ValueError("node must be a Node instance")
+        entry = self._nodes.get(node.id)
+        if entry is None:
+            return
+        spec = self.sources[entry.source]
+        entry.renewed += added
+        entry.depleted = False
+        entry.depleted_tick = None
+        entry.prep_left = spec.prep_work
+        entry.decay_acc = Fraction(0)
+        active = spec.decay_start == "on_register" and spec.decay_rate > 0 and node.amount > 0
+        entry.decay_active = active
+        entry.decay_started_tick = w.tick if active else None
+        entry.skip_decay_tick = w.tick if active else None
+        entry.tick_work_tick = None
+        entry.tick_work_calls = 0
+        entry.tick_prep_start = Fraction(0)
+        entry.tick_decay_armed = False
+
+    def on_destroy(self, w, node: Node, lost: int) -> None:
+        """Optional host callback when a registered supply site is destroyed and loses ``lost`` units."""
+        lost = integer(lost, 0)
+        if not isinstance(node, Node):
+            raise ValueError("node must be a Node instance")
+        entry = self._nodes.get(node.id)
+        if entry is None:
+            return
+        entry.destroyed += lost
+        if node.amount == 0 and not entry.depleted:
+            entry.depleted = True
+            entry.depleted_tick = w.tick
+            entry.decay_acc = Fraction(0)
+
+    def finish(self, w) -> tuple[dict, ...]:
+        """Process end-of-tick decay and depletion events. Idempotent per tick."""
+        if self._last_finish_tick == w.tick:
+            return ()
+        self._last_finish_tick = w.tick
+        emitted: list[dict] = []
+        dt = Fraction(1, w.hz)
+
+        for node_id in sorted(self._nodes):
+            entry = self._nodes[node_id]
+            node = w.nodes.get(node_id)
+            if node is None:
+                continue
+            if node.amount < 0:
+                raise AssertionError(f"negative node amount for {node_id}: {node.amount}")
+
+            spec = self.sources[entry.source]
+            decayed_this_tick = 0
+            if node.amount > 0 and entry.decay_active and spec.decay_rate > 0:
+                if entry.skip_decay_tick == w.tick:
+                    decay_dt = Fraction(0)
+                elif entry.tick_decay_armed and entry.tick_work_tick == w.tick and spec.decay_start == "after_prep":
+                    decay_dt = dt - entry.tick_prep_start / entry.tick_work_calls
+                    if decay_dt < 0:
+                        decay_dt = Fraction(0)
+                else:
+                    decay_dt = dt
+
+                if decay_dt > 0:
+                    entry.decay_acc += spec.decay_per_second * decay_dt
+                    whole = int(entry.decay_acc)
+                    if whole > 0:
+                        lost = min(node.amount, whole)
+                        node.amount -= lost
+                        entry.decayed += lost
+                        entry.decay_acc = Fraction(0) if node.amount == 0 else entry.decay_acc - lost
+                        decayed_this_tick = lost
+                        w._dirty = True
+                        w.event(
+                            "harvest_decay",
+                            node.id,
+                            source=entry.source,
+                            resource=node.kind,
+                            amount=lost,
+                            remaining=node.amount,
+                        )
+                        emitted.append({
+                            "tick": w.tick,
+                            "event": "harvest_decay",
+                            "node": node.id,
+                            "source": entry.source,
+                            "resource": node.kind,
+                            "amount": lost,
+                            "remaining": node.amount,
+                        })
+
+            if node.amount == 0 and not entry.depleted:
+                entry.depleted = True
+                entry.depleted_tick = w.tick
+                entry.decay_acc = Fraction(0)
+                cause = "decay" if decayed_this_tick > 0 else "harvest"
+                w.event(
+                    "harvest_depleted",
+                    node.id,
+                    source=entry.source,
+                    resource=node.kind,
+                    cause=cause,
+                    collected=entry.collected,
+                    decayed=entry.decayed,
+                )
+                emitted.append({
+                    "tick": w.tick,
+                    "event": "harvest_depleted",
+                    "node": node.id,
+                    "source": entry.source,
+                    "resource": node.kind,
+                    "cause": cause,
+                    "collected": entry.collected,
+                    "decayed": entry.decayed,
+                })
+
+            # Clear per-tick transient fields once finish completes for this tick.
+            entry.tick_work_tick = None
+            entry.tick_work_calls = 0
+            entry.tick_prep_start = Fraction(0)
+            entry.tick_decay_armed = False
+            if entry.skip_decay_tick is not None and entry.skip_decay_tick <= w.tick:
+                entry.skip_decay_tick = None
+
+        return tuple(emitted)
+
+    def audit(self, w) -> None:
+        """Double-entry conservation checks for all registered nodes and non-negative balances."""
+        for node_id, node in w.nodes.items():
+            if type(node.amount) is not int or node.amount < 0:
+                raise AssertionError(f"invalid amount {node.amount!r} on node {node_id}")
+        for node_id, entry in self._nodes.items():
+            if node_id not in w.nodes:
+                raise AssertionError(f"registered node {node_id} missing from world")
+            node = w.nodes[node_id]
+            if entry.prep_left < 0 or entry.decay_acc < 0:
+                raise AssertionError(f"negative accumulator on node {node_id}")
+            if sum(entry.collected_by_owner.values()) != entry.collected:
+                raise AssertionError(f"per-owner collection mismatch on node {node_id}")
+            supply = entry.initial_amount + entry.renewed
+            accounted = node.amount + entry.collected + entry.decayed + entry.destroyed
+            if supply != accounted:
+                raise AssertionError(
+                    f"conservation mismatch on node {node_id} ({entry.source}): "
+                    f"supply={supply} != remaining({node.amount}) + collected({entry.collected}) "
+                    f"+ decayed({entry.decayed}) + destroyed({entry.destroyed})"
+                )
+
+    def state(self) -> dict:
+        """Return a complete, fresh JSON-serializable state snapshot."""
+        return {
+            "schema": STATE_SCHEMA,
+            "config_fingerprint": self.fingerprint,
+            "last_finish_tick": self._last_finish_tick,
+            "nodes": {
+                str(node_id): self._nodes[node_id].export()
+                for node_id in sorted(self._nodes)
+            },
+        }
+
+    def load_state(self, state: dict) -> None:
+        """Restore complete internal state from a ``state()`` dict."""
+        if not isinstance(state, dict):
+            raise ValueError("state must be a dict")
+        unknown = set(state) - _STATE_KEYS
+        if unknown:
+            raise ValueError(f"unknown harvest state keys: {sorted(unknown)}")
+        if state.get("schema") != STATE_SCHEMA:
+            raise ValueError(f"expected state schema {STATE_SCHEMA!r}")
+        if state.get("config_fingerprint") != self.fingerprint:
+            raise ValueError("state config_fingerprint does not match current Harvest config")
+        last_finish_tick = _parse_optional_tick(state.get("last_finish_tick"))
+        raw_nodes = state.get("nodes")
+        if not isinstance(raw_nodes, dict):
+            raise ValueError("state nodes must be a dict")
+
+        restored: dict[int, _NodeState] = {}
+        for key, row in raw_nodes.items():
+            if not isinstance(key, str) or not isinstance(row, dict):
+                raise ValueError("invalid node state entry")
+            if set(row) != _NODE_STATE_KEYS:
+                raise ValueError(f"invalid keys in node state {key!r}")
+            node_id = row["id"]
+            if type(node_id) is not int or str(node_id) != key:
+                raise ValueError(f"node id mismatch for key {key!r}")
+            src_name = row["source"]
+            if not isinstance(src_name, str) or src_name not in self.sources:
+                raise ValueError(f"unknown source {src_name!r} in state")
+            spec = self.sources[src_name]
+            kind = row["kind"]
+            medium = row["medium"]
+            if kind not in spec.kinds or medium != spec.medium:
+                raise ValueError(f"incompatible kind/medium in state for node {node_id}")
+            raw_by_owner = row["collected_by_owner"]
+            if not isinstance(raw_by_owner, dict):
+                raise ValueError("collected_by_owner must be a dict")
+            by_owner: dict[int, int] = {}
+            for ok, ov in raw_by_owner.items():
+                if not isinstance(ok, str):
+                    raise ValueError("owner key must be a string")
+                try:
+                    oid = int(ok)
+                except ValueError as exc:
+                    raise ValueError(f"invalid owner key {ok!r}") from exc
+                if str(oid) != ok or oid < 1:
+                    raise ValueError(f"invalid owner key {ok!r}")
+                by_owner[oid] = integer(ov, 0)
+            collected = integer(row["collected"], 0)
+            if sum(by_owner.values()) != collected:
+                raise ValueError(f"collected_by_owner sum mismatch for node {node_id}")
+            entry = _NodeState(
+                id=node_id,
+                source=src_name,
+                kind=kind,
+                medium=medium,
+                initial_amount=integer(row["initial_amount"], 0),
+                renewed=integer(row["renewed"], 0),
+                collected=collected,
+                collected_by_owner=by_owner,
+                decayed=integer(row["decayed"], 0),
+                destroyed=integer(row["destroyed"], 0),
+                prep_left=_parse_pair(row["prep_left"], "prep_left"),
+                decay_active=_parse_bool(row["decay_active"], "decay_active"),
+                decay_started_tick=_parse_optional_tick(row["decay_started_tick"]),
+                skip_decay_tick=_parse_optional_tick(row["skip_decay_tick"]),
+                decay_acc=_parse_pair(row["decay_acc"], "decay_acc"),
+                depleted=_parse_bool(row["depleted"], "depleted"),
+                depleted_tick=_parse_optional_tick(row["depleted_tick"]),
+                tick_work_tick=_parse_optional_tick(row["tick_work_tick"]),
+                tick_work_calls=integer(row["tick_work_calls"], 0),
+                tick_prep_start=_parse_pair(row["tick_prep_start"], "tick_prep_start"),
+                tick_decay_armed=_parse_bool(row["tick_decay_armed"], "tick_decay_armed"),
+            )
+            if (
+                entry.prep_left > spec.prep_work
+                or entry.tick_prep_start > spec.prep_work
+                or entry.decay_acc >= 1
+                or (entry.decay_active and spec.decay_start == "none")
+                or (entry.decay_active != (entry.decay_started_tick is not None))
+                or (entry.tick_decay_armed and (entry.tick_work_tick is None or entry.tick_work_calls < 1))
+                or (entry.tick_work_tick is None and entry.tick_work_calls != 0)
+                or (entry.depleted != (entry.depleted_tick is not None))
+            ):
+                raise ValueError(f"inconsistent harvest state for node {node_id}")
+            restored[node_id] = entry
+
+        self._nodes = restored
+        self._last_finish_tick = last_finish_tick
+
+    def __deepcopy__(self, memo):
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        clone.label = self.label
+        clone.sources = self.sources
+        clone.fingerprint = self.fingerprint
+        clone.farm_sources = self.farm_sources
+        clone._nodes = deepcopy(self._nodes, memo)
+        clone._last_finish_tick = self._last_finish_tick
+        return clone
+
+    def fork(self) -> Harvest:
+        return deepcopy(self)
+
+    def checksum(self) -> str:
+        return digest(self.state())
