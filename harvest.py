@@ -396,8 +396,56 @@ class Harvest:
         self.label = label
         self.sources = MappingProxyType(parsed)
         self.fingerprint = digest(self.export())
+        # Field structure kind -> source. Parsed apart from the source config (see from_settings).
+        self.farm_sources = MappingProxyType({})
         self._nodes: dict[int, _NodeState] = {}
         self._last_finish_tick: int | None = None
+
+    @classmethod
+    def from_settings(cls, settings: dict | None) -> Harvest:
+        """World ``systems["harvest"]`` entry: a ``sim.harvest.v1`` config plus an optional
+        ``farm_sources`` mapping. ``None``, ``{}`` or only ``farm_sources`` select
+        :func:`default_config`. Never reads files."""
+        if settings is None:
+            settings = {}
+        if not isinstance(settings, dict):
+            raise ValueError("harvest settings must be a JSON dict")
+        config = {k: v for k, v in settings.items() if k != "farm_sources"}
+        inst = cls(config or default_config())
+        farms = settings.get("farm_sources", {})
+        if not isinstance(farms, dict):
+            raise ValueError("farm_sources must map field structure kinds to source names")
+        parsed = {}
+        for kind in sorted(farms, key=str):
+            name = farms[kind]
+            if not isinstance(kind, str) or not kind:
+                raise ValueError("farm_sources keys must be non-empty structure kinds")
+            if not isinstance(name, str) or name not in inst.sources:
+                raise ValueError(f"farm_sources[{kind!r}] names unknown source {name!r}")
+            parsed[kind] = name
+        inst.farm_sources = MappingProxyType(parsed)
+        return inst
+
+    def bind(self, w) -> None:
+        """Check ``farm_sources`` against the world's rules: dedicated supply structures whose
+        resource and medium the source accepts."""
+        for kind, name in self.farm_sources.items():
+            if kind not in w.rules.supplies:
+                raise ValueError(f"farm_sources: {kind!r} is not a resource supply structure")
+            self.check(name, w.rules.supplies[kind][0], w.rules.types[kind].medium)
+
+    def check(self, source: str, kind: str, medium: str) -> None:
+        """Raise ``ValueError`` unless ``source`` may describe a node of ``kind``/``medium``.
+        Has no side effects, so a host can validate before creating the node."""
+        if not isinstance(source, str) or source not in self.sources:
+            raise ValueError(f"unknown harvest source {source!r}")
+        spec = self.sources[source]
+        if kind not in spec.kinds:
+            raise ValueError(f"node kind {kind!r} is incompatible with source {source!r} ({spec.kinds})")
+        if medium != spec.medium:
+            raise ValueError(
+                f"node medium {medium!r} is incompatible with source {source!r} ({spec.medium!r})"
+            )
 
     @classmethod
     def load(cls, path: str | Path) -> Harvest:
@@ -424,17 +472,8 @@ class Harvest:
             raise ValueError(f"node {node.id} is not registered in world")
         if node.id in self._nodes:
             raise ValueError(f"node {node.id} is already registered")
-        if not isinstance(source, str) or source not in self.sources:
-            raise ValueError(f"unknown harvest source {source!r}")
+        self.check(source, node.kind, node.medium)
         spec = self.sources[source]
-        if node.kind not in spec.kinds:
-            raise ValueError(
-                f"node kind {node.kind!r} is incompatible with source {source!r} ({spec.kinds})"
-            )
-        if node.medium != spec.medium:
-            raise ValueError(
-                f"node medium {node.medium!r} is incompatible with source {source!r} ({spec.medium!r})"
-            )
         amount = integer(node.amount, 0)
         active = spec.decay_start == "on_register" and spec.decay_rate > 0 and amount > 0
         self._nodes[node.id] = _NodeState(
@@ -809,6 +848,7 @@ class Harvest:
         clone.label = self.label
         clone.sources = self.sources
         clone.fingerprint = self.fingerprint
+        clone.farm_sources = self.farm_sources
         clone._nodes = deepcopy(self._nodes, memo)
         clone._last_finish_tick = self._last_finish_tick
         return clone

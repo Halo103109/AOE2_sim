@@ -1167,6 +1167,9 @@ class Objectives:
         Never modifies ``w.outcome``.
         """
         self._ensure_valid(w)
+        if self._last_tick and w.tick <= self._last_tick:
+            # A second call would count hold time and pay income twice for one tick.
+            raise ValueError("objectives finish() runs once per tick, after the world steps")
         self._last_tick = w.tick
 
         # Cleanup any holders removed without on_death
@@ -1271,6 +1274,16 @@ class Objectives:
             self._sync_sight(w, owner)
 
         return winners
+
+    def sync(self, w) -> None:
+        """Refresh every seat's objective memory from the world's current sight.
+
+        Idempotent for an unchanged world. A host calls it once at the very end of a tick,
+        after eliminations and diplomacy, so a later ``observe`` never changes the state."""
+        self._ensure_valid(w)
+        w._refresh()
+        for owner in sorted(w.players):
+            self._sync_sight(w, owner)
 
     def state(self) -> dict:
         """Return a fully JSON-serializable snapshot of all objective state."""
