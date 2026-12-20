@@ -2,6 +2,7 @@
   "schema": "sim.openings.v1",
   "site_variation": 0.08,
   "tactics": {"camp_distance":5,"min_remaining":220,"shelter":8,"danger":6,"search_s":120,"siege_cap":4},
+  "economy": {"workers_per_site":8,"fishers_per_site":3,"recovery_woodcutters":3},
   "stock": [200, 200, 100, 150],
   "base": "town_center", "house": "house", "worker": "villager",
   "fisher": "fishing_ship", "port": "dock", "field": "farm",

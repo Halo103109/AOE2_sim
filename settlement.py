@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from math import dist, floor
 from .map import Grid, CARDINAL
 from .model import Order
-from .rules import RESOURCES
+from .rules import RESOURCES, integer
 
 
 class Governor:
@@ -15,6 +15,14 @@ class Governor:
         self.rules, self.book, self.name = rules, book, name
         self.home, self.opponents, self.cap = home, tuple(opponents), cap
         self.config = book["plans"][name]
+        economy = book.get("economy", {})
+        if not isinstance(economy, dict):
+            raise ValueError("expected economy settings")
+        self.limits = {
+            "land": integer(economy.get("workers_per_site", 8), 1),
+            "water": integer(economy.get("fishers_per_site", 3), 1),
+        }
+        self.woodcutters = integer(economy.get("recovery_woodcutters", 3), 1)
         self.shore = next((i for i, row in enumerate(terrain) if "~" in row), None)
 
     def __call__(self, view):
@@ -40,6 +48,11 @@ class Decisions:
         self.land = []
         self.ships = []
         self.nodes = defaultdict(list)
+        self.known = {n[0]: n for n in view.resources}
+        self.fields = {u.resource_id: u for u in view.own if u.resource_id}
+        self.claims = {u.order.target for u in view.own if u.order.verb == "gather"}
+        self.slots = {}
+        self.wood_floor = 0
         for u in view.own:
             self.by_type[u.kind].append(u)
             if u.finished:
@@ -53,8 +66,16 @@ class Decisions:
             if not spec.gathers and not u.inside and spec.speed and spec.attack:
                 (self.land if spec.medium == "land" else self.ships).append(u)
         for node in view.resources:
-            if node[3]:
-                self.nodes[node[4], node[1]].append(node)
+            target, kind, _, amount, medium, _ = node
+            if not amount or (target in self.fields and not self.fields[target].finished):
+                continue
+            role = self.book["worker" if medium == "land" else "fisher"]
+            if kind not in self.types[role].gathers:
+                continue
+            self.nodes[medium, kind].append(node)
+            capacity = self.types[role].capacity
+            trips = (amount + capacity - 1) // capacity
+            self.slots[target] = 1 if target in self.fields else min(gov.limits[medium], trips)
         for values in self.nodes.values():
             values.sort(key=lambda node: dist(node[2], gov.home))
         self.workers = [
@@ -62,6 +83,50 @@ class Decisions:
             for u in self.by_type[self.book["worker"]]
             if not u.inside and u.order.verb not in ("finish", "board")
         ]
+
+    def quotas(self, count, capacity, held=None, *, wood=0):
+        """Allocate only open positions, accounting for workers already committed."""
+        held = held or Counter()
+        weights = dict(zip(RESOURCES, self.book["labor"][self.age]))
+        quota = Counter(wood=min(count, capacity["wood"], max(0, wood - held["wood"])))
+        for _ in range(count - quota["wood"]):
+            choices = [k for k in RESOURCES if weights[k] and quota[k] < capacity[k]]
+            if not choices:
+                break
+            kind = max(choices, key=lambda k: weights[k] / (held[k] + quota[k] + 1))
+            quota[kind] += 1
+        return quota
+
+    def recovery(self):
+        """Find the next investment needed to cover the food workforce."""
+        field = self.book["field"]
+        item = self.types[field]
+        supply = self.gov.rules.supplies.get(field)
+        if (
+            not supply
+            or supply[0] != "food"
+            or "food" not in self.types[self.book["worker"]].gathers
+            or item.medium != "land"
+            or item.age > self.view.age
+        ):
+            return None
+        capacity = Counter(
+            {kind: sum(self.slots[n[0]] for n in self.nodes["land", kind]) for kind in RESOURCES}
+        )
+        pending = sum(not u.finished for u in self.by_type[field])
+        count = sum(u.id not in self.sent for u in self.workers) + pending
+        food = capacity["food"] + pending
+        capacity["food"] = count
+        if self.quotas(count, capacity)["food"] <= food:
+            return None
+        # Prerequisites can have been lost well after the opening build order.
+        for name in item.requires:
+            if name not in self.complete:
+                if name not in self.types or not self.types[name].footprint:
+                    return None
+                if not self.items[name]:
+                    return name
+        return field
 
     def send(self, unit, verb, target=0, *, point=None, item=""):
         if unit.id in self.sent:
@@ -108,7 +173,8 @@ class Decisions:
             if block:
                 cells = grid.footprint(u.pos, block)
                 occupied.update(cells)
-                margin.update((x + dx, y + dy) for x, y in cells for dx, dy in CARDINAL)
+                if name != self.book["field"] or u.kind != name:
+                    margin.update((x + dx, y + dy) for x, y in cells for dx, dy in CARDINAL)
             else:
                 occupied.add((floor(u.pos[0]), floor(u.pos[1])))
         occupied.update((floor(x), floor(y)) for _, _, (x, y), n, *_ in self.view.resources if n)
@@ -142,44 +208,70 @@ class Decisions:
             return None, set()
         return min(candidates, key=lambda pair: pair[0])[1], occupied
 
+    def builder(self, available, point):
+        def rank(u):
+            # Keep a builder who is already approaching this site.
+            distance = round(dist(u.pos, point), 6)
+            sight = self.types[u.kind].sight
+            moving = u.order.verb == "move" and dist(u.order.point, point) <= sight
+            farmer = u.order.verb == "gather" and u.order.target in self.fields
+            return farmer, not moving, u.order.verb == "gather", distance, u.id
+
+        return min(available, key=rank)
+
     def build(self):
         base, house = self.book["base"], self.book["house"]
-        available = [u for u in self.workers if u.id not in self.sent]
+        field = self.book["field"]
+        rescue = self.recovery()
+        if rescue:
+            wood = self.types[rescue].cost[1]
+            arriving = sum(u.cargo for u in self.workers if u.cargo_kind == "wood")
+            if self.budget[1] + arriving >= wood or self.nodes["land", "wood"]:
+                self.wood_floor = wood
+        available = [
+            u
+            for u in self.workers
+            if u.id not in self.sent and not (u.order.verb == "gather" and u.cargo)
+        ]
         if not available:
             return
         working = {u.order.target for u in self.view.own if u.order.verb == "finish"}
         pending = [u for u in self.view.own if not u.finished]
         for f in pending:
             if f.id not in working:
-                self.send(min(available, key=lambda u: dist(u.pos, f.pos)), "finish", f.id)
+                self.send(self.builder(available, f.pos), "finish", f.id)
                 return
-        if len(pending) >= max(1, len(available) // 8):
+        if len(pending) >= max(1, len(self.workers) // 8):
             return
         home = self.gov.home
         shore = self.gov.shore
         choices = []
+        if not self.items[base]:
+            choices.append((base, home))
+        if rescue:
+            choices.append((rescue, home))
         capacity = self.view.limit + sum(self.types[u.kind].housing for u in pending)
         if capacity < self.gov.cap and capacity - self.used <= max(1, self.view.age):
             choices.append((house, home))
-        if not self.items[base]:
-            choices.append((base, home))
         for name in self.book["develop"][self.age]:
             if not self.items[name]:
                 choices.append((name, home))
         if shore and not self.items[self.book["port"]]:
             choices.append((self.book["port"], (home[0], shore + 1.5)))
-        if sum(n[3] for n in self.nodes["land", "food"]) < 170:
-            choices.append((self.book["field"], home))
         # Expand when the working patch moves beyond the previous drop-offs.
         for kind, depot in self.book["depots"].items():
-            nodes = self.nodes["land", kind]
-            if not nodes or nodes[0][3] < self.opts["min_remaining"]:
+            if not self.items[depot]:
                 continue
-            node = nodes[0][2]
-            if self.items[depot] and all(
-                dist(u.pos, node) >= self.opts["camp_distance"] for u in self.by_type[depot]
-            ):
-                choices.append((depot, node))
+            for target, _, pos, amount, *_ in self.nodes["land", kind]:
+                if (
+                    target in self.fields
+                    or target not in self.claims
+                    or amount < self.opts["min_remaining"]
+                ):
+                    continue
+                if all(dist(u.pos, pos) >= self.opts["camp_distance"] for u in self.by_type[depot]):
+                    choices.append((depot, pos))
+                    break
         producers = Counter(self.types[name].producer for name in self.plan["army"][self.age])
         for name in producers:
             if not self.items[name]:
@@ -194,19 +286,54 @@ class Decisions:
             s = self.types[name]
             if not self.affordable(s):
                 continue
+            if (
+                name != rescue
+                and self.items[base]
+                and s.cost[1] > max(0, self.budget[1] - self.wood_floor)
+            ):
+                continue
+            if name == field:
+                spent = [
+                    u
+                    for target, u in self.fields.items()
+                    if u.kind == field
+                    and u.finished
+                    and target in self.known
+                    and not self.known[target][3]
+                ]
+                free = [u for u in spent if u.resource_id not in self.claims]
+                if free:
+                    site = min(free, key=lambda u: dist(u.pos, home))
+                    self.send(self.builder(available, site.pos), "renew", site.id)
+                    self.pay(s)
+                    self.wood_floor = 0
+                    return
+                if spent:
+                    # The last load still owns the site. Wait for a new observation.
+                    continue
             if name in self.book["depots"].values() and desired == home:
                 for kind in s.accepts:
-                    if self.nodes["land", kind]:
-                        desired = self.nodes["land", kind][0][2]
+                    sites = [n for n in self.nodes["land", kind] if n[0] not in self.fields]
+                    if sites:
+                        desired = sites[0][2]
                         break
             p, occupied = self.site(name, desired)
             if not p:
                 continue
-            u = min(available, key=lambda worker: (dist(worker.pos, p), worker.cargo, worker.id))
+            if (
+                name in self.book["depots"].values()
+                and self.items[name]
+                and dist(p, desired) >= self.opts["camp_distance"]
+            ):
+                continue
+            u = self.builder(available, p)
             if dist(u.pos, p) <= self.types[u.kind].sight:
                 self.send(u, "build", point=p, item=name)
                 self.pay(s)
+                if name == rescue:
+                    self.wood_floor = 0
             else:
+                occupied.update(self.gov.grid.footprint(p, s.footprint))
                 approach = self.gov.grid.around(
                     p, self.types[u.kind].sight, "land", occupied, self.gov.facing
                 )
@@ -215,40 +342,63 @@ class Decisions:
                 self.send(u, "move", point=min(approach, key=lambda q: dist(q, u.pos)))
             break
 
+    def assign_sites(self, workers, medium):
+        """Keep paid trips and existing claims. Redistribute surplus workers only."""
+        sites = {kind: self.nodes[medium, kind] for kind in RESOURCES}
+        free = dict(self.slots)
+        for target in self.claims & self.fields.keys():
+            if target in free:
+                free[target] = 0  # A new owner can take over on the next observation.
+        held = Counter()
+        candidates = []
+        for u in workers:
+            if u.id in self.sent or u.inside or u.order.verb in ("finish", "board"):
+                continue
+            target = u.order.target
+            current = self.known.get(target) if u.order.verb == "gather" else None
+            if current and (u.cargo or (target in self.fields and target in free)):
+                if target in free:
+                    held[current[1]] += 1
+                    free[target] = max(0, free[target] - 1)
+                continue
+            candidates.append((u, current))
+
+        capacity = Counter({k: sum(free[n[0]] for n in nodes) for k, nodes in sites.items()})
+        if medium == "water":
+            quota = Counter(food=min(len(candidates), capacity["food"]))
+        else:
+            wood = self.gov.woodcutters if self.budget[1] < self.wood_floor else 0
+            quota = self.quotas(len(candidates), capacity, held, wood=wood)
+
+        idle = []
+        for u, current in candidates:
+            if current and quota[current[1]] and free.get(current[0], 0):
+                quota[current[1]] -= 1
+                free[current[0]] -= 1
+            else:
+                idle.append(u)
+        for u in idle:
+            kind = max(RESOURCES, key=lambda k: quota[k])
+            if not quota[kind]:
+                if u.order.verb == "gather":
+                    self.send(u, "idle")
+                continue
+            node = min(
+                (n for n in sites[kind] if free[n[0]]),
+                key=lambda n: (n[0] not in self.fields, round(dist(u.pos, n[2]), 6)),
+            )
+            self.send(u, "gather", node[0])
+            free[node[0]] -= 1
+            quota[kind] -= 1
+
     def gather(self):
-        weights = self.book["labor"][self.age]
-        goods = {k: v for k, v in zip(RESOURCES, weights) if v and self.nodes["land", k]}
-        if goods:
-            quota = Counter()
-            for _ in self.workers:
-                kind = max(goods, key=lambda k: goods[k] / (quota[k] + 1))
-                quota[kind] += 1
-            idle = []
-            # Keep the current assignment when possible instead of reshuffling every worker.
-            for u in self.workers:
-                if u.id in self.sent:
-                    continue
-                current = next(
-                    (
-                        k
-                        for k in goods
-                        if u.order.verb == "gather" and u.order.target == self.nodes["land", k][0][0]
-                    ),
-                    None,
-                )
-                if current and quota[current]:
-                    quota[current] -= 1
-                else:
-                    idle.append(u)
-            for u in idle:
-                k = max(goods, key=lambda name: quota[name])
-                quota[k] -= 1
-                self.send(u, "gather", self.nodes["land", k][0][0])
-        for u in self.by_type[self.book["fisher"]]:
-            if self.nodes["water", "food"]:
-                self.send(u, "gather", self.nodes["water", "food"][0][0])
+        self.assign_sites(self.workers, "land")
+        fishers = self.by_type[self.book["fisher"]]
+        if fishers:
+            self.assign_sites(fishers, "water")
 
     def produce(self):
+        self.budget[1] = max(0, self.budget[1] - self.wood_floor)
         worker, fisher = self.book["worker"], self.book["fisher"]
         age = self.age
         if self.items[worker] < self.plan["workers"][age]:
