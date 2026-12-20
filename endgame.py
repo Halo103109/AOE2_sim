@@ -32,6 +32,7 @@ DEFAULTS = {
     "resign": {"allowed": True, "mode": "remove"},
     "eliminated": "keep",           # "keep" (legacy), "remove" or "kill"
     "wonder": None,                 # {"kinds": [...], "hold_s": s, "tie": "draw"|"continue"}
+    "objective": {"tie": "draw"},   # used only when the world carries w.objectives
     "time": {"limit_s": None, "tiebreak": "timeout"},
     "score": {"weights": {"units": 1, "buildings": 1, "delivered": 1},
               "aggregate": "sum", "margin": 0},
@@ -122,6 +123,13 @@ def normalize(config):
                          "tie": _choice(wonder.get("tie", "draw"), ("draw", "continue"),
                                         "wonder.tie")}
 
+    if "objective" in config:
+        objective = config["objective"]
+        _keys(objective, DEFAULTS["objective"], "objective")
+        if "tie" in objective:
+            out["objective"]["tie"] = _choice(objective["tie"], ("draw", "continue"),
+                                              "objective.tie")
+
     if "time" in config:
         time = config["time"]
         _keys(time, DEFAULTS["time"], "time")
@@ -177,9 +185,16 @@ class Endgame:
 
     def _bind(self, w):
         types = w.rules.types
-        # Derived from the rules every time, so they never enter the saved state.
-        self._makers = frozenset(s.producer for s in types.values() if s.producer)
-        self._recovery = frozenset(s.producer for s in types.values() if s.producer and s.gathers)
+        # Derived from the rules every time, so they never enter the saved state. A type
+        # may name further production buildings in an optional ``producers`` tuple.
+        makers, recovery = set(), set()
+        for s in types.values():
+            sites = {s.producer} | set(getattr(s, "producers", None) or ())
+            sites.discard("")
+            makers |= sites
+            if s.gathers:
+                recovery |= sites
+        self._makers, self._recovery = frozenset(makers), frozenset(recovery)
         roster = self._roster(w)
         if self.roster is not None:
             if roster != self.roster:
@@ -194,6 +209,10 @@ class Endgame:
                                  "competitive victory mode")
         elif len({p.slot.side for p in w.players.values()}) < 2:
             raise ValueError("competitive modes require at least two different sides")
+        limit_s = cfg["time"]["limit_s"]
+        if limit_s is not None and w.ticks(limit_s) != w.limit:
+            raise ValueError("time.limit_s must match World(limit_s): the controller sets both "
+                             "from one value")
         units = cfg["alive"]["units"]
         if units != "all":
             for name in units:
@@ -276,7 +295,12 @@ class Endgame:
         p = w.players[owner]
         p.defeated = True
         self.defeats[owner] = {"tick": w.tick, "cause": cause}
-        removed, voided = self._clear(w, owner, cleanup) if cleanup != "keep" else (0, 0)
+        if cleanup == "keep":
+            # Structures stay on the map, but nothing of theirs may train or research.
+            self._halt(w, owner)
+            removed = voided = 0
+        else:
+            removed, voided = self._clear(w, owner, cleanup)
         if cause == "resigned":
             w.event("resigned", 0, owner=owner, mode=cleanup, removed=removed, voided=voided)
             w.event("defeated", 0, owner=owner, reason="resigned")
@@ -286,6 +310,18 @@ class Endgame:
             if cleanup != "keep":
                 w.event("cleared", 0, owner=owner, mode=cleanup, removed=removed, voided=voided)
 
+    @staticmethod
+    def _halt(w, owner):
+        """Settle queues like economy.on_death: release reserved pop, keep the payment spent."""
+        p = w.players[owner]
+        for u in sorted((u for u in w.units.values() if u.owner == owner and u.queue),
+                        key=lambda u: u.id):
+            for job in u.queue:
+                p.reserved -= job.pop
+                p.log_cost("interrupted", job.spent)
+                w.event("interrupted", u.id, item=job.item)
+            u.queue.clear()
+
     def _clear(self, w, owner, mode):
         """Remove or kill every entity of a seat, passengers first, and void its fire."""
         own = [u for u in w.units.values() if u.owner == owner]
@@ -294,15 +330,15 @@ class Endgame:
         for u in own:
             if u.id not in w.units:
                 continue
-            host = w.units.get(u.inside) if u.inside else None
             gone.add(u.id)
             if mode == "kill":
+                host = w.units.get(u.inside) if u.inside else None
                 w.kill(u, 0, "resigned")
+                if host is not None and host.id in w.units:
+                    # World.kill only empties carriers through their own death.
+                    host.capacity_used -= 1
             else:
                 self._remove(w, u)
-            if host is not None and host.id in w.units:
-                # World.kill only empties carriers through their own death.
-                host.capacity_used -= 1
         before = len(w.shots)
         w.shots = [s for s in w.shots if s.owner != owner and s.target not in gone]
         for p in w.players.values():
@@ -312,9 +348,15 @@ class Endgame:
 
     @staticmethod
     def _remove(w, u):
-        """Same bookkeeping as World.kill, without a death or a combat loss."""
+        """Same bookkeeping as World.kill, without a death or a combat loss.
+
+        Afterwards an optional ``w.on_removed(unit)`` lets other modules release state.
+        """
         spec = w.spec(u)
         p = w.players[u.owner]
+        host = w.units.get(u.inside) if u.inside else None
+        if host is not None:
+            host.capacity_used -= 1
         p.pop -= spec.pop
         if not u.builders_needed:
             p.housing -= spec.housing
@@ -324,6 +366,9 @@ class Endgame:
         del w.units[u.id]
         economy.on_death(w, u, 0)
         w._dirty = True
+        hook = getattr(w, "on_removed", None)
+        if callable(hook):
+            hook(u)
 
     def _track_wonders(self, w):
         rule = self.config["wonder"]
@@ -350,23 +395,54 @@ class Endgame:
     def _held(self, w, timer):
         return w.tick - timer["start"]
 
+    def goals(self, w):
+        """Active sides that met the controller's objectives this tick (``w.goal_sides``)."""
+        if getattr(w, "objectives", None) is None or self.mode(w) == "sandbox":
+            return set()
+        raw = getattr(w, "goal_sides", None) or ()
+        if isinstance(raw, (str, bytes, dict)) or not hasattr(raw, "__iter__"):
+            raise ValueError("w.goal_sides must be a collection of Slot.side values")
+        sides = {p.slot.side for p in w.players.values()}
+        try:
+            goals = set(raw)
+        except TypeError:
+            raise ValueError("w.goal_sides must hold Slot.side integers") from None
+        if any(type(side) is not int or side not in sides for side in goals):
+            raise ValueError("w.goal_sides contains an unknown side")
+        return {p.slot.side for p in w.players.values() if not p.defeated} & goals
+
+    def _ripe(self, w):
+        if not self.config["wonder"]:
+            return set()
+        hold = w.ticks(self.config["wonder"]["hold_s"])
+        return {w.players[t["owner"]].slot.side for t in self.wonders.values()
+                if self._held(w, t) >= hold}
+
     def _decide(self, w, mode, resigned):
         cfg = self.config
         limit = self._limit(w)
         result = None
+        goals = self.goals(w)
         if mode != "sandbox":
             sides = {p.slot.side for p in w.players.values() if not p.defeated}
+            ripe = self._ripe(w)
+            reached = ripe | goals
             if len(sides) <= 1 and (not cfg["await_shots"] or not w.shots):
                 result = self._result(w, "win" if sides else "draw", sides,
                                       "resign" if resigned else mode)
-            elif cfg["wonder"]:
-                hold = w.ticks(cfg["wonder"]["hold_s"])
-                ripe = {w.players[t["owner"]].slot.side for t in self.wonders.values()
-                        if self._held(w, t) >= hold}
-                if len(ripe) == 1:
-                    result = self._result(w, "win", ripe, "wonder")
-                elif len(ripe) > 1 and cfg["wonder"]["tie"] == "draw":
-                    result = self._result(w, "draw", set(), "wonder", tied=ripe)
+            elif reached:
+                reason = "+".join(name for name, group in (("wonder", ripe), ("objective", goals))
+                                  if group)
+                if len(reached) == 1:
+                    result = self._result(w, "win", reached, reason)
+                else:
+                    # Several sides at once: each rule's tie setting applies when it alone is
+                    # involved; a mix of wonder and objective continues only if both allow it.
+                    ties = {cfg["wonder"]["tie"]} if ripe else set()
+                    if goals:
+                        ties.add(cfg["objective"]["tie"])
+                    if ties != {"continue"}:
+                        result = self._result(w, "draw", set(), reason, tied=reached)
         if result is None and w.tick >= limit:
             tiebreak = cfg["time"]["tiebreak"]
             if tiebreak == "timeout" or mode == "sandbox":
@@ -472,6 +548,8 @@ class Endgame:
                 "limit_s": limit / w.hz, "remaining_s": max(0, limit - w.tick) / w.hz,
                 "outcome": deepcopy(w.outcome), "reason": self.reason, "tied": list(self.tied),
                 "sides": sides, "players": players,
+                "objectives": getattr(w, "objectives", None) is not None,
+                "goal_sides": sorted(self._label(w, side) for side in self.goals(w)),
                 "weights": dict(self.config["score"]["weights"]),
                 "aggregate": self.config["score"]["aggregate"]}
 

@@ -1,10 +1,12 @@
 """Endgame settlement driven directly on real worlds, without World._finish."""
 from copy import deepcopy
+from dataclasses import dataclass, fields
 import json
 import unittest
 
 from sim import Grid, Order, Rules, Slot, World
 from sim.economy import audit
+from sim.rules import Spec
 from sim.endgame import Endgame, normalize
 
 
@@ -35,6 +37,19 @@ def monument_rules():
 
 
 MONUMENTS = monument_rules()
+
+
+@dataclass(frozen=True, slots=True)
+class MultiSpec(Spec):
+    """Stand-in for a future Spec with extra production buildings."""
+    producers: tuple = ()
+
+
+def multi_rules(extra):
+    base = Rules.load()
+    specs = [MultiSpec(**{f.name: getattr(s, f.name) for f in fields(Spec)},
+                       producers=tuple(extra.get(name, ()))) for name, s in base.types.items()]
+    return Rules("multi-producer", specs, base.techs.values(), dict(base.rates), dict(base.supplies))
 
 
 def world(slots, **kw):
@@ -442,9 +457,10 @@ class Wonders(unittest.TestCase):
 
 
 class Timer(unittest.TestCase):
-    def scene(self, **cfg):
+    def scene(self, limit_s=None, **cfg):
         """Two humans in team 4 against one AI seat with sparse ids."""
-        w = world([Slot(9, 4), Slot(2, 4), Slot(17)], limit_s=2)
+        limit_s = limit_s or cfg.get("time", {}).get("limit_s") or 2
+        w = world([Slot(9, 4), Slot(2, 4), Slot(17)], limit_s=limit_s)
         w.spawn(9, "barracks", (5.5, 5.5))
         w.spawn(2, "archer", (8, 12))
         w.spawn(17, "barracks", (50.5, 30.5))
@@ -501,6 +517,14 @@ class Timer(unittest.TestCase):
         self.assertEqual(eg.standings(w)["limit_s"], 3.25)
         play(w, eg, 10)
         self.assertEqual(w.tick, 13)
+        # The controller derives World(limit_s) from the same value; a mismatch is refused.
+        for limit_s, cfg_s in ((2, 3.1), (3, 3.1), (3.3, 3.1)):
+            with self.subTest(world=limit_s, config=cfg_s):
+                w, eg = self.scene(limit_s=limit_s, time={"limit_s": cfg_s})
+                with self.assertRaises(ValueError):
+                    eg.finish(w)
+        w, eg = self.scene(limit_s=3.05, time={"limit_s": 3.1})   # both round up to tick 13
+        self.assertIsNone(tick(w, eg))
 
 
 class StateAndBranches(unittest.TestCase):
@@ -576,7 +600,8 @@ class Configuration(unittest.TestCase):
                {"time": {"limit_s": 0}}, {"time": {"limit_s": float("nan")}},
                {"time": {"tiebreak": "kills"}}, {"score": {"weights": {"kills": 1}}},
                {"score": {"weights": {"units": float("inf")}}}, {"score": {"aggregate": "median"}},
-               {"score": {"margin": -1}}]
+               {"score": {"margin": -1}}, {"objective": {"tie": "first"}},
+               {"objective": {"enabled": True}}, {"objective": None}]
         for cfg in bad:
             with self.subTest(cfg=cfg), self.assertRaises(ValueError):
                 Endgame(cfg)
@@ -615,10 +640,195 @@ class Configuration(unittest.TestCase):
                       "buildings": ["monument"], "foundations": False},
             "resign": {"allowed": True, "mode": "remove"}, "eliminated": "keep",
             "wonder": {"kinds": ["monument"], "hold_s": 300, "tie": "draw"},
+            "objective": {"tie": "draw"},
             "time": {"limit_s": 3600, "tiebreak": "score"},
             "score": {"weights": {"units": 1, "buildings": 1, "delivered": 1, "losses": -0.5,
                                   "wonder": 2}, "aggregate": "sum", "margin": 0}}
         self.assertEqual(normalize(json.loads(json.dumps(sample))), sample)
+
+
+class ReviewRegressions(unittest.TestCase):
+    """Production buildings from ``producers``, frozen queues, removal hook."""
+
+    def test_extra_producers_count_as_production_and_recovery(self):
+        extra = {"villager": ("castle",), "militia": ("tower",)}
+
+        def scene(rules):
+            w = world([Slot(3), Slot(8), Slot(9)], rules=rules)
+            w.spawn(3, "barracks", (5.5, 5.5))
+            w.spawn(8, "castle", (40, 30))
+            w.spawn(9, "tower", (55, 5))
+            return w
+        cases = [(multi_rules(extra), {}, None),
+                 (multi_rules(extra), {"alive": {"units": [], "producers": False, "economy": True}}, [8]),
+                 (multi_rules({}), {}, [3]),
+                 (Rules.load(), {}, [3])]
+        for rules, cfg, winners in cases:
+            with self.subTest(rules=rules.label, cfg=cfg):
+                w = scene(rules)
+                out = tick(w, Endgame(cfg))
+                self.assertEqual(out and out["winners"], winners)
+
+    def frozen_queue_scene(self):
+        w = world([Slot(3), Slot(8, stock=(1000, 1000, 1000, 1000), age=2), Slot(5)])
+        w.spawn(3, "town_center", (6, 6))
+        w.spawn(5, "town_center", (6, 34))
+        barracks = w.spawn(8, "barracks", (30.5, 30.5))
+        smith = w.spawn(8, "smith", (40.5, 30.5))
+        w.spawn(8, "house", (50, 35))
+        eg = Endgame({"alive": {"producers": False, "buildings": ["town_center"]}})
+        w.issue({8: [Order(barracks, "train", item="militia"), Order(smith, "research", item="fletching")]})
+        return w, eg, barracks, smith
+
+    def test_eliminated_seat_keeps_structures_but_queues_are_settled_once(self):
+        w, eg, barracks, smith = self.frozen_queue_scene()
+        p = w.players[8]
+        stock = list(p.stock)
+        self.assertEqual(p.reserved, 1)
+        self.assertIsNone(tick(w, eg))
+        self.assertTrue(p.defeated)
+        self.assertEqual(kinds(w, 8), ["barracks", "house", "smith"])
+        self.assertEqual((p.reserved, w.units[barracks].queue, w.units[smith].queue), (0, [], []))
+        self.assertEqual(p.stock, stock)                               # paid, not refunded
+        militia, fletching = w.rules.types["militia"].cost, w.rules.techs["fletching"].cost
+        self.assertEqual(p.totals["interrupted"], [a + b for a, b in zip(militia, fletching)])
+        audit(w)
+        play(w, eg, 40)                                                # past both build times
+        self.assertIsNone(w.outcome)
+        self.assertEqual((kinds(w, 8), p.techs, w.produced[8, "militia"]),
+                         (["barracks", "house", "smith"], [], 0))
+        self.assertEqual(w.issue({8: [Order(barracks, "train", item="militia")]})[0][2], "unavailable")
+        w.kill(w.units[barracks], 0)
+        w.kill(w.units[smith], 0)
+        tick(w, eg)
+        self.assertEqual(w.counts["interrupted"], 2)                   # never settled twice
+        self.assertEqual(p.totals["interrupted"], [a + b for a, b in zip(militia, fletching)])
+        audit(w)
+
+    def test_without_settling_an_eliminated_queue_would_spawn_for_a_defeated_seat(self):
+        w, eg, barracks, _ = self.frozen_queue_scene()
+        tick(w, eg)
+        w.players[8].defeated = False                                  # simulate the old behaviour
+        w.issue({8: [Order(barracks, "train", item="militia")]})
+        w.players[8].defeated = True
+        with self.assertRaises(ValueError):
+            play(w, eg, 40)
+
+    def test_removal_hook_runs_after_world_bookkeeping(self):
+        for resign, eliminated, expect in (("remove", "keep", True), ("kill", "keep", False),
+                                           ("kill", "remove", True)):
+            with self.subTest(resign=resign, eliminated=eliminated):
+                w = world([Slot(3, 1), Slot(8, 2), Slot(6, 2)])
+                w.spawn(3, "barracks", (5.5, 5.5))
+                w.spawn(6, "barracks", (5.5, 35.5))
+                tc = w.spawn(8, "town_center", (40, 30))
+                w.spawn(8, "barracks", (50.5, 20.5))
+                inside = w.spawn(8, "villager", (37.5, 30))
+                w.spawn(6, "house", (20, 20))
+                eg = Endgame({"resign": {"mode": resign}, "eliminated": eliminated,
+                              "alive": {"units": [], "producers": False, "buildings": ["barracks"]}})
+                play(w, eg, 0, {8: [Order(inside, "board", tc)]})
+                while not w.units[inside].inside:
+                    tick(w, eg)
+                seen = []
+                w.on_removed = lambda u: seen.append(
+                    (u.id, u.id in w.units, w.players[u.owner].pop, w.units[tc].capacity_used
+                     if tc in w.units else None))
+                eg.resign(w, 8)
+                tick(w, eg)
+                hooked = [row[0] for row in seen if row[0] in (tc, inside)]
+                self.assertEqual(hooked, [inside, tc] if resign == "remove" else [])
+                if resign == "remove":
+                    self.assertEqual(seen[0], (inside, False, 0, 0))   # pop and seat already freed
+                w.kill(w.units[(6 << 32) + 1], 0)                      # 6 keeps only a house
+                seen.clear()
+                tick(w, eg)
+                self.assertEqual(bool(seen), eliminated == "remove")
+                audit(w)
+
+
+class Objectives(unittest.TestCase):
+    """Controller-supplied objective sides: ``w.objectives`` and per-tick ``w.goal_sides``."""
+
+    def scene(self, slots=(Slot(3, 1), Slot(5, 1), Slot(8), Slot(12)), **cfg):
+        w = world(list(slots), rules=MONUMENTS, limit_s=600)
+        for i, s in enumerate(slots):
+            w.spawn(s.id, "barracks", (5.5 + 15 * i, 5.5))
+        w.objectives = {"relics": 3}
+        w.goal_sides = set()
+        cfg.setdefault("wonder", {"kinds": ["monument"], "hold_s": 10})
+        cfg.setdefault("detail", True)
+        return w, Endgame(cfg)
+
+    def test_single_side_wins_and_eliminated_sides_are_excluded(self):
+        w, eg = self.scene()
+        tick(w, eg)
+        w.goal_sides = {1}
+        self.assertEqual(eg.standings(w)["goal_sides"], ["team:1"])
+        self.assertEqual(tick(w, eg), {"status": "win", "winners": [3, 5], "reason": "objective"})
+
+        w, eg = self.scene()
+        w.kill(w.units[(8 << 32) + 1], 0)
+        w.goal_sides = {-8}                         # seat 8 falls on this very tick
+        self.assertIsNone(tick(w, eg))
+        w.goal_sides = {-8, -12}
+        self.assertEqual(tick(w, eg)["winners"], [12])
+
+    def test_elimination_still_comes_first(self):
+        w, eg = self.scene(slots=(Slot(3), Slot(8)))
+        w.kill(w.units[(8 << 32) + 1], 0)
+        w.goal_sides = {-8, -3}
+        self.assertEqual(tick(w, eg), {"status": "win", "winners": [3], "reason": "conquest"})
+
+    def test_simultaneous_objectives(self):
+        for tie, result in (("draw", ("draw", [], [3, 5, 12])), ("continue", None)):
+            with self.subTest(tie=tie):
+                w, eg = self.scene(objective={"tie": tie})
+                w.goal_sides = [1, -12]
+                out = tick(w, eg)
+                self.assertEqual(out and (out["status"], out["winners"], out["tied"]), result)
+                if out:
+                    self.assertEqual(out["reason"], "objective")
+                else:
+                    w.goal_sides = [-12]
+                    self.assertEqual(tick(w, eg)["winners"], [12])
+
+    def test_wonder_and_objective_on_the_same_tick(self):
+        cases = [({}, {1}, ("draw", [], [3, 5, 8])),
+                 ({"objective": {"tie": "continue"}}, {1}, ("draw", [], [3, 5, 8])),
+                 ({"wonder": {"kinds": ["monument"], "hold_s": 10, "tie": "continue"}}, {1},
+                  ("draw", [], [3, 5, 8])),
+                 ({"wonder": {"kinds": ["monument"], "hold_s": 10, "tie": "continue"},
+                   "objective": {"tie": "continue"}}, {1}, None),
+                 ({}, {-8}, ("win", [8], []))]
+        for cfg, goals, result in cases:
+            with self.subTest(cfg=cfg, goals=goals):
+                w, eg = self.scene(**cfg)
+                w.spawn(8, "monument", (50.5, 30.5))
+                play(w, eg, 10)
+                self.assertEqual(w.tick, 40)
+                self.assertIsNone(w.outcome)
+                w.goal_sides = goals
+                out = tick(w, eg)
+                self.assertEqual(out and (out["status"], out["winners"], out.get("tied", [])), result)
+                if out:
+                    self.assertEqual(out["reason"], "wonder+objective")
+
+    def test_inactive_and_invalid_inputs(self):
+        w, eg = self.scene()
+        del w.objectives
+        w.goal_sides = {1}
+        self.assertIsNone(tick(w, eg))              # no objectives attached: ignored
+        self.assertFalse(eg.standings(w)["objectives"])
+        sandbox = world([Slot(3), Slot(8)], victory="sandbox", limit_s=1)
+        sandbox.objectives, sandbox.goal_sides = {}, {-3}
+        self.assertEqual(play(sandbox, Endgame({}), 5), {"status": "timeout", "winners": []})
+        for goals in ({"team:1"}, {99}, {True}, 5, "1", [[1]], {1: True}):
+            with self.subTest(goals=goals):
+                w, eg = self.scene()
+                w.goal_sides = goals
+                with self.assertRaises(ValueError):
+                    tick(w, eg)
 
 
 if __name__ == "__main__":
