@@ -1,0 +1,36 @@
+{
+  "schema": "sim.matrix.v1",
+  "label": "research-civs-paired-v1 (illustrative, uncalibrated)",
+  "profiles": ["standard"],
+  "seeds": {
+    "dev": [21],
+    "holdout": [29]
+  },
+  "cases": [
+    {
+      "id": "civ_2v1_coast",
+      "mode": "match",
+      "maps": ["coast"],
+      "teams": [1, 1, 2],
+      "strategies": ["rush", "balanced", "boom"],
+      "civs": ["agrarian", "maritime", "cavalry"],
+      "ages": [1, 1, 2],
+      "rotations": [0, 1],
+      "mirrors": [false, true],
+      "limit_s": 18,
+      "hz": 2,
+      "interval": 3
+    },
+    {
+      "id": "civ_knights_arena",
+      "mode": "arena",
+      "maps": ["open"],
+      "left": {"roster": "knight:4", "tactic": "charge", "techs": ["bloodlines"], "civ": "cavalry", "age": 3},
+      "right": {"roster": "knight:4", "tactic": "charge", "civ": "maritime", "age": 3},
+      "jitter": 0.1,
+      "limit_s": 90,
+      "hz": 4,
+      "interval": 1
+    }
+  ]
+}
