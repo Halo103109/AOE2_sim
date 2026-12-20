@@ -85,13 +85,37 @@ def _queue(w, p, u, order):
     return ""
 
 
+def _water_supply(w, item):
+    return bool(item.footprint) and item.medium == "water" and item.name in w.rules.supplies
+
+
+def _can_build(w, u, item, site=None):
+    worker = w.spec(u)
+    if u.builders_needed or worker.footprint or not item.footprint or not worker.gathers:
+        return False
+    if _water_supply(w, item):
+        if worker.medium != "water" or w.rules.supplies[item.name][0] not in worker.gathers:
+            return False
+        harvest = _system(w, "harvest")
+        if harvest is not None:
+            node = w.nodes.get(site.resource_id) if site is not None and site.resource_id else None
+            if node is not None and harvest.source(node.id) is not None:
+                return harvest.allowed(w, u, node)
+            source = harvest.farm_sources.get(item.name)
+            if source is not None:
+                gatherers = harvest.sources[source].gatherers
+                if gatherers is not None and u.kind not in gatherers:
+                    return False
+        return True
+    return worker.medium == "land"
+
+
 def _foundation(w, p, u, order):
     from .map import CARDINAL
 
     item = p.types.get(order.item)
     if (not item or not item.footprint or not unlocked(w, p, item)
-            or not w.grid.contains(order.point) or w.spec(u).medium != "land"
-            or not w.spec(u).gathers):
+            or not w.grid.contains(order.point) or not _can_build(w, u, item)):
         return "locked"
     if hypot(u.x - order.point[0], u.y - order.point[1]) > w.spec(u).sight:
         return "unseen_site"
@@ -104,8 +128,8 @@ def _foundation(w, p, u, order):
             or any(not other.inside and (floor(other.x), floor(other.y)) in cells for other in w.units.values())
             or any(n.amount and (floor(n.pos[0]), floor(n.pos[1])) in cells for n in w.nodes.values())):
         return "occupied"
-    if item.medium == "water" and not any(w.grid.open(x+dx, y+dy, "land")
-                                          for x, y in cells for dx, dy in CARDINAL):
+    if item.medium == "water" and not _water_supply(w, item) and not any(
+            w.grid.open(x+dx, y+dy, "land") for x, y in cells for dx, dy in CARDINAL):
         return "no_shore"
     if not _pay(p, item.cost):
         return "resources"
@@ -141,7 +165,8 @@ def _renew(w, p, u, order):
         return "not_spent_site"
     node = w.nodes[field.resource_id]
     item = w.spec(field)
-    if node.amount or node.kind not in w.spec(u).gathers or item.medium != w.spec(u).medium:
+    if (node.amount or not _can_build(w, u, item, field)
+            or node.kind not in w.spec(u).gathers or item.medium != w.spec(u).medium):
         return "not_spent_site"
     if _assigned(w, u, node.id):
         return "field_busy"
@@ -203,7 +228,7 @@ def command(w, u, order):
         if (other.builders_needed or not _can_board(w.spec(u), host)
                 or other.capacity_used >= (host.transport or host.garrison)):
             return "cannot_board"
-    elif not other.builders_needed or not w.spec(u).gathers or w.spec(u).medium != "land":
+    elif not other.builders_needed or not _can_build(w, u, w.spec(other), other):
         return "not_building"
     u.assign(order)
     return ""
@@ -340,7 +365,8 @@ def plan(w, u, moves):
         return
     host = w.units.get(u.order.target)
     boarding = u.order.verb == "board"
-    if not host or (not boarding and not host.builders_needed):
+    if not host or (not boarding and (not host.builders_needed or host.owner != u.owner
+                                      or not _can_build(w, u, w.spec(host), host))):
         u.assign(Order(u.id, "idle"))
         return
     target = w.spec(host)
@@ -389,7 +415,11 @@ def plan(w, u, moves):
                 if v.mine == node.id:
                     v.work = 0
                     v.mine = 0
-            _assign_gather(u, Order(u.id, "gather", node.id), reset=True)
+            if (harvest.allowed(w, u, node) if harvest is not None
+                    else node.kind in w.spec(u).gathers and w.spec(u).medium == target.medium):
+                _assign_gather(u, Order(u.id, "gather", node.id), reset=True)
+            else:
+                u.assign(Order(u.id, "idle"))
         return
     host.hp = min(target.hp, host.hp + (target.hp - 1) / max(w.ticks(target.seconds), 1))
     if not host.builders_needed:
@@ -402,7 +432,10 @@ def plan(w, u, moves):
         if target.name in w.rules.supplies:
             kind, amount = w.players[host.owner].supplies[target.name]
             nid = w.resource(kind, host.pos, amount, medium=target.medium, farm=host.id)
-            if kind in w.spec(u).gathers and w.spec(u).medium == target.medium:
+            node = w.nodes[nid]
+            harvest = _tracked(w, node)
+            if (harvest.allowed(w, u, node) if harvest is not None
+                    else kind in w.spec(u).gathers and w.spec(u).medium == target.medium):
                 _assign_gather(u, Order(u.id, "gather", nid), reset=True)
             else:
                 u.assign(Order(u.id, "idle"))
