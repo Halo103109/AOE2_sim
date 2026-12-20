@@ -1,0 +1,243 @@
+"""Spatial steering and simultaneous damage. No controller or policy dependencies."""
+from __future__ import annotations
+
+from collections import defaultdict
+from math import cos, floor, hypot, sin
+
+from .model import Order, Shot
+
+
+def damage(a, b):
+    """Paired classes when available. Otherwise use the profile's group bonuses."""
+    if a.attacks and b.armors:
+        defense = dict(b.armors)
+        return max(1, sum(max(0, attack - defense[k])
+                          for k, attack in a.attacks if k in defense))
+    base = max(0, a.attack - (b.shield if a.pierce else b.armor))
+    return max(1, base + sum(v for k, v in a.bonus if k in (b.group, b.name)))
+
+
+def separation(a, b, sa, sb):
+    """Approximate shortest range from the edge of one hit box to another."""
+    dx, dy = abs(a.x-b.x), abs(a.y-b.y)
+    width = (sa.footprint + sb.footprint) / 2
+    radius = (0 if sa.footprint else sa.radius) + (0 if sb.footprint else sb.radius)
+    return max(0., hypot(max(0., dx-width), max(0., dy-width))-radius)
+
+
+def armed(unit, spec):
+    return spec.attack and not unit.builders_needed and (not spec.needs_crew or unit.capacity_used)
+
+
+def can_fire(a, b, sa, sb):
+    return armed(a, sa) and sa.minimum <= separation(a, b, sa, sb) <= sa.reach + 1e-8
+
+
+def _target(w, u, spec):
+    p = w.players[u.owner]
+    if u.order.verb == "attack":
+        return w.units.get(u.order.target) if u.order.target in p.visible else None
+    if not armed(u, spec):
+        return None
+    if u.focus in p.visible:
+        target = w.units.get(u.focus)
+        if target and (u.order.verb == "assault" or can_fire(u, target, spec, w.spec(target))):
+            return target
+    best = None
+    score = None
+    for key in p.visible:
+        other = w.units.get(key)
+        if not other or other.inside or w.allied(u.owner, other.owner):
+            continue
+        them = w.spec(other)
+        dist = separation(u, other, spec, them)
+        if u.order.verb == "guard":
+            if not spec.minimum <= dist <= spec.reach + 1e-8:
+                continue
+        elif dist > max(spec.sight, spec.reach):
+            continue
+        if spec.medium != them.medium and spec.reach < 1 and not them.footprint:
+            continue
+        # Siege prefers structures. Everyone else defends against nearby troops first.
+        rank = (bool(them.footprint) != (spec.group == "siege"), dist, other.hp, key)
+        if score is None or rank < score:
+            score, best = rank, other
+    return best
+
+
+def _launch(w, u, target, spec, them):
+    d = separation(u, target, spec, them)
+    delay = max(1, w.ticks(d/spec.projectile)) if spec.projectile else 0
+    reach = (them.footprint / 2 if them.footprint else them.radius) + .2
+    shots = spec.shots + u.capacity_used // 2
+    # Chance belongs to the attacker. Firing elsewhere does not shift this stream.
+    for _ in range(shots):
+        u.shot_no += 1
+        hit = spec.accuracy == 1 or w.rng(f"shot:{u.id}").random() < spec.accuracy
+        w.shots.append(Shot(w.tick+delay, u.id, u.owner, u.kind, target.id,
+                            damage(spec, them) if hit else 0, target.pos,
+                            reach if spec.projectile else -1))
+    u.ready = w.tick + w.ticks(spec.reload)
+    u.windup = u.aiming = 0
+    w.event("fire", u.id, target=target.id, shots=shots, impact=w.tick+delay)
+
+
+def plan(w, u, moves):
+    spec = w.spec(u)
+    order = u.order
+    if order.verb == "move":
+        travel(w, u, order.point, 0., moves)
+        return
+    target = _target(w, u, spec)
+    if not target:
+        u.windup = u.aiming = u.focus = 0
+        if order.verb == "assault":
+            travel(w, u, order.point, 0., moves)
+        elif order.verb == "attack":
+            # A vanished object gives no remote position or death information.
+            if order.target in w.players[u.owner].memory and spec.speed and u.last_target:
+                travel(w, u, u.last_target, .1, moves)
+            else:
+                u.assign(Order(u.id, "idle"))
+        return
+    u.focus = target.id
+    u.last_target = target.pos
+    them = w.spec(target)
+    if not armed(u, spec):
+        return
+    d = separation(u, target, spec, them)
+    if d < spec.minimum or d > spec.reach + 1e-8:
+        u.aiming = u.windup = 0
+        if spec.speed and order.verb != "guard":
+            if d < spec.minimum:
+                dx, dy = u.x-target.x, u.y-target.y
+                length = hypot(dx, dy)
+                dx, dy = (dx/length, dy/length) if length else (1., 0.)
+                reach = spec.minimum + 1
+                x = max(.01, min(w.grid.width-.01, u.x+dx*reach))
+                y = max(.01, min(w.grid.height-.01, u.y+dy*reach))
+                travel(w, u, (x, y), 0., moves)
+            else:
+                stop = spec.reach+spec.radius+(them.footprint/2 if them.footprint else them.radius)
+                travel(w, u, target.pos, stop, moves)
+        return
+    if u.aiming != target.id:
+        u.aiming = target.id
+        u.windup = w.tick + w.ticks(spec.windup)
+    if w.tick >= max(u.ready, u.windup):
+        _launch(w, u, target, spec, them)
+
+
+def travel(w, u, dest, stop, moves):
+    """Plan movement, applying no state change to other units until the barrier."""
+    spec = w.spec(u)
+    distance = hypot(u.x-dest[0], u.y-dest[1])
+    if distance <= stop + 1e-8:
+        if u.order.verb in ("move", "assault", "attack"):
+            w.event("arrive", u.id, pos=u.pos)
+            u.assign(Order(u.id, "guard" if u.order.verb == "assault" else "idle"))
+        return
+    if not spec.speed:
+        return
+    key = (floor(dest[0]), floor(dest[1]), round(stop, 3), w.grid.revision)
+    if u.path_goal != key or not u.path:
+        if u.path_goal == key and u.blocked and u.blocked % w.hz:
+            u.blocked += 1
+            return
+        u.path_goal = key
+        ratio = max(0, 1 - stop/distance)
+        end = (u.x + (dest[0]-u.x)*ratio, u.y + (dest[1]-u.y)*ratio)
+        if w.grid.straight(u.pos, end, spec.medium):
+            u.path = [end]
+        else:
+            u.path = w.grid.route(u.pos, dest, spec.medium, stop)
+        if not u.path:
+            if not u.blocked:
+                w.event("blocked", u.id, pos=u.pos, destination=dest)
+            u.blocked += 1
+            return
+    x, y = u.path[0]
+    dx, dy = x-u.x, y-u.y
+    length = hypot(dx, dy)
+    if length <= spec.speed/w.hz + 1e-9:
+        u.path.pop(0)
+    else:
+        ratio = spec.speed/(length*w.hz)
+        x, y = u.x+dx*ratio, u.y+dy*ratio
+    if w.grid.straight(u.pos, (x, y), spec.medium):
+        moves[u.id] = (x, y)
+    else:
+        u.path.clear()
+
+
+def move(w, moves):
+    """Soft contact model. All steering is calculated against proposed positions."""
+    if not moves:
+        return
+    cells = defaultdict(list)
+    for u in w.units.values():
+        s = w.spec(u)
+        if not u.inside and not s.footprint:
+            x, y = moves.get(u.id, u.pos)
+            cells[int(x), int(y)].append((u.id, x, y, s.radius))
+    changes = []
+    for uid, (x, y) in moves.items():
+        u = w.units[uid]
+        s = w.spec(u)
+        dx, dy = 0., 0.
+        for i in range(int(x)-1, int(x)+2):
+            for j in range(int(y)-1, int(y)+2):
+                for other, ox, oy, r in cells.get((i, j), ()):
+                    if other == uid:
+                        continue
+                    dist = hypot(x-ox, y-oy)
+                    if dist < r + s.radius:
+                        if dist < 1e-8:
+                            angle = (uid + other) % 180
+                            flip = 1 if uid < other else -1
+                            nx, ny = flip*cos(angle), flip*sin(angle)
+                        else:
+                            nx, ny = (x-ox)/dist, (y-oy)/dist
+                        dx += nx*(r+s.radius-dist)*.45
+                        dy += ny*(r+s.radius-dist)*.45
+        if dx or dy:
+            length = hypot(x+dx-u.x, y+dy-u.y)
+            k = min(1, s.speed / w.hz / max(length, 1e-8))
+            alt = u.x + k*(x+dx-u.x), u.y + k*(y+dy-u.y)
+            if w.grid.straight(u.pos, alt, s.medium):
+                x, y = alt
+        changes.append((u, x, y))
+    for u, x, y in changes:
+        if not u.started and hypot(x-u.x, y-u.y) > 1e-7:
+            w.event("start", u.id, pos=u.pos, verb=u.order.verb)
+            u.started = True
+        u.x, u.y, u.blocked = x, y, 0
+
+
+def resolve(w):
+    due = defaultdict(list)
+    pending = []
+    for shot in w.shots:
+        if shot.due > w.tick:
+            pending.append(shot)
+            continue
+        target = w.units.get(shot.target)
+        if (not target or target.inside or not shot.damage or
+                (shot.radius >= 0 and hypot(target.x-shot.aim[0], target.y-shot.aim[1]) > shot.radius)):
+            w.event("miss", shot.source, target=shot.target)
+        else:
+            due[target.id].append(shot)
+    w.shots = pending
+    fallen = []
+    for key, hits in due.items():
+        victim = w.units[key]
+        for hit in hits:
+            actual = min(victim.hp, hit.damage)
+            victim.hp -= actual
+            w.event("damage", hit.source, target=key, damage=actual, weapon=hit.kind,
+                    overkill=hit.damage-actual, hp=victim.hp)
+            if actual and victim.hp == 0:
+                fallen.append((victim, hit.source))
+    for victim, source in fallen:
+        if victim.id in w.units:
+            w.kill(victim, source)

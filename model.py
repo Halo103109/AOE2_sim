@@ -1,0 +1,186 @@
+"""State and command protocol. State is private to each world. Views are immutable."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from .rules import Cost, FREE, Spec, integer, cost
+
+Point = tuple[float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class Slot:
+    """Distinct positive player IDs. None is a solo team, even among other solo slots."""
+    id: int
+    team: int | None = None
+    stock: Cost = FREE
+    age: int = 1
+    cap: int = 200
+    techs: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        integer(self.id, 1)
+        if self.team is not None:
+            integer(self.team)
+        integer(self.age, 1)
+        integer(self.cap, 1)
+        object.__setattr__(self, "stock", cost(self.stock))
+        object.__setattr__(self, "techs", tuple(self.techs))
+
+    @property
+    def side(self):
+        return self.team if self.team is not None else -self.id
+
+
+@dataclass(frozen=True, slots=True)
+class Order:
+    """Orders are addressed to one actor. A list is a simultaneous intent per player."""
+    actor: int
+    verb: str
+    target: int = 0
+    point: Point | None = None
+    item: str = ""
+
+
+@dataclass(slots=True)
+class Job:
+    item: str
+    ticks: int
+    spent: Cost
+    pop: int = 0
+
+
+@dataclass(slots=True)
+class Unit:
+    id: int
+    owner: int
+    kind: str
+    x: float
+    y: float
+    hp: float
+    order: Order
+    ready: int = 0
+    windup: int = 0
+    aiming: int = 0
+    focus: int = 0
+    last_target: Point | None = None
+    path: list[Point] = field(default_factory=list)
+    path_goal: tuple = ()
+    blocked: int = 0
+    started: bool = False
+    queue: list[Job] = field(default_factory=list)
+    builders_needed: int = 0
+    capacity_used: int = 0
+    inside: int = 0
+    cargo_kind: str = ""
+    cargo: int = 0
+    work: int = 0
+    returning: bool = False
+    mine: int = 0
+    shot_no: int = 0
+
+    @property
+    def pos(self):
+        return self.x, self.y
+
+    def assign(self, order):
+        self.order = order
+        self.path.clear()
+        self.path_goal = ()
+        self.blocked = self.aiming = self.windup = self.focus = 0
+        self.last_target = None
+        self.started = False
+        self.returning = False
+
+
+@dataclass(slots=True)
+class Node:
+    id: int
+    kind: str
+    pos: Point
+    amount: int
+    medium: str
+    farm: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Shot:
+    due: int
+    source: int
+    owner: int
+    kind: str
+    target: int
+    damage: float
+    aim: Point
+    radius: float
+
+
+@dataclass(frozen=True, slots=True)
+class Contact:
+    """Last known public facts, never a reference into mutable state."""
+    id: int
+    owner: int
+    kind: str
+    pos: Point
+    hp: float
+    tick: int
+    finished: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Own:
+    id: int
+    kind: str
+    pos: Point
+    hp: float
+    order: Order
+    ready: int
+    inside: int
+    capacity_used: int
+    finished: bool
+    queue: tuple[str, ...]
+    cargo: int
+    cargo_kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class View:
+    tick: int
+    hz: int
+    owner: int
+    allies: tuple[int, ...]
+    stock: Cost
+    age: int
+    pop: int
+    limit: int
+    techs: tuple[str, ...]
+    own: tuple[Own, ...]
+    visible: tuple[Contact, ...]
+    memory: tuple[Contact, ...]
+    resources: tuple[tuple[int, str, Point, int, str, int], ...]
+
+
+@dataclass(slots=True)
+class Player:
+    slot: Slot
+    stock: list[int]
+    types: dict[str, Spec]
+    age: int
+    techs: list[str] = field(default_factory=list)
+    visible: set[int] = field(default_factory=set)
+    memory: dict[int, Contact] = field(default_factory=dict)
+    resources: dict[int, tuple] = field(default_factory=dict)
+    totals: dict[str, list[int]] = field(default_factory=dict)
+    next_id: int = 1
+    pop: int = 0
+    housing: int = 0
+    reserved: int = 0
+    defeated: bool = False
+
+    @property
+    def limit(self):
+        return min(self.slot.cap, self.housing)
+
+    def log_cost(self, reason, delta):
+        acc = self.totals.setdefault(reason, [0, 0, 0, 0])
+        for i, n in enumerate(delta):
+            acc[i] += n
