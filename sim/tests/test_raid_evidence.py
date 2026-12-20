@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from sim import Order, Rules, Slot, World
@@ -11,7 +12,7 @@ from sim.match import Match, setup as match_setup
 from sim.raid_report import RaidSampler, _initial_techs, summarize
 from sim.run import run
 
-STANDARD = Rules.load(raid_report.__file__.rsplit("/", 1)[0] + "/standard.json")
+STANDARD = Rules.load(Path(raid_report.__file__).with_name("standard.json"))
 
 
 def _trigger_rules() -> Rules:
