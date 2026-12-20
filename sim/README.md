@@ -6,6 +6,8 @@
 
 [离线战局查看器](viewer.md)可生成带时间轴的单个 HTML 文件，能切换裁判与玩家视角。仅向某一方提供信息时，用 `--seat` 单独导出。用于训练的依赖、教师和结果存档留在模拟器外。
 
+[文明与科技](profiles.md) · [手动接管、保存和分叉](session/README.md) · [本地 PER 子集](per/README.md)
+
 ## 常规对局
 
 ```powershell

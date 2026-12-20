@@ -1,0 +1,90 @@
+"""A seat submits commands exclusively in its own observation namespace."""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+from types import FunctionType
+
+from ..model import Order
+from ..rules import integer, number
+
+
+@dataclass(frozen=True, slots=True)
+class Receipt:
+    actor: int
+    verb: str
+    accepted: bool
+    reason: str
+
+
+def _constant(value):
+    if type(value) in (int, str, float, bytes, bool, type(None)):
+        return True
+    return type(value) in (tuple, frozenset) and all(_constant(v) for v in value)
+
+
+def copy_policy(callback):
+    """State belongs to the game, including through a fork or a failed step."""
+    if not callable(callback):
+        raise TypeError("a policy must be callable")
+    clone = deepcopy(callback)
+    if clone is callback and not (type(callback) is FunctionType and not callback.__dict__
+                                  and not callback.__closure__ and _constant(callback.__defaults__)
+                                  and all(_constant(v) for v in (callback.__kwdefaults__ or {}).values())):
+        raise TypeError("use a pure function or a deepcopyable callable object for policy state")
+    return clone
+
+
+def seat_list(seats, allowed):
+    ids = tuple(integer(k, 1) for k in seats)
+    if len(set(ids)) != len(ids) or not set(ids) <= set(allowed):
+        raise ValueError("expected distinct existing seats")
+    return tuple(sorted(ids))
+
+
+def parse_order(raw):
+    if isinstance(raw, dict):
+        try:
+            raw = Order(**raw)
+        except TypeError as exc:
+            raise ValueError("unknown or missing command field") from exc
+    if type(raw) is not Order:
+        raise TypeError("expected an Order or an order object")
+    integer(raw.actor, 1)
+    if type(raw.target) is not int or type(raw.item) is not str or type(raw.verb) is not str:
+        raise ValueError("invalid command field type")
+    point = raw.point
+    if point is not None:
+        if type(point) not in (list, tuple) or len(point) != 2:
+            raise ValueError("expected a coordinate pair")
+        # Negative positions are finite input. The kernel decides whether they are legal.
+        point = tuple(number(v, -float("inf")) for v in point)
+    return Order(raw.actor, raw.verb, raw.target, point, raw.item)
+
+
+def prepare(view, batch, maximum):
+    """Check addressing and wire shape. Gameplay rejections come from World.issue."""
+    if isinstance(batch, (dict, str, bytes)):
+        raise TypeError("expected a sequence of orders")
+    own = {u.id for u in view.own}
+    visible = {u.id for u in view.visible if u.owner not in view.allies}
+    resources = {row[0] for row in view.resources}
+    output = []
+    for raw in batch:
+        if len(output) >= maximum:
+            raise ValueError("command budget exceeded")
+        o = parse_order(raw)
+        if o.actor not in own:
+            raise ValueError("actor is not in this seat's view")
+        if o.verb == "attack" and o.target not in visible:
+            raise ValueError("attack requires a currently visible enemy handle")
+        if o.verb == "gather" and o.target not in resources:
+            raise ValueError("gather requires a known resource handle")
+        if o.verb in ("finish", "board", "renew") and o.target not in own:
+            raise ValueError("expected an own target")
+        if o.verb in ("move", "assault", "build") and o.point is None:
+            raise ValueError(f"{o.verb} requires a point")
+        if o.verb in ("train", "research", "build") and not o.item:
+            raise ValueError(f"{o.verb} requires an item")
+        output.append(o)
+    return tuple(output)

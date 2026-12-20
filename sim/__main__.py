@@ -22,6 +22,8 @@ def parser():
     for side in ("left", "right"):
         arena.add_argument("--" + side, required=True, help="e.g. knight:4,crossbowman:6")
         arena.add_argument("--" + side + "-ai", choices=TACTICS, default="charge")
+        arena.add_argument("--" + side + "-civ", default="", help="civilization key in profile")
+        arena.add_argument("--" + side + "-age", default=4, type=int)
         arena.add_argument("--" + side + "-tech", help="comma separated starting technologies")
     arena.add_argument("--terrain", choices=TERRAINS, default="auto")
     arena.add_argument(
@@ -36,6 +38,8 @@ def parser():
     arena.add_argument("--interval", type=float, default=1, help="controller interval, seconds")
     game = commands.add_parser("match", help="economy, development and combat from an opening")
     game.add_argument("--teams", default="-,-", help="comma-separated teams, '-' for solo")
+    game.add_argument("--civs", help="one civilization per seat, '-' for neutral")
+    game.add_argument("--ages", help="starting ages, one per seat")
     game.add_argument("--strategies", help="one plan per seat, e.g. rush,boom,balanced")
     game.add_argument("--terrain", choices=match.TERRAINS, default="open")
     game.add_argument("--openings", type=Path, help="sim.openings.v1 plan file")
@@ -62,6 +66,8 @@ def _army(args, name):
         getattr(args, name),
         getattr(args, name + "_ai"),
         tuple(t.strip() for t in techs.split(",")) if techs else (),
+        getattr(args, name + "_civ"),
+        getattr(args, name + "_age"),
     )
 
 
@@ -82,6 +88,9 @@ def execute(args):
             cap=args.cap,
             stock=stock,
             rotation=args.rotation,
+            ages=tuple(int(t) for t in args.ages.split(",")) if args.ages else (),
+            civs=tuple("" if t.strip() == "-" else t.strip() for t in args.civs.split(","))
+            if args.civs else (),
         )
         return match.play(
             config,
@@ -98,6 +107,7 @@ def execute(args):
             units=[asdict(t) for t in rules.types.values() if not t.footprint],
             buildings=[s.name for s in rules.types.values() if s.footprint],
             techs=list(rules.techs),
+            civilizations=list(rules.civilizations),
         )
     if args.command == "arena":
         config = Arena(
