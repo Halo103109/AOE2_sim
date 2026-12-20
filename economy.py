@@ -8,6 +8,7 @@ from __future__ import annotations
 from math import floor, hypot
 
 from .combat import separation, travel
+from .dropoff import select_water_dropoff
 from .model import Job, Order
 from .rules import RESOURCES, prerequisites, producers
 
@@ -295,11 +296,16 @@ def _collect(w, u, moves):
                  and w.spec(v).medium == s.medium and u.cargo_kind in w.spec(v).accepts]
         if not drops:
             return
-        depot = min(drops, key=lambda v: separation(u, v, s, w.spec(v)))
-        building = w.spec(depot)
-        if separation(u, depot, s, building) > .85:
-            travel(w, u, depot.pos, .8 + s.radius + building.footprint/2, moves)
-            return
+        if s.medium == "water":
+            depot = select_water_dropoff(w, u, drops, moves)
+            if depot is None:
+                return
+        else:
+            depot = min(drops, key=lambda v: separation(u, v, s, w.spec(v)))
+            building = w.spec(depot)
+            if separation(u, depot, s, building) > .85:
+                travel(w, u, depot.pos, .8 + s.radius + building.footprint/2, moves)
+                return
         _credit(w.players[u.owner], _bundle(u.cargo_kind, u.cargo), "delivered")
         w.event("delivery", u.id, target=depot.id, resource=u.cargo_kind, amount=u.cargo)
         u.cargo, u.cargo_kind, u.returning = 0, "", False
