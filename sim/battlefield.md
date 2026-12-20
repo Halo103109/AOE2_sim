@@ -8,10 +8,10 @@
 
 | 方法 | 推荐调用点 | 职责与副作用 |
 |---|---|---|
-| `adjust(w, source, target, damage)` | `sim.combat._launch` 计算单发基础伤害后 | 读取 `w.grid.elevation(point)`（无此 API 时默认 `0`），按高低地修正伤害；`damage <= 0` 或未启用地势时原样返回 |
-| `splash(w, shot)` | `sim.combat.resolve` 结算到期弹丸时（与主目标命中/落空判定并列） | 以 `shot.aim` 为落点返回额外 `tuple[Shot, ...]`（按 `target` 升序）；绝不重复 `shot.target`、排除 `inside` 驻扎者、逐目标计算防御，**不直接扣血**，由主控合并到同一拍 `due[extra.target]` |
-| `command(w, u, order)` | `World._install` 处理 `order.verb == "heal"` 时 | 校验施治者、公开句柄与目标合法性；返回 `""` 表示接单，否则返回拒绝原因；`u.order` 一律保存公开句柄 `Order(u.id, "heal", handle)` |
-| `plan(w, u, moves)` | `World.step` 规划阶段处理 `u.order.verb == "heal"` 时 | 校验目标有效性与视野；超出治疗距离时调用 `combat.travel` 靠近，进入距离后逐拍治疗至满血并自动切回 `idle` |
+| `adjust(w, source, target, damage)` | `sim.combat._launch` 计算单发基础伤害后 | 读取裁判网格 `w.grid.elevation(point)`，即 CORE-03 `Grid(rows, heights=...)` 的真实整数高程（未给 `heights` 的 `Grid` 全为 `0`；兼容没有可调用 `elevation` 的旧网格对象，按 `0` 处理），按高低地修正伤害；`damage <= 0` 或未启用地势时原样返回 |
+| `splash(w, shot, *, attacker=None)` | `sim.combat.resolve` 结算到期弹丸时（与主目标命中/落空判定并列） | 以 `shot.aim` 为落点返回额外 `tuple[Shot, ...]`（按 `target` 升序）；**只排除本拍被直击结算的原目标**（躲出 `shot.radius` 或精度落空的原目标仍按普通候选判定），排除 `inside` 驻扎者、逐目标计算防御，**不直接扣血**，由主控合并到同一拍 `due[extra.target]`。可选 `attacker` 为主控在发射时冻结的武器 `Spec`，避免飞行中完成的研究改变爆炸伤害；省略时沿用席位当前定义 |
+| `command(w, u, order)` | `World._install` 处理 `order.verb == "heal"` 时 | 校验施治者、公开句柄与目标合法性；返回 `""` 表示接单，否则返回拒绝原因；`u.order` 一律保存公开句柄 `Order(u.id, "heal", handle)`。**不调用 `w._refresh()`**，只读主控本拍统一冻结的视野 |
+| `plan(w, u, moves)` | `World.step` 规划阶段处理 `u.order.verb == "heal"` 时 | 基于同一份冻结视野校验目标有效性；超出治疗距离时调用 `combat.travel` 靠近，进入距离后逐拍治疗至满血并自动切回 `idle`。**不调用 `w._refresh()`** |
 | `state()` | `World.checksum()` 或快照序列化时 | 返回可 JSON 序列化的持久状态字典；本实现无额外运行时状态，返回 `{}` |
 
 主控接线示意：
@@ -21,20 +21,25 @@
 base = damage(spec, them) if hit else 0
 if base and getattr(w, "battlefield", None):
     base = w.battlefield.adjust(w, u, target, base)
+# 主控同时保留发射时的 spec（例如与弹丸并列保存），供结算时冻结武器属性
 
 # 2. sim/combat.py -> resolve
 if getattr(w, "battlefield", None):
-    for extra in w.battlefield.splash(w, shot):
+    for extra in w.battlefield.splash(w, shot, attacker=frozen_spec):  # 未保留时可省略
         due[extra.target].append(extra)
 
 # 3. sim/world.py -> _install
 if kind == "heal":
     return self.battlefield.command(self, u, order) if getattr(self, "battlefield", None) else "unknown"
 
-# 4. sim/world.py -> step
+# 4. sim/world.py -> step（本拍开头已统一 _refresh，规划阶段不再刷新）
 elif u.order.verb == "heal" and getattr(self, "battlefield", None):
     self.battlefield.plan(self, u, moves)
 ```
+
+> **统一冻结视野**：`command()` 与 `plan()` 只读取 `w.players[owner].visible` / `identities` 的当前内容，从不调用 `w._refresh()`。主控须在每拍决策前统一刷新一次视野（与 `observe()` 一致），保证同一拍内所有施治者、所有席位看到的是同一份快照，治疗顺序不会改变别人的可见性。独立测试同样在外层循环中显式调用 `w._refresh()`。
+>
+> **治疗关系**：若 `w` 提供可调用的 `w.partner(a, b)`（例如主控接入外交模块后转发到 `Relations.partner`），治疗资格优先以它判定；否则回退 `w.allied(a, b)`。因此休战（只提供战斗保护）不会被当作结盟而允许治疗。目标所属玩家已出局（`players[owner].defeated`）时一律拒绝。
 
 > `World.observe()` 对非 `attack`/`gather` 订单原样透出 `u.order`。因此 `command()` 接收并写入 `u.order` 的目标始终是公开句柄（己方单位用本方 `Own.id`，同队盟友用 `View.visible` 中的 `Contact.id`），不会暴露其他席位的内部裁判编号。
 
@@ -99,10 +104,10 @@ elif u.order.verb == "heal" and getattr(self, "battlefield", None):
 1. **落空判定**：
    - 武器未在 `weapons` 配置：返回 `()`。
    - 命中检定落空（`shot.damage <= 0`）：若 `on_miss == "none"` 返回 `()`；若 `on_miss == "splash"`，取 $m_{\text{miss}} = \text{miss\_scale}$。
-   - 若 `shot.damage > 0`（含原目标躲开 `shot.radius`、原目标提前阵亡或驻扎、发射者在飞行中阵亡）：取 $m_{\text{miss}} = 1.0$，炮弹仍在 `shot.aim` 引爆。
-2. **发射者属性查找**：优先取 `w.players[shot.owner].types[shot.kind]`（回退 `w.rules.types[shot.kind]`），即使发射者已在飞行中阵亡，仍保留其所属席位已研究的攻击科技。
+   - 若 `shot.damage > 0`（含原目标躲开 `shot.radius`、原目标提前阵亡或驻扎、发射者在飞行中阵亡）：取 $m_{\text{miss}} = 1.0$，炮弹仍在 `shot.aim` 引爆。精度落空时原目标同样遵循 `on_miss`：`"none"` 不受任何伤害，`"splash"` 若在爆炸区内按 `miss_scale` 受溅射。
+2. **发射者属性查找**：若传入 `attacker`（须为 `sim.rules.Spec`，否则抛 `ValueError`），直接使用这份发射时冻结的武器属性；否则取 `w.players[shot.owner].types[shot.kind]`（回退 `w.rules.types[shot.kind]`）。两种方式在发射者飞行中阵亡后都仍可用；只有冻结 `Spec` 能排除飞行期间完成的研究。
 3. **候选过滤**：
-   - 排除 `v.id == shot.target`（绝不重复原目标）。
+   - 仅当原目标本拍**被直击结算**时排除 `v.id == shot.target`，判定与 `combat.resolve` 完全一致：目标仍存在、未驻扎、`shot.damage > 0`，且 `shot.radius < 0` 或目标中心距 `shot.aim` 不超过 `shot.radius`。原目标躲出 `shot.radius` 但仍在爆炸半径内，或精度落空且 `on_miss="splash"` 时，它与其他单位一样参与溅射，不会被直击与溅射重复命中。
    - 排除 `v.inside != 0`（驻扎者免疫溅射）与 `v.hp <= 0`。
    - 排除 `v.id == shot.source`（除非 `self_damage=True`）。
    - 按 `friendly_fire` 与 `w.allied(shot.owner, v.owner)` 过滤友军并确定友伤倍率 $m_{\text{ff}}$。
@@ -131,13 +136,14 @@ elif u.order.verb == "heal" and getattr(self, "battlefield", None):
   - `"cannot_heal"`：该兵种未在 `healers` 中配置。
   - `"invalid_target"`：目标句柄不是整数（拒绝布尔值）。
   - `"no_visible_target"`：目标不存在、已阵亡、未在视野中、处于迷雾记忆，或非法使用他方内部 ID。
-  - `"enemy_target"`：目标属于敌方席位（含混战中其他独立玩家）。
+  - `"defeated_target"`：目标属于已出局玩家（`w.players[target.owner].defeated`）。
+  - `"enemy_target"`：目标不是治疗伙伴（含混战中其他独立玩家）；有 `w.partner` 时以其为准，休战不算伙伴。
   - `"garrisoned"`：己方目标处于驻扎状态（盟友驻扎不在视野内，返回 `"no_visible_target"`）。
   - `"self_target"`：目标为施治者自身且 `self_heal=False`。
   - `"ineligible_target"`：目标为建筑（含地基）、攻城类（`group == "siege"`）或位于 `exclude_groups` / `exclude_kinds`。
 - **靠近、治疗与打断**：
   - 接单时若 `u.order != Order(u.id, "heal", handle)` 则调用 `u.assign(...)`；重复下达相同治疗命令不清空已有路径。
-  - 每拍 `plan` 重新校验目标合法性与当前视野；一旦目标阵亡、驻扎、脱离视野进入迷雾或已满血，立即切换为 `Order(u.id, "idle")`，绝不追踪迷雾位置。
+  - 每拍 `plan` 按主控冻结的视野重新校验目标合法性；一旦目标阵亡、驻扎、所属玩家出局、伙伴关系解除、在最近一次统一刷新中脱离视野或已满血，立即切换为 `Order(u.id, "idle")`，绝不追踪迷雾位置。
   - 当 `combat.separation(u, target, uspec, tspec) > range + 1e-8` 时，调用 `combat.travel(w, u, target.pos, stop, moves)` 靠近（`stop = range + my_extent + target_radius`）。
   - 进入范围后每拍回复 $\Delta\text{hp} = \min(\text{tspec.hp} - \text{target.hp},\ \text{rate} / w.\text{hz})$，封顶于 `tspec.hp`，发出事件 `w.event("heal", u.id, target=target.id, amount=healed, hp=target.hp)`；满血当拍自动切回 `idle`。
 
@@ -145,6 +151,8 @@ elif u.order.verb == "heal" and getattr(self, "battlefield", None):
 
 - 地势修正采用单级阶梯倍率，不按高差层数线性叠加，也不提供坡面视线遮挡或射程变化。
 - 现有 `Shot` 不携带发射点坐标与发射高程，因此地势修正仅通过 `adjust()` 作用于主弹丸；`splash()` 不从存活发射者反推高程，确保发射者飞行中移动或阵亡均不影响溅射结果。
+- `Shot` 也不携带武器 `Spec`；需要冻结发射时属性时，由主控在 `_launch` 保留并通过 `splash(..., attacker=spec)` 传入。本模块不改动 `Shot`、`combat.py` 或 `world.py`。
+- `w.grid` 是裁判网格；各席 `w.routes[seat]` 导航层不携带高程，也不参与本模块计算。
 - 范围伤害按瞄准落点 `shot.aim` 结算，不模拟偏射随机落点偏移、障碍物遮挡或三维抛物线弹道。
 - 治疗按每拍固定速率 `rate / w.hz` 结算，未模拟多治疗者同目标递减、治疗冷却蓄力、自动索敌回血或修理建筑/攻城器械。
 - 仅使用可配置的离线研究参数，未与真实游戏数值逐帧校准。

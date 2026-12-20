@@ -11,6 +11,7 @@ from math import hypot, isfinite
 
 from . import combat
 from .model import Order, Shot
+from .rules import Spec
 
 SCHEMA = "sim.battlefield.v1"
 FALLOFF_MODES = ("flat", "linear", "quadratic")
@@ -289,6 +290,24 @@ def _falloff_factor(weapon: SplashWeapon, distance: float) -> float:
     return weapon.edge_scale + (weapon.scale - weapon.edge_scale) * inv * inv
 
 
+def _direct_hit(w, shot: Shot) -> bool:
+    """Mirror ``combat.resolve``: True only when the primary target takes the direct hit."""
+    target = w.units.get(shot.target)
+    if target is None or target.inside or shot.damage <= 0:
+        return False
+    if shot.radius >= 0 and hypot(target.x - shot.aim[0], target.y - shot.aim[1]) > shot.radius:
+        return False
+    return True
+
+
+def _heal_partner(w, a, b) -> bool:
+    """Healing needs a full partner. Prefer ``w.partner`` so a truce never counts as alliance."""
+    partner = getattr(w, "partner", None)
+    if callable(partner):
+        return bool(partner(a, b))
+    return w.allied(a, b)
+
+
 def _attacker_spec(w, shot: Shot):
     player = w.players.get(shot.owner)
     if player is not None and shot.kind in player.types:
@@ -342,8 +361,17 @@ class Battlefield:
         adjusted = round(damage * mult, 9)
         return max(self.elevation.min_damage, adjusted)
 
-    def splash(self, w, shot: Shot):
-        """Return additional ``Shot`` hits around ``shot.aim`` at impact without mutating HP."""
+    def splash(self, w, shot: Shot, *, attacker=None):
+        """Return additional ``Shot`` hits around ``shot.aim`` at impact without mutating HP.
+
+        ``attacker`` is an optional weapon ``Spec`` frozen by the host at launch, so research
+        completed while the projectile is in flight cannot change the blast. When omitted the
+        owner's current definition of ``shot.kind`` is used. The original target is skipped
+        only when ``combat.resolve`` would apply the direct hit to it; a target that dodged
+        out of ``shot.radius`` or survived an accuracy miss remains an ordinary candidate.
+        """
+        if attacker is not None and not isinstance(attacker, Spec):
+            raise ValueError("attacker must be a frozen weapon Spec or None")
         weapon = self.weapons.get(shot.kind)
         if weapon is None:
             return ()
@@ -355,13 +383,15 @@ class Battlefield:
         else:
             miss_mult = 1.0
 
-        attacker = _attacker_spec(w, shot)
+        if attacker is None:
+            attacker = _attacker_spec(w, shot)
         if attacker is None:
             return ()
 
+        struck = shot.target if _direct_hit(w, shot) else None
         extras = []
         for victim in w.units.values():
-            if victim.id == shot.target or victim.inside or victim.hp <= 0:
+            if victim.id == struck or victim.inside or victim.hp <= 0:
                 continue
             if victim.id == shot.source and not weapon.self_damage:
                 continue
@@ -412,7 +442,8 @@ class Battlefield:
         """Resolve a public heal handle (own ID or visible ally contact handle).
 
         Returns ``(target_unit, "")`` on success or ``(None, reason)`` on failure.
-        Never exposes hidden units or non-visible referee IDs.
+        Never exposes hidden units or non-visible referee IDs. Reads ``p.visible`` exactly as
+        the host last froze it and never calls ``w._refresh()``.
         """
         if type(handle) is not int:
             return None, "invalid_target"
@@ -431,7 +462,9 @@ class Battlefield:
 
         if target.hp <= 0:
             return None, "no_visible_target"
-        if not w.allied(u.owner, target.owner):
+        if target.owner != u.owner and w.players[target.owner].defeated:
+            return None, "defeated_target"
+        if not _heal_partner(w, u.owner, target.owner):
             return None, "enemy_target"
         if target.inside:
             return None, "garrisoned"
@@ -465,9 +498,7 @@ class Battlefield:
         if healer is None:
             return "cannot_heal"
 
-        if getattr(w, "_dirty", False):
-            w._refresh()
-
+        # Uses the view frozen by the host for this tick; never refreshes mid-decision.
         _, reason = self._resolve_heal_target(w, u, healer, order.target)
         if reason:
             return reason
@@ -494,9 +525,7 @@ class Battlefield:
             u.assign(Order(u.id, "idle"))
             return
 
-        if getattr(w, "_dirty", False):
-            w._refresh()
-
+        # Frozen per-tick view: every healer this tick sees the same sight snapshot.
         target, reason = self._resolve_heal_target(w, u, healer, u.order.target)
         if reason or target is None:
             u.assign(Order(u.id, "idle"))
