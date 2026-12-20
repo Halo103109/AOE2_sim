@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
 import json
+from math import floor, isfinite
 from pathlib import Path
 from types import MappingProxyType
 
@@ -33,9 +34,12 @@ _SOURCE_KEYS = frozenset({
     "rate_multiplier",
     "gatherer_multipliers",
     "gatherer_capacities",
+    "worker_effects",
     "decay_start",
     "decay_rate",
 })
+_WORKER_EFFECT_KEYS = frozenset({"civilizations", "technologies"})
+_MODIFIER_KEYS = frozenset({"rate", "add_capacity", "multiply_capacity"})
 _STATE_KEYS = frozenset({"schema", "config_fingerprint", "last_finish_tick", "nodes"})
 _NODE_STATE_KEYS = frozenset({
     "id",
@@ -100,6 +104,104 @@ def _scale_half_up(amount: int, new_total: int, old_total: int) -> int:
     return (2 * amount * new_total + old_total) // (2 * old_total)
 
 
+def _positive_finite(value, label: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"expected positive finite number for {label}, got {value!r}")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"expected positive finite number for {label}, got {value!r}") from exc
+    if not isfinite(out) or out <= 0:
+        raise ValueError(f"expected positive finite number for {label}, got {value!r}")
+    return out
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = val
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerModifier:
+    """Per-source civilization or technology modifier for one worker kind."""
+
+    rate: float | None = None
+    add_capacity: int | None = None
+    multiply_capacity: float | None = None
+
+    def __post_init__(self):
+        if self.rate is None and self.add_capacity is None and self.multiply_capacity is None:
+            raise ValueError("worker effect modifier must specify at least one field")
+        if self.rate is not None:
+            object.__setattr__(self, "rate", _positive_finite(self.rate, "rate"))
+        if self.add_capacity is not None:
+            integer(self.add_capacity, 0)
+        if self.multiply_capacity is not None:
+            object.__setattr__(
+                self,
+                "multiply_capacity",
+                _positive_finite(self.multiply_capacity, "multiply_capacity"),
+            )
+
+    @property
+    def changes_capacity(self) -> bool:
+        return self.add_capacity is not None or self.multiply_capacity is not None
+
+    def export(self) -> dict[str, int | float]:
+        row: dict[str, int | float] = {}
+        if self.rate is not None:
+            row["rate"] = self.rate
+        if self.add_capacity is not None:
+            row["add_capacity"] = self.add_capacity
+        if self.multiply_capacity is not None:
+            row["multiply_capacity"] = self.multiply_capacity
+        return row
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerEffects:
+    """Civilization and technology modifiers for one worker kind on a source."""
+
+    civilizations: tuple[tuple[str, WorkerModifier], ...] = ()
+    technologies: tuple[tuple[str, WorkerModifier], ...] = ()
+
+    def __post_init__(self):
+        for label, entries in (
+            ("civilizations", self.civilizations),
+            ("technologies", self.technologies),
+        ):
+            if not isinstance(entries, tuple):
+                raise ValueError(f"invalid {label} in worker_effects")
+            seen = set()
+            for entry in entries:
+                if not isinstance(entry, tuple) or len(entry) != 2:
+                    raise ValueError(f"invalid {label} entry {entry!r} in worker_effects")
+                key, mod = entry
+                if not isinstance(key, str) or not key or key in seen:
+                    raise ValueError(f"invalid {label} key {key!r} in worker_effects")
+                if not isinstance(mod, WorkerModifier):
+                    raise ValueError(f"invalid {label} modifier for {key!r} in worker_effects")
+                seen.add(key)
+        if not self.civilizations and not self.technologies:
+            raise ValueError("worker_effects entry must define civilizations or technologies")
+
+    @property
+    def changes_capacity(self) -> bool:
+        return any(mod.changes_capacity for _, mod in (*self.civilizations, *self.technologies))
+
+    def export(self) -> dict:
+        row = {}
+        if self.civilizations:
+            row["civilizations"] = {k: m.export() for k, m in self.civilizations}
+        if self.technologies:
+            row["technologies"] = {k: m.export() for k, m in self.technologies}
+        return row
+
+
 @dataclass(frozen=True, slots=True)
 class SourceSpec:
     """Immutable definition for one harvestable resource source."""
@@ -115,6 +217,7 @@ class SourceSpec:
     decay_start: str = "none"
     decay_rate: float = 0.0
     growth: Growth | None = None
+    worker_effects: tuple[tuple[str, WorkerEffects], ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
@@ -167,6 +270,25 @@ class SourceSpec:
             integer(cap, 1)
             if self.gatherers is not None and g_name not in self.gatherers:
                 raise ValueError(f"gatherer capacity for disallowed unit {g_name!r} in {self.name!r}")
+        if not isinstance(self.worker_effects, tuple):
+            raise ValueError(f"invalid worker_effects for source {self.name!r}")
+        seen_fx = set()
+        for entry in self.worker_effects:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError(f"invalid worker_effects entry {entry!r} for source {self.name!r}")
+            g_name, fx = entry
+            if not isinstance(g_name, str) or not g_name or g_name in seen_fx:
+                raise ValueError(f"invalid worker_effects key {g_name!r} for source {self.name!r}")
+            if not isinstance(fx, WorkerEffects):
+                raise ValueError(f"invalid worker_effects value for {self.name!r}:{g_name!r}")
+            seen_fx.add(g_name)
+            if self.gatherers is not None and g_name not in self.gatherers:
+                raise ValueError(f"worker_effects for disallowed unit {g_name!r} in {self.name!r}")
+            if fx.changes_capacity and g_name not in seen_cap:
+                raise ValueError(
+                    f"worker_effects capacity modifier for {self.name!r}:{g_name!r} "
+                    "requires gatherer_capacities entry"
+                )
         if self.decay_start not in DECAY_STARTS:
             raise ValueError(f"invalid decay_start {self.decay_start!r} for source {self.name!r}")
         number(self.decay_rate, 0)
@@ -183,17 +305,84 @@ class SourceSpec:
     def decay_per_second(self) -> Fraction:
         return _to_fraction(self.decay_rate)
 
-    def multiplier_for(self, unit_kind: str) -> float:
-        for name, mult in self.gatherer_multipliers:
+    def _modifiers_for(
+        self,
+        unit_kind: str,
+        civ: str = "",
+        techs: tuple[str, ...] | list[str] = (),
+    ) -> tuple[WorkerModifier, ...]:
+        if not isinstance(civ, str):
+            raise ValueError("civ must be a string")
+        if not isinstance(techs, (tuple, list)):
+            raise ValueError("techs must be a tuple or list of strings")
+        for tech in techs:
+            if not isinstance(tech, str):
+                raise ValueError("tech names must be strings")
+        fx = None
+        for name, entry in self.worker_effects:
             if name == unit_kind:
-                return mult
-        return self.rate_multiplier
+                fx = entry
+                break
+        if fx is None:
+            return ()
+        mods: list[WorkerModifier] = []
+        if civ:
+            for name, mod in fx.civilizations:
+                if name == civ:
+                    mods.append(mod)
+                    break
+        if techs and fx.technologies:
+            tech_map = dict(fx.technologies)
+            seen: set[str] = set()
+            for tech in techs:
+                if tech in seen:
+                    continue
+                seen.add(tech)
+                mod = tech_map.get(tech)
+                if mod is not None:
+                    mods.append(mod)
+        return tuple(mods)
 
-    def capacity_for(self, unit_kind: str, base: int) -> int:
+    def multiplier_for(
+        self,
+        unit_kind: str,
+        *,
+        civ: str = "",
+        techs: tuple[str, ...] | list[str] = (),
+    ) -> float:
+        mult = self.rate_multiplier
+        for name, override in self.gatherer_multipliers:
+            if name == unit_kind:
+                mult = override
+                break
+        for mod in self._modifiers_for(unit_kind, civ, techs):
+            if mod.rate is not None:
+                mult *= mod.rate
+        return mult
+
+    def capacity_for(
+        self,
+        unit_kind: str,
+        base: int,
+        *,
+        civ: str = "",
+        techs: tuple[str, ...] | list[str] = (),
+    ) -> int:
+        base = integer(base, 1)
+        mods = self._modifiers_for(unit_kind, civ, techs)
+        value = None
         for name, cap in self.gatherer_capacities:
             if name == unit_kind:
-                return cap
-        return base
+                value = cap
+                break
+        if value is None:
+            return base
+        for mod in mods:
+            if mod.changes_capacity:
+                factor = 1 if mod.multiply_capacity is None else mod.multiply_capacity
+                delta = 0 if mod.add_capacity is None else mod.add_capacity
+                value = max(1, floor(value * factor + delta + 0.5))
+        return value
 
     def export(self) -> dict:
         row = {
@@ -212,6 +401,8 @@ class SourceSpec:
             row["growth"] = self.growth.export()
         if self.gatherer_capacities:
             row["gatherer_capacities"] = {k: v for k, v in self.gatherer_capacities}
+        if self.worker_effects:
+            row["worker_effects"] = {k: fx.export() for k, fx in self.worker_effects}
         return row
 
 
@@ -320,6 +511,16 @@ def _parse_source(name: str, raw: dict) -> SourceSpec:
             raise ValueError(f"gatherer_capacities keys must be strings for source {name!r}")
         g_caps = tuple((k, g_cap_raw[k]) for k in sorted(g_cap_raw))
 
+    w_fx_raw = raw.get("worker_effects")
+    if w_fx_raw is None:
+        w_fx = ()
+    else:
+        if not isinstance(w_fx_raw, dict):
+            raise ValueError(f"worker_effects must be a dict for source {name!r}")
+        if not all(isinstance(k, str) for k in w_fx_raw):
+            raise ValueError(f"worker_effects keys must be strings for source {name!r}")
+        w_fx = tuple((k, _parse_worker_effects(name, k, w_fx_raw[k])) for k in sorted(w_fx_raw))
+
     return SourceSpec(
         name=name,
         kinds=kinds,
@@ -332,6 +533,57 @@ def _parse_source(name: str, raw: dict) -> SourceSpec:
         decay_start=raw.get("decay_start", "none"),
         decay_rate=raw.get("decay_rate", 0),
         growth=Growth.parse(raw["growth"]) if "growth" in raw else None,
+        worker_effects=w_fx,
+    )
+
+
+def _parse_modifier(source: str, unit_kind: str, section: str, key: str, raw) -> WorkerModifier:
+    if not isinstance(raw, dict):
+        raise ValueError(f"modifier for {source!r}:{unit_kind!r}.{section}.{key!r} must be a dict")
+    unknown = set(raw) - _MODIFIER_KEYS
+    if unknown:
+        raise ValueError(
+            f"unknown modifier fields for {source!r}:{unit_kind!r}.{section}.{key!r}: {sorted(unknown)}"
+        )
+    if not raw:
+        raise ValueError(f"empty modifier for {source!r}:{unit_kind!r}.{section}.{key!r}")
+    for field_name, val in raw.items():
+        if val is None:
+            raise ValueError(
+                f"null value for {field_name!r} in {source!r}:{unit_kind!r}.{section}.{key!r}"
+            )
+    return WorkerModifier(
+        rate=raw.get("rate"),
+        add_capacity=raw.get("add_capacity"),
+        multiply_capacity=raw.get("multiply_capacity"),
+    )
+
+
+def _parse_worker_effects(source: str, unit_kind: str, raw) -> WorkerEffects:
+    if not isinstance(raw, dict):
+        raise ValueError(f"worker_effects[{unit_kind!r}] must be a dict for source {source!r}")
+    unknown = set(raw) - _WORKER_EFFECT_KEYS
+    if unknown:
+        raise ValueError(
+            f"unknown worker_effects fields for {source!r}:{unit_kind!r}: {sorted(unknown)}"
+        )
+    sections: dict[str, tuple[tuple[str, WorkerModifier], ...]] = {}
+    for section in ("civilizations", "technologies"):
+        if section not in raw:
+            sections[section] = ()
+            continue
+        sec_raw = raw[section]
+        if not isinstance(sec_raw, dict):
+            raise ValueError(f"{section} must be a dict for {source!r}:{unit_kind!r}")
+        if not all(isinstance(k, str) for k in sec_raw):
+            raise ValueError(f"{section} keys must be strings for {source!r}:{unit_kind!r}")
+        sections[section] = tuple(
+            (k, _parse_modifier(source, unit_kind, section, k, sec_raw[k]))
+            for k in sorted(sec_raw)
+        )
+    return WorkerEffects(
+        civilizations=sections["civilizations"],
+        technologies=sections["technologies"],
     )
 
 
@@ -510,7 +762,11 @@ class Harvest:
 
     @classmethod
     def load(cls, path: str | Path) -> Harvest:
-        return cls(json.loads(Path(path).read_text(encoding="utf8")))
+        raw = json.loads(
+            Path(path).read_text(encoding="utf8"),
+            object_pairs_hook=_no_duplicate_keys,
+        )
+        return cls(raw)
 
     @classmethod
     def from_state(cls, config: dict, state: dict) -> Harvest:
@@ -595,7 +851,7 @@ class Harvest:
             return u.kind in spec.gatherers
         return node.medium == unit_spec.medium
 
-    def capacity(self, u, node: Node, base: int) -> int:
+    def capacity(self, u, node: Node, base: int, *, w=None) -> int:
         """Return positive integer carry capacity for ``u`` when gathering ``node``."""
         base = integer(base, 1)
         if not isinstance(node, Node):
@@ -603,7 +859,14 @@ class Harvest:
         entry = self._nodes.get(node.id)
         if entry is None:
             return base
-        return self.sources[entry.source].capacity_for(u.kind, base)
+        civ = ""
+        techs: tuple[str, ...] | list[str] = ()
+        if w is not None:
+            player = w.players.get(u.owner)
+            if player is not None:
+                civ = player.slot.civ
+                techs = player.techs
+        return self.sources[entry.source].capacity_for(u.kind, base, civ=civ, techs=techs)
 
     def work(self, w, u, node: Node, base: int, *, space: int | None = None) -> int:
         """Return non-negative integer micro-units contributed by ``u`` this tick.
@@ -629,7 +892,8 @@ class Harvest:
         if spec.decay_start == "on_harvest":
             self._arm(w, entry)
 
-        eff = round(base * spec.multiplier_for(u.kind))
+        player = w.players[u.owner]
+        eff = round(base * spec.multiplier_for(u.kind, civ=player.slot.civ, techs=player.techs))
         dt = Fraction(1, w.hz)
         if entry.prep_left >= dt:
             # Preparation is person-seconds: each worker present this tick spends dt of it.
@@ -646,7 +910,7 @@ class Harvest:
         if entry.ripe is not None:
             entry.ripe.advance(spec.growth, w, node)
             if space is None:
-                space = self.capacity(u, node, w.spec(u).capacity) - u.cargo
+                space = self.capacity(u, node, w.spec(u).capacity, w=w) - u.cargo
             return entry.ripe.limit(amount, u.work, w.hz * MICRO, space)
         return amount
 
