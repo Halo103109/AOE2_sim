@@ -46,21 +46,33 @@
           <linearGradient id="water" x1="0" y1="0" x2=".4" y2="1">
             <stop stop-color="#347486"/><stop offset="1" stop-color="#254b66"/>
           </linearGradient>
+          <linearGradient id="shallow" x1="0" y1="0" x2=".4" y2="1">
+            <stop stop-color="#7eb7ab"/><stop offset="1" stop-color="#5c9693"/>
+          </linearGradient>
           <pattern id="cells" width="1" height="1" patternUnits="userSpaceOnUse">
             <path d="M1 0H0V1" fill="none" stroke="#152921" stroke-width=".03" opacity=".52"/>
           </pattern>
           <pattern id="waves" width="2.6" height="1.6" patternUnits="userSpaceOnUse">
             <path d="M.4 .35q.25 .14 .5 0t.5 0M1.6 1.2q.25 .14 .5 0t.5 0" stroke="#d1f3f4" stroke-width=".045" fill="none" opacity=".19"/>
           </pattern>
+          <pattern id="ford" width="1" height="1" patternUnits="userSpaceOnUse">
+            <path d="M.14 .3h.32M.56 .68h.3M.26 .82h.22" stroke="#f0e7c2" stroke-width=".065" stroke-linecap="round" opacity=".52"/>
+          </pattern>
           <pattern id="rock" width=".45" height=".45" patternUnits="userSpaceOnUse">
             <rect width=".45" height=".45" fill="#343f3d"/>
             <path d="M0 .45 .45 0" stroke="#9bada6" stroke-width=".09" opacity=".35"/>
+          </pattern>
+          <pattern id="canopy" width="1" height="1" patternUnits="userSpaceOnUse">
+            <rect width="1" height="1" fill="#1d442b"/>
+            <path d="M.5 .14 .78 .58H.62V.82H.38V.58H.22Z" fill="#5da666" opacity=".62"/>
+            <path d="M0 1 1 0" stroke="#8ad488" stroke-width=".06" opacity=".28"/>
           </pattern>
           <clipPath id="bounds"><rect id="area"/></clipPath>
           <mask id="fogMask" maskUnits="userSpaceOnUse"><rect id="cover" fill="white"/><g id="windows"></g></mask>
         </defs>
         <g clip-path="url(#bounds)">
           <g id="ground"></g>
+          <g id="forest"></g>
           <rect id="squares" fill="url(#cells)"/>
           <rect id="veil" mask="url(#fogMask)" fill="#081719" opacity=".72"/>
           <g id="sensors"></g>

@@ -51,14 +51,101 @@
     el.append(dot, title(owner));
     return el;
   }
+  const heights = (() => {
+    if (!Array.isArray(data.heights) || data.heights.length !== H) return null;
+    let peak = 0;
+    const grid = [];
+    for (let y=0;y<H;y++) {
+      const row = data.heights[y];
+      if (!Array.isArray(row) || row.length !== W) return null;
+      const parsed = new Array(W);
+      for (let x=0;x<W;x++) {
+        const v = row[x];
+        if (!Number.isInteger(v) || v < 0) return null;
+        parsed[x] = v;
+        if (v > peak) peak = v;
+      }
+      grid.push(parsed);
+    }
+    return peak > 0 ? {grid, peak} : null;
+  })();
+  const features = {heights: !!heights, shallow: false, cliff: false};
+  const elevationTone = level => {
+    const stops = [['#d8df96', .2], ['#e4cf7f', .36], ['#efc074', .5], ['#f4b06c', .62]];
+    const idx = heights && heights.peak > stops.length
+      ? Math.min(stops.length-1, Math.floor((level-1)*stops.length/heights.peak))
+      : Math.min(level-1, stops.length-1);
+    return stops[idx];
+  };
+  const elevationGradient = peak => {
+    const bands = ['#507056', '#6d8763', '#879366', '#a09866', '#b49866'];
+    const total = Math.min(peak, 4) + 1;
+    const stops = [];
+    for (let i=0;i<total;i++) {
+      stops.push(bands[i]+' '+Math.round(i*100/total)+'% '+Math.round((i+1)*100/total)+'%');
+    }
+    return 'linear-gradient(90deg,'+stops.join(',')+')';
+  };
+  function swatch(cls, label, tip, bg='') {
+    const el = node('span', '', 'item'), box = node('span', '', 'swatch '+cls);
+    if (bg) box.style.background = bg;
+    el.title = tip;
+    el.append(box, label);
+    return el;
+  }
+  function forestCells(view) {
+    const raw = view.forest;
+    if (!Array.isArray(raw) || !raw.length) return [];
+    const seen = new Set(), cells = [];
+    for (const item of raw) {
+      if (!Array.isArray(item) || item.length !== 2) continue;
+      const x = item[0], y = item[1];
+      if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || x >= W || y < 0 || y >= H) continue;
+      const key = y*W+x;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cells.push([x, y, key]);
+    }
+    return cells;
+  }
   function terrain() {
     for (const id of ['squares','area','cover','veil','fogMask']) {
       for (const [key,v] of Object.entries({x:0,y:0,width:W,height:H})) $(id).setAttribute(key,v);
     }
     const base = $('ground'), tiles = data.terrain, cell = (x,y) => tiles[y] && tiles[y][x];
     base.append(svg('rect',{width:W,height:H,fill:'url(#land)'}));
-    let edge='', fleck='';
-    for (const key of ['~','#']) {
+    if (heights) {
+      const levels = new Set();
+      for (let y=0;y<H;y++) for (let x=0;x<W;x++) {
+        if (cell(x,y)==='.' && heights.grid[y][x]>0) levels.add(heights.grid[y][x]);
+      }
+      for (const lv of [...levels].sort((a,b)=>a-b)) {
+        let path = '';
+        for (let y=0;y<H;y++) {
+          for (let x=0;x<W;) {
+            if (cell(x,y)!=='.' || heights.grid[y][x]!==lv) { x++; continue; }
+            const left=x;
+            while (x<W && cell(x,y)==='.' && heights.grid[y][x]===lv) x++;
+            path+='M'+left+' '+y+'H'+x+'v1H'+left+'Z';
+          }
+        }
+        const [fill, opacity] = elevationTone(lv);
+        if (path) base.append(svg('path',{d:path,fill,opacity,'data-elevation':lv}));
+      }
+      let hiEdge='', loEdge='';
+      for (let y=0;y<H;y++) for (let x=0;x<W;x++) {
+        const h = heights.grid[y][x];
+        if (!h) continue;
+        if (y>0 && h>heights.grid[y-1][x]) hiEdge+='M'+x+' '+y+'h1';
+        if (x>0 && h>heights.grid[y][x-1]) hiEdge+='M'+x+' '+y+'v1';
+        if (y+1<H && h>heights.grid[y+1][x]) loEdge+='M'+x+' '+(y+1)+'h1';
+        if (x+1<W && h>heights.grid[y][x+1]) loEdge+='M'+(x+1)+' '+y+'v1';
+      }
+      if (hiEdge) base.append(svg('path',{d:hiEdge,stroke:'#f3edc4','stroke-width':.1,opacity:.55,fill:'none'}));
+      if (loEdge) base.append(svg('path',{d:loEdge,stroke:'#192a22','stroke-width':.13,opacity:.62,fill:'none'}));
+    }
+    let edge='', fleck='', fordSeam='', cliffEdge='';
+    for (const key of ['~','=','#']) {
       let path = '';
       for (let y=0;y<H;y++) {
         for (let x=0;x<W;) {
@@ -68,18 +155,41 @@
           path+='M'+left+' '+y+'H'+x+'v1H'+left+'Z';
         }
       }
-      if (path) base.append(svg('path',{d:path,fill:key==='~'?'url(#water)':'url(#rock)'}));
-      if (key==='~' && path) base.append(svg('path',{d:path,fill:'url(#waves)'}));
+      if (!path) continue;
+      if (key==='~') {
+        base.append(svg('path',{d:path,fill:'url(#water)'}),svg('path',{d:path,fill:'url(#waves)'}));
+      } else if (key==='=') {
+        features.shallow = true;
+        base.append(svg('path',{d:path,fill:'url(#shallow)','data-terrain':'shallow'}),
+                    svg('path',{d:path,fill:'url(#ford)'}));
+      } else {
+        features.cliff = true;
+        base.append(svg('path',{d:path,fill:'url(#rock)','data-terrain':'cliff'}));
+      }
     }
     for (let y=0;y<H;y++) for (let x=0;x<W;x++) {
-      if (cell(x,y)!=='.') continue;
-      if ((x*31+y*17+x*y*7)%11===3) fleck+='M'+(x+.35)+' '+(y+.6)+'l-.06-.13m.14.15.08-.2';
-      if (cell(x,y-1)==='~') edge+='M'+x+' '+y+'h1';
-      if (cell(x,y+1)==='~') edge+='M'+x+' '+(y+1)+'h1';
-      if (cell(x-1,y)==='~') edge+='M'+x+' '+y+'v1';
-      if (cell(x+1,y)==='~') edge+='M'+(x+1)+' '+y+'v1';
+      const tile = cell(x,y);
+      if (tile==='.') {
+        if ((x*31+y*17+x*y*7)%11===3) fleck+='M'+(x+.35)+' '+(y+.6)+'l-.06-.13m.14.15.08-.2';
+        if (cell(x,y-1)==='~') edge+='M'+x+' '+y+'h1';
+        if (cell(x,y+1)==='~') edge+='M'+x+' '+(y+1)+'h1';
+        if (cell(x-1,y)==='~') edge+='M'+x+' '+y+'v1';
+        if (cell(x+1,y)==='~') edge+='M'+(x+1)+' '+y+'v1';
+      } else if (tile==='=') {
+        if (cell(x,y-1)==='~') fordSeam+='M'+x+' '+y+'h1';
+        if (cell(x,y+1)==='~') fordSeam+='M'+x+' '+(y+1)+'h1';
+        if (cell(x-1,y)==='~') fordSeam+='M'+x+' '+y+'v1';
+        if (cell(x+1,y)==='~') fordSeam+='M'+(x+1)+' '+y+'v1';
+      } else if (tile==='#') {
+        if (cell(x,y-1)!=='#') cliffEdge+='M'+x+' '+y+'h1';
+        if (cell(x,y+1)!=='#') cliffEdge+='M'+x+' '+(y+1)+'h1';
+        if (cell(x-1,y)!=='#') cliffEdge+='M'+x+' '+y+'v1';
+        if (cell(x+1,y)!=='#') cliffEdge+='M'+(x+1)+' '+y+'v1';
+      }
     }
-    base.append(svg('path',{d:fleck,stroke:'#213d30','stroke-width':.05,opacity:.47,fill:'none'}));
+    if (fleck) base.append(svg('path',{d:fleck,stroke:'#213d30','stroke-width':.05,opacity:.47,fill:'none'}));
+    if (fordSeam) base.append(svg('path',{d:fordSeam,stroke:'#c4ece6','stroke-width':.08,'stroke-dasharray':'.22 .14',opacity:.55,fill:'none'}));
+    if (cliffEdge) base.append(svg('path',{d:cliffEdge,stroke:'#161f1e','stroke-width':.12,opacity:.82,fill:'none'}));
     if (edge) base.append(svg('path',{d:edge,stroke:'#d5ba7e','stroke-width':.17,opacity:.95,fill:'none'}));
   }
 
@@ -149,7 +259,27 @@
     $('fit').textContent=zoom===1?'全图':zoom.toFixed(1)+'×';
   }
 
-  function draw(view) {
+  function drawForest(cells) {
+    const layer = $('forest');
+    layer.replaceChildren();
+    if (!cells.length) return;
+    const lookup = new Set(cells.map(c => c[2]));
+    let fillPath = '', rimPath = '';
+    for (const [x, y] of cells) {
+      fillPath += 'M'+x+' '+y+'h1v1h-1Z';
+      if (y === 0 || !lookup.has((y-1)*W+x)) rimPath += 'M'+x+' '+y+'h1';
+      if (y === H-1 || !lookup.has((y+1)*W+x)) rimPath += 'M'+x+' '+(y+1)+'h1';
+      if (x === 0 || !lookup.has(y*W+x-1)) rimPath += 'M'+x+' '+y+'v1';
+      if (x === W-1 || !lookup.has(y*W+x+1)) rimPath += 'M'+(x+1)+' '+y+'v1';
+    }
+    layer.append(
+      svg('path', {d:fillPath, fill:'url(#canopy)', 'data-layer':'forest'}),
+      svg('path', {d:rimPath, stroke:'#8ad488', 'stroke-width':.085, opacity:.68, fill:'none'})
+    );
+  }
+
+  function draw(view, forest) {
+    drawForest(forest);
     $('squares').setAttribute('opacity',$('grid').checked ? 1 : 0);
     $('veil').setAttribute('visibility',$('view').value==='ref' ? 'hidden':'visible');
     $('windows').replaceChildren();
@@ -177,7 +307,12 @@
       details.append(node('p','当前视角没有可见对象','empty'));
       return;
     }
-    const location=node('span','('+point(u.pos)+')','number small');
+    let posText = '('+point(u.pos)+')';
+    if (heights) {
+      const gx = clamp(Math.floor(u.pos[0]),0,W-1), gy = clamp(Math.floor(u.pos[1]),0,H-1);
+      posText += ' · 高程 '+heights.grid[gy][gx];
+    }
+    const location=node('span',posText,'number small');
     if (u.amount!==undefined) {
       details.append(line(node('strong','余量 '+u.amount),location),node('p','资源点 · 当前可见','note'));
       return;
@@ -317,15 +452,32 @@
       $('counts').append(label);
     }
     const ref=$('view').value==='ref';
+    const forest=forestCells(view);
     $('scope').textContent=ref?'全场 · 累计':'仅本席 · 累计';
     const owners=new Set(view.stats.map(x=>x.owner));
     for(const u of view.units) owners.add(u.owner);
+    const mapLegend=[];
+    if (features.heights) {
+      mapLegend.push(swatch('elevation','地势 0–'+heights.peak,
+        '地势分层：0（平地）至 '+heights.peak+'（高地）',elevationGradient(heights.peak)));
+    }
+    if (features.shallow) {
+      mapLegend.push(swatch('shallow','浅滩','浅滩（=）：陆海单位均可通行，不可建造'));
+    }
+    if (features.cliff) {
+      mapLegend.push(swatch('cliff','悬崖','悬崖（#）：不可通行障碍'));
+    }
+    if (forest.length) {
+      mapLegend.push(swatch('forest','树木阻挡 '+forest.length,
+        ref ? '当前帧动态树木阻挡格（共 '+forest.length+' 格）'
+            : '本席已知树木阻挡记忆格（共 '+forest.length+' 格，视野外为暗色）'));
+    }
     const end=cursor===frames.length-1 ? ({timeout:'达到时限',win:'胜负已定',draw:'平局',sample:'采样结束'}[ref?data.stop:'sample']||'已结束') : '';
     const key=node('span',(end ? end+' · ' : '')+(ref?'全场信息':'仅当前可见'),'key');
-    $('legend').replaceChildren(...[...owners].map(badge),key);
+    $('legend').replaceChildren(...[...owners].map(badge),...mapLegend,key);
     $('hint').textContent=zoom===1?'点选单位或资源':'拖动平移 · 全图复位';
     viewport();
-    draw(view);
+    draw(view,forest);
     showDetails(unit);
     showStats(view);
     syncChapters();
