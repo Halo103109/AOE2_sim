@@ -23,6 +23,10 @@ class Governor:
             "water": integer(economy.get("fishers_per_site", 3), 1),
         }
         self.woodcutters = integer(economy.get("recovery_woodcutters", 3), 1)
+        self.siege_reserve = economy.get("siege_reserve", False)
+        if type(self.siege_reserve) is not bool:
+            raise ValueError("expected boolean siege_reserve")
+        self.siege_site_extra = integer(economy.get("siege_site_extra", 0))
         self.shore = next((i for i, row in enumerate(terrain) if "~" in row), None)
         siting = book.get("siting", {})
         flags = ("remember_structures", "avoid_fire", "avoid_harvest_fire")
@@ -77,6 +81,7 @@ class Decisions:
         ] if gov.avoid_fire or gov.avoid_harvest_fire else []
         self.land = []
         self.ships = []
+        self.pending_land = 0
         self.nodes = defaultdict(list)
         self.known = {n[0]: n for n in view.resources}
         self.fields = {u.resource_id: u for u in view.own if u.resource_id}
@@ -92,6 +97,10 @@ class Decisions:
                 self.items[name] += 1
                 if name in self.types:
                     self.used += self.types[name].pop
+                    item = self.types[name]
+                    if (gov.siege_reserve and item.medium == "land" and not item.gathers
+                            and item.attack and item.speed):
+                        self.pending_land += 1
             spec = self.types[u.kind]
             if not spec.gathers and not u.inside and spec.speed and spec.attack:
                 (self.land if spec.medium == "land" else self.ships).append(u)
@@ -115,6 +124,41 @@ class Decisions:
             for u in self.by_type[self.book["worker"]]
             if not u.inside and u.order.verb not in ("finish", "board")
         ]
+        self.siege = self.siege_project() if gov.siege_reserve else None
+        self.site_failed = False
+
+    def siege_project(self):
+        """Use only observed production sites. Never invent units outside the plan."""
+        cap = self.plan["force"][self.age]
+        cap -= cap // 3 if self.gov.shore else 0
+        if (not self.opts["siege_cap"] or len(self.land) + self.pending_land >= cap
+                or self.items[self.book["worker"]] * 2 < self.plan["workers"][self.age]
+                or not self.items[self.book["base"]]):
+            return None
+        candidates = [self.types[name] for name in self.plan["army"][self.age]
+                      if self.types[name].group == "siege" and self.types[name].medium == "land"]
+        if not candidates or any(self.items[s.name] for s in candidates):
+            return None
+        producers = {s.producer for s in self.types.values() if s.producer}
+        if not any(e.owner not in self.view.allies and e.kind in producers
+                   and self.types[e.kind].medium == "land"
+                   for e in (*self.view.visible, *self.view.memory)):
+            return None
+        for unit in candidates:
+            if not unit.producer or unit.age > self.view.age or not set(unit.requires) <= self.complete:
+                continue
+            site = self.types[unit.producer]
+            if site.age > self.view.age or not set(site.requires) <= self.complete:
+                continue
+            missing = not self.items[site.name]
+            if missing and not self.workers:
+                continue
+            total = [n + (m if missing else 0) for n, m in zip(unit.cost, site.cost)]
+            if all(need <= have + sum(n[3] for n in self.nodes["land", kind])
+                   + sum(u.cargo for u in self.workers if u.cargo_kind == kind)
+                   for kind, need, have in zip(RESOURCES, total, self.budget)):
+                return unit
+        return None
 
     def quotas(self, count, capacity, held=None, *, wood=0):
         """Allocate only open positions, accounting for workers already committed."""
@@ -204,7 +248,7 @@ class Decisions:
                 return True
         return False
 
-    def site(self, name, center):
+    def site(self, name, center, extra=0):
         """Leave at least a one-tile aisle between buildings when possible."""
         grid, spec = self.gov.grid, self.types[name]
         width = spec.footprint
@@ -233,7 +277,7 @@ class Decisions:
         cx, cy = center
         candidates = []
         shift = width % 2 / 2
-        r = 12 if name == self.book["field"] else 8
+        r = (12 if name == self.book["field"] else 8) + extra
         origin = floor(cx * self.gov.facing)
         for i in range(origin - r, origin + r + 1):
             for j in range(floor(cy) - r, floor(cy) + r + 1):
@@ -376,6 +420,10 @@ class Decisions:
             if self.gov.avoid_fire and name in self.book["depots"].values() and self.exposed(desired):
                 continue
             p, occupied = self.site(name, desired)
+            if not p and self.siege and name == self.siege.producer:
+                if self.gov.siege_site_extra:
+                    p, occupied = self.site(name, desired, self.gov.siege_site_extra)
+                self.site_failed = not p
             if not p:
                 continue
             if (
@@ -396,6 +444,8 @@ class Decisions:
                     p, self.types[u.kind].sight, "land", occupied, self.gov.facing
                 )
                 if not approach:
+                    if self.siege and name == self.siege.producer:
+                        self.site_failed = True
                     continue
                 self.send(u, "move", point=min(approach, key=lambda q: dist(q, u.pos)))
             break
@@ -461,6 +511,17 @@ class Decisions:
         age = self.age
         if self.items[worker] < self.plan["workers"][age]:
             self.queue(worker)
+        ordered = False
+        if self.siege and not self.site_failed:
+            ordered = self.queue(self.siege.name)
+            if not ordered:
+                # Keep enough to pay for one workshop and its first siege unit.
+                site = self.types[self.siege.producer]
+                missing = not self.items[site.name] and not any(
+                    o and o.verb == "build" and o.item == site.name for o in self.sent.values()
+                )
+                self.budget = [max(0, v - n - (m if missing else 0))
+                               for v, n, m in zip(self.budget, self.siege.cost, site.cost)]
         if self.items[fisher] < self.plan["fish"] and self.gov.shore:
             self.queue(fisher)
         promotion = next((t for t in self.techs.values() if t.new_age == self.view.age + 1), None)
@@ -481,11 +542,13 @@ class Decisions:
             (self.land, force - fleet_size, "army"),
         ):
             names = self.plan[key][age]
-            if not names or len(units) >= limit:
+            pending = self.pending_land + int(ordered) if key == "army" else 0
+            if not names or len(units) + pending >= limit:
                 continue
             weights = Counter(names)
             for name in sorted(weights, key=lambda n: self.items[n] / weights[n]):
-                if self.types[name].group == "siege" and self.items[name] >= self.opts["siege_cap"]:
+                if (self.types[name].group == "siege"
+                        and (self.items[name] >= self.opts["siege_cap"] or (ordered and key == "army"))):
                     continue
                 if self.queue(name):
                     break
