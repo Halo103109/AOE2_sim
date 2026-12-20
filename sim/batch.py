@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from contextvars import Context, copy_context
 from hashlib import sha256
 import json
 from multiprocessing import get_context
@@ -12,10 +14,16 @@ from pathlib import Path
 import sys
 from time import perf_counter
 
+from . import native
 from .arena import Arena, Army, setup as arena_setup
 from .rules import RESOURCES, Rules, digest, integer
 from .run import run
 from .scenario import reset
+
+_NATIVE_CALL_KEYS = ("visible", "straight", "route", "advance")
+_worker_profiles = None
+_worker_native_cm = None
+_worker_native = None
 
 
 def _peak():
@@ -139,7 +147,7 @@ class _Trajectory:
         world.events.clear()
 
 
-def _one(job, profiles):
+def _run_job(job, profiles):
     row = dict(id=job["id"])
     started = False
     try:
@@ -156,16 +164,56 @@ def _one(job, profiles):
         # A failed simulation must not become a loss or cancel unrelated jobs.
         invalid = not started and isinstance(exc, (TypeError, KeyError, ValueError, ImportError))
         row.update(status="unsupported" if invalid else "error", error=f"{type(exc).__name__}: {exc}")
-    return row, os.getpid(), _peak()
+    return row
 
 
-def _init_worker(sources):
-    global _worker_profiles
+def _one(job, profiles, api=None):
+    before = api.calls if api is not None else None
+    try:
+        row = copy_context().run(_run_job, job, profiles)
+    finally:
+        calls = None
+        if api is not None:
+            after = api.calls
+            calls = {k: after[k] - before.get(k, 0) for k in after}
+    return row, os.getpid(), _peak(), calls
+
+
+def _preflight_native(path):
+    with native.use_native(path) as api:
+        if api is None:
+            raise RuntimeError("native library did not provide an active handle")
+        return api.path if isinstance(getattr(api, "path", None), str) else os.fspath(path)
+
+
+def _close_worker_native():
+    global _worker_native_cm, _worker_native
+    cm = _worker_native_cm
+    _worker_native_cm = None
+    _worker_native = None
+    if cm is not None:
+        cm.__exit__(None, None, None)
+
+
+atexit.register(_close_worker_native)
+
+
+def _init_worker(sources, native_path=None):
+    global _worker_profiles, _worker_native_cm, _worker_native
+    _close_worker_native()
     _worker_profiles = _unpack(sources)
+    if native_path is not None:
+        cm = native.use_native(native_path)
+        api = cm.__enter__()
+        if api is None:
+            cm.__exit__(None, None, None)
+            raise RuntimeError("native library did not provide an active handle")
+        _worker_native_cm = cm
+        _worker_native = api
 
 
 def _worker(job):
-    return _one(job, _worker_profiles)
+    return _one(job, _worker_profiles, _worker_native)
 
 
 def _index(rows):
@@ -180,7 +228,7 @@ def _index(rows):
     return by_id
 
 
-def run_batch(jobs, *, workers=1, rules=None, profiles=None):
+def run_batch(jobs, *, workers=1, rules=None, profiles=None, native_library=None):
     """Evaluate a sequence of JSON jobs in order. Each world has its own seed and slots."""
     integer(workers, 1)
     start = perf_counter()
@@ -191,19 +239,30 @@ def run_batch(jobs, *, workers=1, rules=None, profiles=None):
                 for j in jobs]
     sources = _profiles(rules, profiles or {})
     rows, peaks = [], {}
+    native_calls = {k: 0 for k in _NATIVE_CALL_KEYS} if native_library is not None else None
 
     def collect(results):
-        for row, pid, peak in results:
+        for row, pid, peak, calls in results:
             rows.append(row)
             if peak is not None:
                 peaks[pid] = max(peaks.get(pid, 0), peak)
+            if native_calls is not None and calls:
+                for key, count in calls.items():
+                    native_calls[key] = native_calls.get(key, 0) + count
 
     if workers == 1:
         loaded = _unpack(sources)
-        collect(_one(job, loaded) for job in jobs)
+        if native_library is not None:
+            with native.use_native(native_library) as api:
+                if api is None:
+                    raise RuntimeError("native library did not provide an active handle")
+                collect(_one(job, loaded, api) for job in jobs)
+        else:
+            collect(_one(job, loaded) for job in jobs)
     else:
+        native_path = _preflight_native(native_library) if native_library is not None else None
         with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
-                                 initializer=_init_worker, initargs=(sources,)) as pool:
+                                 initializer=_init_worker, initargs=(sources, native_path)) as pool:
             collect(pool.map(_worker, jobs, chunksize=1))
     elapsed = perf_counter() - start
     completed = [r["result"] for r in rows if r["status"] == "ok"]
@@ -213,6 +272,8 @@ def run_batch(jobs, *, workers=1, rules=None, profiles=None):
                    games_per_s=round(len(completed) / elapsed, 3),
                    ticks_per_s=round(ticks / elapsed, 3),
                    executor_peaks_bytes=sorted(peaks.values()), parent_peak_bytes=_peak())
+    if native_calls is not None:
+        summary["native_calls"] = native_calls
     return dict(schema="sim.batch.results.v1", summary=summary, rows=rows)
 
 
@@ -287,6 +348,7 @@ def main(argv=None):
     cli.add_argument("--rules", type=Path, help="default sim.rules.v1 profile")
     cli.add_argument("--repeats", type=int, help="eight jobs per benchmark seed")
     cli.add_argument("--verify", action="store_true", help="also execute and compare a serial reference")
+    cli.add_argument("--native-library", help="trusted local absolute path to C ABI v1 native library")
     cli.add_argument("--output", type=Path, help="new file for per-game results and comparisons")
     args = cli.parse_args(argv)
     try:
@@ -305,8 +367,8 @@ def main(argv=None):
             profiles = {k: args.file.parent/v if isinstance(v, str) else v
                         for k, v in doc.get("profiles", {}).items()}
         options = dict(rules=args.rules, profiles=profiles)
-        serial = run_batch(jobs, **options) if args.verify else None
-        results = run_batch(jobs, workers=args.workers, **options)
+        results = run_batch(jobs, workers=args.workers, native_library=args.native_library, **options)
+        serial = Context().run(run_batch, jobs, **options) if args.verify else None
         if serial:
             results["reference"] = serial["summary"]
             results["comparison"] = compare(serial, results)
@@ -322,7 +384,7 @@ def main(argv=None):
         if set(results["summary"]["counts"]) != {"ok"} or (
                 serial and not results["comparison"]["all_match"]):
             raise SystemExit(1)
-    except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, AttributeError, RuntimeError) as exc:
         cli.error(str(exc))
 
 
