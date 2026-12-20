@@ -27,6 +27,14 @@ const SIDESTEP_MIN_STEP: f64 = 1e-5;
 const PAIR_MASK_32: u128 = 0xffff_ffff;
 const ANGLE_MOD: u128 = 180;
 const EMPTY_NEXT: usize = usize::MAX;
+const HYPOT_SPLIT: f64 = 134_217_729.0; // 2^27 + 1 (Veltkamp f64 split)
+const HYPOT_TINY_RATIO_BITS: u64 = (1023 - 27) << 52; // 2^-27
+const HYPOT_SCALE_DOWN_AT_BITS: u64 = (1023 + 450) << 52; // 2^450
+const HYPOT_SCALE_UP_AT_BITS: u64 = (1023 - 400) << 52; // 2^-400
+const HYPOT_SCALE_DOWN_BITS: u64 = (1023 - 600) << 52; // 2^-600
+const HYPOT_UNSCALE_DOWN_BITS: u64 = (1023 + 600) << 52; // 2^600
+const HYPOT_SCALE_UP_BITS: u64 = (1023 + 700) << 52; // 2^700
+const HYPOT_UNSCALE_UP_BITS: u64 = (1023 - 700) << 52; // 2^-700
 
 struct Body {
     id: u64,
@@ -248,7 +256,7 @@ where
                     while cur != EMPTY_NEXT {
                         if cur != idx {
                             let other = &parsed[cur];
-                            let dist = (x - other.occ_x).hypot(y - other.occ_y);
+                            let dist = hypot2(x - other.occ_x, y - other.occ_y);
                             if dist < other.radius + body.radius {
                                 let is_nearer = match nearest {
                                     None => true,
@@ -298,7 +306,7 @@ where
         let step_limit = body.speed / hz_f64;
 
         if dx != 0.0 || dy != 0.0 {
-            let length = (x + dx - body.orig_x).hypot(y + dy - body.orig_y);
+            let length = hypot2(x + dx - body.orig_x, y + dy - body.orig_y);
             let denom = length.max(MIN_LENGTH_EPS);
             let k = (step_limit / denom).min(1.0);
             let alt = [
@@ -317,7 +325,7 @@ where
 
         if sidestep {
             if let Some((_, nearest_id, nearest_idx)) = nearest {
-                if (x - body.orig_x).hypot(y - body.orig_y) < SIDESTEP_STALL_EPS {
+                if hypot2(x - body.orig_x, y - body.orig_y) < SIDESTEP_STALL_EPS {
                     let leader_facing = if body.id < nearest_id {
                         body.facing
                     } else {
@@ -383,7 +391,7 @@ where
 {
     let pdx = proposal[0] - origin[0];
     let pdy = proposal[1] - origin[1];
-    let d = pdx.hypot(pdy);
+    let d = hypot2(pdx, pdy);
     if d < SIDESTEP_MIN_STEP {
         return None;
     }
@@ -398,6 +406,82 @@ where
         }
     }
     None
+}
+
+/// Exact IEEE 754 `x * x = hi + lo` via Veltkamp splitting and Dekker's
+/// error-free squaring, using only standard `+`, `-`, `*` (no libm `fma`).
+/// Caller ensures `x` is within the normal no-overflow/no-underflow band.
+#[inline]
+fn two_square(x: f64) -> (f64, f64) {
+    let p = x * x;
+    let c = HYPOT_SPLIT * x;
+    let hi = c - (c - x);
+    let lo = x - hi;
+    let err = ((hi * hi - p) + 2.0 * hi * lo) + lo * lo;
+    (p, err)
+}
+
+/// Exact IEEE 754 `u + v = s + e` assuming `|u| >= |v|`.
+#[inline]
+fn fast_two_sum(u: f64, v: f64) -> (f64, f64) {
+    let s = u + v;
+    let e = v - (s - u);
+    (s, e)
+}
+
+/// Portable, platform-independent 2D Euclidean norm matching IEEE 754 / Python
+/// `math.hypot` without delegating to platform libm `hypot` (whose rounding on
+/// targets such as Windows GNU can differ by 1 ULP near midpoints).
+///
+/// Uses an exact double-double sum of squares (`a^2 + b^2`) followed by a
+/// compensated square-root step (`r + ((s - r^2) / (2 * r))`) and exact
+/// power-of-two scaling when `max(|x|, |y|)` lies outside `[2^-400, 2^450]`.
+#[inline]
+fn hypot2(x: f64, y: f64) -> f64 {
+    let mut a = x.abs();
+    let mut b = y.abs();
+    if a.is_infinite() || b.is_infinite() {
+        return f64::INFINITY;
+    }
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    // For `b <= a * 2^-27`, `sqrt(a^2 + b^2) - a < a * 2^-55 < 0.25 * ulp(a)`,
+    // so the correctly rounded result is always `a` (also covers `b == 0.0`).
+    if b <= a * f64::from_bits(HYPOT_TINY_RATIO_BITS) {
+        return a;
+    }
+
+    // Because `b > a * 2^-27`, keeping `a` in `[2^-374, 2^450]` guarantees all
+    // intermediate products in `two_square` stay strictly normal and finite.
+    let inv_scale = if a > f64::from_bits(HYPOT_SCALE_DOWN_AT_BITS) {
+        let s = f64::from_bits(HYPOT_SCALE_DOWN_BITS);
+        a *= s;
+        b *= s;
+        f64::from_bits(HYPOT_UNSCALE_DOWN_BITS)
+    } else if a < f64::from_bits(HYPOT_SCALE_UP_AT_BITS) {
+        let s = f64::from_bits(HYPOT_SCALE_UP_BITS);
+        a *= s;
+        b *= s;
+        f64::from_bits(HYPOT_UNSCALE_UP_BITS)
+    } else {
+        1.0
+    };
+
+    let (a2_hi, a2_lo) = two_square(a);
+    let (b2_hi, b2_lo) = two_square(b);
+    let (s_hi, s_err) = fast_two_sum(a2_hi, b2_hi);
+    let s_lo = (s_err + a2_lo) + b2_lo;
+    let (sum_hi, sum_lo) = fast_two_sum(s_hi, s_lo);
+
+    let r = sum_hi.sqrt();
+    let (r2_hi, r2_lo) = two_square(r);
+    // `sum_hi - r2_hi` is exact by Sterbenz's lemma because `r = sqrt(sum_hi)`.
+    let rem = (sum_hi - r2_hi) + (sum_lo - r2_lo);
+    (r + rem / (2.0 * r)) * inv_scale
 }
 
 /// IEEE 754 round-half-to-even matching Python's `round(v)` for finite `f64`,
@@ -1260,5 +1344,170 @@ mod tests {
             b[8] = bad;
             check_invalid(&[1], &b, 4, 5);
         }
+    }
+
+    #[test]
+    fn hypot2_matches_python_math_hypot_regression_vectors() {
+        // Reference outputs generated with Python 3.11+ stdlib `math.hypot`,
+        // covering the tick-2764 sidestep delta, near-midpoint cases where
+        // naive `sqrt(x*x + y*y)` rounds 1 ULP low or high, coincident zero,
+        // extreme ratios around 2^-27 / 2^-26, tiny/subnormal values, and
+        // large/overflow-boundary inputs.
+        let tiny_ratio = f64::from_bits(HYPOT_TINY_RATIO_BITS);
+        let ratio_2m26 = f64::from_bits((1023_u64 - 26) << 52);
+        let ratio_above_2m26 = f64::from_bits(((1023_u64 - 26) << 52) + 1);
+        let pdx = 64.34556607860112 - 63.97014355286956;
+        let pdy = 35.55678847464548 - 35.6948389261961;
+
+        let vectors: &[(f64, f64, f64)] = &[
+            (pdx, pdy, 0.399999999999997),
+            (3.897138034877276, 2.323941205798332, 4.537442847121551),
+            (4.894649853516386, 8.013770390567283, 9.390320178846984),
+            (0.0, 0.0, 0.0),
+            (-0.0, -0.0, 0.0),
+            (-3.25, 0.0, 3.25),
+            (0.0, -4.75, 4.75),
+            (0.3, 0.4, 0.5),
+            (1.25e-8, -2.5e-8, 2.795084971874737e-8),
+            (1.0, tiny_ratio, 1.0),
+            (1.0, ratio_2m26, 1.0),
+            (1.0, ratio_above_2m26, 1.0000000000000002),
+            (3e-200, -4e-200, 5e-200),
+            (f64::MIN_POSITIVE, f64::MIN_POSITIVE, 3.1467296279827175e-308),
+            (f64::from_bits(3), f64::from_bits(4), f64::from_bits(5)),
+            (f64::from_bits(1), f64::from_bits(1), f64::from_bits(1)),
+            (3e200, -4e200, 4.9999999999999995e200),
+            (1.2e308, -1.2e308, 1.697056274847714e308),
+            (f64::MAX, f64::MAX * tiny_ratio, f64::MAX),
+            (f64::MAX, f64::MAX * ratio_2m26, f64::INFINITY),
+            (1.5e308, 1.5e308, f64::INFINITY),
+        ];
+
+        for &(x, y, expected) in vectors {
+            let expected_bits = expected.to_bits();
+            for (a, b) in [
+                (x, y),
+                (y, x),
+                (-x, y),
+                (x, -y),
+                (-x, -y),
+                (-y, x),
+                (y, -x),
+                (-y, -x),
+            ] {
+                let got = hypot2(a, b);
+                let got_bits = got.to_bits();
+                assert_eq!(
+                    got_bits,
+                    expected_bits,
+                    "hypot2({a:?}, {b:?}) = {got:?} (bits {got_bits:#018x}), expected {expected:?} (bits {expected_bits:#018x})",
+                );
+            }
+        }
+
+        // IEEE 754 / Python `math.hypot`: infinity dominates NaN.
+        assert_eq!(hypot2(f64::INFINITY, f64::NAN), f64::INFINITY);
+        assert_eq!(hypot2(f64::NAN, f64::NEG_INFINITY), f64::INFINITY);
+        assert_eq!(hypot2(f64::NEG_INFINITY, 0.0), f64::INFINITY);
+        assert!(hypot2(f64::NAN, 1.0).is_nan());
+        assert!(hypot2(1.0, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn sidestep_detour_tick_2764_exact_symmetry_and_advance() {
+        let orig = [63.97014355286956, 35.6948389261961];
+        let proposal = [64.34556607860112, 35.55678847464548];
+        let step_limit = 0.8 / 2.0;
+        let radius = 0.25;
+        let mut clear = always_clear;
+
+        // Exact tick-2764 case (seed 77, 3-seat team, reverse=True): must match
+        // Python's pre-quantization y coordinate (35.46019984761387, not ...865).
+        let dest = sidestep_detour(orig, proposal, step_limit, radius, -1.0, 0, &mut clear)
+            .expect("sidestep detour must succeed when clear");
+        assert_eq!(dest[0].to_bits(), 63.88386202065042_f64.to_bits());
+        assert_eq!(dest[1].to_bits(), 35.46019984761387_f64.to_bits());
+
+        // Flipped frame (+1.0).
+        let flipped = sidestep_detour(orig, proposal, step_limit, radius, 1.0, 0, &mut clear)
+            .expect("flipped frame detour must succeed");
+        assert_eq!(flipped[0].to_bits(), 64.05642508508869_f64.to_bits());
+        assert_eq!(flipped[1].to_bits(), 35.929478004778325_f64.to_bits());
+
+        // Swapped axes (x <-> y) with opposite frame reproduces swapped target.
+        let swapped = sidestep_detour(
+            [orig[1], orig[0]],
+            [proposal[1], proposal[0]],
+            step_limit,
+            radius,
+            1.0,
+            0,
+            &mut clear,
+        )
+        .expect("swapped detour must succeed");
+        assert_eq!(swapped[0].to_bits(), dest[1].to_bits());
+        assert_eq!(swapped[1].to_bits(), dest[0].to_bits());
+
+        // X-mirrored across map width 102.0 with flipped frame preserves exact symmetry.
+        let mirrored = sidestep_detour(
+            [102.0 - orig[0], orig[1]],
+            [102.0 - proposal[0], proposal[1]],
+            step_limit,
+            radius,
+            1.0,
+            0,
+            &mut clear,
+        )
+        .expect("mirrored detour must succeed");
+        assert_eq!(mirrored[0].to_bits(), (102.0 - dest[0]).to_bits());
+        assert_eq!(mirrored[1].to_bits(), dest[1].to_bits());
+
+        // Overlapping origin and proposal (zero step) returns None.
+        assert_eq!(
+            sidestep_detour(orig, orig, step_limit, radius, -1.0, 0, &mut clear),
+            None
+        );
+
+        // End-to-end `advance` with two stationary blockers canceling forward
+        // progress so the tick-2764 sidestep target flows through `out[3..5]`.
+        let blocker_x = 64.39770809606384;
+        let blocker_y = 35.537614800819;
+        let ids = [1_u64, 10_u64, 20_u64];
+        let bodies = [
+            orig[0],
+            orig[1],
+            proposal[0],
+            proposal[1],
+            radius,
+            0.8,
+            -1.0,
+            1.0,
+            0.0,
+            blocker_x,
+            blocker_y,
+            blocker_x,
+            blocker_y,
+            radius,
+            0.8,
+            -1.0,
+            0.0,
+            0.0,
+            blocker_x,
+            blocker_y,
+            blocker_x,
+            blocker_y,
+            radius,
+            0.8,
+            -1.0,
+            0.0,
+            0.0,
+        ];
+        let mut out = [0.0; 15];
+        assert!(advance(&ids, &bodies, 2, true, &mut out, always_clear));
+        assert_eq!(out[0].to_bits(), 63.883862022310495_f64.to_bits());
+        assert_eq!(out[1].to_bits(), 35.46019984781742_f64.to_bits());
+        assert_eq!(out[2], 1.0);
+        assert_eq!(out[3].to_bits(), dest[0].to_bits());
+        assert_eq!(out[4].to_bits(), dest[1].to_bits());
     }
 }

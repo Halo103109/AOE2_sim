@@ -23,14 +23,20 @@ _IDLE_TIME_REASON = (
 )
 _BLOCKED_TIME_REASON = "blocked events log onset only; unblock ticks are not explicitly logged"
 _DAMAGE_ERRS = frozenset(("invalid_damage_event", "unknown_damage_target"))
+_ECON_ERRS = frozenset((
+    "invalid_delivery", "invalid_trade_event", "invalid_objective_event",
+    "invalid_refund", "invalid_repair_event",
+))
 _QUEUE_ERRS = frozenset((
-    "queue_mismatch", "orphan_queue", "cancel_empty_queue", "trained_empty_queue",
+    "queue_mismatch", "orphan_queue", "cancel_empty_queue", "invalid_cancel_index",
+    "cancel_item_mismatch", "trained_empty_queue", "trained_item_mismatch",
     "interrupted_empty_queue", "researched_not_queued", "refund_cost_mismatch",
 ))
 _ENTITY_ERRS = frozenset((
     "duplicate_spawn", "unknown_owner", "unspawned_trained", "unspawned_foundation",
     "trained_spawn_mismatch", "constructed_unknown_unit", "unknown_or_duplicate_death",
-    "death_state_mismatch", "removed_without_death", "entity_state_mismatch",
+    "death_state_mismatch", "unknown_or_duplicate_removal", "removal_state_mismatch",
+    "removed_without_death", "entity_state_mismatch",
     "alive_without_spawn", "alive_after_death", "produced_counter_mismatch",
     "constructed_counter_mismatch", "renewed_counter_mismatch", "losses_counter_mismatch",
     "techs_mismatch", "unit_unknown_owner",
@@ -199,10 +205,11 @@ def _new_player_trace() -> dict:
         "initial": Counter(), "trained": Counter(), "foundations": Counter(),
         "direct_spawn": Counter(), "constructed": Counter(), "renewed": Counter(),
         "upgraded_in": Counter(), "upgraded_out": Counter(), "deaths": Counter(),
-        "removed": Counter(), "upgrades": [],
+        "removed": Counter(), "unaccounted_removed": Counter(), "upgrades": [],
         "ev_spent": ZERO_VEC, "ev_refund": ZERO_VEC,
         "ev_delivered": ZERO_VEC, "ev_interrupted": ZERO_VEC,
-        "spent_cat": {c: ZERO_VEC for c in ("train", "research", "build", "renew")},
+        "ev_trade_in": ZERO_VEC, "ev_trade_out": ZERO_VEC, "ev_objective_in": ZERO_VEC,
+        "spent_cat": {c: ZERO_VEC for c in ("train", "research", "build", "renew", "repair")},
         "cancel_count": 0, "cancel_by_item": Counter(),
         "boarded": 0, "unloaded": 0,
         "carrier_lost": Counter(), "destroyed_carriers": [],
@@ -251,9 +258,22 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
     destroyed_carriers: dict[int, dict] = {}
     fire_targets: dict[tuple[int, int], set[int]] = defaultdict(set)
     last_weapon: dict[tuple[int, int, int], str] = {}
+    use_relations = world.systems is not None and world.systems.relations is not None
+    active_pacts: set[tuple[int, int]] = set()
+    saw_exchange = False
+    saw_objectives = False
     unknown_dmg = _new_dmg()
     unknown_dmg_events = 0
     unknown_killer_deaths = 0
+
+    def is_allied(a: int, b: int) -> bool:
+        if a == b:
+            return True
+        if use_relations:
+            if world.players[a].slot.side == world.players[b].slot.side:
+                return True
+            return ((a, b) if a < b else (b, a)) in active_pacts
+        return world.allied(a, b)
 
     for ev in events:
         if not isinstance(ev, dict):
@@ -300,23 +320,72 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
                 _err(errors, "unknown_actor", "cancelled", f"cancelled on unknown unit {actor}")
                 continue
             owner, item, rvec = ent["owner"], ev.get("item", ""), _vec(ev.get("refund"))
+            if any(v < 0 for v in rvec):
+                _err(errors, "invalid_refund", f"player:{owner}", f"negative refund {rvec} on {actor}")
+                continue
             row = pt[owner]
             row["ev_refund"] = _add_vec(row["ev_refund"], rvec)
             row["cancel_count"] += 1
             row["cancel_by_item"][item] += 1
-            if active_queues[actor]:
-                _, paid = active_queues[actor].pop(0)
+            raw_idx = ev.get("index", 0)
+            if type(raw_idx) is not int or raw_idx < 0:
+                _err(errors, "invalid_cancel_index", f"player:{owner}", f"cancelled {item} on {actor} with invalid index {raw_idx!r}")
+            elif not active_queues[actor]:
+                _err(errors, "cancel_empty_queue", f"player:{owner}", f"cancelled {item} on {actor} with empty tracked queue")
+            elif raw_idx >= len(active_queues[actor]):
+                _err(errors, "invalid_cancel_index", f"player:{owner}", f"cancelled {item} on {actor} at index {raw_idx} >= queue length {len(active_queues[actor])}")
+            else:
+                q_item, paid = active_queues[actor].pop(raw_idx)
+                if q_item != item:
+                    _err(errors, "cancel_item_mismatch", f"player:{owner}", f"cancelled {item} on {actor} at index {raw_idx} != queued {q_item}")
                 if paid != rvec:
                     _err(errors, "refund_cost_mismatch", f"player:{owner}", f"cancelled {item} on {actor} refunded {rvec} != paid {paid}")
-            else:
-                _err(errors, "cancel_empty_queue", f"player:{owner}", f"cancelled {item} on {actor} with empty tracked queue")
+
+        elif etype == "build_cancelled":
+            owner, kind, rvec = ev.get("owner"), ev.get("kind_name", ""), _vec(ev.get("refund"))
+            renewing = bool(ev.get("renewing"))
+            ent = registry.get(actor)
+            if ent is None or not ent["alive"]:
+                _err(errors, "unknown_or_duplicate_removal", f"player:{owner}", f"build_cancelled for unknown or inactive unit {actor}")
+                continue
+            if owner not in pt or ent["owner"] != owner or ent["kind"] != kind:
+                _err(errors, "removal_state_mismatch", f"player:{owner}", f"build_cancelled {actor} ({owner}, {kind}) != tracked ({ent['owner']}, {ent['kind']})")
+                continue
+            if any(v < 0 for v in rvec):
+                _err(errors, "invalid_refund", f"player:{owner}", f"negative build refund {rvec} on {actor}")
+                continue
+            row = pt[owner]
+            row["ev_refund"] = _add_vec(row["ev_refund"], rvec)
+            row["cancel_count"] += 1
+            row["cancel_by_item"][kind] += 1
+            if not renewing:
+                ent["alive"] = False
+                row["removed"][kind] += 1
+
+        elif etype == "removed":
+            owner, kind = ev.get("owner"), ev.get("kind_name")
+            ent = registry.get(actor)
+            if ent is None or not ent["alive"]:
+                _err(errors, "unknown_or_duplicate_removal", f"player:{owner}", f"removed for unknown or inactive unit {actor}")
+                continue
+            if owner not in pt or ent["owner"] != owner or ent["kind"] != kind:
+                _err(errors, "removal_state_mismatch", f"player:{owner}", f"removed {actor} ({owner}, {kind}) != tracked ({ent['owner']}, {ent['kind']})")
+                continue
+            ent["alive"] = False
+            pt[owner]["removed"][kind] += 1
+            cid = passenger_carrier.pop(actor, None)
+            if cid is not None:
+                carrier_passengers[cid].discard(actor)
+            carrier_passengers.pop(actor, None)
 
         elif etype == "trained":
             owner, target = ev.get("owner"), ev.get("target")
             if target in registry and (registry[target]["owner"] != owner or registry[target]["spawn_kind"] != ev.get("kind_name")):
                 _err(errors, "trained_spawn_mismatch", f"player:{owner}", f"trained target {target} disagrees with spawn")
             if active_queues[actor]:
-                active_queues[actor].pop(0)
+                q_item, _ = active_queues[actor].pop(0)
+                if q_item != ev.get("kind_name"):
+                    _err(errors, "trained_item_mismatch", f"player:{owner}", f"trained {ev.get('kind_name')} on {actor} != queued {q_item}")
             else:
                 _err(errors, "trained_empty_queue", f"player:{owner}", f"trained on {actor} with empty tracked queue")
 
@@ -349,6 +418,45 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
             owner = ev.get("owner")
             if owner in pt:
                 pt[owner]["renewed"][ev.get("kind_name")] += 1
+
+        elif etype == "repair_paid":
+            owner = ev.get("owner")
+            worker = ev.get("worker")
+            target = ev.get("target")
+            raw_cost = ev.get("cost")
+            scope = f"player:{owner}" if type(owner) is int and owner in pt else "repair"
+            w_ent = registry.get(worker) if type(worker) is int else None
+            t_ent = registry.get(target) if type(target) is int else None
+            valid_cost = (
+                isinstance(raw_cost, (list, tuple))
+                and len(raw_cost) == len(RESOURCES)
+                and all(type(v) is int and v >= 0 for v in raw_cost)
+                and any(raw_cost)
+            )
+            if (
+                type(owner) is not int
+                or owner not in pt
+                or type(actor) is not int
+                or actor != worker
+                or w_ent is None
+                or not w_ent["alive"]
+                or w_ent["owner"] != owner
+                or t_ent is None
+                or not t_ent["alive"]
+                or target == worker
+                or not is_allied(owner, t_ent["owner"])
+                or not valid_cost
+            ):
+                _err(
+                    errors,
+                    "invalid_repair_event",
+                    scope,
+                    f"invalid repair_paid event at tick {tick}: owner={owner!r}, actor={actor!r}, worker={worker!r}, target={target!r}, cost={raw_cost!r}",
+                )
+                continue
+            cvec = tuple(raw_cost)
+            pt[owner]["ev_spent"] = _add_vec(pt[owner]["ev_spent"], cvec)
+            pt[owner]["spent_cat"]["repair"] = _add_vec(pt[owner]["spent_cat"]["repair"], cvec)
 
         elif etype == "delivery":
             ent = registry.get(actor)
@@ -391,6 +499,70 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
                 pt[owner]["upgraded_out"][old_k] += cnt
                 pt[owner]["upgraded_in"][new_k] += cnt
                 pt[owner]["upgrades"].append({"tick": tick, "tech": item, "from": old_k, "to": new_k, "count": cnt})
+            for uid, q in active_queues.items():
+                if q and registry.get(uid, {}).get("owner") == owner:
+                    for i, (q_item, q_cost) in enumerate(q):
+                        if q_item not in world.rules.techs:
+                            q[i] = (aliases.get(q_item, q_item), q_cost)
+
+        elif etype in ("market_buy", "market_sell"):
+            saw_exchange = True
+            owner, item, amount, gold = ev.get("owner"), ev.get("item"), ev.get("amount"), ev.get("gold")
+            ent = registry.get(actor)
+            if (owner not in pt or ent is None or ent["owner"] != owner or item not in RESOURCES
+                    or type(amount) is not int or amount < 0 or type(gold) is not int or gold < 0):
+                _err(errors, "invalid_trade_event", f"player:{owner}", f"invalid {etype} event on {actor}")
+                continue
+            if etype == "market_buy":
+                pt[owner]["ev_trade_out"] = _add_vec(pt[owner]["ev_trade_out"], _bundle("gold", gold))
+                pt[owner]["ev_trade_in"] = _add_vec(pt[owner]["ev_trade_in"], _bundle(item, amount))
+            else:
+                pt[owner]["ev_trade_out"] = _add_vec(pt[owner]["ev_trade_out"], _bundle(item, amount))
+                pt[owner]["ev_trade_in"] = _add_vec(pt[owner]["ev_trade_in"], _bundle("gold", gold))
+
+        elif etype == "tribute":
+            saw_exchange = True
+            owner, recipient, item = ev.get("owner"), ev.get("recipient"), ev.get("item")
+            amount, tax = ev.get("amount"), ev.get("tax")
+            ent = registry.get(actor)
+            if (owner not in pt or recipient not in pt or ent is None or ent["owner"] != owner
+                    or item not in RESOURCES or type(amount) is not int or amount < 0
+                    or type(tax) is not int or tax < 0 or tax > amount):
+                _err(errors, "invalid_trade_event", f"player:{owner}", f"invalid tribute event on {actor}")
+                continue
+            pt[owner]["ev_trade_out"] = _add_vec(pt[owner]["ev_trade_out"], _bundle(item, amount))
+            pt[recipient]["ev_trade_in"] = _add_vec(pt[recipient]["ev_trade_in"], _bundle(item, amount - tax))
+
+        elif etype == "trade_delivered":
+            saw_exchange = True
+            owner, gold = ev.get("owner"), ev.get("gold")
+            ent = registry.get(actor)
+            if owner not in pt or ent is None or ent["owner"] != owner or type(gold) is not int or gold < 0:
+                _err(errors, "invalid_trade_event", f"player:{owner}", f"invalid trade_delivered event on {actor}")
+                continue
+            pt[owner]["ev_trade_in"] = _add_vec(pt[owner]["ev_trade_in"], _bundle("gold", gold))
+
+        elif etype == "objective_income":
+            saw_objectives = True
+            owner = ev.get("owner")
+            try:
+                amt = _vec(ev.get("amount"))
+            except ValueError:
+                amt = None
+            if owner not in pt or amt is None or any(v < 0 for v in amt):
+                _err(errors, "invalid_objective_event", f"player:{owner}", f"invalid objective_income event: {ev!r}")
+                continue
+            pt[owner]["ev_objective_in"] = _add_vec(pt[owner]["ev_objective_in"], amt)
+
+        elif etype == "pact_began":
+            a, b = ev.get("owner"), ev.get("peer")
+            if a in pt and b in pt and a != b:
+                active_pacts.add((a, b) if a < b else (b, a))
+
+        elif etype == "pact_ended":
+            a, b = ev.get("owner"), ev.get("peer")
+            if a in pt and b in pt and a != b:
+                active_pacts.discard((a, b) if a < b else (b, a))
 
         elif etype == "interrupted":
             ent = registry.get(actor)
@@ -459,7 +631,7 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
                     last_weapon[(tick, actor, target_id)] = weapon
                     aplayer_key = str(a_owner)
                     arow = pt[a_owner]
-                    friendly = a_owner == v_owner or world.allied(a_owner, v_owner)
+                    friendly = is_allied(a_owner, v_owner)
                     for bucket in (
                         arow["dealt_total"],
                         arow["dealt_ff" if friendly else "dealt_enemy"],
@@ -519,7 +691,7 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
             else:
                 k_owner = k_ent["owner"]
                 k_kind = last_weapon.get((tick, source, actor), k_ent["kind"])
-                friendly = k_owner == owner or world.allied(k_owner, owner)
+                friendly = is_allied(k_owner, owner)
                 vrow["deaths_kplayer"][str(k_owner)] += 1
                 krow = pt[k_owner]
                 if friendly:
@@ -562,8 +734,8 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
             continue
         unit = world.units.get(uid)
         if unit is None:
-            pt[ent["owner"]]["removed"][ent["kind"]] += 1
-            _err(errors, "removed_without_death", f"player:{ent['owner']}", f"unit {uid} ({ent['kind']}) missing from world.units without death event")
+            pt[ent["owner"]]["unaccounted_removed"][ent["kind"]] += 1
+            _err(errors, "removed_without_death", f"player:{ent['owner']}", f"unit {uid} ({ent['kind']}) missing from world.units without death or removal event")
         elif unit.owner != ent["owner"] or unit.kind != ent["kind"]:
             _err(errors, "entity_state_mismatch", f"player:{unit.owner}", f"unit {uid} is ({unit.owner}, {unit.kind}) != tracked ({ent['owner']}, {ent['kind']})")
     for uid, unit in world.units.items():
@@ -590,16 +762,22 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
         if researched[pid] != list(world.players[pid].techs):
             _err(errors, "techs_mismatch", f"player:{pid}", f"player techs {list(world.players[pid].techs)} != replayed {researched[pid]}")
     for uid, unit in world.units.items():
-        actual_costs = [_vec(job.spent) for job in unit.queue]
-        tracked_costs = [c for _, c in active_queues.get(uid, ())]
-        if actual_costs != tracked_costs:
-            _err(errors, "queue_mismatch", f"player:{unit.owner}", f"unit {uid} active queue costs {actual_costs} != event-tracked {tracked_costs}")
+        actual_jobs = [(job.item, _vec(job.spent)) for job in unit.queue]
+        tracked_jobs = list(active_queues.get(uid, ()))
+        if actual_jobs != tracked_jobs:
+            _err(errors, "queue_mismatch", f"player:{unit.owner}", f"unit {uid} active queue {actual_jobs} != event-tracked {tracked_jobs}")
     for uid, tracked in active_queues.items():
         if tracked and uid not in world.units:
             owner = registry.get(uid, {}).get("owner")
             _err(errors, "orphan_queue", f"player:{owner}", f"dead unit {uid} still has {len(tracked)} un-interrupted tracked jobs")
 
-    return {"players": pt, "registry": registry, "unknown_source_dmg": unknown_dmg}
+    return {
+        "players": pt,
+        "registry": registry,
+        "unknown_source_dmg": unknown_dmg,
+        "saw_exchange": saw_exchange,
+        "saw_objectives": saw_objectives,
+    }
 
 
 def _duration_note(world: World, reason: str) -> dict:
@@ -685,7 +863,9 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
     stock_diff = _sub_vec(act_s, exp_s)
     cargo_diff = tuple(collected[i] - (delivered[i] + carrying[i] + cargo_lost[i]) for i in range(4))
 
-    econ_balanced = not unclassified
+    econ_balanced = not unclassified and not any(
+        e["scope"] == scope and e["code"] in _ECON_ERRS for e in errors
+    )
     if any(v < 0 for v in act_s):
         _err(errors, "negative_stock", scope, f"negative stock {act_s}")
         econ_balanced = flags["economy"] = False
@@ -697,16 +877,23 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
         econ_balanced = flags["cargo"] = False
 
     if trace_ok:
-        for name, ev_v, tot_v in (
+        check_exchange = (world.systems is not None and world.systems.exchange is not None) or replayed["saw_exchange"]
+        check_objectives = (world.systems is not None and world.systems.objectives is not None) or replayed["saw_objectives"]
+        pairs = [
             ("spent", pt["ev_spent"], spent), ("refund", pt["ev_refund"], refund),
             ("delivered", pt["ev_delivered"], delivered), ("interrupted", pt["ev_interrupted"], interrupted),
-        ):
+        ]
+        if check_exchange:
+            pairs.extend((("trade_in", pt["ev_trade_in"], trade_in), ("trade_out", pt["ev_trade_out"], trade_out)))
+        if check_objectives:
+            pairs.append(("objective_in", pt["ev_objective_in"], obj_in))
+        for name, ev_v, tot_v in pairs:
             if ev_v != tot_v:
                 _err(errors, f"event_{name}_mismatch", scope, f"event {name} {ev_v} != player.totals[{name!r}] {tot_v}")
                 econ_balanced = flags["economy"] = False
         spent_by_cat = {cat: _res_map(v) for cat, v in pt["spent_cat"].items()}
         cancellations = {"count": pt["cancel_count"], "refund": _res_map(pt["ev_refund"]), "by_item": dict(sorted(pt["cancel_by_item"].items()))}
-        event_totals = {k: _res_map(pt[f"ev_{k}"]) for k in ("spent", "refund", "delivered", "interrupted")}
+        event_totals = {k: _res_map(pt[f"ev_{k}"]) for k, _, _ in pairs}
     else:
         spent_by_cat = cancellations = event_totals = None
 
@@ -787,8 +974,11 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
         base = {"group": spec.group if spec is not None else "unknown", "is_building": bool(spec.footprint) if spec is not None else False}
         if trace_ok:
             vals = {k: pt[k][kind] for k in ("initial", "trained", "foundations", "direct_spawn", "constructed", "renewed", "upgraded_in", "upgraded_out", "deaths", "removed")}
-            exp_al = vals["initial"] + vals["trained"] + vals["foundations"] + vals["direct_spawn"] + vals["upgraded_in"] - vals["upgraded_out"] - vals["deaths"]
-            ok = (alive_by_kind[kind] == exp_al) and (vals["removed"] == 0)
+            exp_al = (
+                vals["initial"] + vals["trained"] + vals["foundations"] + vals["direct_spawn"]
+                + vals["upgraded_in"] - vals["upgraded_out"] - vals["deaths"] - vals["removed"]
+            )
+            ok = (alive_by_kind[kind] == exp_al) and (pt["unaccounted_removed"][kind] == 0)
             if not ok:
                 ent_balanced = flags["entities"] = False
             by_kind_ent[kind] = {**base, **vals, "alive": alive_by_kind[kind], "expected_alive": exp_al, "balanced": ok}
@@ -1163,6 +1353,8 @@ def summarize(world: World, *, partial: bool = False) -> dict:
     }
 
     err_codes = {e["code"] for e in errors}
+    if err_codes & _ECON_ERRS:
+        flags["economy"] = False
     if err_codes & _DAMAGE_ERRS:
         flags["damage"] = False
     if err_codes & _QUEUE_ERRS:

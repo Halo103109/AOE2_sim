@@ -503,7 +503,8 @@ class Construction:
         due = tuple(max(0, ceil(new_acc[i]) - ledger.paid[i]) for i in range(len(RESOURCES)))
 
         p = w.players[u.owner]
-        if any(due) and not _pay(p, due):
+        paid_now = any(due)
+        if paid_now and not _pay(p, due):
             w.event("repair_halted", u.id, target=host.id, reason="resources", due=due)
             u.assign(Order(u.id, "idle"))
             return
@@ -516,6 +517,8 @@ class Construction:
         ledger.workers.append(u.id)
 
         host.hp = new_hp
+        if paid_now:
+            w.event("repair_paid", u.id, owner=u.owner, worker=u.id, target=host.id, cost=due)
         if finishing:
             self._repair.pop(host.id, None)
             w.event("repaired", host.id, owner=host.owner, worker=u.id, hp=host.hp)
