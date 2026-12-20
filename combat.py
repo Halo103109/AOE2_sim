@@ -71,6 +71,17 @@ def _target(w, u, spec):
     return best
 
 
+def release(w, committed):
+    """Acquire at the tick boundary after movement, just before firing.
+
+    Range and cooldown were checked on the common observation. A projectile
+    released at t with a flight time of N ticks aims at the position at t. At
+    impact the target has made exactly N further moves, never N+1.
+    """
+    for u, target, spec, them in committed:
+        _launch(w, u, target, spec, them)
+
+
 def _launch(w, u, target, spec, them):
     d = separation(u, target, spec, them)
     delay = max(1, w.ticks(d/spec.projectile)) if spec.projectile else 0
@@ -85,10 +96,11 @@ def _launch(w, u, target, spec, them):
                             reach if spec.projectile else -1))
     u.ready = w.tick + w.ticks(spec.reload)
     u.windup = u.aiming = 0
-    w.event("fire", u.id, target=target.id, shots=shots, impact=w.tick+delay)
+    w.event("fire", u.id, target=target.id, shots=shots, impact=w.tick+delay,
+            aim=target.pos, flight_ticks=delay)
 
 
-def plan(w, u, moves):
+def plan(w, u, moves, committed):
     spec = w.spec(u)
     order = u.order
     if order.verb == "move":
@@ -131,7 +143,7 @@ def plan(w, u, moves):
         u.aiming = target.id
         u.windup = w.tick + w.ticks(spec.windup)
     if w.tick >= max(u.ready, u.windup):
-        _launch(w, u, target, spec, them)
+        committed.append((u, target, spec, them))
 
 
 def travel(w, u, dest, stop, moves):

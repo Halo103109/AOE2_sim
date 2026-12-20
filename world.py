@@ -324,14 +324,16 @@ class World:
             self.issue(intents)
         self.tick += 1
         moves = {}
+        committed = []
         for u in list(self.units.values()):
             if u.inside or u.builders_needed or self.players[u.owner].defeated:
                 continue
             if u.order.verb in ("gather", "finish", "board"):
                 economy.plan(self, u, moves)
             elif u.order.verb != "idle":
-                combat.plan(self, u, moves)
+                combat.plan(self, u, moves, committed)
         combat.move(self, moves)
+        combat.release(self, committed)
         combat.resolve(self)
         economy.produce(self)
         self._dirty = True
