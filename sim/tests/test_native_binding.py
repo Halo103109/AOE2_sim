@@ -126,7 +126,7 @@ def _default_advance(ids, n, bodies, nb, hz, sidestep, land, nl, water, nw, widt
 class NativeContextTests(unittest.TestCase):
     def test_default_none_and_no_env_or_discovery(self):
         self.assertIsNone(current())
-        with patch.dict(os.environ, {"AOES_NATIVE": _fake_path(), "SIM_NATIVE": _fake_path()}, clear=False):
+        with patch.object(os, "environ", {**os.environ, "AOES_NATIVE": _fake_path(), "SIM_NATIVE": _fake_path()}):
             self.assertIsNone(current())
 
     def test_import_has_no_side_effects(self):
