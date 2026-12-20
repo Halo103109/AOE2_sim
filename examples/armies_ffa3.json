@@ -1,0 +1,39 @@
+{
+  "schema": "sim.armies.v1",
+  "map": {
+    "terrain": "shore",
+    "width": 54,
+    "height": 32,
+    "water_y": 16
+  },
+  "limit_s": 180,
+  "hz": 4,
+  "interval": 1,
+  "jitter": 0.1,
+  "seats": [
+    {
+      "id": 3,
+      "team": null,
+      "age": 3,
+      "techs": ["forging"],
+      "tactic": "charge",
+      "roster": "knight:3,galley:2"
+    },
+    {
+      "id": 7,
+      "team": null,
+      "age": 3,
+      "techs": ["fletching"],
+      "tactic": "focus",
+      "roster": {"pikeman": 4, "archer": 3, "fire_ship": 2}
+    },
+    {
+      "id": 14,
+      "team": null,
+      "age": 4,
+      "techs": ["scale"],
+      "tactic": "kite",
+      "roster": "crossbowman:4,militia:3,galley:3"
+    }
+  ]
+}
