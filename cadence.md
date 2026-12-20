@@ -82,20 +82,25 @@ trace_stats = measure_trace(
 
 ## 口径区分与队列安全
 
-- **去重不冒充有效操作**：对持续类命令（`idle / guard / move / assault / attack / gather / finish / board`），若单位当前 `View.own[i].order` 或延迟队列中已有相同指令，记入 `duplicate_orders` / `accepted_duplicate_orders`，不计入 `effective_orders`、`accepted_orders`、`started_orders` 或有效 OPM，也不会重置排队中指令的到期拍。
-- **命令冲突隔离**：同一决策批内对同一单位给出多条指令记入 `conflict_orders`；启用模式下由包装器直接拦截，不污染同批其他单位、其他席位或延迟队列。跨拍同时到期的可排队指令（如连续 `train`）按拍错开派发，不触发引擎 `conflict`。
+- **可选 World 模块指令支持**：
+  - 不限频禁用模式（`UNLIMITED` / `enabled=False`）对基础 `View` 与挂接系统后的 `SystemsView` 均保持完全透明透传。
+  - 启用模式下，按公开 `View.modules` 动态开放已挂接模块的指令集合（直接复用 `sim.systems` 中各模块 `VERBS`）：`endgame`（`resign`）、`exchange`（`buy / sell / tribute / trade`）、`relations`（8 条外交指令与 4 条 `gate_*`）、`construction`（`repair / cancel_build / rally / cancel_job`）、`objectives`（`take_relic / store_relic / drop_relic`）、`battlefield`（`heal`）；`harvest` 不新增动词（沿用 `gather / renew`）。未挂接对应模块的新动词按 `unknown_verb` 丢弃。
+  - 寻址与格式统一经 `sim.session.orders.prepare` 校验，并按当前公开 `View` 过滤已失效或失去目标的延迟指令（如单位死亡/进驻、地基已竣工、队列下标失效、商站或治疗目标离开视野、目标席位已淘汰、圣物已离地或不可知、投降已待生效、超过 `order_ttl_s`）；其余游戏规则（如价格与资源、市场/工兵/治疗者/圣物搬运资格、非伙伴、锁定队伍、无邀约等）交由模拟内核拒单并如实回执。
+- **去重不冒充有效操作**：对持续类命令（基础 `idle / guard / move / assault / attack / gather / finish / board` 与系统 `repair / trade / heal / take_relic / store_relic / drop_relic`），若单位当前 `View.own[i].order` 或延迟队列中已有相同指令，记入 `duplicate_orders` / `accepted_duplicate_orders`，不计入 `effective_orders`、`accepted_orders`、`started_orders` 或有效 OPM，也不会重置排队中指令的到期拍。可排队命令（`train / research / cancel / cancel_job / buy / sell / tribute`）支持按拍顺序排队派发而不互相覆盖。
+- **命令冲突隔离**：同一决策批内对同一单位给出多条指令记入 `conflict_orders`；启用模式下由包装器直接拦截，不污染同批其他单位、其他席位或延迟队列。跨拍同时到期的可排队指令（如连续 `train` 或连续 `buy`）按拍错开派发，不触发引擎 `conflict`。
 - **接受 / 拒绝 / 已实际开工分报**：
   - `accepted_orders`：引擎受理的非重复有效命令数。
-  - `rejected_orders` 与 `rejected_by_reason`：引擎拒单数及原因（如 `resources`、`conflict`）。
-  - `started_orders`（已实际开工）：在受理后实际产生执行推进的命令数——即时类命令（`train / research / cancel / build / renew / unload`）以入队/放基/重播/取消/卸载确认，持续类命令以移动、开火、到达、交付、登船、建完或状态改变确认；例如被围困单位的 `move` 会报告为 `accepted_orders=1, started_orders=0, accepted_not_started_orders=1`。
-- **延迟队列清理与信息边界**：每次仅依据当前席位 `View` 检查队列，支持主动取消（`cancel_pending(actor=...)`）、新指令覆盖取消（`superseded`）、超时过期（`expired`）以及单位死亡/进驻、敌方离开视野、资源枯竭、建筑已完工等非法指令丢弃。不读取 `World`、裁判真相或未公开敌情，敌方走出视野与在迷雾中阵亡表现完全一致（均为 `target_not_visible`）。
+  - `rejected_orders` 与 `rejected_by_reason`：引擎拒单数及原因（如 `resources`、`conflict`、`not_partner`、`teams_locked`、`cannot_heal`）。
+  - `started_orders`（已实际开工）：仅在有确凿依据时计入——基础即时命令（`train / research / cancel / build / renew / unload`）以入队/放基/重播/取消/卸载确认；系统原子命令（`buy / sell / tribute / rally / cancel_build / cancel_job`）在收到引擎接受回执（或 `measure_trace` 对应事件）时确认；拍末提交型命令（`resign`、外交与城门）在引擎受理且实际提交生效后确认（若发出单位当拍阵亡或被撤回打断，则计入 `accepted_not_started_orders`）；持续类命令（含 `repair / trade / heal / take_relic / store_relic / drop_relic`）以移动、状态推进、治疗/修理/装卸/搬运/交存确认。
+- **延迟队列清理与信息边界**：每次仅依据当前席位 `View` 检查队列，支持主动取消（`cancel_pending(actor=...)`）、新指令覆盖取消（`superseded`）、超时过期（`expired`）以及单位死亡/进驻、敌方或伙伴目标离开视野、资源枯竭、建筑已完工、圣物不可取等非法指令丢弃。不读取 `World`、裁判真相或未公开敌情，目标走出视野与在迷雾中阵亡表现完全一致（均为 `target_not_visible`）。
 - **单席绑定**：单个 `CadencePolicy` 实例在首次收到 `View` 时绑定 `seat` 与 `hz`，后续混入不同席位、不同 `hz` 或非递增拍号会抛出 `ValueError`。多席位（含非连续 ID）、不同 `hz` 世界各自独立实例化即可。
 
 ## 局限与说明
 
 - 本模块只衡量离线模拟中的命令频率、延迟与回执，不涉及真实游戏进程或实机胜率。
-- 在纯 `View` 观测模式下（未调用 `record_receipts`），若单位在指令派发后、下一次观察前即阵亡，无法仅凭 `View` 区分其生前是否被受理或开工，相关条目计入 `unresolved_orders`；需要逐拍精确回执时请使用 `Session.receipts()` 或 `measure_trace(w.events, ...)`。
-- 在 `measure_trace()` 中，若农民派发 `gather` 时已紧贴资源点且在终局前既未移动也未完成一次 `delivery` / `depleted`，`World.events` 本身不记录单拍采集增量，此时 `started_orders` 不会提前计入（而在 `CadencePolicy` 的 `View` 跟踪中可通过 `cargo` 变化观察到）。
+- 在纯 `View` 观测模式下（未调用 `record_receipts`），若单位在指令派发后、下一次观察前即阵亡，或命令属于无法仅凭公开 `View` 无歧义反推受理结果的系统指令（如 `buy / sell / tribute / rally / cancel_build / cancel_job / resign`、外交与城门，以及当拍即中断的持续系统命令），包装器不做无依据推断，相关条目计入 `unresolved_orders`；需要逐拍精确回执与提交统计时请使用 `Session.receipts()` 或 `measure_trace(w.events, ...)`。
+- 在 `Session.step` 单步跨越超过 `offer_s` / `truce_s` 时，纯靠步末 `View.relations` 可能无法区分“当拍未提交”与“已提交后在步内自然过期”，此类场景请以 `measure_trace(w.events, ...)` 统计逐拍提交事件。
+- 在 `measure_trace()` 中，若农民派发 `gather` 时已紧贴资源点且在终局前既未移动也未完成一次 `delivery` / `depleted`，或工兵派发 `repair` 时已紧贴目标且在终局前既未移动也未完成最终 `repaired`，`World.events` 本身不记录单拍采集/修理增量，此时 `started_orders` 不会提前计入（而在 `CadencePolicy` 的 `View` 跟踪中可通过 `cargo` / 目标 `hp` 变化观察到）。
 - `measure_trace()` 未传入 `rules` 时不假设初始产出的移动单位/建筑默认指令；传入 `rules` 后可额外识别第 0 拍重复下达初始 `idle` / `guard` 的冗余指令。
 
 ## 离线验证
