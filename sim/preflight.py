@@ -264,7 +264,7 @@ def _check_systems_refs(rules: Rules, raw) -> list[str]:
                         errors.append(
                             f"systems.harvest.sources.{name}.gatherers references unknown types: {missing}"
                         )
-                for field in ("gatherer_multipliers", "gatherer_capacities"):
+                for field in ("gatherer_multipliers", "gatherer_capacities", "yield_ratios"):
                     mapping = spec.get(field)
                     if isinstance(mapping, dict):
                         missing = sorted(g for g in mapping if g not in rules.types)

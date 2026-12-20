@@ -149,6 +149,16 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(res_hv["ok"])
         self.assertTrue(any("ghost_cutter" in msg for msg in res_hv["errors"]))
 
+        ratio = {"consumed": 2, "carried": 3, "labor": "consumed"}
+        source = bad_hv_cap["systems"]["harvest"]["sources"]["forest"]
+        del source["gatherer_capacities"]
+        source["yield_ratios"] = {"ghost_woodcutter": ratio}
+        invalid = preflight(Rules.load(REFERENCE), bad_hv_cap)
+        self.assertFalse(invalid["ok"])
+        self.assertTrue(any("yield_ratios" in msg and "ghost_woodcutter" in msg for msg in invalid["errors"]))
+        source["yield_ratios"] = {"villager": ratio}
+        self.assertTrue(preflight(Rules.load(REFERENCE), bad_hv_cap)["ok"])
+
         bad_obj = deepcopy(self.book)
         bad_obj["systems"] = {"objectives": {"relic_rules": {"carriers": ["ghost_priest"]}}}
         res_obj = preflight(Rules.load(STANDARD), bad_obj)

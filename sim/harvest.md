@@ -143,6 +143,7 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_harvest*.py' -v
 | `prep_seconds` | 初始准备工时（人·秒） | 默认 `0`，须为 `>= 0` 有限数；多人协作按总工时推进，中断后保留剩余工时 |
 | `rate_multiplier` | 采集速度倍率 | 默认 `1.0`，须为 `> 0` 有限数 |
 | `gatherer_multipliers` | 可选的按采集者覆盖倍率字典 | 键须在 `gatherers` 允许范围内，值须为 `> 0` 有限数 |
+| `yield_ratios` | [资源消耗与装载比例](work-yield.md) | 按工种配置 `consumed`、`carried` 和劳动口径 `labor`。不可与 `growth` 同用。缺省按 1 比 1 结算 |
 | `gatherer_capacities` | 可选的按采集者覆盖携带上限字典 | 缺省为空（沿用单位 `capacity`）；键须在 `gatherers` 允许范围内，值须为正整数（拒绝 `bool`）；给出该来源的绝对携带上限，为空时导出省略，不改变旧配置导出值与指纹 |
 | `decay_start` | 腐败起点 | 默认 `"none"`，可选 `"none"`、`"on_register"`（注册即开始）、`"on_harvest"`（首次有人开工）、`"after_prep"`（准备工时完成） |
 | `decay_rate` | 腐败速率（单位/秒） | 默认 `0`，须 `>= 0`；`decay_start == "none"` 时必须为 `0`，非 `"none"` 时必须 `> 0` |
