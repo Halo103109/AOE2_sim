@@ -17,7 +17,11 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from dataclasses import asdict
+import hashlib
+import json
 from math import isfinite
+import weakref
 
 from . import combat
 from .rules import integer, producers
@@ -114,6 +118,11 @@ def _ram_kinds(world: World) -> frozenset[str]:
 
 
 def _initial_techs(world: World, slot) -> list[str]:
+    """Mirror ``World.__init__``: age techs with effects or civ ``on_research`` triggers, then slot techs.
+
+    ``_replay_trace`` compares the replayed list with ``Player.techs`` and reports
+    ``techs_mismatch`` if this ever drifts from the real starting state.
+    """
     faction = world.rules.civilizations.get(slot.civ)
     triggers = dict(faction.on_research) if faction else {}
     initial = sorted(
@@ -268,25 +277,89 @@ def _damage_entries(event: dict):
     )
 
 
+_BINDING_REASON = (
+    "samples could not be matched to this world's full history: the event log is "
+    "missing or incomplete, the samples end before world.tick, or the rows carry no "
+    "binding; sampled metrics are reported but their provenance stays unknown"
+)
+
+
+def _digest(data) -> str:
+    raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=repr)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _config_digest(world: World) -> str:
+    """Inputs that never change during a match: clock, seed, limits, rules, seats, map, modules."""
+    return _digest({
+        "hz": world.hz,
+        "seed": world.seed,
+        "limit": world.limit,
+        "victory": world.victory,
+        "rules": world.rules.fingerprint,
+        "systems": world.systems.settings if world.systems is not None else None,
+        "slots": [asdict(p.slot) for _, p in sorted(world.players.items())],
+        "rows": world.grid.rows,
+        "heights": world.grid.heights,
+    })
+
+
+def _counter_rows(counter) -> list:
+    return sorted(([list(k) if isinstance(k, tuple) else k, n] for k, n in counter.items() if n), key=repr)
+
+
+def _end_digest(world: World) -> str:
+    """Read-only state at the current tick (no ``_refresh``); taken once per export, never per tick."""
+    return _digest({
+        "tick": world.tick,
+        "outcome": world.outcome,
+        "units": [asdict(u) for u in sorted(world.units.values(), key=lambda unit: unit.id)],
+        "nodes": [asdict(n) for n in sorted(world.nodes.values(), key=lambda node: node.id)],
+        "players": [
+            [pid, bool(p.defeated), p.age, p.next_id, p.pop, p.housing, p.reserved, list(p.stock), list(p.techs)]
+            for pid, p in sorted(world.players.items())
+        ],
+        "counts": _counter_rows(world.counts),
+        "losses": _counter_rows(world.losses),
+        "produced": _counter_rows(world.produced),
+        "constructed": _counter_rows(world.constructed),
+    })
+
+
+def _feed_event(hasher, event) -> None:
+    raw = json.dumps(event, sort_keys=True, separators=(",", ":"), default=repr).encode()
+    hasher.update(len(raw).to_bytes(8, "big"))
+    hasher.update(raw)
+
+
 class RaidSampler:
     """Explicit read-only external sampler for exposure, pursuit, and ram activity.
 
     Compatible with ``sim.run.run(world, bots, sample=sampler)`` or manual calls
     ``sampler(world)`` on strictly increasing ticks. Never mutates ``world``
     and never refreshes player visibility.
+
+    The first call binds the sampler to that ``World`` object (weak reference);
+    sampling any other world raises until ``reset()``. Each tick only hashes the
+    events appended since the previous call; ``export()`` adds a static config
+    digest, the event-log digest and one end-state digest so ``summarize`` can
+    reject samples taken from a world with another layout, orders, rules or end.
     """
 
     def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
         self._hz: int | None = None
         self._seed: int | None = None
         self._seats: tuple[int, ...] | None = None
+        self._world = None
+        self._config: str | None = None
+        self._events = hashlib.sha256()
+        self._cursor = 0
+        self._last_event = None
+        self._history_ok = False
         self._samples: list[dict] = []
-
-    def reset(self) -> None:
-        self._hz = None
-        self._seed = None
-        self._seats = None
-        self._samples.clear()
 
     @property
     def samples(self) -> tuple[dict, ...]:
@@ -295,14 +368,10 @@ class RaidSampler:
     def __call__(self, world: World) -> None:
         if not isinstance(world, World):
             raise TypeError(f"expected a World instance, got {type(world).__name__}")
-        seats = tuple(sorted(world.players))
-        if self._hz is None:
-            self._hz = world.hz
-            self._seed = world.seed
-            self._seats = seats
-        else:
-            if world.hz != self._hz or world.seed != self._seed or seats != self._seats:
-                raise ValueError("RaidSampler cannot mix samples from different worlds")
+        first = self._world is None
+        if not first:
+            if self._world() is not world:
+                raise ValueError("RaidSampler cannot mix samples from different worlds; call reset() first")
             if self._samples and world.tick <= self._samples[-1]["tick"]:
                 raise ValueError(
                     f"RaidSampler requires strictly increasing ticks; "
@@ -391,6 +460,12 @@ class RaidSampler:
                     "pursuing_worker": pursuing_worker,
                 })
 
+        if first:
+            self._hz, self._seed, self._seats = world.hz, world.seed, tuple(sorted(world.players))
+            self._world = weakref.ref(world)
+            self._config = _config_digest(world)
+            self._history_ok = bool(world.trace)
+        self._extend_history(world)
         self._samples.append({
             "tick": world.tick,
             "exposures": exposures,
@@ -398,29 +473,113 @@ class RaidSampler:
             "siege": siege,
         })
 
+    def _extend_history(self, world: World) -> None:
+        """Hash only newly appended events; a disabled, shortened or rewritten log ends verification."""
+        if not self._history_ok:
+            return
+        events = world.events
+        if (
+            not world.trace
+            or len(events) < self._cursor
+            or (self._cursor and events[self._cursor - 1] is not self._last_event)
+        ):
+            self._history_ok = False
+            return
+        for idx in range(self._cursor, len(events)):
+            _feed_event(self._events, events[idx])
+        self._cursor = len(events)
+        self._last_event = events[-1] if events else None
+
     def export(self) -> dict:
+        samples = [
+            {
+                "tick": row["tick"],
+                "exposures": [dict(item) for item in row["exposures"]],
+                "rams": [dict(item) for item in row["rams"]],
+                "siege": [dict(item) for item in row["siege"]],
+            }
+            for row in self._samples
+        ]
+        binding = None
+        if samples:
+            world = self._world() if self._world is not None else None
+            last = samples[-1]["tick"]
+            end = _end_digest(world) if world is not None and world.tick == last else None
+            binding = {
+                "config": self._config,
+                "event_count": self._cursor if self._history_ok else None,
+                "event_digest": self._events.hexdigest() if self._history_ok else None,
+                "end_tick": last if end is not None else None,
+                "end_state": end,
+                "samples_digest": _digest(samples),
+            }
         return {
             "schema": SAMPLE_SCHEMA,
             "hz": self._hz,
             "seed": self._seed,
             "seats": list(self._seats) if self._seats is not None else [],
-            "samples": [
-                {
-                    "tick": row["tick"],
-                    "exposures": [dict(item) for item in row["exposures"]],
-                    "rams": [dict(item) for item in row["rams"]],
-                    "siege": [dict(item) for item in row["siege"]],
-                }
-                for row in self._samples
-            ],
+            "binding": binding,
+            "samples": samples,
         }
 
 
-def _normalize_samples(world: World, samples) -> tuple[dict, list[dict]]:
+def _check_binding(world: World, doc: dict, *, trace_ok: bool) -> dict:
+    """Reject samples bound to another world; report what could not be verified as unknown."""
+    binding = doc.get("binding")
+    if binding is None:
+        return {"status": "unbound", "unverified": ["config", "event_history", "end_state"]}
+    keys = ("config", "event_count", "event_digest", "end_tick", "end_state", "samples_digest")
+    if not isinstance(binding, dict) or any(k not in binding for k in keys):
+        raise ValueError("sample binding is malformed")
+    if binding["samples_digest"] != _digest(doc["samples"]):
+        raise ValueError("sample rows do not match their binding")
+    if binding["config"] != _config_digest(world):
+        raise ValueError("samples come from a world with different rules, map, seats, limits or modules")
+    unverified = []
+    count = binding["event_count"]
+    if count is None or not trace_ok:
+        unverified.append("event_history")
+    else:
+        if type(count) is not int or not 0 <= count <= len(world.events):
+            raise ValueError("sample event history does not match world.events")
+        hasher = hashlib.sha256()
+        for idx in range(count):
+            _feed_event(hasher, world.events[idx])
+        if hasher.hexdigest() != binding["event_digest"]:
+            raise ValueError("sample event history does not match world.events (different layout, orders or end)")
+    if binding["end_state"] is None or binding["end_tick"] != world.tick:
+        unverified.append("end_state")
+    else:
+        if not doc["samples"] or doc["samples"][-1].get("tick") != binding["end_tick"]:
+            raise ValueError("sample rows do not match their binding")
+        if binding["end_state"] != _end_digest(world):
+            raise ValueError("sample end state does not match world (different layout, orders or end)")
+    return {"status": "unknown" if unverified else "verified", "unverified": unverified}
+
+
+def _check_sample_units(rows: list[dict], registry: dict[int, dict]) -> None:
+    """Every sampled unit must exist in the event registry with the same owner, kind and lifetime."""
+    for row in rows:
+        tick = row["tick"]
+        for group in (row["exposures"], row["rams"], row["siege"]):
+            for item in group:
+                ent = registry.get(item.get("id"))
+                if (
+                    ent is None
+                    or ent["owner"] != item["owner"]
+                    or (item.get("kind") is not None and item["kind"] not in ent["kinds_seen"])
+                    or tick < ent["spawn_tick"]
+                    or (ent["end_tick"] is not None and tick > ent["end_tick"])
+                ):
+                    raise ValueError(f"sample at tick {tick} does not match the world's unit history: {item!r}")
+
+
+def _normalize_samples(world: World, samples, *, trace_ok: bool) -> tuple[dict, list[dict]]:
     if samples is None:
         return (
             {
                 "provided": False,
+                "binding": None,
                 "sample_count": 0,
                 "ticks": [],
                 "coverage": "none",
@@ -473,6 +632,7 @@ def _normalize_samples(world: World, samples) -> tuple[dict, list[dict]]:
                     raise ValueError(f"sample entry references unknown seat: {item!r}")
         rows.append({"tick": tick, "exposures": list(exposures), "rams": list(rams), "siege": list(siege)})
 
+    binding = _check_binding(world, doc, trace_ok=trace_ok) if rows else None
     ticks = [r["tick"] for r in rows]
     complete_cov = ticks == list(range(0, world.tick + 1))
     coverage = "empty" if not ticks else ("every_tick" if complete_cov else ("single_point" if len(ticks) == 1 else "periodic"))
@@ -480,6 +640,7 @@ def _normalize_samples(world: World, samples) -> tuple[dict, list[dict]]:
     uniform_step = gaps[0] if gaps and len(set(gaps)) == 1 else None
     meta = {
         "provided": bool(ticks),
+        "binding": binding,
         "sample_count": len(ticks),
         "ticks": ticks,
         "min_tick": ticks[0] if ticks else None,
@@ -634,7 +795,7 @@ def _replay_trace(world: World, classify, ram_kinds: frozenset[str], errors: lis
                 continue
             registry[actor] = {
                 "id": actor, "owner": owner, "kind": kind, "spawn_kind": kind,
-                "kinds_seen": {kind} if kind else set(), "spawn_tick": tick,
+                "kinds_seen": {kind} if kind else set(), "spawn_tick": tick, "end_tick": None,
                 "foundation": bool(ev.get("foundation", False)), "alive": True, "inside": False, "removed": False,
             }
             ensure_siege_tracker(actor)
@@ -647,6 +808,7 @@ def _replay_trace(world: World, classify, ram_kinds: frozenset[str], errors: lis
         elif etype == "researched":
             owner, item = ev.get("owner"), ev.get("item")
             if owner not in ps:
+                errors.append({"code": "unknown_owner", "detail": f"researched {item!r} has unknown owner {owner}"})
                 continue
             researched[owner].append(item)
             try:
@@ -688,12 +850,14 @@ def _replay_trace(world: World, classify, ram_kinds: frozenset[str], errors: lis
             if actor in registry and not ev.get("renewing"):
                 registry[actor]["alive"] = False
                 registry[actor]["removed"] = True
+                registry[actor]["end_tick"] = tick
 
         elif etype == "removed":
             if actor in registry:
                 registry[actor]["alive"] = False
                 registry[actor]["removed"] = True
                 registry[actor]["inside"] = False
+                registry[actor]["end_tick"] = tick
             if actor in siege_trackers:
                 siege_trackers[actor]["removed_tick"] = tick
 
@@ -920,6 +1084,7 @@ def _replay_trace(world: World, classify, ram_kinds: frozenset[str], errors: lis
                 continue
             v_ent["alive"] = False
             v_ent["inside"] = False
+            v_ent["end_tick"] = tick
             v_kind = kind or v_ent["kind"]
             v_cat = classify(owner, v_kind)
             vrow = ps[owner]
@@ -1031,6 +1196,13 @@ def _replay_trace(world: World, classify, ram_kinds: frozenset[str], errors: lis
                     vrow["bf_deaths_assisted_friendly"] += 1
                     for bo in friendly_b_owners:
                         ps[bo]["bf_kills_assisted_friendly_victims"].add(actor)
+
+    for pid in player_ids:
+        if researched[pid] != world.players[pid].techs:
+            errors.append({
+                "code": "techs_mismatch",
+                "detail": f"seat {pid} techs {world.players[pid].techs!r} != replayed {researched[pid]!r}",
+            })
 
     for kind_name, count, reason_text in (
         ("damage_source", unknown_source_dmg_events, "damage events referenced actor=0 or an unspawned source"),
@@ -1661,8 +1833,7 @@ def summarize(world: World, *, partial: bool = False, samples=None) -> dict:
             "enable trace=True without clearing events or pass partial=True"
         )
 
-    sample_meta, sample_rows = _normalize_samples(world, samples)
-    sample_agg = _aggregate_samples(world, sample_meta, sample_rows)
+    sample_meta, sample_rows = _normalize_samples(world, samples, trace_ok=trace_ok)
 
     errors: list[dict] = []
     unknowns: list[dict] = []
@@ -1675,6 +1846,13 @@ def summarize(world: World, *, partial: bool = False, samples=None) -> dict:
     classify, global_roles, seat_roles = _build_classifier(world)
     ram_kinds = _ram_kinds(world)
     replayed = _replay_trace(world, classify, ram_kinds, errors, unknowns) if trace_ok else None
+    if replayed is not None:
+        _check_sample_units(sample_rows, replayed["registry"])
+    binding = sample_meta["binding"]
+    if binding is not None and binding["status"] != "verified":
+        unknowns.append({"kind": "sample_binding", "status": binding["status"],
+                         "unverified": binding["unverified"], "reason": _BINDING_REASON})
+    sample_agg = _aggregate_samples(world, sample_meta, sample_rows)
 
     player_ids = sorted(world.players)
     own_units: dict[int, list] = {pid: [] for pid in player_ids}
