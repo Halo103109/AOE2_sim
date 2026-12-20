@@ -13,7 +13,7 @@ _Q = 1 << 28
 def _step_x(x, delta, axis, width):
     """Resolve near-half-tick x increments in the shared local frame."""
     if axis:
-        xq = x * _Q
+        xq = float(x) * _Q  # World.spawn also accepts integer map coordinates.
         if xq.is_integer():
             local = axis * delta * _Q
             if abs(local - floor(local) - 0.5) <= ulp(float(width)) * _Q:
