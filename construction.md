@@ -1,8 +1,8 @@
 # CORE-04 · 多人施工、修理、取消与集结点
 
-[模块](construction.py) · [测试](tests/test_construction.py) · [模拟器](README.md)
+[模块](construction.py) · [系统分派](systems.md) · [测试](tests/test_construction.py) · [整合测试](tests/test_integrated_economy.py) · [模拟器](README.md)
 
-可插拔的施工与修复子系统 `sim.construction.Construction(config)`，仅依赖 Python 3.10+ 标准库与 `sim/` 现有组件。用于在不动共享内核源码的前提下，提供多人递减施工、按时付费修复、按剩余工时取消地基/续种、任意队列位置取消以及陆地/港口出兵集结点。
+可插拔的施工与修复子系统 `sim.construction.Construction(config)`，仅依赖 Python 3.11+ 标准库与 `sim/` 现有组件。已通过 `World(..., systems={"construction": config})` 接入 `World`、`economy` 与 `Session`（实例同时挂在 `w.construction`），提供多人递减施工、按时付费修复、按剩余工时取消地基或续种、任意队列位置取消以及陆地或港口出兵集结点，也可在独立测试中直接驱动。
 
 ## 推荐配置
 
@@ -42,32 +42,29 @@
 
 ## 模块接口
 
-- `command(w, u, order) -> str`：返回 `""` 表示已接受，非空字符串为拒绝理由。
-  - `repair`：陆地工人修理己方已完工且受损的建筑、船只或器械；不检查预付款，到位后按拍扣费。
-  - `cancel_build`：未完工建筑（含正在续种的农田）自身取消。仅对经 `register()` 登记的实际付款记录按 `floor(paid * remaining / total_ticks * cancel_refund_ratio)` 通过 `economy._credit(..., "refund")` 退款。普通地基直接移除占位并删除单位（不调用 `World.kill()`，避免伪造战斗损失 `losses` 与 `death` 事件）；续种农田仅清除 `builders_needed` 与 `renewing`，保留耗尽田体。
-  - `rally`：已完工的生产建筑设置集结点 `point`（`None` 清除），校验坐标位于地图内且公开地形（`Grid.rows`）匹配该建筑可产单位的介质（陆地 `.` 或水面 `~`），不读取战争迷雾内的敌方建筑。
-  - `cancel_job`：按零基下标 `order.target` 取消队列中的训练或科研任务，扣减 `Player.reserved` 并按 `Job.spent` 全额退款，不影响队首其余任务的剩余工时。
-- `plan(w, u, moves)`：处理 `repair` 订单。未在 `repair_range` 内时调用 `combat.travel` 接近且不扣材料；在范围内以有理数 `Fraction` 累计精确修复成本，每拍预付 `ceil(acc) - paid` 并经 `economy._pay` 原子扣款。余额不足时不回血、不扣款、发出 `repair_halted` 事件并将工人置为 `idle`。每次中断前已付金额恒不低于已修复血量的真实成本，彻底杜绝反复启停免费修。
-- `register(w, host, paid)`：在扣款创建新地基或发起农田续种后调用，记录实际支付成本 `paid`、初始总工时 `builders_needed` 与 `renewing` 标志。
-- `contribute(w, worker, host) -> int`：在主控确认工人到位后调用，返回 `0` 或 `1` 整拍工作量。同拍首名工人固定返回 `1`（单人速度与旧内核完全一致），额外工人按配置效率累加精确有理数余数，满 `1` 扣 `1` 并返回 `1`。同一工人在同一拍重复调用或目标已竣工时返回 `0`。
-- `completed(w, host)`：建筑完工或农田续种完成后清理对应工地的付款记录与施工余数。
-- `trained(w, producer, unit)`：新单位产出后，若生产建筑设置了集结点且地形介质匹配，为其分配 `Order(unit.id, rally_verb, point=point)`。
-- `on_death(w, u)`：单位或建筑死亡后清理其工地登记、施工余数、修理账本和集结点，并将正在修理该死亡目标的工人置为 `idle`。
-- `state() -> dict`：返回完全可 JSON 序列化（`json.dumps` 往返无损）的完整内部状态，可用于 `World.checksum()` 与回放比对。
+- `command(w, u, order) -> str` 返回 `""` 表示已接受，非空字符串为拒绝理由。行动者无效、驻扎或所属玩家出局返回 `"unavailable"`，未知动词返回 `"unknown"`。
+  - `repair` 供陆地工人修理己方已完工且受损的建筑、船只或器械，不检查预付款，到位后按拍扣费，拒因包括 `"not_builder"`、`"unavailable"`、`"unfinished"`、`"not_repairable"` 与 `"full_hp"`。
+  - `cancel_build` 供未完工建筑（含正在续种的农田）自身取消，拒因包括 `"not_structure"`、`"already_finished"` 与 `"unregistered"`。仅对经 `register()` 登记的实际付款记录按 `floor(paid * remaining / total_ticks * cancel_refund_ratio)` 通过 `economy._credit(..., "refund")` 退款。普通地基直接移除占位并删除单位（不调用 `World.kill()`，避免伪造战斗损失 `losses` 与 `death` 事件），在 `World(systems=...)` 下由 `Systems.command` 触发 `World.on_removed` 通知其余模块清理引用。续种农田仅清除 `builders_needed` 与 `renewing`，保留耗尽田体。
+  - `rally` 供已完工的生产建筑设置集结点 `point`（`None` 清除），校验坐标位于地图内且公开地形（`Grid.rows`）匹配该建筑可产单位的介质（陆地 `.` 或水面 `~`），不读取战争迷雾内的敌方建筑，拒因包括 `"not_structure"`、`"unfinished"`、`"not_producer"`、`"invalid_destination"` 与 `"incompatible_terrain"`。
+  - `cancel_job` 按零基下标 `order.target` 取消队列中的训练或科研任务，扣减 `Player.reserved` 并按 `Job.spent` 全额退款，不影响队首其余任务的剩余工时，拒因包括 `"unfinished"`、`"empty"` 与 `"invalid_index"`。
+  - 在 `Session` 启用 `construction` 时，手工命令进入 `World` 前会先检查 `repair` 的 `target` 属于本方单位且 `cancel_job` 的 `target >= 0`，不合格直接抛出 `ValueError`。
+- `plan(w, u, moves)` 处理 `repair` 订单。未在 `repair_range` 内时调用 `combat.travel` 接近且不扣材料，在范围内以有理数 `Fraction` 累计精确修复成本，每拍预付 `ceil(acc) - paid` 并经 `economy._pay` 原子扣款。余额不足时不回血、不扣款、发出 `repair_halted` 事件并将工人置为 `idle`。每次中断前已付金额恒不低于已修复血量的真实成本，避免反复启停免费修。
+- `register(w, host, paid)` 在扣款创建新地基或发起农田续种后调用，记录实际支付成本 `paid`、初始总工时 `builders_needed` 与 `renewing` 标志。工地未知或 `builders_needed <= 0` 时抛出 `ValueError`。
+- `contribute(w, worker, host) -> int` 在 `economy.plan` 确认工人到位后调用，返回 `0` 或 `1` 整拍工作量。同拍首名工人固定返回 `1`（单人速度与旧内核一致），额外工人按配置效率累加精确有理数余数，满 `1` 扣 `1` 并返回 `1`。同一工人在同一拍重复调用或目标已竣工时返回 `0`。
+- `working(w, worker, host) -> bool` 为只读查询，返回本拍 `contribute` 是否已接受该工人在该工地施工（包含余数尚未满 `1` 的额外工人），供 `economy.plan` 决定是否记录 `work_seen`。
+- `completed(w, host)` 在建筑完工或农田续种完成后清理对应工地的付款记录与施工余数。
+- `trained(w, producer, unit)` 在新单位产出后，若生产建筑设置了集结点且地形介质匹配，为其分配 `Order(unit.id, rally_verb, point=point)`。
+- `on_death(w, u)` 在单位或建筑移除后清理其工地登记、施工余数、修理账本和集结点，并将正在修理该目标的工人置为 `idle`。
+- `state() -> dict` 返回完全可 JSON 序列化（`json.dumps` 往返无损）的完整内部状态，已纳入 `World.checksum()` 与回放比对。
 
-## 主控接线点
+## World 与 economy 接线现状
 
-主控在 `sim/world.py` 与 `sim/economy.py` 集成时，按以下 9 处接线即可（本任务不修改这些共享文件）：
+本模块已通过 [sim/systems.py](systems.py) 接入 `sim/world.py` 与 `sim/economy.py`（独立单测仍可直接构造并调用上述方法）。
 
-1. **`World.__init__`**：接受可选配置并在启用时构造 `self.construction = Construction(config)`。`World.snapshot()` / `fork()` 依赖 `deepcopy(self)`，可直接完整复制模块状态。
-2. **`World._install`**（命令分发）：将 `("repair", "cancel_build", "rally", "cancel_job")` 路由到 `self.construction.command(self, u, order)`。
-3. **`economy._foundation`**（新建地基扣款并 `w.spawn(..., foundation=True)` 之后）：调用 `w.construction.register(w, w.units[uid], item.cost)`。
-4. **`economy._renew`**（续种扣款并设置 `field.builders_needed` / `field.renewing = True` 之后）：调用 `w.construction.register(w, field, item.cost)`。
-5. **`World.step`**（主计划循环）：对 `u.order.verb == "repair"` 调用 `self.construction.plan(self, u, moves)`。
-6. **`economy.plan`**（确认施工工人已在 `0.9` 范围内并记录 `work_seen` 之后）：用 `work = w.construction.contribute(w, u, host)` 替代固定减 `1`；若 `work == 0` 直接返回，不扣 `builders_needed` 也不加血；当 `builders_needed` 归零完成续种或竣工时调用 `w.construction.completed(w, host)`。
-7. **`economy.produce`**（新单位 `w.spawn` 成功之后）：调用 `w.construction.trained(w, u, w.units[uid])`。
-8. **`World.kill`**（`economy.on_death` 之后）：调用 `self.construction.on_death(self, unit)`。注意取消未完工建筑走 `cancel_build`，不要调用 `World.kill()`。
-9. **`World.checksum`**（可选确定性校验）：启用时并入 `construction=self.construction.state()`。
+1. **挂载与快照**。`World(..., systems={"construction": config})` 构造实例并暴露为 `w.construction`（`w.systems.construction` 的别名），`World.snapshot()`、`World.fork()` 与 `World.checksum()` 自动包含模块状态。
+2. **命令分发与修理规划**。`World._install` 经 `Systems.command` 路由 `repair`、`cancel_build`、`rally` 与 `cancel_job`（取消未完工普通地基后会调用 `World.on_removed`），`World.step` 经 `Systems.plan` 为 `repair` 订单调用 `Construction.plan`。
+3. **地基、续种与多工施工**。`economy._foundation` 先校验 `w.grid.buildable` 再扣款建基，并与 `economy._renew` 在扣款后调用 `Construction.register`。`economy.plan` 在工人到位后先调用 `Construction.contribute`，再依据 `Construction.working` 更新 `work_seen`（`View.building_workers`），竣工或续种完成时调用 `Construction.completed`。
+4. **集结与移除清理**。`economy.produce` 产出新单位后调用 `Construction.trained`。`World.kill`、终局清除与取消地基统一经 `World.on_removed` 调用 `Construction.on_death`。
 
 ## 简化与边界
 
