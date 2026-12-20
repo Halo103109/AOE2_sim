@@ -2,7 +2,7 @@
 
 [网格导航](map.py) · [地形生成](landscape.py) · [测试](tests/test_landscape.py) · [模拟器](README.md)
 
-面向任意人数与换边的离线地形扩展模块，仅使用 Python 3.10+ 标准库与 `sim/` 现有代码，不依赖游戏资产、外部服务或训练代码。模块在保留原有 `open`、`coast`、`islands` 基础几何和无配置兼容性的前提下，提供不可变高程、陆海双通浅滩、可更新的动态森林障碍、不规则高地与矿藏分布。
+面向任意人数与换边的离线地形扩展模块，仅使用 Python 3.11+ 标准库与 `sim/` 现有代码，不依赖游戏资产、外部服务或训练代码。模块在保留原有 `open`、`coast`、`islands` 基础几何和无配置兼容性的前提下，提供不可变高程、陆海双通浅滩、可更新的动态森林障碍、不规则高地与矿藏分布。
 
 ## 网格接口扩展（`sim/map.py`）
 
@@ -21,10 +21,10 @@ grid, homes, nodes = layout(cfg, reverse, book, seed)
 - 内部复用 `sim.match._layout` 生成基础地形，不调用 `setup()`。
 - **无配置回退**：当 `book` 为 `None`、不含 `"landscape"`、`book["landscape"]` 为空字典 `{}` 或 `enabled=False` 时，直接返回原始 `_layout` 的地图、出生点和空元组 `()`，高程全 `0`，不新增任何实体。
 - **返回值**：
-  - `grid`：`Grid(rows, heights=...)`，生成器**不会**提前调用 `grid.set_forest(...)`（`grid.forest == frozenset()` 且 `grid.revision == 0`），以便主控先按 `World.resource` 注册森林资源后再同步动态障碍层。
+  - `grid`：`Grid(rows, heights=...)`，生成器**不会**提前调用 `grid.set_forest(...)`（`grid.forest == frozenset()` 且 `grid.revision == 0`），以便世界先按 `World.resource` 注册森林资源后再同步动态障碍层。
   - `homes`：与 `sim.match._layout` 一致的 `{seat_id: (x, y)}` 字典。
   - `nodes`：按稳定顺序排列的五元组序列 `(kind, (x, y), amount, medium, blocks)`：
-    - `blocks=True` 表示可采伐森林资源（`kind="wood"`, `medium="land"`），由主控注册为动态资源并维护 `set_forest`；
+    - `blocks=True` 表示可采伐森林资源（`kind="wood"`, `medium="land"`），由世界注册为动态资源并维护 `set_forest`；
     - `blocks=False` 表示普通非阻挡矿藏（如 `gold`、`stone`）。
 
 ## 推荐 JSON 配置
@@ -94,41 +94,22 @@ grid, homes, nodes = layout(cfg, reverse, book, seed)
 ## 使用示例
 
 ```python
-from math import floor
-from sim import Rules, Slot, World
-from sim.landscape import layout
-from sim.match import Match, openings
+from sim import Rules
+from sim.match import Match, openings, setup
+from sim.run import run
 
-book = dict(openings(), landscape={
-    "safe_radius": 6,
-    "hills": {"count_per_seat": 2, "max_height": 3, "radius": 5},
-    "river": {"enabled": True, "width": 2, "fords": 3, "ford_width": 3, "meander": 3.0},
-    "forests": {"groves_per_seat": 3, "min_size": 8, "max_size": 16, "wood_per_tree": 120},
-    "minerals": {"gold_per_seat": 2, "stone_per_seat": 1, "cluster_size": 3},
-})
-cfg = Match(teams=(1, 1, 2), terrain="open")
-grid, homes, nodes = layout(cfg, reverse=False, book=book, seed=42)
-
-slots = [Slot(i, team, stock=book["stock"], cap=cfg.cap) for i, team in enumerate(cfg.teams, 1)]
-world = World(grid, slots, seed=42, rules=Rules.load(), hz=cfg.hz)
-
-# 1. 先注册全部动态资源（此时 grid.forest 为空，World.resource 允许落在陆地格上）
-forest_nodes = {}
-for kind, pos, amount, medium, blocks in nodes:
-    nid = world.resource(kind, pos, amount, medium=medium)
-    if blocks:
-        forest_nodes[nid] = (floor(pos[0]), floor(pos[1]))
-
-# 2. 再只在裁判网格上设置初始森林障碍；采伐枯竭后按存活集合更新即可开路
-active_forest = set(forest_nodes.values())
-world.grid.set_forest(active_forest)
-
-# 3. 不要把 active_forest 直接拷贝到 world.routes[seat]：那会把该席从未见过的动态
-#    森林写进它的导航层，泄露迷雾信息。各席导航层只能包含它已观测到的森林格，
-#    这部分分席同步（首次看见、看到枯竭后移除）由主控在 World 视野刷新中实现。
+cfg = Match(teams=(1, 1, 2), terrain="open", limit_s=60)
+book = openings("sim/combined.json")
+world, controllers = setup(cfg, seed=42, book=book, rules=Rules.load("sim/standard.json"))
+assert world.grid.forest
+print(len(world.grid.forest), len(world.routes[1].forest))
+world.observe(1)
+print(len(world.routes[1].forest))
+result = run(world, controllers, interval=cfg.interval)
+print(result["status"], result["events"].get("tree_cleared", 0))
 ```
 
-> 上例只演示裁判层。本模块不提供分席森林同步；在主控接线前，各席 `world.routes[seat]` 保持不含动态森林，寻路可能规划穿过未见森林，由裁判层 `world.grid` 的实际阻挡在移动时纠正。
+在手写场景中，可为木材资源点添加 `"blocks": true`。该点必须在空置陆地上。以 `Grid.set_forest` 在构造世界之前放置的树是固定障碍，无采集点；要模拟采伐，应使用 `World.resource("wood", pos, amount, blocks=True)`。只向控制器传递 `world.observe(seat)`，裁判看到的完整地图和事件不要交给控制器。
 
 ## 算法与不变量
 
@@ -146,11 +127,10 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_field_camps*.py' -v
 python3 -E -S -B -m unittest sim.tests.test_navigation sim.tests.test_symmetry sim.tests.test_islands sim.tests.test_match sim.tests.test_world -v
 ```
 
-## 主干接线说明与已知限制
+## 通行、视野与限制
 
-- **资源注册顺序**：`World.resource` 会校验 `grid.allows(pos, medium)`，因此主控须先注册 `blocks=True` 节点，再调用 `w.grid.set_forest(...)` 与各席 `w.routes[seat].set_forest(...)`。
-- **同席可见层**：本模块仅提供 `Grid.set_forest(cells)` 底层障碍更新接口。不得把裁判层的动态森林集合整体拷贝到每席 `w.routes[seat]`；各席只应得到自己观测到的森林格，森林出现与枯竭在迷雾中的分席同步（只向观测到变化的席位更新对应森林格）全部由主干 `World._refresh` 接线实现。
-- **建筑指令与浅滩**：`Grid.place` 与 `sim/settlement.py`（`Decisions.site`）已通过 `Grid.buildable` 排除在 `=` 浅滩上落盘，同时保留 `=` 作为陆海双通可通行格（如船坞临岸判定、建造接近与疏散寻路仍用 `Grid.open`）。`sim/economy.py`（`_foundation`）的建造时校验由主控另接。
-- **林地分块与远端补营**：`sim/settlement.py`（`Decisions.build`）在判定远端补营时，对已知、未枯竭、非农田、安全且未被现有营地覆盖的相邻同类陆地节点求和并与 `min_remaining` 比较；由此在启用 `landscape` 林地（单树 100 木低于默认 220）时能正常在远端补建伐木场，且不读取迷雾中未见资源、不计入危险区域或农田，建营后已覆盖树群不再重复触发补营。
-- **高程消费与渲染**：`Grid.heights` 与 `Grid.elevation(point)` 仅提供离散非负整数高程查询；高地战斗加成已在 `sim/combat.py` 中经由 `Battlefield.adjust` 接入，查看器可视化由对应模块单独接入。
-- **河道适用地形与海岸判定**：`river` 仅在 `terrain="open"` 生效；在 `coast` 与 `islands` 复用同一份推荐 JSON 时会自动跳过内陆河道。`sim/settlement.py` 的 `Governor` 支持读取主控可选传入的 `book.get("terrain_kind")`（`"open"` / `"coast"` / `"islands"`），即使未传也会区分标准南岸海线与 `open` 穿图河道，不会将第 0 行或中段河道误判为海岸而派发船坞/造船命令。
+- `match.setup` 先放置各席基地和开局资源，再登记生成器返回的资源点。[通行模块](passage.py)维护可采伐林地，每次资源耗尽都产生 `tree_cleared` 事件。已知阻挡、迷雾中的旧记录和真实障碍分别保存。
+- 任一席位只对已发现的森林规划绕行。进入未知林地时仍受真实地形约束。盟友是否能穿过可控城门取决于授权和当时关系，旧观察不会赋予物理通行权。短途直线与长途寻路均核对实际通行条件，见[逐席检验](tests/test_passage.py)。
+- `Grid.place`、`economy._foundation` 和开局控制器都通过 `Grid.buildable` 拒绝在浅滩建造。浅滩允许陆军和舰船通过。内陆河道仅用于 `open`，有岛屿和海岸的地图保留海岸线。
+- [补营测试](tests/test_field_camps.py)覆盖多棵小树合计达到阈值的情况。控制器按本席已知、未枯竭、未被现有营地覆盖且安全的陆上资源选址。实际建筑仍需通过造价、前置与占地检查。
+- 地势可以影响启用了高低差规则的伤害计算。[查看器](viewer.md)按裁判或指定席位显示地形和已知森林。生成器约束了基础地形连通性，建筑、碰撞或后续敌军仍可能阻断移动。

@@ -1,0 +1,118 @@
+{
+  "schema": "sim.openings.v1",
+  "systems": {
+    "relations": {
+      "locked_teams": false,
+      "shared_vision": true
+    },
+    "exchange": {},
+    "construction": {},
+    "harvest": {
+      "farm_sources": {
+        "farm": "farm"
+      }
+    },
+    "endgame": {
+      "detail": true
+    },
+    "objectives": {},
+    "battlefield": {
+      "healers": {
+        "monk": {
+          "rate": 3,
+          "range": 4
+        }
+      },
+      "elevation": {
+        "high_multiplier": 1.15,
+        "low_multiplier": 0.85
+      },
+      "weapons": {
+        "mangonel": {
+          "radius": 1.5,
+          "inner_radius": 0.4,
+          "friendly_fire": "all",
+          "edge_scale": 0.2
+        }
+      }
+    }
+  },
+  "landscape": {
+    "safe_radius": 6,
+    "hills": {
+      "count_per_seat": 2,
+      "radius": 5,
+      "max_height": 2,
+      "cliffs": 3
+    },
+    "river": {
+      "width": 2,
+      "fords": 3,
+      "ford_width": 4
+    },
+    "forests": {
+      "groves_per_seat": 2,
+      "min_size": 7,
+      "max_size": 12
+    },
+    "minerals": {
+      "gold_per_seat": 1,
+      "stone_per_seat": 1,
+      "cluster_size": 3
+    }
+  },
+  "site_sources": [
+    "herd",
+    "berry",
+    "hunt",
+    "forest",
+    "forest",
+    "forest",
+    "gold_vein",
+    "gold_vein",
+    "stone_vein",
+    "deep_fish",
+    "deep_fish"
+  ],
+  "landscape_sources": {
+    "wood": "forest",
+    "gold": "gold_vein",
+    "stone": "stone_vein"
+  },
+  "site_variation": 0.08,
+  "tactics": {"camp_distance":5,"min_remaining":220,"shelter":8,"danger":6,"search_s":120,"siege_cap":4},
+  "economy": {"workers_per_site":8,"fishers_per_site":3,"recovery_woodcutters":3},
+  "siting": {"remember_structures":true,"mobile_memory_s":0,"retry_s":45,"avoid_fire":false,"avoid_harvest_fire":false},
+  "stock": [200, 200, 100, 150],
+  "base": "town_center", "house": "house", "worker": "villager",
+  "fisher": "fishing_ship", "port": "dock", "field": "farm",
+  "start": [["villager", -1.5, 2.5], ["villager", -0.5, 2.5], ["villager", 0.5, 2.5], ["scout", 2.5, -0.5]],
+  "sites": [
+    ["food", -2.5, 0.5, 670], ["food", -4.5, -2.5, 920], ["food", -7.5, -1.5, 2100],
+    ["wood", 3.5, 2.5, 350], ["wood", 6.5, -3.5, 3400], ["wood", -9.5, -4.5, 2800],
+    ["gold", 3.5, -2.5, 520], ["gold", -1.5, -7.5, 3100], ["stone", -6.5, 2.5, 1600],
+    ["food", -3.5, 7.5, 1800, "water"], ["food", 5.5, 8.5, 1800, "water"]
+  ],
+  "depots": {"food": "mill", "wood": "lumber_camp", "gold": "mining_camp", "stone": "mining_camp"},
+  "labor": [[65, 35, 0, 0], [46, 32, 20, 2], [40, 32, 24, 4], [36, 34, 25, 5]],
+  "develop": [["lumber_camp", "mill"], ["mining_camp", "barracks", "smith"], ["workshop"], []],
+  "upgrades": ["crossbows", "pikes", "fletching", "forging", "scale"],
+  "default": "balanced",
+  "plans": {
+    "balanced": {
+      "workers": [14, 21, 28, 32], "force": [0, 5, 13, 34], "wave": 7, "fish": 2,
+      "army": [[], ["archer", "spearman"], ["knight", "crossbowman", "pikeman", "ram"], ["knight", "crossbowman", "pikeman", "ram"]],
+      "fleet": [[], ["galley"], ["galley", "fire_ship"], ["galley", "fire_ship", "cannon_galleon"]]
+    },
+    "rush": {
+      "workers": [12, 18, 22, 26], "force": [2, 10, 19, 32], "wave": 3, "fish": 1,
+      "army": [["militia"], ["scout", "spearman", "scout"], ["knight", "knight", "ram", "pikeman"], ["knight", "ram", "pikeman"]],
+      "fleet": [[], ["galley"], ["fire_ship"], ["fire_ship", "cannon_galleon"]]
+    },
+    "boom": {
+      "workers": [16, 24, 34, 42], "force": [0, 2, 6, 46], "wave": 12, "fish": 3,
+      "army": [[], ["spearman"], ["crossbowman", "knight", "pikeman"], ["knight", "knight", "crossbowman", "ram", "ram", "pikeman"]],
+      "fleet": [[], ["galley"], ["galley", "fire_ship"], ["cannon_galleon", "galley", "fire_ship"]]
+    }
+  }
+}

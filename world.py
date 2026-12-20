@@ -12,16 +12,18 @@ from math import ceil, floor
 from random import Random
 
 from . import combat, economy
-from .map import Grid
+from .map import Grid, accelerator
 from .model import Contact, Node, Order, Own, Player, SystemsView, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
+from .passage import Passage
 
 
 class World:
     def __init__(self, grid: Grid, slots, *, seed=0, rules=None, hz=4,
                  victory="sandbox", limit_s=300, trace=True, systems=None):
         self.grid = deepcopy(grid)
+        self.passage = Passage(self.grid)
         self.rules = rules or Rules.load()
         self.seed = integer(seed)
         self.hz = integer(hz, 1)
@@ -73,7 +75,7 @@ class World:
             p = Player(s, list(s.stock), dict(self.rules.types), s.age)
             self.players[s.id] = p
             self.ages[s.id] = {s.age: 0}
-            self.routes[s.id] = Grid(self.grid.rows)
+            self.routes[s.id] = Grid(self.grid.rows, self.grid.heights)
             self._mapped[s.id] = frozenset()
             initial = sorted((t for t in self.rules.techs.values() if 0 < t.new_age <= s.age),
                              key=lambda t: t.new_age)
@@ -163,7 +165,7 @@ class World:
                    garrison=garrison, foundation=foundation)
         return uid
 
-    def resource(self, kind, pos, amount, *, medium="land", farm=0, source=None):
+    def resource(self, kind, pos, amount, *, medium="land", farm=0, source=None, blocks=False):
         """Create a node. ``source`` names a harvest source (requires the harvest system);
         a field without one takes ``farm_sources[structure kind]`` when configured. Every
         check runs before anything is created, so a refused call leaves the world as it was."""
@@ -171,6 +173,7 @@ class World:
             raise ValueError("bad resource")
         if not farm and not self.grid.allows(pos, medium):
             raise ValueError("resource on invalid terrain")
+        self.passage.validate(self, blocks, kind, pos, medium, farm)
         amount = integer(amount, 1)
         # A hidden farm must not change IDs seen by another seat, including
         # when both players complete a field on the same tick.
@@ -195,8 +198,14 @@ class World:
             self._next_node += 1
         else:
             self.units[farm].resource_id = uid
+        if blocks:
+            self.passage.register(self, self.nodes[uid])
         self._dirty = True
         return uid
+
+    def travel_grid(self, owner):
+        """Physical passability for a step, including this seat's current gate grants."""
+        return self.passage.physical.get(owner, self.grid)
 
     def spec(self, unit):
         return self.players[unit.owner].types[unit.kind]
@@ -214,9 +223,13 @@ class World:
         # Without relations the two coincide; delegate so an overridden allied() stays consistent.
         return self.allied(a, b)
 
-    def _refresh(self):
-        if not self._dirty:
-            return
+    def _visibility(self):
+        if (api := accelerator()) is not None:
+            from .native.engine import visibility
+            sources = ({k: self.systems.vision(self, k) for k in self.players}
+                       if self.systems and self.systems.relations
+                       and self.systems.relations.shared_vision else None)
+            return visibility(api, self, sources)
         buckets = {}
         for u in self.units.values():
             if u.inside:
@@ -239,7 +252,12 @@ class World:
                     if dx*dx + dy*dy <= radius2:
                         return True
             return False
+        return seen
 
+    def _refresh(self):
+        if not self._dirty:
+            return
+        seen = self._visibility()
         for owner, p in self.players.items():
             p.visible.clear()
             mapped = {(u.id, u.kind, u.pos) for u in self.units.values()
@@ -272,6 +290,7 @@ class World:
                     continue
                 if seen(owner, n.pos):
                     p.resources[n.id] = (n.id, n.kind, n.pos, n.amount, n.medium, self.tick)
+            self.passage.update(self, owner, mapped, seen)
         self._dirty = False
 
     def contact_id(self, owner, actor):
@@ -471,6 +490,7 @@ class World:
         economy.produce(self)
         self._dirty = True
         self._finish()
+        self.passage.harvested(self)
 
     def advance(self, intents=None, *, until):
         """Advance to an absolute time (seconds). The last tick can end sooner on victory."""
@@ -513,4 +533,5 @@ class World:
                            produced=sorted(self.produced.items()), losses=sorted(self.losses.items()),
                            peak=self.peak_pop, next_node=self._next_node,
                            rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome,
+                           **self.passage.state(self),
                            **({} if self.systems is None else {"systems": self.systems.state()})))

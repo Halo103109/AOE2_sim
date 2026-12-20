@@ -2,7 +2,7 @@
 
 [实现](__init__.py) · [测试](../tests/test_native_binding.py) · [模拟器](../README.md)
 
-本模块仅使用 Python 3.10+ 标准库（`ctypes`、`array`、`contextvars`、`weakref`）直接对接稳定 C ABI v1 动态库，不依赖 Rust 编译器或第三方包，不修改 `World`、`Grid`、`combat` 等现有模拟模块。
+Python 3.11 标准库通过 `ctypes` 访问可选的 [C ABI v1](abi.md)。默认走 Python。在 `use_native` 作用域中，`World` 打包可见性查询，`Grid` 处理寻路和长距离直线检查，`combat` 处理同拍移动与软碰撞。短距离直线检查留在 Python。控制器、订单、资源、伤害和结算在两种运行方式中相同。
 
 ## 加载策略与上下文边界
 
@@ -45,10 +45,27 @@ assert current() is None
 
 ## 掩码缓存与参数校验
 
-- **实例级弱引用缓存**：`NativeAPI` 内部以 `WeakKeyDictionary` 按具体 `Grid` 实例、`grid.revision`（及宽高）和介质（`"land"` / `"water"`）缓存由 `grid.open(x, y, medium)` 生成的行优先 `bytearray` 及其 `uint8_t*` 指针，绝不向 `World` 或 `Grid` 写入任何属性。
+- **实例级弱引用缓存**：`NativeAPI` 内部以 `WeakKeyDictionary` 按具体 `Grid` 实例、`grid.revision`（及宽高）和介质（`"land"` / `"water"`）缓存按 `Grid.navigation_mask` 批量生成的行优先 `bytearray` 及其 `uint8_t*` 指针，绝不向 `World` 或 `Grid` 写入任何属性。
 - **防误复用**：相同 `revision` 的不同 `Grid` 实例与 `deepcopy(grid)` / `World.fork()` 产生的新实例各自独立缓存；`grid.revision` 变化时立即淘汰旧修订掩码；`Grid` 回收时自动释放缓存项。
 - **防截断与防溢出**：对 `size_t`、`uint64_t`、`uint32_t`、`int32_t`、`uint8_t` 及有限浮点数做严格类型与边界校验（拒绝 `bool` 混入数值、`float` 截断、负数回绕、整型溢出及 `NaN`/`Inf`），避免 `ctypes` 静默截断。
 - **低开销指针传递**：仅在模块加载时定义固定 `POINTER(c_double)`、`POINTER(c_uint8)`、`POINTER(c_uint64)`，调用期通过 `ctypes.pointer(c_type.from_buffer(buf))` 取址，不按长度动态构造 `c_type * N` 数组类。
+
+## 实际运行与对照
+
+只显式使用自己构建的可信动态库。以下 Windows PowerShell 命令从项目根目录运行，要求 Rust 1.80 或更高版本及匹配的链接器。Linux 使用 `libaoes_native.so`，macOS 使用 `libaoes_native.dylib`。
+
+```powershell
+cargo test --offline --manifest-path sim/native/Cargo.toml
+cargo build --release --offline --manifest-path sim/native/Cargo.toml
+$lib = (Resolve-Path sim/native/target/release/aoes_native.dll).Path
+py -3.11 -E -S -B -m sim.native_check $lib --case team --combined --mirror --seconds 90
+py -3.11 -E -S -B -m sim.native_check $lib --combined --mirror --repeats 3 --output native-run.json
+py -3.11 -E -S -B -m sim.batch --workers 2 --verify --native-library $lib
+```
+
+设置过 `CARGO_TARGET_DIR` 时从该目录选择产物。`--combined` 在常规局和会话中使用综合开局，竞技场继续用其参考设置。`--seconds` 只截短检查，完整局保留原时限。两种后端逐步核对世界摘要和当拍事件，在发令时还会比较各席观察、命令和回执。首个差异会中止并给出时间步和字段。另做 Python 保存、Rust 续跑与分支、Python 重新读取的往返校验。
+
+性能测试另跑无轨迹的正常对局。预热一次后交替交换运行顺序，报告两组耗时原值和中位数比值，包含建局、打包、完整推进、对账和末态摘要，不含加载库及逐步比较成本。比值低于 1 表示在该样本上使用 Rust 更慢。核对结果时同时检查 `calls`，只成功加载库不能证明内核执行过。
 
 ## 离线校验
 
