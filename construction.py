@@ -10,7 +10,7 @@ from fractions import Fraction
 from math import ceil, floor
 
 from .combat import separation, travel
-from .economy import _credit, _pay
+from .economy import _can_build, _credit, _pay
 from .map import SYMBOL
 from .model import Order
 from .rules import FREE, RESOURCES, cost, number, producers
@@ -236,7 +236,7 @@ class Construction:
             or u.owner != site.owner
             or w.players[u.owner].defeated
             or site.builders_needed <= 0
-            or not self._is_builder(w, u)
+            or not _can_build(w, u, w.spec(site), site)
         ):
             return 0
 
