@@ -72,6 +72,46 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(ref['stats'][1]['lost']['pikeman'], 33)
         self.assertEqual(ref['stats'][1]['trained']['militia'], 27)
 
+    def test_roles_and_losses_are_distinct_from_visible_roster_and_total_losses(self):
+        world = custom(True)
+        a, b = viewer.frame(world)['views']['ref']['stats']
+        self.assertEqual((a['forces'], a['fleet'], a['workers'], a['fallen']), (1, 0, 0, 0))
+        self.assertEqual((b['forces'], b['fleet'], b['workers'], b['fallen']), (0, 0, 1, 33))
+        world.losses[2, 'town_center'] = 1
+        world.losses[2, 'villager'] = 5
+        world.losses[2, 'galley'] = 3
+        seat, = viewer.frame(world, 2)['views']['2']['stats']
+        self.assertEqual((seat['fallen'], sum(seat['lost'].values())), (3, 9))
+
+    def test_highlights_do_not_mutate_frames_or_disclose_referee_data(self):
+        raw = viewer.capture(custom(), every=5)
+        doc = viewer.highlights(raw)
+        self.assertNotIn('markers', raw)
+        self.assertIs(doc['frames'], raw['frames'])
+        self.assertIn('兵力峰值', doc['markers'][0]['label'])
+        self.assertEqual([m['tick'] for m in doc['markers']], [0, 48])
+        self.assertRaises(ValueError, viewer.highlights, doc)
+        private = viewer.capture(custom(True), seat=2)
+        self.assertRaises(ValueError, viewer.highlights, private)
+        self.assertFalse({'winners', 'markers'} & private.keys())
+        args = parser().parse_args(['arena', '--left', 'knight:5', '--right', 'villager:1',
+                                    '--stats', '--highlights', '--output', 'example.html'])
+        full = generate(args)
+        self.assertEqual(full['startPage'], 'stats')
+        self.assertEqual(full['winners'], ['1'])
+        self.assertEqual(full['markers'][-1]['tick'], full['frames'][-1]['tick'])
+        args.seat = 2
+        self.assertRaisesRegex(ValueError, 'referee', generate, args)
+        args.highlights = False
+        self.assertNotIn('winners', generate(args))
+
+    def test_rule_provenance_is_by_fingerprint_not_by_filename_or_label(self):
+        original = viewer.capture(custom())
+        self.assertIn('内置参考参数', viewer.render(original))
+        other = dict(original, profile='claimed origin', rules='0'*64)
+        self.assertNotIn('claimed origin', viewer.render(other))
+        self.assertIn('来源未核实', viewer.render(other))
+
     def test_controller_clock_and_final_frame_are_preserved(self):
         cfg = arena.Arena(arena.Army('knight:2'), arena.Army('pikeman:3'), limit_s=40)
         baseline, bots = arena.setup(cfg, seed=103, trace=False)
@@ -153,7 +193,27 @@ INTERACTION = """
    check(document.documentElement.scrollWidth<=window.innerWidth, 'page-overflow');
    check(get('view').value==='ref' && get('stats').children.length===2, 'referee');
    check(get('entity').textContent.includes('城堡'), 'referee-structure');
+   check(get('profile').textContent==='内置参考参数','rules-profile');
+   get('showTrends').click();
+   check(!get('trends').hidden && get('values').children.length===2,'show-statistics');
+   check(document.documentElement.scrollWidth<=window.innerWidth,'stats-page-overflow');
+   check(get('trendChart').querySelectorAll('path').length===2,'two-series');
+   check(get('values').querySelector('[data-metric="forces"]').textContent==='1','forces');
+   change('metric','food');
+   check(get('values').textContent.includes('799') && get('series').textContent.includes('799'),'enemy-food');
+   const rect=get('trendChart').getBoundingClientRect();
+   get('trendChart').dispatchEvent(new MouseEvent('pointermove',{clientX:rect.right}));
+   check(get('chartTip').textContent.includes('799') && !get('chartTip').hidden,'plot-hover');
+   get('trendChart').dispatchEvent(new MouseEvent('click',{clientX:rect.right}));
+   check(get('time').value==='12' && get('atTime').textContent==='00:12','jump-to-end');
    change('view','2');
+   check(!get('trends').textContent.includes('799') && get('chartTip').hidden,'private-chart');
+   check(get('values').children.length===1 && get('trendChart').querySelectorAll('path').length===1,'one-series');
+   get('columns').querySelector('button').click();
+   check(get('metric').value==='forces','column-link');
+   get('trendChart').dispatchEvent(new MouseEvent('click',{clientX:rect.left}));
+   get('showMap').click();
+   check(get('trends').hidden && get('time').value==='0','jump-to-start');
    check(!get('entity').textContent.includes('城堡') && get('stats').children.length===1, 'projection');
    check(get('veil').getAttribute('visibility')==='visible', 'fog');
    check(get('sensors').children.length===1, 'own-sight');

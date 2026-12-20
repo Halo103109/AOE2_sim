@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 from .. import Rules, arena, match, scenario
-from . import capture, save
+from . import capture, highlights, save
 
 
 def names(raw):
@@ -36,6 +36,8 @@ def parser():
     for cmd in (duel, game, custom):
         cmd.add_argument('--output', type=Path, required=True)
         cmd.add_argument('--rules', type=Path)
+        cmd.add_argument('--stats', action='store_true', help='open at the final sample in the statistics panel')
+        cmd.add_argument('--highlights', action='store_true', help='mark key samples in a referee export')
         cmd.add_argument('--seed', type=int)
         cmd.add_argument('--seat', type=int, help='export ONLY this seat, excluding all referee frames')
         cmd.add_argument('--seconds', type=int, help='duration, or a shorter window of a custom scenario')
@@ -48,6 +50,8 @@ def parser():
 
 
 def generate(args):
+    if args.highlights and args.seat is not None:
+        raise ValueError('highlights require a referee recording')
     rules = Rules.load(args.rules)
     if args.seconds is not None and args.seconds < 1:
         raise ValueError('choose a positive duration')
@@ -74,8 +78,11 @@ def generate(args):
                              gap=args.gap, jitter=args.jitter)
         world, controllers = arena.setup(config, seed=args.seed or 0, reverse=args.reverse,
                                          rules=rules, trace=False)
-    return capture(world, controllers, interval=args.interval, until=until, every=args.every,
-                   seat=args.seat, mode=args.mode)
+    result = capture(world, controllers, interval=args.interval, until=until, every=args.every,
+                     seat=args.seat, mode=args.mode)
+    if args.stats:
+        result['startPage'] = 'stats'
+    return highlights(result) if args.highlights else result
 
 
 def main(argv=None):
