@@ -42,6 +42,8 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
         data["actor"] = ids[data["actor"]]
         if "target" in data:
             data["target"] = ids[data["target"]]
+            if data["verb"] == "gather":
+                data["target"] = w.resource_handle(data["owner"], data["target"]) or 0
         orders.setdefault(data.pop("owner"), []).append(Order(**data))
     if orders and any(reason for owner, key, reason in w.issue(orders)):
         raise ValueError(f"illegal starting order: {w.events[-1:]}")
