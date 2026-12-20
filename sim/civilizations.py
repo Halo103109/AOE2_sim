@@ -27,6 +27,7 @@ ATTRS = frozenset(
         "shots",
     )
 )
+MULTIPLY_ATTRS = ATTRS | {"work_multiplier"}
 INTEGRAL = {"hp", "capacity", "garrison", "transport", "housing", "shots"}
 
 
@@ -73,7 +74,7 @@ class Effect:
             raise ValueError("invalid effect")
         target = names(row.get("targets", ()))
         add = pairs(row.get("add", {}), ATTRS, kind="increment")
-        mult = pairs(row.get("multiply", {}), ATTRS)
+        mult = pairs(row.get("multiply", {}), MULTIPLY_ATTRS)
         cost = pairs(row.get("cost", {}), RESOURCES, kind="cost")
         if not target or not (add or mult or cost):
             raise ValueError("empty effect")
@@ -83,6 +84,12 @@ class Effect:
         inc, scale = dict(self.add), dict(self.multiply)
         if not hasattr(spec, "hp") and (inc.keys() | scale.keys()) - {"seconds"}:
             raise ValueError("research can only be modified in cost and time")
+        if "work_multiplier" in inc:
+            raise ValueError("work_multiplier only supports multiply")
+        if "work_multiplier" in scale:
+            number(scale["work_multiplier"], 0.000001)
+            if spec.footprint or not spec.gathers:
+                raise ValueError(f"work_multiplier applies only to gatherers: {spec.name}")
         changes = {}
         for key in inc.keys() | scale.keys():
             new = getattr(spec, key) * scale.get(key, 1) + inc.get(key, 0)
