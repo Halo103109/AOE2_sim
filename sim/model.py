@@ -72,6 +72,8 @@ class Unit:
     started: bool = False
     queue: list[Job] = field(default_factory=list)
     builders_needed: int = 0
+    renewing: bool = False
+    resource_id: int = 0
     capacity_used: int = 0
     inside: int = 0
     cargo_kind: str = ""
@@ -143,6 +145,7 @@ class Own:
     queue: tuple[str, ...]
     cargo: int
     cargo_kind: str
+    resource_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)

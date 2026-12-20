@@ -75,7 +75,7 @@ class InformationTests(unittest.TestCase):
         w = World(Grid.plain(32, 20), [Slot(1), Slot(2)])
         u = w.spawn(1, "villager", (8, 8))
         field = w.spawn(2, "farm", (11, 8))
-        node = w.resource("food", (11, 8), 175, farm=field)
+        node = w.units[field].resource_id
         self.assertTrue(w.observe(1).visible)
         self.assertFalse(w.observe(1).resources)
         self.assertEqual(w.issue({1: [Order(u, "gather", node)]})[0][2], "unknown_resource")
