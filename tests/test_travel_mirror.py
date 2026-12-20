@@ -9,6 +9,20 @@ from sim.combat import _Q, _step_x, travel
 
 
 class TravelMirrorTests(unittest.TestCase):
+    def test_integer_spawn_matches_float_spawn_with_both_facings(self):
+        def step(x, axis):
+            world = World(Grid.plain(18, 9), [Slot(1, facing=axis)], hz=4)
+            actor = world.spawn(1, "villager", (x, 5))
+            receipt = world.issue({1: [Order(actor, "move", point=(9.5, 6))]})
+            self.assertEqual(receipt, ((1, actor, ""),))
+            world.step()
+            self.assertNotEqual(world.units[actor].pos, (x, 5))
+            return world.units[actor].pos
+
+        for x, axis in ((2, 1), (16, -1)):
+            with self.subTest(axis=axis):
+                self.assertEqual(step(x, axis), step(float(x), axis))
+
     def test_exact_ffa_tick5179_half_tick_counterexample(self):
         # Exact state from standard seed=17 ffa tick 5179 (pikeman 4294967404).
         width, height = 74, 32
