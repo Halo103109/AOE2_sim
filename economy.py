@@ -91,7 +91,7 @@ def _foundation(w, p, u, order):
         cells = set(w.grid.footprint(order.point, item.footprint))
     except ValueError:
         return "bad_alignment"
-    if (not all(w.grid.open(x, y, item.medium) for x, y in cells)
+    if (not cells.isdisjoint(w.grid.solid) or not all(w.grid.open(x, y, item.medium) for x, y in cells)
             or any(not other.inside and (floor(other.x), floor(other.y)) in cells for other in w.units.values())
             or any(n.amount and (floor(n.pos[0]), floor(n.pos[1])) in cells for n in w.nodes.values())):
         return "occupied"
@@ -103,6 +103,34 @@ def _foundation(w, p, u, order):
     uid = w.spawn(u.owner, order.item, order.point, hp=1, foundation=True)
     u.assign(Order(u.id, "finish", uid))
     w.event("foundation", uid, builder=u.id, cost=item.cost)
+    return ""
+
+
+def _assigned(w, worker, target):
+    return any(v.owner == worker.owner and v.id != worker.id and v.order.verb == "gather"
+               and v.order.target == target for v in w.units.values())
+
+
+def _renew(w, p, u, order):
+    field = w.units.get(order.target)
+    if (not field or field.owner != u.owner or field.builders_needed or not field.resource_id
+            or field.kind not in w.rules.supplies):
+        return "not_spent_site"
+    node = w.nodes[field.resource_id]
+    item = w.spec(field)
+    if node.amount or node.kind not in w.spec(u).gathers or item.medium != w.spec(u).medium:
+        return "not_spent_site"
+    if _assigned(w, u, node.id):
+        return "field_busy"
+    if not unlocked(w,p,item):
+        return "locked"
+    if not _pay(p, item.cost):
+        return "resources"
+    field.builders_needed = max(1, w.ticks(item.seconds))
+    field.renewing = True
+    u.assign(Order(u.id, "finish", field.id))
+    w._dirty = True
+    w.event("reseeding", field.id, owner=u.owner, builder=u.id, cost=item.cost)
     return ""
 
 
@@ -120,10 +148,17 @@ def command(w, u, order):
         return ""
     if order.verb == "build":
         return _foundation(w, p, u, order)
+    if order.verb == "renew":
+        return _renew(w,p,u,order)
     if order.verb == "gather":
         n = p.resources.get(order.target)
         if not n or n[1] not in w.spec(u).gathers or n[4] != w.spec(u).medium:
             return "unknown_resource"
+        if w.nodes[order.target].farm:
+            if not n[3]:
+                return "spent_site"
+            if _assigned(w,u,order.target):
+                return "field_busy"
         if u.order != order:
             u.assign(order)
             if u.mine != order.target:
@@ -231,6 +266,9 @@ def _collect(w, u, moves):
         _credit(w.players[u.owner], _bundle(u.cargo_kind, u.cargo), "delivered")
         w.event("delivery", u.id, target=depot.id, resource=u.cargo_kind, amount=u.cargo)
         u.cargo, u.cargo_kind, u.returning = 0, "", False
+        if exhausted:
+            u.assign(Order(u.id, "idle"))
+            w.event("depleted", u.id, target=n.id)
         u.path.clear()
         return
     radius = 1 + (w.spec(w.units[n.farm]).footprint/2 if n.farm in w.units else 0)
@@ -238,6 +276,11 @@ def _collect(w, u, moves):
         travel(w, u, n.pos, radius, moves)
         return
     if not n.amount:
+        if u.cargo:
+            # Another worker may have taken the last unit this very tick.
+            # Preserve the unfinished trip until the remaining cargo is deposited.
+            u.returning = True
+            return
         u.assign(Order(u.id, "idle"))
         w.event("depleted", u.id, target=n.id)
         return
@@ -279,6 +322,16 @@ def plan(w, u, moves):
         u.assign(Order(u.id, "idle"))
         return
     host.builders_needed -= 1
+    if host.renewing:
+        # Sowing costs time and resources. It does not repair structural damage.
+        if host.builders_needed == 0:
+            node = w.nodes[host.resource_id]
+            node.amount = w.rules.supplies[host.kind][1]
+            host.renewing = False
+            w.renewed[u.owner,host.kind] += 1
+            w.event("renewed",host.id,owner=u.owner,kind_name=host.kind,amount=node.amount)
+            u.assign(Order(u.id,"gather",node.id))
+        return
     host.hp = min(target.hp, host.hp + (target.hp - 1) / max(w.ticks(target.seconds), 1))
     if not host.builders_needed:
         w.players[host.owner].housing += target.housing

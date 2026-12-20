@@ -194,6 +194,10 @@ class Rules:
         for name, (kind, amount) in (supplies or {}).items():
             if name not in self.types or not self.types[name].footprint or kind not in RESOURCES:
                 raise ValueError(f"invalid resource site {name}")
+            field = self.types[name]
+            if (field.housing or field.garrison or field.transport or field.attack
+                    or any(s.producer == name for s in (*specs, *techs))):
+                raise ValueError(f"harvest site must be a dedicated resource structure: {name}")
             fields[name] = (kind, integer(amount, 1))
         self.supplies = MappingProxyType(fields)
         self.fingerprint = digest(self.export())

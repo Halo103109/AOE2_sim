@@ -23,6 +23,7 @@ class Grid:
             raise ValueError("map must be rectangular with '.', '~' or '#'")
         self.width, self.height = len(self.rows[0]), len(self.rows)
         self.solid = {}
+        self.walkable = set()
         self.revision = 0
 
     @classmethod
@@ -41,7 +42,8 @@ class Grid:
 
     def open(self, x, y, medium):
         return (0 <= x < self.width and 0 <= y < self.height and
-                self.rows[y][x] == SYMBOL[medium] and (x, y) not in self.solid)
+                self.rows[y][x] == SYMBOL[medium] and (
+                    (x, y) not in self.solid or self.solid[x,y] in self.walkable))
 
     def allows(self, point, medium):
         return self.open(floor(point[0]), floor(point[1]), medium)
@@ -56,7 +58,7 @@ class Grid:
 
     def place(self, point, spec, uid):
         tiles = self.footprint(point, spec.footprint)
-        if not all(self.open(x, y, spec.medium) for x, y in tiles):
+        if not all(self.open(x, y, spec.medium) and (x,y) not in self.solid for x, y in tiles):
             raise ValueError("illegal footprint")
         for tile in tiles:
             self.solid[tile] = uid
@@ -64,7 +66,7 @@ class Grid:
 
     def remove(self, point, spec):
         for tile in self.footprint(point, spec.footprint):
-            del self.solid[tile]
+            self.walkable.discard(self.solid.pop(tile))
         self.revision += 1
 
     def straight(self, a, b, medium):

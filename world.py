@@ -40,6 +40,7 @@ class World:
         self.losses = Counter()
         self.produced = Counter()
         self.constructed = Counter()
+        self.renewed = Counter()
         self.ages = {}
         self.peak_pop = Counter()
         self._producers = frozenset(s.producer for s in self.rules.types.values() if s.producer)
@@ -103,6 +104,8 @@ class World:
                     any(n.amount and (floor(n.pos[0]),floor(n.pos[1])) in tiles for n in self.nodes.values())):
                 raise ValueError("structure footprint occupied")
             self.grid.place(pos, spec, uid)
+            if kind in self.rules.supplies:
+                self.grid.walkable.add(uid)
         elif not self.grid.allows(pos, spec.medium):
             raise ValueError(f"cannot place {kind} at {pos}")
         p.next_id += 1
@@ -114,6 +117,9 @@ class World:
             unit.builders_needed = max(self.ticks(spec.seconds), 1)
         else:
             p.housing += spec.housing
+            if kind in self.rules.supplies:
+                resource, amount = self.rules.supplies[kind]
+                self.resource(resource, pos, amount, medium=spec.medium, farm=uid)
         p.pop += spec.pop
         self.peak_pop[owner] = max(self.peak_pop[owner], p.pop)
         self.event("spawn", uid, owner=owner, kind_name=kind, pos=tuple(pos), hp=hp,
@@ -133,6 +139,8 @@ class World:
         self.nodes[uid] = Node(uid, kind, tuple(pos), integer(amount, 1), medium, farm)
         if not farm:
             self._next_node += 1
+        else:
+            self.units[farm].resource_id = uid
         self._dirty = True
         return uid
 
@@ -186,6 +194,7 @@ class World:
                 # Only known obstacles participate in planning.
                 layer = self.routes[owner]
                 layer.solid = {cell: uid for uid, kind, pos in sorted(mapped)
+                               if kind not in self.rules.supplies
                                for cell in layer.footprint(pos, self.rules.types[kind].footprint)}
                 layer.revision += 1
                 self._mapped[owner] = frozenset(mapped)
@@ -211,7 +220,7 @@ class World:
             return u.order
 
         own = tuple(Own(u.id, u.kind, u.pos, u.hp, public_order(u), u.ready, u.inside, u.capacity_used,
-                        not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind)
+                        not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind, u.resource_id)
                     for u in self.units.values() if u.owner == owner)
         return View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
                     tuple(p.stock), p.age, p.pop, p.limit, tuple(p.techs), own,
@@ -226,7 +235,7 @@ class World:
             return "unavailable"
         kind = order.verb
         spec = self.spec(u)
-        if kind in ("train", "research", "cancel", "gather", "build", "finish", "board", "unload"):
+        if kind in ("train", "research", "cancel", "gather", "build", "renew", "finish", "board", "unload"):
             return economy.command(self, u, order)
         if kind not in ("attack", "move", "assault", "guard", "idle"):
             return "unknown"
@@ -362,7 +371,8 @@ class World:
                                          memory=[asdict(c) for c in p.memory.values()], defeated=p.defeated,
                                          resources=p.resources, totals=p.totals)
                                     for p in self.players.values()],
-                           completed=sorted(self.constructed.items()), ages=self.ages,
+                           completed=sorted(self.constructed.items()), renewed=sorted(self.renewed.items()),
+                           ages=self.ages,
                            produced=sorted(self.produced.items()), losses=sorted(self.losses.items()),
                            peak=self.peak_pop, next_node=self._next_node,
                            rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome))
