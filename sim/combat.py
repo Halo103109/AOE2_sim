@@ -29,8 +29,14 @@ def armed(unit, spec):
     return spec.attack and not unit.builders_needed and (not spec.needs_crew or unit.capacity_used)
 
 
+def can_target(sa, sb):
+    """Melee troops cannot engage ships across the coastline."""
+    return sa.medium == sb.medium or sa.reach >= 1 or bool(sb.footprint)
+
+
 def can_fire(a, b, sa, sb):
-    return armed(a, sa) and sa.minimum <= separation(a, b, sa, sb) <= sa.reach + 1e-8
+    return (armed(a, sa) and can_target(sa,sb)
+            and sa.minimum <= separation(a, b, sa, sb) <= sa.reach + 1e-8)
 
 
 def _target(w, u, spec):
@@ -56,7 +62,7 @@ def _target(w, u, spec):
                 continue
         elif dist > max(spec.sight, spec.reach):
             continue
-        if spec.medium != them.medium and spec.reach < 1 and not them.footprint:
+        if not can_target(spec, them):
             continue
         # Siege prefers structures. Everyone else defends against nearby troops first.
         rank = (bool(them.footprint) != (spec.group == "siege"), dist, other.hp, key)
@@ -131,10 +137,11 @@ def plan(w, u, moves):
 def travel(w, u, dest, stop, moves):
     """Plan movement, applying no state change to other units until the barrier."""
     spec = w.spec(u)
-    if u.order.verb == "assault" and not stop and not w.grid.allows(dest, spec.medium):
+    routes = w.routes[u.owner]
+    if u.order.verb == "assault" and not stop and not routes.allows(dest, spec.medium):
         # An attack-move denotes an area. Buildings may have appeared at the
         # ordered point since it was last scouted. Pure moves stay exact.
-        nearby = w.grid.around(dest, 5, spec.medium)
+        nearby = routes.around(dest, 5, spec.medium)
         if nearby:
             dest = nearby[0]
     distance = hypot(u.x-dest[0], u.y-dest[1])
@@ -145,7 +152,7 @@ def travel(w, u, dest, stop, moves):
         return
     if not spec.speed:
         return
-    key = (dest[0], dest[1], stop, w.grid.revision)
+    key = (dest[0], dest[1], stop, routes.revision)
     if u.path_goal != key or not u.path:
         if u.path_goal == key and u.blocked:
             # Mobile units are not part of A*. Retest when a structure or
@@ -156,10 +163,10 @@ def travel(w, u, dest, stop, moves):
         u.path_goal = key
         ratio = max(0, 1 - stop/distance)
         end = (u.x + (dest[0]-u.x)*ratio, u.y + (dest[1]-u.y)*ratio)
-        if w.grid.straight(u.pos, end, spec.medium):
+        if routes.straight(u.pos, end, spec.medium):
             u.path = [end]
         else:
-            u.path = w.grid.route(u.pos, dest, spec.medium, stop)
+            u.path = routes.route(u.pos, dest, spec.medium, stop)
         if not u.path:
             if not u.blocked:
                 w.event("blocked", u.id, pos=u.pos, destination=dest)

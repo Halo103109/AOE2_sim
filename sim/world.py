@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict
-from math import ceil
+from math import ceil, floor
 from random import Random
 
 from . import combat, economy
@@ -44,6 +44,8 @@ class World:
         self.peak_pop = Counter()
         self._producers = frozenset(s.producer for s in self.rules.types.values() if s.producer)
         self._next_node = 1
+        self.routes = {}
+        self._mapped = {}
         self.streams = {}
         self._dirty = True
         for s in sorted(slots, key=lambda e: e.id):
@@ -52,6 +54,8 @@ class World:
             p = Player(s, list(s.stock), dict(self.rules.types), s.age)
             self.players[s.id] = p
             self.ages[s.id] = {s.age: 0}
+            self.routes[s.id] = Grid(self.grid.rows)
+            self._mapped[s.id] = frozenset()
             for name in s.techs:
                 tech = self.rules.techs[name]
                 if tech.new_age or name in p.techs:
@@ -93,6 +97,11 @@ class World:
         # Per-player sequence: hidden enemy production cannot change our next id.
         uid = (owner << 32) + p.next_id
         if spec.footprint:
+            tiles = set(self.grid.footprint(pos, spec.footprint))
+            if (any(not v.inside and not self.spec(v).footprint and (floor(v.x),floor(v.y)) in tiles
+                    for v in self.units.values()) or
+                    any(n.amount and (floor(n.pos[0]),floor(n.pos[1])) in tiles for n in self.nodes.values())):
+                raise ValueError("structure footprint occupied")
             self.grid.place(pos, spec, uid)
         elif not self.grid.allows(pos, spec.medium):
             raise ValueError(f"cannot place {kind} at {pos}")
@@ -156,29 +165,57 @@ class World:
 
         for owner, p in self.players.items():
             p.visible.clear()
+            mapped = {(u.id, u.kind, u.pos) for u in self.units.values()
+                      if u.owner == owner and self.spec(u).footprint}
             for u in self.units.values():
                 if u.owner == owner or u.inside or not seen(owner, u.pos):
                     continue
                 p.visible.add(u.id)
-                p.memory[u.id] = Contact(u.id, u.owner, u.kind, u.pos, u.hp, self.tick,
+                if u.id not in p.handles:
+                    handle = len(p.handles) + 1
+                    p.handles[u.id] = handle
+                    p.identities[handle] = u.id
+                p.memory[u.id] = Contact(p.handles[u.id], u.owner, u.kind, u.pos, u.hp, self.tick,
                                          not u.builders_needed)
             for uid, remembered in tuple(p.memory.items()):
                 if uid not in p.visible and seen(owner, remembered.pos):
                     del p.memory[uid]
+                elif self.rules.types[remembered.kind].footprint:
+                    mapped.add((uid, remembered.kind, remembered.pos))
+            if mapped != self._mapped[owner]:
+                # Only known obstacles participate in planning.
+                layer = self.routes[owner]
+                layer.solid = {cell: uid for uid, kind, pos in sorted(mapped)
+                               for cell in layer.footprint(pos, self.rules.types[kind].footprint)}
+                layer.revision += 1
+                self._mapped[owner] = frozenset(mapped)
             for n in self.nodes.values():
+                if n.farm and n.farm >> 32 != owner:
+                    continue
                 if seen(owner, n.pos):
                     p.resources[n.id] = (n.id, n.kind, n.pos, n.amount, n.medium, self.tick)
         self._dirty = False
 
+    def contact_id(self, owner, actor):
+        """Referee helper. Policies must take target handles from visible contacts."""
+        self._refresh()
+        known = self.players[owner].memory.get(actor)
+        return known.id if known else None
+
     def observe(self, owner):
         self._refresh()
         p = self.players[owner]
-        own = tuple(Own(u.id, u.kind, u.pos, u.hp, u.order, u.ready, u.inside, u.capacity_used,
+        def public_order(u):
+            if u.order.verb == "attack":
+                return Order(u.id, "attack", p.handles[u.order.target])
+            return u.order
+
+        own = tuple(Own(u.id, u.kind, u.pos, u.hp, public_order(u), u.ready, u.inside, u.capacity_used,
                         not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind)
                     for u in self.units.values() if u.owner == owner)
         return View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
                     tuple(p.stock), p.age, p.pop, p.limit, tuple(p.techs), own,
-                    tuple(p.memory[k] for k in sorted(p.visible)),
+                    tuple(p.memory[k] for k in sorted(p.visible, key=p.handles.__getitem__)),
                     tuple(c for k, c in p.memory.items() if k not in p.visible),
                     tuple(p.resources.values()))
 
@@ -200,6 +237,8 @@ class World:
             if not spec.attack or order.target not in p.visible or self.allied(
                     owner, self.units[order.target].owner):
                 return "no_visible_enemy"
+            if not combat.can_target(spec, self.spec(self.units[order.target])):
+                return "incompatible_target"
         if u.order != order:
             u.assign(order)
             if kind == "attack":
@@ -220,6 +259,8 @@ class World:
                     raise TypeError("expected Order")
                 if o.point is not None:
                     o = Order(o.actor, o.verb, o.target, tuple(o.point), o.item)
+                if o.verb == "attack" and o.target in self.players[owner].identities:
+                    o = Order(o.actor, o.verb, self.players[owner].identities[o.target], o.point, o.item)
                 pending.append((owner, o))
         counts = Counter((owner, o.actor) for owner, o in pending)
         result = []
@@ -317,6 +358,7 @@ class World:
                            nodes=[asdict(n) for n in self.nodes.values()], shots=[asdict(s) for s in self.shots],
                            players=[dict(slot=asdict(p.slot), stock=p.stock, age=p.age, techs=p.techs,
                                          seq=p.next_id, pop=p.pop, housing=p.housing, reserved=p.reserved,
+                                         handles=p.handles, path_revision=self.routes[p.slot.id].revision,
                                          memory=[asdict(c) for c in p.memory.values()], defeated=p.defeated,
                                          resources=p.resources, totals=p.totals)
                                     for p in self.players.values()],

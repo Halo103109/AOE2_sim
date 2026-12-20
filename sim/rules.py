@@ -143,6 +143,12 @@ class Tech:
         object.__setattr__(self, "cost", cost(self.cost))
 
 
+def _damage_class(key):
+    if isinstance(key, str) and key.isascii() and key.isdecimal():
+        return int(key)
+    return integer(key)
+
+
 def _definition(cls, name, row, defaults):
     data = {**defaults, **row}
     data["cost"] = cost(data.get("cost", FREE))
@@ -156,7 +162,7 @@ def _definition(cls, name, row, defaults):
         if attr in data:
             pairs = data[attr]
             pairs = pairs.items() if isinstance(pairs, dict) else pairs
-            data[attr] = tuple((int(k) if attr in ("attacks", "armors") else k, v)
+            data[attr] = tuple((_damage_class(k) if attr in ("attacks", "armors") else k, v)
                                for k, v in pairs)
     if set(data) - {f.name for f in fields(cls)}:
         raise ValueError(f"unknown fields in {name}")
@@ -202,6 +208,12 @@ class Rules:
         keys = {"schema", "label", "types", "techs", "rates", "supplies"}
         if not isinstance(data, dict) or set(data) - keys or data.get("schema") != "sim.rules.v1":
             raise ValueError("expected sim.rules.v1")
+        for section in ("types", "techs", "rates", "supplies"):
+            if not isinstance(data.get(section, {}), dict):
+                raise ValueError(f"expected a mapping for {section}")
+        for section in ("types", "techs"):
+            if not all(isinstance(row, dict) for row in data.get(section, {}).values()):
+                raise ValueError(f"expected records in {section}")
         specs = []
         for name, values in data["types"].items():
             defaults = {"pop": 0, "group": "building"} if values.get("footprint") else {}
