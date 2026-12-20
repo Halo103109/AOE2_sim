@@ -16,7 +16,7 @@ class SymmetryTests(unittest.TestCase):
             self.assertEqual(a["events"], b["events"])
             width = a["trace"][0]["pos"][0] + b["trace"][0]["pos"][0]
             for left, right in zip(a["trace"], b["trace"]):
-                for key in ("pos", "point", "destination"):
+                for key in ("pos", "point", "destination", "aim"):
                     p, q = left.pop(key, None), right.pop(key, None)
                     if p is not None or q is not None:
                         self.assertAlmostEqual(p[0] + q[0], width)
@@ -50,6 +50,17 @@ class SymmetryTests(unittest.TestCase):
             self.assertEqual(path[-1], (27.0, 8.0))
             positions.append(path)
         self.assertEqual(*positions)
+
+    def test_walkable_field_does_not_reserve_an_extra_exit(self):
+        # A 2x2 farm touches the preferred exit of a 4x4 town center.
+        for sign in (1, -1):
+            x = lambda t: t if sign == 1 else 28 - t
+            w = World(Grid.plain(28, 18), [Slot(1, stock=(100, 0, 0, 0), facing=sign)])
+            town = w.spawn(1, "town_center", (x(9), 10))
+            w.spawn(1, "farm", (x(6), 9))
+            w.advance({1: [Order(town, "train", item="villager")]}, until=30)
+            worker, = (u for u in w.units.values() if u.kind == "villager")
+            self.assertEqual((x(worker.x), worker.y), (6.5, 9.5))
 
     def test_invalid_axis(self):
         for v in (True, None, -2, 2, 0.5):

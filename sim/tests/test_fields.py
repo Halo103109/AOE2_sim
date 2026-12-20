@@ -83,6 +83,24 @@ class FieldTests(unittest.TestCase):
         audit(w)
         audit(clone)
 
+    def test_lost_isolated_field_cannot_attract_fresh_workers(self):
+        w = World(Grid.plain(40, 20), [Slot(1), Slot(2)])
+        field = w.spawn(1, "farm", (30, 10))
+        worker = w.spawn(1, "villager", (5, 5))
+        enemy = w.spawn(2, "knight", (31, 9))
+        res = w.units[field].resource_id
+        self.assertGreater(w.observe(1).resources[0][3], 0)
+        self.assertFalse(w.observe(2).resources)
+        w.issue({1: [Order(worker, "gather", res)]})
+        w.kill(w.units[field], enemy)
+        w.step()
+        self.assertEqual(w.observe(1).resources[0][3], 0)
+        self.assertEqual(w.units[worker].order.verb, "idle")
+        self.assertEqual(w.units[worker].pos, (5, 5))
+        self.assertEqual(w.issue({1: [Order(worker, "gather", res)]})[0][2], "spent_site")
+        self.assertFalse(w.observe(2).resources)
+        audit(w)
+
     def test_cannot_renew_without_wood(self):
         w, field, res, a, b = self.new(wood=59)
         w.advance({1: [Order(a, "gather", res)]}, until=24)

@@ -190,7 +190,10 @@ def _can_board(spec, host):
 
 
 def _occupied(w):
-    return {(floor(v.x), floor(v.y)) for v in w.units.values() if not v.inside}
+    # Grid.open already rejects solid footprints. A walkable footprint has
+    # no single occupied center cell, especially when its width is even.
+    return {(floor(v.x), floor(v.y)) for v in w.units.values()
+            if not v.inside and not w.spec(v).footprint}
 
 
 def _beach(w, ship):
@@ -252,6 +255,10 @@ def _collect(w, u, moves):
     n = w.nodes[u.order.target]
     s = w.spec(u)
     exhausted = not w.players[u.owner].resources[n.id][3]
+    if exhausted and not u.cargo:
+        u.assign(Order(u.id, "idle"))
+        w.event("depleted", u.id, target=n.id)
+        return
     if u.cargo and (u.returning or u.cargo >= s.capacity or n.kind != u.cargo_kind or exhausted):
         u.returning = True
         drops = [v for v in w.units.values() if v.owner == u.owner and not v.builders_needed
@@ -406,6 +413,9 @@ def on_death(w, u, source):
         for node in w.nodes.values():
             if node.farm == u.id:
                 node.amount = 0
+                # The owner knows it lost a field even if it also lost sight
+                # of the tile. Preserve the zero balance for the last delivery.
+                p.resources[node.id] = (node.id, node.kind, node.pos, 0, node.medium, w.tick)
     if u.capacity_used:
         if not w.spec(u).transport:
             _unload(w, u, None)
