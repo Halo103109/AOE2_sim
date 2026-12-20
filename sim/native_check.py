@@ -18,9 +18,48 @@ from .arena import Arena, Army
 from .economy import audit
 from .match import Match
 from .native import current, use_native
-from .rules import Rules, digest
+from .rules import Rules, cost, digest
 from .run import run, report
 from .session import Session
+
+
+def _reject_constant(token: str):
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _load_json(path: Path | str, label: str) -> dict:
+    if not isinstance(path, (str, Path)) or not str(path).strip():
+        raise ValueError(f"{label} must be an existing regular file")
+    source = Path(path)
+    if not source.is_file():
+        raise ValueError(f"{label} must be an existing regular file")
+    text = source.read_text(encoding="utf-8")
+    data = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique_object)
+    if type(data) is not dict:
+        raise ValueError(f"{label} top-level JSON value must be an object")
+    return data
+
+
+def _validate_openings(book: dict, rules: Rules, plans=None) -> None:
+    try:
+        default_plan = book["default"]
+        if not isinstance(default_plan, str) or not default_plan:
+            raise ValueError("opening default strategy must be a non-empty string")
+        if not isinstance(book.get("sites"), list):
+            raise ValueError("opening sites must be a list")
+        cost(book["stock"])
+        match._validate(book, rules, plans if plans is not None else (default_plan,))
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid openings: {exc}") from exc
 
 
 def cases():
@@ -39,7 +78,18 @@ def cases():
     }
 
 
-def inputs(combined):
+def inputs(combined=False, rules=None, openings=None):
+    if type(combined) is not bool:
+        raise TypeError("combined must be a boolean")
+    if combined and (rules is not None or openings is not None):
+        raise ValueError("--combined cannot be used with --rules or --openings")
+    if (rules is None) != (openings is None):
+        raise ValueError("--rules and --openings must be provided together")
+    if rules is not None:
+        loaded_rules = Rules.from_dict(_load_json(rules, "rules"))
+        loaded_book = _load_json(openings, "openings")
+        _validate_openings(loaded_book, loaded_rules)
+        return dict(rules=loaded_rules, book=loaded_book)
     if not combined:
         return {}
     return dict(rules=Rules.load(Path(__file__).with_name("standard.json")),
@@ -170,19 +220,38 @@ def main(argv=None):
     parser.add_argument("--mirror", action="store_true", help="check both orientations")
     parser.add_argument("--combined", action="store_true",
                         help="use the bundled standard rules, terrain and seven modules in matches")
+    parser.add_argument("--rules", type=Path,
+                        help="external sim.rules.v1 JSON file for matches and resume (requires --openings)")
+    parser.add_argument("--openings", type=Path,
+                        help="external sim.openings.v1 JSON file for matches and resume (requires --rules)")
     parser.add_argument("--output", type=Path, help="write a new JSON report")
     args = parser.parse_args(argv)
+    if args.combined and (args.rules is not None or args.openings is not None):
+        parser.error("--combined cannot be used with --rules or --openings")
+    if (args.rules is None) != (args.openings is None):
+        parser.error("--rules and --openings must be provided together")
     if not args.library.is_absolute() or not args.library.is_file():
         parser.error("library must be an absolute path to a local file")
     if args.repeats < 0 or (args.seconds is not None and args.seconds < 1):
         parser.error("invalid repetition count or duration")
-    if args.output and args.output.exists():
+    if args.output and (args.output.exists() or args.output.is_symlink()):
         parser.error("output already exists")
     if current() is not None:
         parser.error("run outside a native context to get a Python baseline")
-    configured = inputs(args.combined)
+    custom = args.rules is not None
+    selected = args.case or list(games)
+    try:
+        configured = inputs(args.combined, rules=args.rules, openings=args.openings)
+        if custom:
+            plans = {configured["book"]["default"]}
+            for name in selected:
+                if isinstance(games[name], Match):
+                    plans.update(games[name].strategies)
+            _validate_openings(configured["book"], configured["rules"], sorted(plans))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        parser.error(str(exc))
     rows, counts = [], Counter()
-    for name in args.case or list(games):
+    for name in selected:
         game = games[name]
         for reverse in ((False, True) if args.mirror else (False,)):
             options = configured if isinstance(game, Match) else {}
@@ -206,6 +275,8 @@ def main(argv=None):
                   match_rules=(configured.get("rules") or Rules.load()).fingerprint,
                   openings=digest(configured.get("book") or match.openings()),
                   counts=dict(counts), cases=rows, session=checkpoint)
+    if custom:
+        result["custom_profile"] = True
     data = json.dumps(result, allow_nan=False, indent=2, sort_keys=True)
     if args.output:
         with args.output.open("x", encoding="utf-8", newline="\n") as out:
