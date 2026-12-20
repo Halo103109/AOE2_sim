@@ -2,6 +2,7 @@
 name = "aoes_native"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.80"
 description = "Deterministic sight, routing and motion kernels for the AOE2_BOT simulator, with a stable C ABI"
 publish = false
 

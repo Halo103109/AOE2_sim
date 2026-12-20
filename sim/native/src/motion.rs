@@ -98,8 +98,7 @@ where
     let mut parsed = Vec::with_capacity(n);
     let mut any_moving = false;
 
-    for idx in 0..n {
-        let id = ids[idx];
+    for (idx, &id) in ids.iter().enumerate() {
         if !seen_ids.insert(id) {
             return false;
         }
@@ -411,14 +410,11 @@ fn round_ties_even(v: f64) -> f64 {
     let lo = abs_v.trunc();
     // Exact by Sterbenz's lemma for all `0.0 <= abs_v < 2^52`.
     let diff = abs_v - lo;
-    let rounded = if diff > 0.5 {
+    // Round up above one half, and at exactly one half only from an odd `lo`.
+    let rounded = if diff > 0.5 || (diff == 0.5 && ((lo as u64) & 1) != 0) {
         lo + 1.0
-    } else if diff < 0.5 {
-        lo
-    } else if ((lo as u64) & 1) == 0 {
-        lo
     } else {
-        lo + 1.0
+        lo
     };
     if rounded == 0.0 {
         0.0
