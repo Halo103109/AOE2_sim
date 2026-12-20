@@ -254,7 +254,7 @@ def _check_systems_refs(rules: Rules, raw) -> list[str]:
     hv = raw.get("harvest")
     if isinstance(hv, dict):
         if isinstance(hv.get("sources"), dict):
-            for name, spec in hv["sources"].items():
+            for name, spec in sorted(hv["sources"].items()):
                 if not isinstance(spec, dict):
                     continue
                 gatherers = spec.get("gatherers")
@@ -271,6 +271,42 @@ def _check_systems_refs(rules: Rules, raw) -> list[str]:
                         if missing:
                             errors.append(
                                 f"systems.harvest.sources.{name}.{field} references unknown types: {missing}"
+                            )
+                worker_effects = spec.get("worker_effects")
+                if isinstance(worker_effects, dict):
+                    missing_workers = sorted(g for g in worker_effects if g not in rules.types)
+                    if missing_workers:
+                        errors.append(
+                            f"systems.harvest.sources.{name}.worker_effects references unknown types: {missing_workers}"
+                        )
+                    for worker, fx in sorted(worker_effects.items()):
+                        if not isinstance(fx, dict):
+                            continue
+                        civs_fx = fx.get("civilizations")
+                        if isinstance(civs_fx, dict):
+                            missing_civs = sorted(c for c in civs_fx if c not in rules.civilizations)
+                            if missing_civs:
+                                errors.append(
+                                    f"systems.harvest.sources.{name}.worker_effects.{worker}.civilizations "
+                                    f"references unknown civilizations: {missing_civs}"
+                                )
+                        techs_fx = fx.get("technologies")
+                        if isinstance(techs_fx, dict):
+                            missing_techs = sorted(t for t in techs_fx if t not in rules.techs)
+                            if missing_techs:
+                                errors.append(
+                                    f"systems.harvest.sources.{name}.worker_effects.{worker}.technologies "
+                                    f"references unknown technologies: {missing_techs}"
+                                )
+                growth = spec.get("growth")
+                if isinstance(growth, dict):
+                    growth_civs = growth.get("civilizations")
+                    if isinstance(growth_civs, dict):
+                        missing_civs = sorted(c for c in growth_civs if c not in rules.civilizations)
+                        if missing_civs:
+                            errors.append(
+                                f"systems.harvest.sources.{name}.growth.civilizations "
+                                f"references unknown civilizations: {missing_civs}"
                             )
         farm_sources = hv.get("farm_sources")
         if isinstance(farm_sources, dict):

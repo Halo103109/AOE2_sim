@@ -169,6 +169,203 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(res_missing["ok"])
         self.assertTrue(any("default" in msg for msg in res_missing["errors"]))
 
+    def _book_with_harvest_sources(self, sources: dict, farm_sources: dict | None = None) -> dict:
+        book = deepcopy(self.book)
+        harvest = {"schema": "sim.harvest.v1", "sources": sources}
+        if farm_sources is not None:
+            harvest["farm_sources"] = farm_sources
+        book["systems"] = {"harvest": harvest}
+        return book
+
+    def test_harvest_worker_effects_and_growth_civilizations_validation(self):
+        """worker_effects (worker/civ/tech) and growth.civilizations must resolve in Rules."""
+        std = Rules.load(STANDARD)
+        ref = Rules.load(REFERENCE)
+
+        # 1) Valid worker_effects + growth.civilizations pass and keep default combinations.
+        valid_book = self._book_with_harvest_sources(
+            {
+                "farm": {
+                    "kind": "food",
+                    "medium": "land",
+                    "gatherers": ["villager"],
+                    "gatherer_capacities": {"villager": 12},
+                    "worker_effects": {
+                        "villager": {
+                            "civilizations": {"agrarian": {"rate": 1.15, "add_capacity": 2}},
+                            "technologies": {"wheelbarrow": {"multiply_capacity": 1.25}},
+                        }
+                    },
+                    "growth": {"rate": 0.25, "capacity": 5, "initial": 1, "civilizations": {"agrarian": 1.2}},
+                }
+            },
+            farm_sources={"farm": "farm"},
+        )
+        ok_res = preflight(std, valid_book)
+        self.assertTrue(ok_res["ok"], ok_res)
+        self.assertEqual(ok_res["errors"], [])
+        self.assertEqual(ok_res["civilizations"], ["agrarian", "cavalry", "maritime"])
+        self.assertEqual(ok_res["summary"], {"total": 9, "passed": 9, "failed": 0, "errors": 0})
+
+        # 2) Individual typos/unresolved refs each fail and never return ok.
+        cases = [
+            (
+                std,
+                {
+                    "forest": {
+                        "kind": "wood",
+                        "medium": "land",
+                        "worker_effects": {"vilager_typo": {"civilizations": {"agrarian": {"rate": 1.1}}}},
+                    }
+                },
+                "systems.harvest.sources.forest.worker_effects",
+                "vilager_typo",
+            ),
+            (
+                std,
+                {
+                    "farm": {
+                        "kind": "food",
+                        "medium": "land",
+                        "worker_effects": {"villager": {"civilizations": {"agraran_typo": {"rate": 1.1}}}},
+                    }
+                },
+                "systems.harvest.sources.farm.worker_effects.villager.civilizations",
+                "agraran_typo",
+            ),
+            (
+                std,
+                {
+                    "farm": {
+                        "kind": "food",
+                        "medium": "land",
+                        "worker_effects": {"villager": {"technologies": {"wheelbarow_typo": {"rate": 1.1}}}},
+                    }
+                },
+                "systems.harvest.sources.farm.worker_effects.villager.technologies",
+                "wheelbarow_typo",
+            ),
+            (
+                std,
+                {
+                    "farm": {
+                        "kind": "food",
+                        "medium": "land",
+                        "growth": {"rate": 0.25, "capacity": 5, "civilizations": {"maritme_typo": 1.2}},
+                    }
+                },
+                "systems.harvest.sources.farm.growth.civilizations",
+                "maritme_typo",
+            ),
+            (
+                ref,
+                {
+                    "farm": {
+                        "kind": "food",
+                        "medium": "land",
+                        "worker_effects": {"villager": {"civilizations": {"agrarian": {"rate": 1.1}}}},
+                    }
+                },
+                "systems.harvest.sources.farm.worker_effects.villager.civilizations",
+                "agrarian",
+            ),
+            (
+                ref,
+                {
+                    "farm": {
+                        "kind": "food",
+                        "medium": "land",
+                        "growth": {"rate": 0.25, "capacity": 5, "civilizations": {"agrarian": 1.2}},
+                    }
+                },
+                "systems.harvest.sources.farm.growth.civilizations",
+                "agrarian",
+            ),
+        ]
+        for rules_obj, sources, expected_field, bad_name in cases:
+            with self.subTest(field=expected_field, bad=bad_name):
+                res = preflight(rules_obj, self._book_with_harvest_sources(sources))
+                self.assertFalse(res["ok"])
+                self.assertGreaterEqual(res["summary"]["errors"], 1)
+                self.assertTrue(
+                    any(expected_field in msg and bad_name in msg for msg in res["errors"]),
+                    res["errors"],
+                )
+
+        # 3) Multiple errors reported together with distinct field names and zero path leaks.
+        multi_book = self._book_with_harvest_sources(
+            {
+                "farm": {
+                    "kind": "food",
+                    "medium": "land",
+                    "worker_effects": {
+                        "ghost_worker": {
+                            "civilizations": {"ghost_civ": {"rate": 1.1}},
+                            "technologies": {"ghost_tech": {"rate": 1.2}},
+                        }
+                    },
+                    "growth": {"rate": 0.2, "capacity": 4, "civilizations": {"ghost_growth_civ": 1.3}},
+                }
+            },
+            farm_sources={"farm": "farm"},
+        )
+        with TemporaryDirectory() as folder:
+            secret = Path(folder) / "hidden_effect_dir"
+            secret.mkdir()
+            r_path = _write_json(secret / "rules.json", self.std_raw)
+            b_path = _write_json(secret / "openings.json", multi_book)
+            multi_res = preflight(r_path, b_path)
+            self.assertFalse(multi_res["ok"])
+            self.assertEqual(multi_res["summary"]["errors"], 4)
+            joined = "\n".join(multi_res["errors"])
+            for token in (
+                "systems.harvest.sources.farm.worker_effects",
+                "ghost_worker",
+                "systems.harvest.sources.farm.worker_effects.ghost_worker.civilizations",
+                "ghost_civ",
+                "systems.harvest.sources.farm.worker_effects.ghost_worker.technologies",
+                "ghost_tech",
+                "systems.harvest.sources.farm.growth.civilizations",
+                "ghost_growth_civ",
+            ):
+                self.assertIn(token, joined)
+            serialized = json.dumps(multi_res, ensure_ascii=False)
+            self.assertNotIn(str(secret), serialized)
+            self.assertNotIn("hidden_effect_dir", serialized)
+
+    def test_worker_effects_unit_disabled_by_one_civ_does_not_false_positive(self):
+        """A unit in worker_effects disabled by one civ remains valid in Rules.types."""
+        raw = deepcopy(self.std_raw)
+        raw["types"]["serf"] = dict(raw["types"]["villager"])
+        raw["civilizations"]["agrarian"] = dict(
+            raw["civilizations"]["agrarian"],
+            disabled=[*raw["civilizations"]["agrarian"].get("disabled", []), "serf"],
+        )
+        raw["civilizations"]["serfdom"] = {"replacements": {"villager": "serf"}}
+        book = self._book_with_harvest_sources(
+            {
+                "farm": {
+                    "kind": "food",
+                    "medium": "land",
+                    "gatherers": ["villager", "serf"],
+                    "gatherer_capacities": {"serf": 12},
+                    "worker_effects": {
+                        "serf": {
+                            "civilizations": {"serfdom": {"rate": 1.15, "add_capacity": 2}},
+                            "technologies": {"wheelbarrow": {"rate": 1.1}},
+                        }
+                    },
+                    "growth": {"rate": 0.25, "capacity": 5, "civilizations": {"agrarian": 1.2}},
+                }
+            },
+            farm_sources={"farm": "farm"},
+        )
+        res = preflight(Rules.from_dict(raw), book)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(res["civilizations"], ["agrarian", "cavalry", "maritime", "serfdom"])
+        self.assertEqual(res["summary"], {"total": 12, "passed": 12, "failed": 0, "errors": 0})
+
     def test_civilization_disabled_and_legal_substitutions(self):
         """Legal civ substitutions pass while disabled core roles without substitutes fail."""
         raw = deepcopy(self.std_raw)
