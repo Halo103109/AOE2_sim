@@ -275,11 +275,29 @@ def move(w, moves, *, sidestep=True):
     else:
         from .native.engine import steering
         changes = steering(api, w, moves, sidestep)
+    carried = {}
     for u, x, y in changes:
         if not u.started and hypot(x-u.x, y-u.y) > 1e-7:
             w.event("start", u.id, pos=u.pos, verb=u.order.verb)
             u.started = True
         u.x, u.y, u.blocked = x, y, 0
+        if u.capacity_used:
+            carried[u.id] = (x, y)
+    if carried:
+        for passenger in w.units.values():
+            if not passenger.inside:
+                continue
+            cur = passenger
+            seen = {cur.id}
+            while cur.inside:
+                if cur.inside in carried:
+                    passenger.x, passenger.y = carried[cur.inside]
+                    break
+                host = w.units.get(cur.inside)
+                if host is None or host.id in seen:
+                    break
+                seen.add(host.id)
+                cur = host
 
 
 def _steering(w, moves, sidestep):
