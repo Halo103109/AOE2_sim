@@ -1,7 +1,8 @@
-"""Optional per-world systems: endgame, exchange and relations behind one dispatcher.
+"""Optional per-world systems behind one dispatcher.
 
 ``World(..., systems=None)`` keeps the original engine. A non-empty mapping such as
-``{"endgame": {...}, "exchange": {...}, "relations": {...}}`` attaches one instance of
+``{"endgame": {...}, "exchange": {...}, "relations": {...}, "construction": {...},
+"harvest": {...}, "objectives": {...}, "battlefield": {...}}`` attaches one instance of
 each named module. Keys are names in :data:`SYSTEMS`; each value is that module's own
 JSON configuration (``None`` or ``{}`` selects its defaults). The World only calls the
 small surface below, so a controller can extend :data:`SYSTEMS` later without
@@ -11,14 +12,35 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from .battlefield import Battlefield
+from .construction import Construction
 from .endgame import Endgame
 from .exchange import Exchange, VERBS as EXCHANGE_VERBS
+from .harvest import Harvest
+from .objectives import OBJECTIVE_VERBS, Objectives
 from .relations import Relations, VERBS as RELATION_VERBS
 
 SCHEMA = "sim.systems.v1"
 RESIGN = "resign"
+HEAL = "heal"
+CONSTRUCTION_VERBS = frozenset(("repair", "cancel_build", "rally", "cancel_job"))
+
+
+def _json_dict(name, factory):
+    """Inline JSON only: a path, a module name or any other object is refused, never read."""
+    def build(config):
+        if config is not None and not isinstance(config, dict):
+            raise ValueError(f"systems[{name!r}] must be a JSON object or null")
+        return factory({} if config is None else config)
+    return build
+
+
 # Settings key -> constructor taking that key's configuration. Order is the call order.
-SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations}
+SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
+           "construction": _json_dict("construction", Construction),
+           "harvest": _json_dict("harvest", Harvest.from_settings),
+           "objectives": _json_dict("objectives", Objectives),
+           "battlefield": _json_dict("battlefield", Battlefield)}
 
 
 def enabled(settings):
@@ -40,14 +62,40 @@ class Systems:
         if unknown or not all(isinstance(k, str) for k in settings):
             raise ValueError(f"unknown systems: {sorted(map(str, unknown))}")
         self.settings = deepcopy(settings)
-        self.modules = {name: SYSTEMS[name](deepcopy(settings[name]))
-                        for name in SYSTEMS if name in settings}
+        modules = {}
+        for name in SYSTEMS:
+            if name in settings:
+                modules[name] = SYSTEMS[name](deepcopy(settings[name]))
+            elif name == "endgame" and "objectives" in settings:
+                # Control goals must be settled by someone: the default endgame keeps the
+                # World's victory mode, and sandbox still never ends early.
+                modules[name] = Endgame({})
+        self.modules = modules
         self.endgame = self.modules.get("endgame")
         self.exchange = self.modules.get("exchange")
         self.relations = self.modules.get("relations")
+        self.construction = self.modules.get("construction")
+        self.harvest = self.modules.get("harvest")
+        self.objectives = self.modules.get("objectives")
+        self.battlefield = self.modules.get("battlefield")
         self.verbs = frozenset((RESIGN,) if self.endgame else ()) | frozenset(
             EXCHANGE_VERBS if self.exchange else ()) | frozenset(
-            RELATION_VERBS if self.relations else ())
+            RELATION_VERBS if self.relations else ()) | frozenset(
+            CONSTRUCTION_VERBS if self.construction else ()) | frozenset(
+            OBJECTIVE_VERBS if self.objectives else ()) | frozenset(
+            (HEAL,) if self.battlefield else ())
+        # Verbs whose units the module moves in World.step instead of combat.plan.
+        self.planned = frozenset(("trade",) if self.exchange else ()) | frozenset(
+            ("repair",) if self.construction else ()) | frozenset(
+            OBJECTIVE_VERBS if self.objectives else ()) | frozenset(
+            (HEAL,) if self.battlefield else ())
+
+    def bind(self, w):
+        """Rule- and map-dependent checks once the World has its seats. Raises ValueError."""
+        if self.harvest:
+            self.harvest.bind(w)
+        if self.objectives:
+            self.objectives.validate(w)
 
     @classmethod
     def create(cls, settings):
@@ -85,6 +133,17 @@ class Systems:
             return self.endgame.resign(w, u.owner)
         if self.exchange and order.verb in EXCHANGE_VERBS:
             return self.exchange.command(w, u, order)
+        if self.construction and order.verb in CONSTRUCTION_VERBS:
+            reason = self.construction.command(w, u, order)
+            if not reason and order.verb == "cancel_build" and u.id not in w.units:
+                # A cancelled foundation leaves without World.kill (no loss, no death event);
+                # the other modules still drop every reference to it.
+                type(w).on_removed(w, u)
+            return reason
+        if self.objectives and order.verb in OBJECTIVE_VERBS:
+            return self.objectives.command(w, u, order)
+        if self.battlefield and order.verb == HEAL:
+            return self.battlefield.command(w, u, order)
         return self.relations.command(w, u, order)
 
     def replaced(self, w, u, before):
@@ -94,19 +153,44 @@ class Systems:
             self.exchange.cancel(w, u)
 
     def plan(self, w, u, moves):
-        self.exchange.plan(w, u, moves)
+        verb = u.order.verb
+        if verb == "trade":
+            self.exchange.plan(w, u, moves)
+        elif verb == "repair":
+            self.construction.plan(w, u, moves)
+        elif verb == HEAL:
+            self.battlefield.plan(w, u, moves)
+        else:
+            self.objectives.plan(w, u, moves)
 
     def on_removed(self, w, u):
-        """Every unit leaving the world, by death or by endgame clearing."""
+        """Every unit leaving the world, by death, endgame clearing or a cancelled foundation.
+
+        Harvest is not called here: a destroyed field's stock is booked once, where
+        ``economy.on_death`` zeroes it."""
         if self.exchange:
             self.exchange.on_death(w, u)
         if self.relations:
             self.relations.on_death(w, u)
+        if self.construction:
+            self.construction.on_death(w, u)
+        if self.objectives:
+            self.objectives.on_death(w, u)
+
+    def settle(self, w):
+        """Before the outcome: harvest decay, then objective timers. Exactly once per tick."""
+        if self.harvest:
+            self.harvest.finish(w)
+        if self.objectives:
+            w.goal_sides = frozenset(self.objectives.finish(w))
 
     def finish(self, w):
-        """Relation commits follow deaths and elimination, before the next frame's sight."""
+        """Relation commits follow deaths and elimination, before the next frame's sight.
+        Objective memories are refreshed last, so observing the world never changes it."""
         if self.relations and w.outcome is None:
             self.relations.finish(w)
+        if self.objectives:
+            self.objectives.sync(w)
 
     # ----- views and records --------------------------------------------------------
     def view(self, w, owner):
@@ -119,14 +203,23 @@ class Systems:
                            for uid, r in sorted(self.exchange.routes.items())
                            if r["owner"] == owner)
         partners = tuple(k for k in w.players if w.partner(owner, k))
+        sources = ()
+        if self.harvest:
+            # Seat-local handles of nodes this seat has seen; never referee IDs or unseen nodes.
+            sources = tuple(sorted(self.harvest.observed_sources(w, owner).items(), reverse=True))
         return dict(partners=partners, vision=self.vision(w, owner),
                     relations=self.relations.public(w, owner) if self.relations else None,
                     quotes=quotes, routes=routes,
-                    resign_pending=bool(self.endgame and owner in self.endgame.pending))
+                    resign_pending=bool(self.endgame and owner in self.endgame.pending),
+                    modules=tuple(self.modules),
+                    objectives=self.objectives.observe(w, owner) if self.objectives else None,
+                    harvest_sources=sources)
 
     def audit(self, w):
         if self.exchange:
             self.exchange.check(w)
+        if self.harvest:
+            self.harvest.audit(w)
 
     def state(self):
         """Configuration and complete module state, all JSON. Part of World.checksum."""

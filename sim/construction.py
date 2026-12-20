@@ -265,6 +265,14 @@ class Construction:
             return 1
         return 0
 
+    def working(self, w, worker, host) -> bool:
+        """Whether ``contribute`` accepted ``worker`` on ``host`` during the current tick.
+
+        True for every accepted builder, including an extra builder whose fractional share
+        has not yet completed a whole tick of work. Read-only."""
+        prog = self._progress.get(_uid(host))
+        return prog is not None and prog.tick == w.tick and _uid(worker) in prog.workers
+
     def completed(self, w, host) -> None:
         """Cleanup construction tracking once a site finishes building or reseeding."""
         uid = _uid(host)

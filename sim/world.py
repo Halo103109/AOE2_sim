@@ -29,6 +29,15 @@ class World:
         # None or {} keeps the original engine. Otherwise the endgame, when present,
         # owns the one effective victory mode and time limit.
         self.systems = Systems.create(systems)
+        # Direct handles to the attached modules, None when disabled. The kernel itself
+        # dispatches only through self.systems, so reassigning these never adds hooks.
+        modules = self.systems
+        self.construction = modules.construction if modules is not None else None
+        self.harvest = modules.harvest if modules is not None else None
+        self.objectives = modules.objectives if modules is not None else None
+        self.battlefield = modules.battlefield if modules is not None else None
+        # Sides that met an objective this tick (Slot.side); rewritten every tick by Systems.
+        self.goal_sides = frozenset()
         if self.systems is not None:
             victory = self.systems.victory(victory)
             limit_s = self.systems.limit_s(limit_s)
@@ -80,6 +89,8 @@ class World:
         if not self.players or (victory != "sandbox" and
                 len({p.slot.side for p in self.players.values()}) < 2):
             raise ValueError("competitive modes require at least two different sides")
+        if self.systems is not None:
+            self.systems.bind(self)
 
     def _configure(self, p):
         """Rebuild independent seat definitions from immutable inputs in research order."""
@@ -152,17 +163,34 @@ class World:
                    garrison=garrison, foundation=foundation)
         return uid
 
-    def resource(self, kind, pos, amount, *, medium="land", farm=0):
+    def resource(self, kind, pos, amount, *, medium="land", farm=0, source=None):
+        """Create a node. ``source`` names a harvest source (requires the harvest system);
+        a field without one takes ``farm_sources[structure kind]`` when configured. Every
+        check runs before anything is created, so a refused call leaves the world as it was."""
         if kind not in RESOURCES or not self.grid.contains(pos) or medium not in ("land", "water"):
             raise ValueError("bad resource")
         if not farm and not self.grid.allows(pos, medium):
             raise ValueError("resource on invalid terrain")
+        amount = integer(amount, 1)
         # A hidden farm must not change IDs seen by another seat, including
         # when both players complete a field on the same tick.
         uid = -(1 << 64)-farm if farm else -self._next_node
         if uid in self.nodes or (farm and farm not in self.units):
             raise ValueError("invalid resource site")
-        self.nodes[uid] = Node(uid, kind, tuple(pos), integer(amount, 1), medium, farm)
+        harvest = self.systems.harvest if self.systems is not None else None
+        if source is None and farm and harvest is not None:
+            source = harvest.farm_sources.get(self.units[farm].kind)
+        if source is not None:
+            if harvest is None:
+                raise ValueError("a resource source needs the harvest system")
+            harvest.check(source, kind, medium)
+        node = self.nodes[uid] = Node(uid, kind, tuple(pos), amount, medium, farm)
+        if source is not None:
+            try:
+                harvest.register(self, node, source)
+            except Exception:
+                del self.nodes[uid]
+                raise
         if not farm:
             self._next_node += 1
         else:
@@ -183,7 +211,8 @@ class World:
         """Full partner for tribute, trade and shared sight. A truce does not qualify."""
         if self.systems is not None and self.systems.relations is not None:
             return self.systems.partner(self, a, b)
-        return self.players[a].slot.side == self.players[b].slot.side
+        # Without relations the two coincide; delegate so an overridden allied() stays consistent.
+        return self.allied(a, b)
 
     def _refresh(self):
         if not self._dirty:
@@ -385,6 +414,9 @@ class World:
 
     def _finish(self):
         systems = self.systems
+        if systems is not None:
+            # Harvest decay and objective timers feed this tick's outcome (w.goal_sides).
+            systems.settle(self)
         if systems is not None and systems.endgame is not None:
             systems.endgame.finish(self)
         else:
@@ -429,7 +461,7 @@ class World:
                 continue
             if u.order.verb in ("gather", "finish", "board"):
                 economy.plan(self, u, moves)
-            elif u.order.verb == "trade" and self.systems is not None and self.systems.exchange:
+            elif self.systems is not None and u.order.verb in self.systems.planned:
                 self.systems.plan(self, u, moves)
             elif u.order.verb != "idle":
                 combat.plan(self, u, moves, committed)

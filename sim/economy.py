@@ -31,6 +31,18 @@ def _bundle(resource, amount):
     return tuple(amount if r == resource else 0 for r in RESOURCES)
 
 
+def _system(w, name):
+    """An attached module from ``World(systems=...)``, else None (original engine)."""
+    systems = getattr(w, "systems", None)
+    return getattr(systems, name, None) if systems is not None else None
+
+
+def _tracked(w, node):
+    """The harvest system when it models ``node``; unregistered nodes keep the old rules."""
+    harvest = _system(w, "harvest")
+    return harvest if harvest is not None and harvest.source(node.id) is not None else None
+
+
 def unlocked(w, p, item):
     if item.age > p.age or item.name in p.disabled or item.name in p.aliases:
         return False
@@ -87,7 +99,8 @@ def _foundation(w, p, u, order):
         cells = set(w.grid.footprint(order.point, item.footprint))
     except ValueError:
         return "bad_alignment"
-    if (not cells.isdisjoint(w.grid.solid) or not all(w.grid.open(x, y, item.medium) for x, y in cells)
+    # buildable: open, not shallows or forest, and no structure at all (even a walkable field).
+    if (not cells.isdisjoint(w.grid.solid) or not all(w.grid.buildable(x, y, item.medium) for x, y in cells)
             or any(not other.inside and (floor(other.x), floor(other.y)) in cells for other in w.units.values())
             or any(n.amount and (floor(n.pos[0]), floor(n.pos[1])) in cells for n in w.nodes.values())):
         return "occupied"
@@ -97,6 +110,9 @@ def _foundation(w, p, u, order):
     if not _pay(p, item.cost):
         return "resources"
     uid = w.spawn(u.owner, order.item, order.point, hp=1, foundation=True)
+    construction = _system(w, "construction")
+    if construction is not None:
+        construction.register(w, w.units[uid], item.cost)
     u.assign(Order(u.id, "finish", uid))
     w.event("foundation", uid, builder=u.id, cost=item.cost)
     return ""
@@ -124,6 +140,9 @@ def _renew(w, p, u, order):
         return "resources"
     field.builders_needed = max(1, w.ticks(item.seconds))
     field.renewing = True
+    construction = _system(w, "construction")
+    if construction is not None:
+        construction.register(w, field, item.cost)
     u.assign(Order(u.id, "finish", field.id))
     w._dirty = True
     w.event("reseeding", field.id, owner=u.owner, builder=u.id, cost=item.cost)
@@ -148,7 +167,13 @@ def command(w, u, order):
         return _renew(w,p,u,order)
     if order.verb == "gather":
         n = p.resources.get(order.target)
-        if not n or n[1] not in w.spec(u).gathers or n[4] != w.spec(u).medium:
+        harvest = _tracked(w, w.nodes[order.target]) if n else None
+        if harvest is not None:
+            # Source rules decide who may gather. They read the node's fixed kind, medium and
+            # source, never its live amount, so the referee's unseen stock leaks nothing.
+            if not harvest.allowed(w, u, w.nodes[order.target]):
+                return "unknown_resource"
+        elif not n or n[1] not in w.spec(u).gathers or n[4] != w.spec(u).medium:
             return "unknown_resource"
         if w.nodes[order.target].farm:
             if not n[3]:
@@ -287,7 +312,9 @@ def _collect(w, u, moves):
         u.assign(Order(u.id, "idle"))
         w.event("depleted", u.id, target=n.id)
         return
-    u.work += round(w.players[u.owner].rates[n.kind] * 1000000)
+    base = round(w.players[u.owner].rates[n.kind] * 1000000)
+    harvest = _tracked(w, n)
+    u.work += base if harvest is None else harvest.work(w, u, n, base)
     units = min(n.amount, s.capacity - u.cargo, u.work // (w.hz * 1000000))
     if units:
         u.work -= units * w.hz * 1000000
@@ -295,6 +322,8 @@ def _collect(w, u, moves):
         u.cargo += units
         n.amount -= units
         w.players[u.owner].log_cost("collected", _bundle(n.kind, units))
+        if harvest is not None:
+            harvest.on_collect(w, u, n, units)
 
 
 def plan(w, u, moves):
@@ -324,11 +353,16 @@ def plan(w, u, moves):
             w.event("full", u.id, carrier=host.id)
         u.assign(Order(u.id, "idle"))
         return
+    construction = _system(w, "construction")
+    work = 1 if construction is None else construction.contribute(w, u, host)
     # Record executed work, not approach, intent, or the target in a public order.
     # Reseeding uses the same construction signal. Both objects must be in sight.
-    for observer in w.players.values():
-        if u.id in observer.visible and host.id in observer.visible:
-            observer.work_seen[u.id] = host.id
+    if construction is None or construction.working(w, u, host):
+        for observer in w.players.values():
+            if u.id in observer.visible and host.id in observer.visible:
+                observer.work_seen[u.id] = host.id
+    if not work:
+        return
     host.builders_needed -= 1
     if host.renewing:
         # Sowing costs time and resources. It does not repair structural damage.
@@ -338,10 +372,17 @@ def plan(w, u, moves):
             host.renewing = False
             w.renewed[u.owner,host.kind] += 1
             w.event("renewed",host.id,owner=u.owner,kind_name=host.kind,amount=node.amount)
+            if construction is not None:
+                construction.completed(w, host)
+            harvest = _tracked(w, node)
+            if harvest is not None:
+                harvest.on_renew(w, node, node.amount)
             u.assign(Order(u.id,"gather",node.id))
         return
     host.hp = min(target.hp, host.hp + (target.hp - 1) / max(w.ticks(target.seconds), 1))
     if not host.builders_needed:
+        if construction is not None:
+            construction.completed(w, host)
         w.players[host.owner].housing += target.housing
         host.hp = round(host.hp, 6)
         w.event("constructed", host.id, owner=u.owner, kind_name=target.name, pos=host.pos)
@@ -408,6 +449,9 @@ def produce(w):
             uid = w.spawn(u.owner, name, cells[0])
             w.produced[u.owner, name] += 1
             w.event("trained", u.id, owner=u.owner, kind_name=name, target=uid)
+            construction = _system(w, "construction")
+            if construction is not None:
+                construction.trained(w, u, w.units[uid])
         p.reserved -= job.pop
         u.queue.pop(0)
 
@@ -423,7 +467,11 @@ def on_death(w, u, source):
     if u.kind in w.rules.supplies:
         for node in w.nodes.values():
             if node.farm == u.id:
-                node.amount = 0
+                lost, node.amount = node.amount, 0
+                # The one place a field's stock is lost, for deaths and endgame clearing alike.
+                harvest = _tracked(w, node)
+                if harvest is not None:
+                    harvest.on_destroy(w, node, lost)
                 # The owner knows it lost a field even if it also lost sight
                 # of the tile. Preserve the zero balance for the last delivery.
                 p.resources[node.id] = (node.id, node.kind, node.pos, 0, node.medium, w.tick)
@@ -452,7 +500,7 @@ def audit(w):
                 raise AssertionError(f"unaccounted cargo for {k} {kind}")
             if (p.stock[i] < 0 or p.stock[i] != p.slot.stock[i] + metric("delivered")
                     + metric("refund") - metric("spent")
-                    + metric("trade_in") - metric("trade_out")):
+                    + metric("trade_in") - metric("trade_out") + metric("objective_in")):
                 raise AssertionError(f"unbalanced {kind} for {k}")
             if metric("trade_in") < 0 or metric("trade_out") < 0:
                 raise AssertionError(f"negative trade ledger for {k} {kind}")
