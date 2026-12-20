@@ -397,6 +397,7 @@ class Objectives:
         self._site_memory: dict[int, dict[int, dict]] = {}
         self._relic_memory: dict[int, dict[int, dict]] = {}
         self._aim: dict[int, Point] = {}
+        self._syncing = False
 
     def validate(self, w) -> None:
         """Verify config compatibility with a World's rules and map bounds/terrain."""
@@ -1281,9 +1282,15 @@ class Objectives:
         Idempotent for an unchanged world. A host calls it once at the very end of a tick,
         after eliminations and diplomacy, so a later ``observe`` never changes the state."""
         self._ensure_valid(w)
-        w._refresh()
-        for owner in sorted(w.players):
-            self._sync_sight(w, owner)
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            w._refresh()
+            for owner in sorted(w.players):
+                self._sync_sight(w, owner)
+        finally:
+            self._syncing = False
 
     def state(self) -> dict:
         """Return a fully JSON-serializable snapshot of all objective state."""
