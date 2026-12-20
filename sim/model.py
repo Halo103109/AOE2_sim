@@ -16,9 +16,12 @@ class Slot:
     age: int = 1
     cap: int = 200
     techs: tuple[str, ...] = ()
+    facing: int = 0  # optional local positive x for spatial tie breaks
 
     def __post_init__(self):
         integer(self.id, 1)
+        if type(self.facing) is not int or self.facing not in (-1,0,1):
+            raise ValueError("facing must be -1, 0 or 1")
         if self.team is not None:
             integer(self.team)
         integer(self.age, 1)

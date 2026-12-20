@@ -138,10 +138,16 @@ def travel(w, u, dest, stop, moves):
     """Plan movement, applying no state change to other units until the barrier."""
     spec = w.spec(u)
     routes = w.routes[u.owner]
+    axis = w.players[u.owner].slot.facing
+    facing = axis or 1
+    # A point order on an x edge has to select the same local cell in both
+    # frames, even before A* considers candidate paths.
+    if not stop and axis and dest[0] == int(dest[0]) and dest[0] > 0:
+        dest = (dest[0] + axis / (1 << 28), dest[1])
     if u.order.verb == "assault" and not stop and not routes.allows(dest, spec.medium):
         # An attack-move denotes an area. Buildings may have appeared at the
         # ordered point since it was last scouted. Pure moves stay exact.
-        nearby = routes.around(dest, 5, spec.medium)
+        nearby = routes.around(dest, 5, spec.medium, facing=facing)
         if nearby:
             dest = nearby[0]
     distance = hypot(u.x-dest[0], u.y-dest[1])
@@ -166,7 +172,7 @@ def travel(w, u, dest, stop, moves):
         if routes.straight(u.pos, end, spec.medium):
             u.path = [end]
         else:
-            u.path = routes.route(u.pos, dest, spec.medium, stop)
+            u.path = routes.route(u.pos, dest, spec.medium, stop, facing)
         if not u.path:
             if not u.blocked:
                 w.event("blocked", u.id, pos=u.pos, destination=dest)
@@ -209,9 +215,11 @@ def move(w, moves):
                     dist = hypot(x-ox, y-oy)
                     if dist < r + s.radius:
                         if dist < 1e-8:
-                            angle = (uid + other) % 180
+                            axis = w.players[w.units[min(uid,other)].owner].slot.facing
+                            pair = uid + other
+                            angle = (pair & 0xffffffff if axis else pair) % 180
                             flip = 1 if uid < other else -1
-                            nx, ny = flip*cos(angle), flip*sin(angle)
+                            nx, ny = flip*cos(angle)*(axis or 1), flip*sin(angle)
                         else:
                             nx, ny = (x-ox)/dist, (y-oy)/dist
                         dx += nx*(r+s.radius-dist)*.45
@@ -222,6 +230,17 @@ def move(w, moves):
             alt = u.x + k*(x+dx-u.x), u.y + k*(y+dy-u.y)
             if w.grid.straight(u.pos, alt, s.medium):
                 x, y = alt
+        if w.players[u.owner].slot.facing:
+            # Project only after integration. Exact binary fractions prevent many
+            # small mirror roundoff errors from growing during soft collisions.
+            q = 1 << 28
+            zx, zy = round(x*q)/q, round(y*q)/q
+            # A point on a vertical tile boundary cannot belong to the right
+            # cell in both orientations. Resolve it in the seat's local frame.
+            if zx.is_integer():
+                zx += w.players[u.owner].slot.facing / q
+            if w.grid.straight(u.pos, (zx,zy), s.medium):
+                x,y = zx,zy
         changes.append((u, x, y))
     for u, x, y in changes:
         if not u.started and hypot(x-u.x, y-u.y) > 1e-7:

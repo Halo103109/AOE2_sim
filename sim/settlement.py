@@ -9,7 +9,8 @@ from .rules import RESOURCES
 
 
 class Governor:
-    def __init__(self, terrain, rules, book, name, home, opponents, cap):
+    def __init__(self, terrain, rules, book, name, home, opponents, cap, facing=1):
+        self.facing = facing
         self.grid = Grid(terrain)
         self.rules, self.book, self.name = rules, book, name
         self.home, self.opponents, self.cap = home, tuple(opponents), cap
@@ -115,9 +116,10 @@ class Decisions:
         candidates = []
         shift = width % 2 / 2
         r = 12 if name == self.book["field"] else 8
-        for i in range(floor(cx) - r, floor(cx) + r + 1):
+        origin = floor(cx * self.gov.facing)
+        for i in range(origin - r, origin + r + 1):
             for j in range(floor(cy) - r, floor(cy) + r + 1):
-                p = i + shift, j + shift
+                p = (i + shift) * self.gov.facing, j + shift
                 cells = grid.footprint(p, width)
                 if not occupied.isdisjoint(cells) or not all(
                     grid.open(x, y, spec.medium) for x, y in cells
@@ -138,7 +140,7 @@ class Decisions:
                 candidates.append((score, p))
         if not candidates:
             return None, set()
-        return min(candidates)[1], occupied
+        return min(candidates, key=lambda pair: pair[0])[1], occupied
 
     def build(self):
         base, house = self.book["base"], self.book["house"]
@@ -187,7 +189,7 @@ class Decisions:
                 if self.items[name] < 2 and self.budget[1] > 490:
                     choices.append((name, home))
             if self.items[base] < 2 and self.budget[1] > 620:
-                choices.append((base, (home[0] + 9, home[1] - 5)))
+                choices.append((base, (home[0] + 9 * self.gov.facing, home[1] - 5)))
         for name, desired in choices:
             s = self.types[name]
             if not self.affordable(s):
@@ -205,7 +207,9 @@ class Decisions:
                 self.send(u, "build", point=p, item=name)
                 self.pay(s)
             else:
-                approach = self.gov.grid.around(p, self.types[u.kind].sight, "land", occupied)
+                approach = self.gov.grid.around(
+                    p, self.types[u.kind].sight, "land", occupied, self.gov.facing
+                )
                 if not approach:
                     continue
                 self.send(u, "move", point=min(approach, key=lambda q: dist(q, u.pos)))
@@ -338,6 +342,7 @@ class Decisions:
                     x, y = self.gov.opponents[sweep % len(self.gov.opponents)]
                     offsets = [(0, -3.5), (8, -5), (-8, 0), (0, 4), (-5, -8)]
                     dx, dy = offsets[(sweep // len(self.gov.opponents)) % len(offsets)]
+                    dx *= self.gov.facing
                     point = (x + dx, self.gov.shore + 4.5) if sea else (x + dx, y + dy)
                     memories = [
                         e

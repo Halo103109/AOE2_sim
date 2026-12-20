@@ -135,7 +135,8 @@ def setup(arena, *, seed=0, rules=None, reverse=False, trace=True):
     rules = rules or Rules.load()
     grid, files, terrain = _layout(arena, rules)
     sides = (arena.left, arena.right)
-    slots = [Slot(i, age=4, techs=a.techs) for i, a in enumerate(sides, 1)]
+    slots = [Slot(i, age=4, techs=a.techs, facing=1 if (i == 1) != reverse else -1)
+             for i, a in enumerate(sides, 1)]
     w = World(grid, slots, seed=seed, rules=rules, hz=arena.hz, limit_s=arena.limit_s,
               victory="last_standing", trace=trace)
     controllers = {}
@@ -162,6 +163,12 @@ def setup(arena, *, seed=0, rules=None, reverse=False, trace=True):
                     rng = w.rng(f"formation:{owner}")
                     x += sign*rng.uniform(-arena.jitter, arena.jitter)
                     y += rng.uniform(-arena.jitter, arena.jitter)
+                # Paired starts on exact binary coordinates remove rounding
+                # differences from mirrored jitter before the first tick.
+                q = 1 << 28
+                x, y = round(x*q)/q, round(y*q)/q
+                if x.is_integer():
+                    x += sign/q
                 w.spawn(owner, name, (x, y))
         controllers[owner] = _fighter(army.tactic, rally, w.players[owner].types, grid.width, grid.height)
     return w, controllers

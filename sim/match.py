@@ -124,8 +124,18 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
     plans = cfg.strategies or (book["default"],) * len(cfg.teams)
     _validate(book, rules, plans)
     grid, homes = _layout(cfg, reverse)
+
+    def inward(x):
+        return 1 if (x < grid.width / 2 or (x == grid.width / 2 and not reverse)) else -1
+
     slots = [
-        Slot(i, team, stock=book["stock"] if cfg.stock is None else cfg.stock, cap=cfg.cap)
+        Slot(
+            i,
+            team,
+            stock=book["stock"] if cfg.stock is None else cfg.stock,
+            cap=cfg.cap,
+            facing=inward(homes[i][0]),
+        )
         for i, team in enumerate(cfg.teams, 1)
     ]
     w = World(
@@ -149,7 +159,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
     for slot, plan in zip(slots, plans):
         k = slot.id
         x, y = homes[k]
-        orient = 1 if (x < grid.width / 2 or (x == grid.width / 2 and not reverse)) else -1
+        orient = slot.facing
         w.spawn(k, book["base"], (x, y))
         for name, dx, dy in book["start"]:
             w.spawn(k, name, (x + orient * dx, y + dy))
@@ -163,7 +173,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         rivals = [pos for i, pos in homes.items() if not w.allied(i, k)]
         rivals.sort(key=lambda pos: dist(pos, (x, y)))
         # Only public terrain, starting locations and rules cross the policy boundary.
-        control[k] = Governor(grid.rows, rules, book, plan, homes[k], rivals, cfg.cap)
+        control[k] = Governor(grid.rows, rules, book, plan, homes[k], rivals, cfg.cap, orient)
     return w, control
 
 
