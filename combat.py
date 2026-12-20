@@ -36,8 +36,8 @@ def can_target(sa, sb):
 
 
 def can_fire(a, b, sa, sb):
-    return (armed(a, sa) and can_target(sa,sb)
-            and sa.minimum <= separation(a, b, sa, sb) <= sa.reach + 1e-8)
+    return (armed(a, sa) and can_target(sa, sb)
+            and sa.minimum - 1e-8 <= separation(a, b, sa, sb) <= sa.reach + 1e-8)
 
 
 def _target(w, u, spec):
@@ -59,7 +59,7 @@ def _target(w, u, spec):
         them = w.spec(other)
         dist = separation(u, other, spec, them)
         if u.order.verb == "guard":
-            if not spec.minimum <= dist <= spec.reach + 1e-8:
+            if not spec.minimum - 1e-8 <= dist <= spec.reach + 1e-8:
                 continue
         elif dist > max(spec.sight, spec.reach):
             continue
@@ -117,7 +117,8 @@ def _launch(w, u, target, spec, them):
             w.shots.append(shot_cls(w.tick+delay, u.id, u.owner, u.kind, target.id,
                                     base, target.pos, reach if spec.projectile else -1, spec))
     u.ready = w.tick + w.ticks(spec.reload)
-    u.windup = u.aiming = 0
+    u.aiming = target.id
+    u.windup = w.tick + w.ticks(spec.windup)
     w.event("fire", u.id, target=target.id, shots=shots, impact=w.tick+delay,
             aim=target.pos, flight_ticks=delay)
 
@@ -166,12 +167,13 @@ def plan(w, u, moves, committed):
     u.last_target = target.pos
     them = w.spec(target)
     if not armed(u, spec):
+        u.aiming = u.windup = 0
         return
     d = separation(u, target, spec, them)
-    if d < spec.minimum or d > spec.reach + 1e-8:
+    if d < spec.minimum - 1e-8 or d > spec.reach + 1e-8:
         u.aiming = u.windup = 0
         if spec.speed and order.verb != "guard":
-            if d < spec.minimum:
+            if d < spec.minimum - 1e-8:
                 dx, dy = u.x-target.x, u.y-target.y
                 length = hypot(dx, dy)
                 dx, dy = (dx/length, dy/length) if length else (1., 0.)

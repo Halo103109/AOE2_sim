@@ -4,6 +4,7 @@ from __future__ import annotations
 import unittest
 
 from sim import Grid, Order, Rules, Slot, World
+from sim.combat import can_fire, separation
 
 
 def _run(attacker, *, hz, pos_a=(10.0, 10.0), pos_b=(14.5, 10.0), steps=60, verb="attack", target=None):
@@ -166,37 +167,312 @@ class CombatTimingQuantizationTests(unittest.TestCase):
         self.assertEqual(near_fires, [])
         self.assertEqual(exact_fires[:1], [(1, 1, 2)])
 
-    @unittest.expectedFailure
     def test_defect_reload_overcounts_when_quantized_windup_reaches_reload(self):
-        # Confirmed defect: _launch() clears u.aiming=0, so plan() re-acquires the same stationary
-        # target at T1+1 and sets u.windup = T1+1+W. Whenever W >= R (even with 0 < windup < reload),
-        # T2 = max(T1+R, T1+1+W) = T1+1+W adds +1 extra tick to every reload cycle.
+        # Regression: _launch() keeps u.aiming=target.id and sets u.windup=w.tick+W alongside
+        # u.ready=w.tick+R, so a stationary target fires every max(1, W, R) ticks without +1 drift.
         # Control: at hz=10, windup=0.4 (W=4) < reload=0.5 (R=5), so T2-T1 == 5 matches theory.
         _, _, _, ok_fires, _ = _run({"windup": 0.4, "reload": 0.5}, hz=10, steps=15)
         self.assertEqual(ok_fires[1][0] - ok_fires[0][0], 5)
 
-        # Counterexamples: expected deltas are R=(1, 2, 5); current engine yields (2, 3, 6).
+        # Counterexamples: expected deltas are R=(1, 2, 5).
         _, _, _, f_hz2, _ = _run({"windup": 0.4, "reload": 0.5}, hz=2, steps=10)
         _, _, _, f_hz4, _ = _run({"windup": 0.4, "reload": 0.5}, hz=4, steps=12)
         _, _, _, f_eq, _ = _run({"windup": 0.5, "reload": 0.5}, hz=10, steps=20)
         actual = (f_hz2[1][0] - f_hz2[0][0], f_hz4[1][0] - f_hz4[0][0], f_eq[1][0] - f_eq[0][0])
         self.assertEqual(actual, (1, 2, 5))
 
-    @unittest.expectedFailure
     def test_defect_minimum_range_lacks_float_tolerance_unlike_max_reach(self):
-        # Confirmed defect: reach uses <= spec.reach + 1e-8, while minimum uses strict d < spec.minimum.
-        # Exact mathematical d == 1.0 underflows by 1-2 ULPs in IEEE-754 and is wrongly rejected.
+        # Regression: minimum range uses >= spec.minimum - 1e-8 symmetrically with <= spec.reach + 1e-8,
+        # so exact mathematical d == 1.0 underflowing by 1-2 ULPs is not wrongly rejected.
         immobile = {"minimum": 1.0, "reach": 5.0, "speed": 0.0, "reload": 1.0, "projectile": 4.0}
-        # 1) Axis-aligned (2.8 - 1.3) - 0.5 = 1.0 -> separation() = 0.9999999999999998 (fires=[])
+        # 1) Axis-aligned (2.8 - 1.3) - 0.5 = 1.0 -> separation() = 0.9999999999999998
         _, _, _, f_axis, _ = _run(immobile, hz=4, pos_a=(1.3, 10.0), pos_b=(2.8, 10.0), steps=4)
-        # 2) Diagonal 3-4-5 hypot(0.9, 1.2) - 0.5 = 1.0 -> separation() = 0.9999999999999996 (fires=[])
+        # 2) Diagonal 3-4-5 hypot(0.9, 1.2) - 0.5 = 1.0 -> separation() = 0.9999999999999996
         _, _, _, f_diag, _ = _run(immobile, hz=4, pos_a=(10.0, 10.0), pos_b=(10.9, 11.2), steps=4)
-        # 3) Mobile axis-aligned retreats on tick 1 -> fires=(2,2,4) instead of (1,1,2)
+        # 3) Mobile axis-aligned fires immediately on tick 1 without retreating
         _, _, _, f_mob, _ = _run({**immobile, "speed": 1.0}, hz=4, pos_a=(1.3, 10.0), pos_b=(2.8, 10.0), steps=4)
-        # 4) Retreat from d=0.6 at 0.2/tick: 2 ticks reach exact d=1.0, but underflow forces a 3rd step -> tick 4.
+        # 4) Retreat from d=0.6 at 0.2/tick: 2 ticks reach exact d=1.0 (float underflow) -> fire tick 3.
         _, _, _, f_retreat, _ = _run({**immobile, "speed": 0.8}, hz=4, pos_a=(10.0, 10.0), pos_b=(11.1, 10.0), steps=6)
         actual = (f_axis[:1], f_diag[:1], f_mob[:1], [f[0] for f in f_retreat[:1]])
         self.assertEqual(actual, ([(1, 1, 2)], [(1, 1, 2)], [(1, 1, 2)], [3]))
+
+    def test_stationary_cadence_follows_t1_and_max_one_w_r_across_regimes(self):
+        # Covers W < R, W == R, W > R, and sub-epsilon R == 0 (clamped to 1 tick cadence).
+        cases = [
+            # (windup, reload, hz, expected_W, expected_R)
+            (0.0, 1e-12, 4, 0, 0),   # max(1, 0, 0) == 1
+            (0.5, 1e-12, 4, 2, 0),   # max(1, 2, 0) == 2
+            (0.75, 0.5, 4, 3, 2),    # W > R -> max(1, 3, 2) == 3
+            (0.5, 0.5, 4, 2, 2),     # W == R -> max(1, 2, 2) == 2
+            (0.4, 0.5, 2, 1, 1),     # W == R == 1 -> max(1, 1, 1) == 1
+            (0.5, 1.0, 4, 2, 4),     # W < R -> max(1, 2, 4) == 4
+        ]
+        for verb in ("attack", "guard"):
+            for windup, reload_s, hz, want_w, want_r in cases:
+                with self.subTest(verb=verb, windup=windup, reload=reload_s, hz=hz):
+                    interval = max(1, want_w, want_r)
+                    t1 = 1 + want_w
+                    want = [t1, t1 + interval, t1 + 2 * interval]
+                    _, _, _, fires, _ = _run(
+                        {"windup": windup, "reload": reload_s},
+                        hz=hz, steps=want[-1], verb=verb,
+                    )
+                    self.assertEqual([f[0] for f in fires], want)
+
+    def test_switch_target_does_not_grant_free_windup_or_drop_cooldown(self):
+        def make(attacker_cfg, *, hz=4):
+            base_a = dict(hp=100, speed=0.0, sight=20.0, radius=0.25, attack=10, reach=10.0,
+                          minimum=0.0, reload=0.5, windup=0.5, projectile=0.0, accuracy=1.0, shots=1)
+            base_b = dict(hp=1000, speed=0.0, sight=10.0, radius=0.25, attack=0, reach=0.0, reload=2.0)
+            rules = Rules.from_dict({
+                "schema": "sim.rules.v1",
+                "label": "synthetic-switch",
+                "types": {"attacker": {**base_a, **attacker_cfg}, "target": base_b},
+                "techs": {},
+            })
+            w = World(Grid.plain(32, 24), [Slot(1), Slot(2)], rules=rules, hz=hz, limit_s=120)
+            a = w.spawn(1, "attacker", (10.0, 10.0))
+            t1 = w.spawn(2, "target", (14.5, 10.0))
+            t2 = w.spawn(2, "target", (14.5, 12.0))
+            return w, a, t1, t2
+
+        # 1) W == R == 2: stay on t1 fires at [3, 5]; switching to t2 after tick 3 pays full windup -> tick 6.
+        w, a, t1, t2 = make({"windup": 0.5, "reload": 0.5}, hz=4)
+        w.issue({1: [Order(a, "attack", w.contact_id(1, t1))]})
+        for _ in range(3):
+            w.step()
+        w.issue({1: [Order(a, "attack", w.contact_id(1, t2))]})
+        for _ in range(4):
+            w.step()
+        fires = [(e["tick"], e["target"]) for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [(3, t1), (6, t2)])
+
+        # 2) W=2 < R=6: switching immediately after T1=3 keeps u.ready=9 (no dropped cooldown).
+        w, a, t1, t2 = make({"windup": 0.5, "reload": 1.5}, hz=4)
+        w.issue({1: [Order(a, "attack", w.contact_id(1, t1))]})
+        for _ in range(3):
+            w.step()
+        w.issue({1: [Order(a, "attack", w.contact_id(1, t2))]})
+        for _ in range(7):
+            w.step()
+        fires = [(e["tick"], e["target"]) for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [(3, t1), (9, t2)])
+
+        # 3) W=2 < R=6: switching late (after tick 8, right before ready=9) still pays full windup -> tick 11.
+        w, a, t1, t2 = make({"windup": 0.5, "reload": 1.5}, hz=4)
+        w.issue({1: [Order(a, "attack", w.contact_id(1, t1))]})
+        for _ in range(8):
+            w.step()
+        w.issue({1: [Order(a, "attack", w.contact_id(1, t2))]})
+        for _ in range(4):
+            w.step()
+        fires = [(e["tick"], e["target"]) for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [(3, t1), (11, t2)])
+
+        # 4) Auto-switch under guard when t1 dies on T1=3 (W=2, R=2): t2 acquired on tick 4 -> fires tick 6.
+        w, a, t1, t2 = make({"windup": 0.5, "reload": 0.5, "attack": 10}, hz=4)
+        w.units[t1].hp = 10
+        w.issue({1: [Order(a, "guard")]})
+        for _ in range(7):
+            w.step()
+        fires = [(e["tick"], e["target"]) for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [(3, t1), (6, t2)])
+
+    def test_out_of_range_lost_sight_retreat_and_sneaky_reorders_reset_windup_keep_cooldown(self):
+        def make_world(attacker_cfg, target_cfg=None, *, pos_a=(10.0, 10.0), pos_b=(14.5, 10.0), hz=4):
+            base_a = dict(hp=100, speed=1.0, sight=10.0, radius=0.25, attack=10, reach=5.0,
+                          minimum=0.0, reload=0.5, windup=0.5, projectile=0.0, accuracy=1.0, shots=1)
+            base_b = dict(hp=1000, speed=4.0, sight=10.0, radius=0.25, attack=0, reach=0.0, reload=2.0)
+            rules = Rules.from_dict({
+                "schema": "sim.rules.v1",
+                "label": "synthetic-interrupt",
+                "types": {
+                    "attacker": {**base_a, **attacker_cfg},
+                    "target": {**base_b, **(target_cfg or {})},
+                    "crew": dict(hp=50, speed=4.0, sight=5.0, radius=0.25, attack=0, reach=0.0, reload=2.0),
+                },
+                "techs": {},
+            })
+            w = World(Grid.plain(40, 24), [Slot(1), Slot(2)], rules=rules, hz=hz, limit_s=120)
+            a = w.spawn(1, "attacker", pos_a)
+            b = w.spawn(2, "target", pos_b)
+            return w, a, b
+
+        # 1) Target leaves max reach on tick 4 and returns on tick 5 (W=2, R=2, speed_a=0):
+        # T1=3; tick 4 moves b to x=15.5 (d=5.0); tick 5 plan sees b out of reach and clears aiming
+        # while b moves back to x=14.5; tick 6 re-acquires -> windup=8, fires tick 8 (not tick 5).
+        w, a, b = make_world({"speed": 0.0, "reach": 4.0, "windup": 0.5, "reload": 0.5},
+                             {"speed": 4.0}, pos_b=(14.5, 10.0))
+        w.issue({1: [Order(a, "attack", w.contact_id(1, b))]})
+        for _ in range(3):
+            w.step()
+        w.step({2: [Order(b, "move", point=(15.5, 10.0))]})
+        w.step({2: [Order(b, "move", point=(14.5, 10.0))]})
+        self.assertEqual((w.units[a].aiming, w.units[a].windup), (0, 0))
+        for _ in range(3):
+            w.step()
+        fires = [e["tick"] for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [3, 8])
+
+        # 1b) Target leaves max reach and returns while reload cooldown (R=8, W=2) is still active:
+        # T1=3, ready=11; re-acquires at tick 6 (windup=8), still waits until ready=11.
+        w, a, b = make_world({"speed": 0.0, "reach": 4.0, "windup": 0.5, "reload": 2.0},
+                             {"speed": 4.0}, pos_b=(14.5, 10.0))
+        w.issue({1: [Order(a, "attack", w.contact_id(1, b))]})
+        for _ in range(3):
+            w.step()
+        w.step({2: [Order(b, "move", point=(15.5, 10.0))]})
+        w.step({2: [Order(b, "move", point=(14.5, 10.0))]})
+        for _ in range(6):
+            w.step()
+        fires = [e["tick"] for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [3, 11])
+
+        # 2) Target lost from sight and returns (W=2, R=4): loses aiming and keeps cooldown.
+        w, a, b = make_world({"speed": 0.0, "sight": 5.0, "reach": 5.0, "windup": 0.5, "reload": 1.0},
+                             {"speed": 4.0}, pos_b=(14.5, 10.0))
+        w.issue({1: [Order(a, "guard")]})
+        for _ in range(3):
+            w.step()
+        # Tick 4 moves b to x=15.5 (dist 5.5 > sight 5.0 -> invisible on tick 5).
+        w.step({2: [Order(b, "move", point=(15.5, 10.0))]})
+        w.step({2: [Order(b, "move", point=(14.5, 10.0))]})
+        self.assertEqual((w.units[a].aiming, w.units[a].windup), (0, 0))
+        # Tick 6 sees b again -> windup=8 >= ready=7 -> fires tick 8 (not tick 7).
+        for _ in range(3):
+            w.step()
+        fires = [e["tick"] for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [3, 8])
+
+        # 3) Forced minimum-range retreat after T1 (W=2, R=2): stepping inside minimum clears aiming,
+        # retreating back to d >= minimum pays full windup W=2.
+        w, a, b = make_world({"speed": 2.0, "minimum": 1.0, "reach": 5.0, "windup": 0.5, "reload": 0.5},
+                             {"speed": 4.0}, pos_b=(11.5, 10.0))
+        w.issue({1: [Order(a, "attack", w.contact_id(1, b))]})
+        for _ in range(3):
+            w.step()
+        # Tick 3 fired; tick 4 b dives to x=11.0 (d=0.5 < minimum=1.0).
+        w.step({2: [Order(b, "move", point=(11.0, 10.0))]})
+        # Tick 5 plan sees d=0.5 < 1.0 -> clears aiming/windup and retreats 0.5 to x=9.5 (d=1.0).
+        w.step()
+        self.assertEqual((w.units[a].aiming, w.units[a].windup), (0, 0))
+        # Tick 6 sees d=1.0 -> acquires target (windup = 6 + 2 = 8), fires tick 8.
+        for _ in range(3):
+            w.step()
+        fires = [e["tick"] for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [3, 8])
+
+        # 4) Manual kite retreat (attack -> move -> attack): keeps cooldown when returning early,
+        # and still pays full windup when returning after cooldown.
+        for move_ticks, want_t2 in ((1, 9), (6, 12)):
+            with self.subTest(kite_move_ticks=move_ticks):
+                w, a, b = make_world({"speed": 1.0, "reach": 8.0, "windup": 0.5, "reload": 1.5},
+                                     {"speed": 0.0}, pos_b=(14.5, 10.0))
+                cid = w.contact_id(1, b)
+                w.issue({1: [Order(a, "attack", cid)]})
+                for _ in range(3):
+                    w.step()  # T1=3, ready=9
+                w.issue({1: [Order(a, "move", point=(6.0, 10.0))]})
+                for _ in range(move_ticks):
+                    w.step()
+                self.assertEqual((w.units[a].aiming, w.units[a].windup, w.units[a].ready), (0, 0, 9))
+                w.issue({1: [Order(a, "attack", cid)]})
+                for _ in range(want_t2 - 3 - move_ticks):
+                    w.step()
+                fires = [e["tick"] for e in w.events if e["event"] == "fire"]
+                self.assertEqual(fires, [3, want_t2])
+
+        # 5) Sneaky same-tick reorder (attack -> idle -> attack, and attack -> guard):
+        # Never grants free windup (fires at T1+1+W=6 instead of T1+W=5) and never drops cooldown.
+        for sneaky_seq, reload_s, want_t2 in (
+            (("idle", "attack"), 0.5, 6),   # W=2, R=2: re-acquires on tick 4 -> 4+2=6
+            (("guard",), 0.5, 6),           # W=2, R=2: switching to guard re-acquires -> 6
+            (("idle", "attack"), 1.5, 9),   # W=2, R=6: keeps ready=9
+        ):
+            with self.subTest(sneaky=sneaky_seq, reload=reload_s):
+                w, a, b = make_world({"speed": 0.0, "windup": 0.5, "reload": reload_s},
+                                     {"speed": 0.0}, pos_b=(14.5, 10.0))
+                cid = w.contact_id(1, b)
+                w.issue({1: [Order(a, "attack", cid)]})
+                for _ in range(3):
+                    w.step()
+                for verb in sneaky_seq:
+                    order = Order(a, "attack", cid) if verb == "attack" else Order(a, verb)
+                    w.issue({1: [order]})
+                for _ in range(want_t2 - 3):
+                    w.step()
+                fires = [e["tick"] for e in w.events if e["event"] == "fire"]
+                self.assertEqual(fires, [3, want_t2])
+
+        # 6) Disarming a needs_crew tower via unload clears aiming/windup while keeping ready,
+        # and re-boarding pays full windup again.
+        w, a, b = make_world(
+            {"footprint": 2, "speed": 0.0, "pop": 0, "garrison": 5, "needs_crew": True,
+             "reach": 8.0, "windup": 0.5, "reload": 0.5},
+            {"speed": 0.0}, pos_a=(10.0, 10.0), pos_b=(14.5, 10.0),
+        )
+        w.units[a].capacity_used = 1
+        crew = w.spawn(1, "crew", (10.0, 13.0))
+        w.units[crew].inside = a
+        w.issue({1: [Order(a, "attack", w.contact_id(1, b))]})
+        for _ in range(3):
+            w.step()
+        self.assertEqual([e["tick"] for e in w.events if e["event"] == "fire"], [3])
+        w.issue({1: [Order(a, "unload", point=(10.0, 11.5))]})
+        w.step()  # tick 4: disarmed -> aiming/windup cleared
+        self.assertEqual((w.units[a].aiming, w.units[a].windup, w.units[a].ready), (0, 0, 5))
+        w.issue({1: [Order(crew, "board", a)]})
+        for _ in range(5):
+            w.step()
+        # Tick 5 crew boards (tower still unarmed during plan on tick 5, boarded by economy.plan);
+        # tick 6 tower armed again -> starts windup (6 + 2 = 8) -> fires on tick 8.
+        fires = [e["tick"] for e in w.events if e["event"] == "fire"]
+        self.assertEqual(fires, [3, 8])
+
+    def test_minimum_range_tolerance_covers_can_fire_guard_and_assault(self):
+        spec = {"minimum": 1.0, "reach": 5.0, "speed": 1.0, "reload": 1.0, "projectile": 4.0}
+        # Exact d == 1.0 underflow (0.9999999999999998) vs strictly inside (1.0 - 1e-6).
+        for label, pos_a, pos_b, allow in (
+            ("axis_underflow", (1.3, 10.0), (2.8, 10.0), True),
+            ("diag_underflow", (10.0, 10.0), (10.9, 11.2), True),
+            ("strictly_inside", (10.0, 10.0), (11.5 - 1e-6, 10.0), False),
+        ):
+            with self.subTest(case=label):
+                w, a, b, fires_guard, _ = _run(spec, hz=4, pos_a=pos_a, pos_b=pos_b, steps=4, verb="guard")
+                d = separation(w.units[a], w.units[b], w.spec(w.units[a]), w.spec(w.units[b]))
+                self.assertEqual(can_fire(w.units[a], w.units[b], w.spec(w.units[a]), w.spec(w.units[b])), allow)
+                if allow:
+                    self.assertLess(d, 1.0)
+                    self.assertEqual(fires_guard[:1], [(1, 1, 2)])
+                else:
+                    self.assertEqual(fires_guard, [])
+
+                # Assault (auto-target + active pursuit/retreat) also honors the 1e-8 minimum tolerance.
+                rules = Rules.from_dict({
+                    "schema": "sim.rules.v1",
+                    "label": "synthetic-assault-min",
+                    "types": {
+                        "attacker": dict(hp=100, sight=20.0, radius=0.25, attack=10,
+                                         windup=0.0, accuracy=1.0, shots=1, **spec),
+                        "target": dict(hp=1000, speed=0.0, sight=10.0, radius=0.25,
+                                       attack=0, reach=0.0, reload=2.0),
+                    },
+                    "techs": {},
+                })
+                wa = World(Grid.plain(32, 24), [Slot(1), Slot(2)], rules=rules, hz=4, limit_s=30)
+                ua = wa.spawn(1, "attacker", pos_a)
+                wa.spawn(2, "target", pos_b)
+                wa.issue({1: [Order(ua, "assault", point=(20.0, 10.0))]})
+                for _ in range(3):
+                    wa.step()
+                fires_assault = [(e["tick"], e["flight_ticks"], e["impact"])
+                                 for e in wa.events if e["event"] == "fire"]
+                if allow:
+                    self.assertEqual(fires_assault[:1], [(1, 1, 2)])
+                    self.assertEqual(wa.units[ua].pos, pos_a)
+                else:
+                    self.assertNotEqual(wa.units[ua].pos, pos_a)
+                    self.assertEqual(fires_assault[0][0], 2)
 
 
 if __name__ == "__main__":
