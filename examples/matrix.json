@@ -1,0 +1,49 @@
+{
+  "schema": "sim.matrix.v1",
+  "label": "research-paired-smoke-v1 (illustrative, uncalibrated)",
+  "profiles": ["default"],
+  "seeds": {
+    "dev": [11],
+    "holdout": [17]
+  },
+  "cases": [
+    {
+      "id": "two_vs_one",
+      "mode": "match",
+      "maps": ["open", "coast"],
+      "teams": [1, 1, 2],
+      "strategies": ["rush", "balanced", "boom"],
+      "seats": ["ally_a", "ally_b", "solo"],
+      "rotations": [0, 1],
+      "mirrors": [false, true],
+      "limit_s": 24,
+      "hz": 2,
+      "interval": 3
+    },
+    {
+      "id": "ffa_three",
+      "mode": "match",
+      "maps": ["open"],
+      "teams": [null, null, null],
+      "strategies": ["rush", "balanced", "boom"],
+      "rotations": "all",
+      "mirrors": [false],
+      "limit_s": 18,
+      "hz": 2,
+      "interval": 3
+    },
+    {
+      "id": "skirmish_arena",
+      "mode": "arena",
+      "maps": [
+        {"id": "field", "terrain": "open", "jitter": 0.12},
+        {"id": "narrow", "terrain": "choke", "gap": 3, "jitter": 0.12}
+      ],
+      "left": {"roster": "knight:3", "tactic": "charge"},
+      "right": {"roster": "pikeman:5,archer:2", "tactic": "focus"},
+      "limit_s": 60,
+      "hz": 4,
+      "interval": 1
+    }
+  ]
+}
