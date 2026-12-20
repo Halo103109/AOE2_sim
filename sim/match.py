@@ -13,7 +13,7 @@ from .run import run
 from .settlement import Governor
 from .world import World
 
-TERRAINS = ("open", "coast")
+TERRAINS = ("open", "coast", "islands")
 
 
 @dataclass(frozen=True)
@@ -97,13 +97,17 @@ def _validate(book, rules, plans):
         raise ValueError(f"missing upgrades: {sorted(missing)}")
 
 
-def _layout(cfg, reverse):
-    """Open ground on a ring, or a single continuous coast. No hidden spawn query."""
+def _layout(cfg, reverse, book=None):
+    """Open ring, continuous coast, or a separate island for every start."""
     n = len(cfg.teams)
-    if cfg.terrain == "coast":
+    if cfg.terrain == "islands":
+        from .islands import layout
+
+        grid, points = layout(n, cfg.spacing, (book or {}).get("islands", {}))
+    elif cfg.terrain == "coast":
         width = 32 + (n - 1) * cfg.spacing
-        grid = Grid.plain(width, 36, water_y=20)
         points = [(16 + i * cfg.spacing, 15) for i in range(n)]
+        grid = Grid.plain(width, 36, water_y=20)
     else:
         r = cfg.spacing / (2 * sin(tau / (2 * n)))
         size = ceil(r) + 16
@@ -123,7 +127,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
     book = openings(book)
     plans = cfg.strategies or (book["default"],) * len(cfg.teams)
     _validate(book, rules, plans)
-    grid, homes = _layout(cfg, reverse)
+    grid, homes = _layout(cfg, reverse, book)
 
     def inward(x):
         return 1 if (x < grid.width / 2 or (x == grid.width / 2 and not reverse)) else -1
@@ -148,6 +152,11 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         limit_s=cfg.limit_s,
         victory="conquest",
     )
+    policy = Governor
+    if cfg.terrain == "islands":
+        from .islands import IslandGovernor
+
+        policy = IslandGovernor
     control = {}
     # A shared offset makes resource variation paired even under left-right reversal.
     offset = w.rng("sites").choice((-1, 0, 1))
@@ -166,14 +175,14 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         for row, amount in zip(book["sites"], amounts):
             kind, dx, dy, _, *media = row
             medium = media[0] if media else "land"
-            if medium == "water" and cfg.terrain != "coast":
+            if medium == "water" and cfg.terrain == "open":
                 continue
             shift = offset if abs(dx) >= 5 else 0
             w.resource(kind, (x + orient * (dx + shift), y + dy), amount, medium=medium)
         rivals = [pos for i, pos in homes.items() if not w.allied(i, k)]
         rivals.sort(key=lambda pos: dist(pos, (x, y)))
         # Only public terrain, starting locations and rules cross the policy boundary.
-        control[k] = Governor(grid.rows, rules, book, plan, homes[k], rivals, cfg.cap, orient)
+        control[k] = policy(grid.rows, rules, book, plan, homes[k], rivals, cfg.cap, orient)
     return w, control
 
 

@@ -10,6 +10,7 @@
 
 ```powershell
 py -3.11 -m sim match --strategies boom,balanced --seed 9 --seconds 3600
+py -3.11 -m sim match --terrain islands --teams 1,1,2 --strategies rush,boom,balanced --seed 82171 --rotation 1 --seconds 3600
 py -3.11 -m sim match --teams 1,1,2 --strategies rush,balanced,boom --terrain coast --seed 21 --output build/three.json
 py -3.11 -m sim match --teams=-,-,- --seed 22 --reverse --seconds 3300
 py -3.11 -m sim match --openings sim/openings.json --stock 200,200,100,150 --interval 3 --cap 100 --trace --output build/full.json
@@ -33,6 +34,21 @@ print(result["status"], result["players"]["3"]["era_s"])
 ```
 
 输出含每席位的实际升代时间 `era_s`、已建成建筑 `built`、训练、损失、峰值人口和资源收支。计数保留已建成后被摧毁的建筑。`--trace` 另存命令、接单、实际交付、生产与伤害事件。原始策略没有读写游戏和训练代码的接口。方向平局随本方朝向处理。`Slot.facing` 可设为 `1` 或 `-1`，手工场景默认为 `0`。后续见[批量对照](batch.md)和[常规测试](tests/test_match.py)。
+
+## 岛屿对局
+
+`--terrain islands` 为每席生成独立岛屿。所有水域相连，陆上没有通往对手的通道。双方都从普通开局开始。示例控制器复用常规采集和建造规则，按本席已知情况造船、调集乘员、登陆、尝试返航。运输船只有实际靠岸才装卸。敌岛资源不会吸引本岛的村民。席位较多时船队轮流选择对手出生岛，航程会变长。
+
+可以在开局册里加入下面两组可选配置，或用 Python 修改 `openings()` 返回的副本。默认选用每席一艘运输船，发船门槛 3 人，等待超时允许带着现有乘员出发。`escort` 表示下单前已有的军舰数量，不保证这些军舰会贴身护航。在岸外只依据本方观察和旧目击重新选点。
+
+```json
+{
+  "islands": {"half_width": 11, "depth": 18, "north_water": 2, "south_water": 16, "edge_water": 5},
+  "crossing": {"enabled": true, "carrier": "transport", "party": 3, "min_age": 2, "wait_s": 36, "escort": 1}
+}
+```
+
+`--spacing` 需要大于岛宽，即 `2 * half_width`，才能留出水道。`enabled=false` 禁用示例控制器的运输船计划，战舰与渔船仍可生产。`carrier` 可换为规则内由本方港口生产且能载人的船。`party` 不能超过该船容量。此开局面向小图开发，炮舰可能覆盖整座岛的经济区，扩大岛屿的影响应独立验证。详见[可独立运行的岛屿测试](tests/test_islands.py)。
 
 ## 自选兵种对战
 
