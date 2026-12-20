@@ -87,13 +87,34 @@ def _launch(w, u, target, spec, them):
     delay = max(1, w.ticks(d/spec.projectile)) if spec.projectile else 0
     reach = (them.footprint / 2 if them.footprint else them.radius) + .2
     shots = spec.shots + u.capacity_used // 2
+    bf = getattr(w, "battlefield", None)
+    shot_cls = Shot
+    if bf is not None:
+        try:
+            from .battlefield import Battlefield, FieldShot
+        except ModuleNotFoundError as exc:
+            if exc.name == f"{__package__}.battlefield":
+                bf = None
+            else:
+                raise
+        else:
+            if not isinstance(bf, Battlefield):
+                bf = None
+            elif u.kind in bf.weapons:
+                shot_cls = FieldShot
     # Chance belongs to the attacker. Firing elsewhere does not shift this stream.
     for _ in range(shots):
         u.shot_no += 1
         hit = spec.accuracy == 1 or w.rng(f"shot:{u.id}").random() < spec.accuracy
-        w.shots.append(Shot(w.tick+delay, u.id, u.owner, u.kind, target.id,
-                            damage(spec, them) if hit else 0, target.pos,
-                            reach if spec.projectile else -1))
+        base = damage(spec, them) if hit else 0
+        if bf is not None:
+            base = bf.adjust(w, u, target, base)
+        if shot_cls is Shot:
+            w.shots.append(Shot(w.tick+delay, u.id, u.owner, u.kind, target.id,
+                                base, target.pos, reach if spec.projectile else -1))
+        else:
+            w.shots.append(shot_cls(w.tick+delay, u.id, u.owner, u.kind, target.id,
+                                    base, target.pos, reach if spec.projectile else -1, spec))
     u.ready = w.tick + w.ticks(spec.reload)
     u.windup = u.aiming = 0
     w.event("fire", u.id, target=target.id, shots=shots, impact=w.tick+delay,
@@ -316,6 +337,18 @@ def move(w, moves, *, sidestep=True):
 
 
 def resolve(w):
+    bf = getattr(w, "battlefield", None)
+    if bf is not None:
+        try:
+            from .battlefield import Battlefield
+        except ModuleNotFoundError as exc:
+            if exc.name == f"{__package__}.battlefield":
+                bf = None
+            else:
+                raise
+        else:
+            if not isinstance(bf, Battlefield):
+                bf = None
     due = defaultdict(list)
     pending = []
     for shot in w.shots:
@@ -328,6 +361,9 @@ def resolve(w):
             w.event("miss", shot.source, target=shot.target)
         else:
             due[target.id].append(shot)
+        if bf is not None:
+            for extra in bf.splash(w, shot, attacker=getattr(shot, "attacker", None)):
+                due[extra.target].append(extra)
     w.shots = pending
     fallen = []
     for key, hits in due.items():
