@@ -142,6 +142,7 @@ world.grid.set_forest(active_forest)
 
 ```bash
 python3 -E -S -B -m unittest discover -s sim/tests -p 'test_landscape*.py' -v
+python3 -E -S -B -m unittest discover -s sim/tests -p 'test_field_camps*.py' -v
 python3 -E -S -B -m unittest sim.tests.test_navigation sim.tests.test_symmetry sim.tests.test_islands sim.tests.test_match sim.tests.test_world -v
 ```
 
@@ -149,6 +150,7 @@ python3 -E -S -B -m unittest sim.tests.test_navigation sim.tests.test_symmetry s
 
 - **资源注册顺序**：`World.resource` 会校验 `grid.allows(pos, medium)`，因此主控须先注册 `blocks=True` 节点，再调用 `w.grid.set_forest(...)` 与各席 `w.routes[seat].set_forest(...)`。
 - **同席可见层**：本模块仅提供 `Grid.set_forest(cells)` 底层障碍更新接口。不得把裁判层的动态森林集合整体拷贝到每席 `w.routes[seat]`；各席只应得到自己观测到的森林格，森林出现与枯竭在迷雾中的分席同步（只向观测到变化的席位更新对应森林格）全部由主干 `World._refresh` 接线实现。
-- **建筑指令与浅滩**：`Grid.place` 已通过 `Grid.buildable` 拒绝在 `=` 上落盘；但本任务未改动的 `sim/economy.py`（`_foundation`）与 `sim/settlement.py`（`Decisions.site`）目前仍检查 `grid.open`，主干接线时应改为检查 `grid.buildable`，以免建造命令先扣款后触发 `Grid.place` 异常。
-- **高程消费与渲染**：`Grid.heights` 与 `Grid.elevation(point)` 仅提供离散非负整数高程查询；高地战斗加成与查看器可视化由对应模块单独接入。
-- **河道适用地形**：`river` 仅在 `terrain="open"` 生效；在 `coast` 与 `islands` 复用同一份推荐 JSON 时会自动跳过内陆河道，以免改变 `Governor.shore` 或破坏岛屿隔离。
+- **建筑指令与浅滩**：`Grid.place` 与 `sim/settlement.py`（`Decisions.site`）已通过 `Grid.buildable` 排除在 `=` 浅滩上落盘，同时保留 `=` 作为陆海双通可通行格（如船坞临岸判定、建造接近与疏散寻路仍用 `Grid.open`）。`sim/economy.py`（`_foundation`）的建造时校验由主控另接。
+- **林地分块与远端补营**：`sim/settlement.py`（`Decisions.build`）在判定远端补营时，对已知、未枯竭、非农田、安全且未被现有营地覆盖的相邻同类陆地节点求和并与 `min_remaining` 比较；由此在启用 `landscape` 林地（单树 100 木低于默认 220）时能正常在远端补建伐木场，且不读取迷雾中未见资源、不计入危险区域或农田，建营后已覆盖树群不再重复触发补营。
+- **高程消费与渲染**：`Grid.heights` 与 `Grid.elevation(point)` 仅提供离散非负整数高程查询；高地战斗加成已在 `sim/combat.py` 中经由 `Battlefield.adjust` 接入，查看器可视化由对应模块单独接入。
+- **河道适用地形与海岸判定**：`river` 仅在 `terrain="open"` 生效；在 `coast` 与 `islands` 复用同一份推荐 JSON 时会自动跳过内陆河道。`sim/settlement.py` 的 `Governor` 支持读取主控可选传入的 `book.get("terrain_kind")`（`"open"` / `"coast"` / `"islands"`），即使未传也会区分标准南岸海线与 `open` 穿图河道，不会将第 0 行或中段河道误判为海岸而派发船坞/造船命令。
