@@ -1,6 +1,6 @@
 # 系统分派：终局、交换、关系、施工、采集、目标与战场
 
-[入口](systems.py) · [测试](tests/test_world_systems.py) · [整合测试](tests/test_integrated_economy.py) · [目标整合测试](tests/test_integrated_goals.py) · [终局](endgame.md)（其中关于 `kill` 模式不调用回调的说法已由本页取代）· [交换](exchange.md) · [关系](relations.py) · [施工](construction.md) · [采集](harvest.md) · [目标](objectives.md) · [战场](battlefield.md)
+[入口](systems.py) · [测试](tests/test_world_systems.py) · [整合测试](tests/test_integrated_economy.py) · [目标整合测试](tests/test_integrated_goals.py) · [战场战斗测试](tests/test_field_combat.py) · [终局](endgame.md) · [交换](exchange.md) · [关系](relations.py) · [施工](construction.md) · [采集](harvest.md) · [目标](objectives.md) · [战场](battlefield.md)
 
 `World(..., systems=None)` 的默认值保持原有引擎不变。传入非空字典后，World 会为字典中的每个键挂接一个模块实例。目前接入七个真实模块：
 
@@ -14,9 +14,9 @@
 | `objectives` | `sim.objectives.Objectives` | [objectives.md](objectives.md) 中的 JSON | `w.objectives` |
 | `battlefield` | `sim.battlefield.Battlefield` | [battlefield.md](battlefield.md) 中的 JSON | `w.battlefield` |
 
-`w.construction`、`w.harvest`、`w.objectives`、`w.battlefield` 在未启用时为 `None`。它们只是指向 `w.systems` 中同一实例的别名：内核只经 `w.systems` 分派，事后给这些属性赋值不会增加任何钩子（独立模块测试中手工挂接的做法因此保持原样）。
+`w.construction`、`w.harvest`、`w.objectives`、`w.battlefield` 在未启用时为 `None`，启用后指向 `w.systems` 中对应实例。`World` 与 `economy` 仅经 `w.systems` 分派命令、规划、移除回调、结算、审计与视图，事后给 `w.construction`、`w.harvest`、`w.objectives` 赋值不会接入这些钩子。`sim.combat` 的地势修正与溅射直接读取 `w.battlefield`（要求为 `Battlefield` 实例），`heal` 命令和治疗规划仍经 `w.systems` 分派。
 
-子配置为 `null` 或 `{}` 时使用该模块的默认值；`harvest` 为空或只含 `farm_sources` 时使用 `harvest.default_config()`。出现未知键、非字典值或非法子配置时，构造 World 会直接抛出 `ValueError`。四个新模块的子配置必须是内联 JSON 对象或 `null`：字符串（例如文件路径）一律拒绝，不读文件、不导入模块。依赖规则和地图的配置在 World 有了席位后立即检查（`Systems.bind`）：`farm_sources` 的键必须是规则中的专用供给建筑，来源须接受其资源与介质；目标配置的兵种、建筑与坐标须与规则、地图相符。依赖规则的终局配置在第一拍检查，同样会抛出异常。所有异常都不会被吞掉。
+子配置为 `null` 或 `{}` 时使用对应模块默认值，`harvest` 为空或只含 `farm_sources` 时使用 `harvest.default_config()`。出现未知键、非字典值或非法子配置时，构造 `World` 会直接抛出 `ValueError`。各模块子配置均须为内联 JSON 对象或 `null`，字符串（例如文件路径）一律拒绝，不读文件，不导入模块。依赖规则和地图的配置在 `World` 建立席位后立即经 `Systems.bind` 检查，`farm_sources` 的键须为规则中的专用供给建筑且来源接受其资源与介质，目标配置的兵种、建筑与坐标须与规则和地图相符。依赖规则的终局配置在第一拍检查，非法时同样抛出异常。所有异常都不会被吞掉。
 
 只启用 `objectives` 而没有 `endgame` 时，系统自动挂接 `Endgame({})`（沿用 `World.victory`），保证目标达成一定有人结算；此时也就开放了 `resign` 命令。沙盒模式按惯例不因目标提前结束。
 
@@ -35,6 +35,31 @@
 - `Arena` 增加可选字段 `systems`。为 `None` 时，`arena.play` 的 `settings` 和 Session 规格中都不写入这个键，因此已有记录的摘要不变。
 - `Session` 把这些配置原样嵌入规格，跨进程保存和读取时会重建相同的系统。决策间隔和冻结时钟的行为不变。
 
+## 最小多席示例
+
+在仓库根目录可直接运行以下三席（2 对 1）脚本，验证系统分派、市场买入、伙伴治疗、采集登记、据点结算与复式审计。
+
+```python
+from sim import Grid, Order, Rules, Slot, World
+from sim.economy import audit
+
+slots = [Slot(1, team=1, stock=(300, 300, 300, 0), age=3),
+         Slot(2, team=1, stock=(300, 300, 300, 0), age=3), Slot(3, age=3)]
+cfg = {"endgame": {"detail": True}, "exchange": {}, "relations": {"shared_vision": True},
+       "construction": {}, "harvest": {}, "battlefield": {"healers": {"monk": {"range": 2.0, "rate": 4.0}}},
+       "objectives": {"sites": [{"id": 1, "pos": [16.0, 10.0]}], "site_rules": {"capture_s": 1.0, "hold_s": 2.0}}}
+w = World(Grid.plain(32, 20), slots, rules=Rules.load("sim/standard.json"), victory="conquest", limit_s=30, systems=cfg)
+for k, pos in ((1, (8, 4)), (2, (8, 16)), (3, (28, 16))):
+    w.spawn(k, "town_center", pos)
+m1, monk, ally = w.spawn(1, "market", (4, 4)), w.spawn(1, "monk", (12.5, 10.5)), w.spawn(2, "militia", (13.5, 10.5), hp=20)
+w.resource("food", (10.5, 4.5), 50, source="berry")
+w.issue({1: [Order(m1, "buy", item="food"), Order(monk, "heal", w.contact_id(1, ally))],
+         2: [Order(ally, "move", point=(16.0, 10.0))]})
+w.advance(until=10)
+audit(w)
+print(w.outcome, w.observe(1).modules, w.units[ally].hp)
+```
+
 ## 唯一的胜利模式与时间上限
 
 挂接了终局模块时，`endgame.victory`（如果设置）决定 `World.victory`，`endgame.time.limit_s`（如果设置）决定 `World.limit`。否则使用 World 构造参数中的值。这样 World、Session 的步进上限和终局判定只有一个有效上限，终局模块在第一拍检查两者一致。
@@ -42,7 +67,7 @@
 ## 每拍流程
 
 1. `World.issue`：模块动词交给 `Systems.command` 处理，其余命令仍由原有逻辑处理。命令被接受后，如果某个商队的 `trade` 命令被别的命令替换，会调用 `Exchange.cancel` 作废这条商路，未送达的货物随之丢失。
-2. `World.step`：命令为 `trade`、`repair`、`take_relic`/`store_relic`/`drop_relic`、`heal` 的单位分别由 `Exchange.plan`、`Construction.plan`、`Objectives.plan`、`Battlefield.plan` 移动（`Systems.planned`），其余单位不变。治疗只读本拍开头统一刷新的视野。
+2. `World.step` 阶段，命令为 `trade`、`repair`、`take_relic`、`store_relic`、`drop_relic`、`heal` 的单位分别由 `Exchange.plan`、`Construction.plan`、`Objectives.plan`、`Battlefield.plan` 移动（`Systems.planned`），其余单位不变。治疗只读本拍开头统一刷新的视野。随后的 `combat._launch` 与 `combat.resolve` 在 `w.battlefield` 为 `Battlefield` 实例时自动调用 `Battlefield.adjust`（读取 `Grid.elevation`）与 `Battlefield.splash`。
 3. `World.kill` 在 `economy.on_death` 之后调用 `World.on_removed(u)`。终局模块清除单位时也调用这个方法；取消施工删除地基后同样调用（不产生死亡事件或战损）。它再分派给 `Exchange`、`Relations`、`Construction`、`Objectives` 的 `on_death`。也就是说，死亡、投降清除与取消地基共用同一个对象移除回调。采集模块不在这里结算，见下文“采集”。
 4. `World._finish`：先调用 `Systems.settle`：`Harvest.finish` 结算腐败与枯竭，`Objectives.finish` 结算圣物、据点、计时与被动收入，并把本拍达标阵营写入 `w.goal_sides`。随后挂接了终局模块时由 `Endgame.finish` 处理投降、淘汰和判定，否则走原有结算。最后 `Systems.finish`：对局尚未结束时调用 `Relations.finish` 提交外交和城门变更（结成同盟或临时休战时清除双方之间的攻击命令和瞄准状态），然后 `Objectives.sync` 按本拍最终视野刷新各席目标记忆。之后的 `observe` 不再改变状态，因此是否观察不影响校验和。
 
@@ -55,7 +80,7 @@
 | `tribute` | 其他在场席位的席位号 | 只能进贡给完全伙伴，即同队或结盟的席位；休战不算。 |
 | `trade` | 本席视野中的站点句柄 | 使用原始裁判 ID 会被拒绝，返回 `no_visible_station`。 |
 | `offer_*` / `accept_*` / `break_*` / `withdraw_offer` / `decline_offer` | 其他在场席位 | `locked_teams` 为真时返回 `teams_locked`。 |
-| `gate_*` | `0` 或伙伴席位 | 只修改关系状态，不接入通行寻路层，寻路由主控另行接入。 |
+| `gate_*` | `0` 或伙伴席位 | `gate_lock` 与 `gate_unlock` 取 `0`，`gate_allow` 与 `gate_revoke` 取在场伙伴席位。目前只修改关系权限状态，动态城门物理通行未接入寻路层，由主控另行实现。 |
 
 `Session` 的人工命令在进入 World 之前还会做一次寻址检查，不合格时抛出 `ValueError`，整批命令都不会推进：`resign` 只能指向本席；`tribute` 和外交命令必须指向其他在场席位；`trade` 必须使用视野中的句柄或本席自己的 ID；`buy`、`sell`、`tribute` 必须带 `item`。
 
@@ -105,15 +130,17 @@
 
 默认 `View` 不变。`Session` 对新动词的寻址检查只在视图的 `modules` 含有对应模块时进行：`repair`/`store_relic` 必须指向本方单位，`cancel_job` 下标不为负，`take_relic` 编号为正，`heal` 目标为本方单位或可见句柄。旧录像的回放不受影响。
 
-## 治疗（battlefield）
+## 战场（battlefield）
 
-只接入实例化、`heal` 命令分派、`plan` 与状态。治疗资格优先用 `World.partner`；未挂接关系模块时它委托 `World.allied`，与同队判断一致。射击、溅射与地势伤害修正由另一份工单接入 `combat.py`；城门权限、地形节点阻挡与开局地形配置由主控接入。
+`World(systems={"battlefield": ...})` 已接入实例化（同步设置 `w.battlefield`）、`heal` 命令分派、`Battlefield.plan` 与状态校验和。`sim/combat.py` 已在 `_launch` 和 `resolve` 中接入 `Battlefield.adjust`（读取 `Grid.elevation` 高程）与 `Battlefield.splash`（配置在 `weapons` 中的兵种发射 `FieldShot` 冻结属性）。治疗资格优先使用 `World.partner`，未挂接关系模块时委托 `World.allied`，与同队判断一致，休战不算伙伴。
+
+动态城门物理通行（`Relations.passable` 接入寻路）、可采伐树木动态阻挡与清除（`Grid.set_forest` 同步）以及开局地形生成（`sim.landscape.layout`）尚未接入 `World` 或 `match.setup`，留待主控另行实现与验收。
 
 ## 审计与校验和
 
 - `economy.audit` 的库存守恒公式增加了 `trade_in - trade_out`，并要求这两项不为负。挂接了交换模块时，还会调用 `Exchange.check` 核对明细账。
 - `economy.audit` 的库存守恒式另含 `+ objective_in`；挂接采集系统时调用 `Harvest.audit`。
-- `World.checksum` 在挂接系统时会包含 `systems`，内容为配置和各模块的完整状态（施工工地与修理账本、采集节点账、目标状态与记忆、战场配置）。未挂接时，校验和的输入字典与原来完全相同。`w.goal_sides` 每拍由目标状态重新计算，不单独入校验和。
+- `World.checksum` 在挂接系统时会包含 `systems`，内容为 `schema`、配置 `settings` 与各模块 `state()` 的完整状态（施工工地与修理账本、采集节点账、目标状态与记忆等，`Battlefield.state()` 返回空字典而其规则保存在 `settings` 中）。未挂接时，校验和的输入字典与原来完全相同。`w.goal_sides` 每拍由目标状态重新计算，不单独入校验和。
 - `run.report` 在挂接系统时增加 `systems` 字段：终局积分榜、交换价格与明细，以及外交条约与邀约。
 
 ## 兼容性

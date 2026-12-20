@@ -1,16 +1,18 @@
 # CORE-07 · 多队投降、征服、奇观与计时胜利
 
-[入口](endgame.py) · [测试](tests/test_endgame_settlement.py) · [模拟器](README.md)
+[入口](endgame.py) · [系统分派](systems.md) · [测试](tests/test_endgame_settlement.py) · [世界系统测试](tests/test_world_systems.py) · [模拟器](README.md)
 
-`sim.endgame.Endgame(config)` 是一个独立的结算模块，负责处理投降、淘汰、奇观持有计时和时间到后的决胜。模块只读写 `World` 的公开状态，不改动 `World`、CLI、存档或胜利配置的接口。它只依赖 Python 3.10+ 标准库和 `sim/` 现有代码，可以随 `sim/` 单独复制。接入 World、CLI 和存档的工作留给主控。
+`sim.endgame.Endgame(config)` 负责处理投降、淘汰、奇观持有计时和时间到后的决胜，已通过 `World(..., systems={"endgame": config})` 接入 `World`、`match.setup`、`scenario.reset`、`Arena` 与 `Session` 存取和回放（只启用 `objectives` 而未配置 `endgame` 时也会自动挂接 `Endgame({})`）。模块只读写 `World` 的公开状态，仅依赖 Python 3.11+ 标准库和 `sim/` 现有代码，可以随 `sim/` 单独复制，也可在独立测试中直接实例化调用。
 
 ## 调用顺序
+
+常规对局直接通过 `World(..., systems={"endgame": config})` 挂接，实例保存在 `w.systems.endgame`。投降通过 `World.issue` 或 `Session.step` 提交 `Order(actor, "resign")`（`actor` 须为本席单位，`target` 取 `0` 或本席席位号，且不能附带 `point` 或 `item`，否则 `World.issue` 返回 `not_own_seat`，`Session` 在进入引擎前抛出 `ValueError`），每拍结束由 `World._finish` 自动调用 `Endgame.finish(w)`。在 `World(systems=...)` 之外单独驱动本模块时，再按以下顺序调用。
 
 ```python
 from sim.endgame import Endgame
 
 eg = Endgame(config)                 # config 为 JSON dict，非法时立即抛出 ValueError
-w._finish = lambda: None             # 主控接入前的做法：关闭 World 自带的结算
+w._finish = lambda: None             # 仅在脱离 World(systems=...) 单独驱动时关闭自带结算
 reason = eg.resign(w, owner)         # 只登记申请，返回 "" 或拒绝理由
 w.step(intents)                      # 全体移动、伤害与经济结算
 eg.finish(w)                         # 处理投降和 defeated，写入 w.outcome 与 w.event
@@ -18,16 +20,17 @@ eg.standings(w)                      # 供裁判端使用的公开结算信息
 eg.state(); Endgame.load(state)      # 完整的 JSON 状态及恢复
 ```
 
-- `finish(w)` 每拍调用一次，放在 `World.step` 的移动、伤害、生产之后，相当于替代原来的 `World._finish`。同一拍重复调用、世界拍数落后于状态、席位或队伍不一致，以及世界已经由别处结算时，都会抛出 `ValueError`，避免不同时间线的状态混在一起。结算完成后再次调用会原样返回 `w.outcome`。
+- `resign(w, owner)` 仅登记申请，接受时返回 `""`，拒绝时返回 `finished`、`disabled`、`sandbox`、`unknown_player`、`defeated` 或 `pending`。
+- `finish(w)` 每拍调用一次，放在 `World.step` 的移动、伤害、生产之后，替代原来的 `World._settle`。同一拍重复调用、世界拍数落后于状态、席位或队伍不一致，以及世界已经由别处结算时，都会抛出 `ValueError`，避免不同时间线的状态混在一起。结算完成后再次调用会原样返回 `w.outcome`。
 - 第一次调用 `finish` 时会对照 `w.rules` 检查依赖规则的配置，包括单位组或兵种名、建筑名、沙盒模式下的非法组合、竞技模式至少要有两方，以及 `time.limit_s` 与 `w.limit` 是否一致。
 
-## 与主控的约定
+## 与 World 的约定
 
-- **时间上限必须统一**：`time.limit_s` 和 `World(limit_s)` 由主控在初始化 World 时从同一个值设置。配置了 `time.limit_s` 时，换算成拍数（`w.ticks(limit_s)`）必须等于 `w.limit`，否则第一次 `finish` 会抛出 `ValueError`。为 `null` 时直接使用 `w.limit`。
-- **清除回调**：`remove` 模式不经过 `World.kill`。每个单位清除时，模块先按 `World.kill` 的方式扣减人口、住房、网格和载具占用，再调用 `economy.on_death`。之后如果 `w` 有可调用的 `on_removed` 方法，就调用 `w.on_removed(unit)`，此时单位已经不在 `w.units` 中。`kill` 模式走 `World.kill`，不调用该回调。
-- **目标控制**：如果 `w.objectives` 存在（不为 `None`），主控要在每拍调用 `finish` 之前，把本拍达成目标的阵营集合写入 `w.goal_sides`，用 `Slot.side` 的整数值表示，即队伍号或单人席位的 `-id`，并且每拍覆盖。出现未知阵营、非整数或非集合值时会抛出 `ValueError`。已出局的阵营会被忽略。没有 `w.objectives` 或处于沙盒模式时，`goal_sides` 不起作用。
-- **附加生产建筑**：判定“生产建筑”和“可恢复经济的建筑”时，除 `Spec.producer` 外，还会计入类型上可选的 `producers` 元组（通过 `getattr(spec, "producers", ())` 读取），没有这个字段的规则不受影响。科技的生产建筑不计入，与原有行为一致。
-- 分支对局时，要把世界和结算器一起复制，用 `deepcopy(w)` 加 `deepcopy(eg)`，或者用 `deepcopy(w)` 加 `Endgame.load(eg.state())`。
+- **时间上限与胜利模式统一**。通过 `World(systems={"endgame": ...})` 挂接时，`endgame.victory` 和 `endgame.time.limit_s` 若已设置会直接作为 `World` 的唯一胜利模式与时间上限。脱离 `Systems` 单独使用时，若配置了 `time.limit_s`，换算成拍数（`w.ticks(limit_s)`）必须等于 `w.limit`，否则第一次 `finish` 会抛出 `ValueError`，为 `null` 时直接使用 `w.limit`。
+- **清除回调**。`remove` 模式不经过 `World.kill`，每个单位清除时先扣减人口、住房、网格和载具占用，再调用 `economy.on_death`，之后若 `w.on_removed` 可调用则调用 `w.on_removed(unit)`（此时单位已移出 `w.units`）。`kill` 模式调用 `World.kill(u, 0, "resigned")`，当前 `World.kill` 在 `economy.on_death` 之后同样经 `type(self).on_removed(self, unit)` 触发回调，因此 `World(systems=...)` 与子类重写均会收到移除通知（仅在实例属性上临时替换 `w.on_removed` 时只有 `remove` 模式会调用它）。
+- **目标控制**。当 `w.objectives` 存在（不为 `None`）且非沙盒模式时，`World._finish` 会先经 `Systems.settle` 运行 `Objectives.finish(w)` 并把本拍达标阵营（`Slot.side` 整数集合）覆盖写入 `w.goal_sides`，再调用 `Endgame.finish(w)`。脱离 `Systems` 单独使用时须由调用方在每次 `finish` 前自行写入 `w.goal_sides`，出现未知阵营、非整数或非集合值时抛出 `ValueError`，已出局阵营会被忽略。
+- **附加生产建筑**。判定“生产建筑”和“可恢复经济的建筑”时，除 `Spec.producer` 外，还会计入类型上可选的 `producers` 元组（通过 `getattr(spec, "producers", ())` 读取），没有这个字段的规则不受影响。科技的生产建筑不计入，与原有行为一致。
+- 分支对局时，通过 `World(systems=...)` 挂接后直接调用 `w.snapshot()` 或 `w.fork()` 即可完整复制。单独驱动时需把世界和结算器一起复制，用 `deepcopy(w)` 加 `deepcopy(eg)`，或者用 `deepcopy(w)` 加 `Endgame.load(eg.state())`。
 
 ## 配置样例
 
@@ -73,7 +76,7 @@ eg.state(); Endgame.load(state)      # 完整的 JSON 状态及恢复
 | `score.aggregate` | `sum` | 队伍得分的合成方式：`sum`、`mean` 或 `max`。不对称组队时可用 `mean` 平衡人数差异。 |
 | `score.margin` | `0` | 与最高分相差不超过该值的队伍视为并列。 |
 
-出现未知键、类型错误（包括用布尔值代替数字）、NaN、无穷大、负的持有时间、空的奇观列表或未知选项时，都会抛出 `ValueError`。沙盒模式不判定胜负，因此不能同时配置奇观或非 `timeout` 的决胜方式。
+出现未知键、类型错误（包括用布尔值代替数字）、NaN、无穷大、负的持有时间、非正的 `time.limit_s`、负的 `score.margin`、空的奇观列表或未知选项时，都会抛出 `ValueError`。沙盒模式不判定胜负，因此不能同时配置奇观或非 `timeout` 的决胜方式。
 
 ## 每拍结算顺序
 
@@ -160,6 +163,6 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_endgame*.py'
 
 - `World` 目前没有转换或夺取建筑的机制。测试中直接改写建筑所有者来模拟这种情况。
 - 积分项只使用 `World` 中已有的统计。击杀归属依赖事件追踪，因此暂不计入。
-- 模块不负责关闭 `World._finish`。主控接入时需要用本模块替换原有结算调用，或在调用前关闭它。
+- 通过 `World(systems={"endgame": ...})` 挂接时，`World._finish` 已自动改由本模块结算。仅在脱离 `Systems` 单独驱动本模块时，才需自行关闭 `World._finish`。
 - 与原有结算唯一的差别：原有结算下，被淘汰席位残留建筑中的科技研究会继续进行。本模块在淘汰时结算所有队列，因此研究会中止。不涉及队列的对局，逐拍结果和事件完全相同。
 - 测试在 `Spec` 已有 `producers` 字段时直接用规则 JSON 设置该字段；在较早的、没有该字段的 `Spec` 上，改用带该字段的子类代替。

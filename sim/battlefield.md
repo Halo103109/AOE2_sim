@@ -1,45 +1,41 @@
 # CORE-06 · 多目标攻城伤害、地势与战地治疗
 
-[实现](battlefield.py) · [测试](tests/test_battlefield.py) · [模拟器](README.md)
+[实现](battlefield.py) · [系统分派](systems.md) · [测试](tests/test_battlefield.py) · [战斗整合测试](tests/test_field_combat.py) · [目标整合测试](tests/test_integrated_goals.py) · [模拟器](README.md)
 
-独立的可配置战场规则扩展，仅依赖 Python 3.10+ 标准库与现有 `sim/` 代码。主控通过 `w.battlefield = Battlefield(config)` 挂载；未传入配置（`None` 或 `{}`）时全部机制保持静默，不改变既有模拟行为。
+可配置的战场规则扩展，仅依赖 Python 3.11+ 标准库与现有 `sim/` 代码。常规用法通过 `World(..., systems={"battlefield": config})` 挂接（同步设置 `w.systems.battlefield` 与 `w.battlefield`），一次性启用地势修正、范围溅射、`heal` 命令、治疗规划与校验和。仅直接赋值 `w.battlefield = Battlefield(config)` 而不配置 `systems` 时，只触发 `sim/combat.py` 中的 `adjust` 与 `splash`，不会接入 `heal` 命令或 `World.checksum()`。未启用或传入空配置 `{}` 时全部机制保持静默，不改变既有模拟行为。
 
-## 主控调用点
+## 接入点与调用顺序
 
 | 方法 | 调用点与接线状态 | 职责与副作用 |
 |---|---|---|
-| `adjust(w, source, target, damage)` | **已接入** `sim.combat._launch`（仅在 `getattr(w, "battlefield", None)` 为 `Battlefield` 实例时启用） | 读取裁判网格 `w.grid.elevation(point)`，即 CORE-03 `Grid(rows, heights=...)` 的真实整数高程（未给 `heights` 的 `Grid` 全为 `0`；兼容没有可调用 `elevation` 的旧网格对象，按 `0` 处理），在发射时按高低地冻结修正伤害；`damage <= 0` 或未启用地势时原样返回 |
-| `splash(w, shot, *, attacker=None)` | **已接入** `sim.combat.resolve`（仅在 `getattr(w, "battlefield", None)` 为 `Battlefield` 实例时启用） | 对每个到期原始弹先完成直接命中/落空判定，再以 `shot.aim` 为落点调用一次 `splash` 返回额外 `tuple[Shot, ...]`（按 `target` 升序）并追加到同一拍的 `due[extra.target]`；**只排除本拍被直击结算的原目标**（躲出 `shot.radius` 或精度落空的原目标仍按普通候选判定），排除 `inside` 驻扎者、逐目标计算防御，**不直接扣血、不递归溅射**。对配置在 `weapons` 中的兵种，`_launch` 生成 `FieldShot`（`frozen=True, slots=True` 的 `Shot` 子类，携带发射时冻结的 `attacker: Spec`），飞行中完成的研究不会改变爆炸伤害；未配置武器或无配置世界仍生成普通 `Shot`，不改变轨迹与 `checksum` |
-| `command(w, u, order)` | 主控 `World._install` 处理 `order.verb == "heal"` 时接入 | 校验施治者、公开句柄与目标合法性；返回 `""` 表示接单，否则返回拒绝原因；`u.order` 一律保存公开句柄 `Order(u.id, "heal", handle)`。**不调用 `w._refresh()`**，只读主控本拍统一冻结的视野 |
-| `plan(w, u, moves)` | 主控 `World.step` 规划阶段处理 `u.order.verb == "heal"` 时接入 | 基于同一份冻结视野校验目标有效性；超出治疗距离时调用 `combat.travel` 靠近，进入距离后逐拍治疗至满血并自动切回 `idle`。**不调用 `w._refresh()`** |
-| `state()` | `World.checksum()` 或快照序列化时 | 返回可 JSON 序列化的持久状态字典；本实现无额外运行时状态，返回 `{}` |
+| `adjust(w, source, target, damage)` | **已接入** `sim.combat._launch`（在 `getattr(w, "battlefield", None)` 为 `Battlefield` 实例时启用） | 读取裁判网格 `w.grid.elevation(point)`，即 `Grid(rows, heights=...)` 的真实整数高程（未给 `heights` 时全为 `0`，兼容没有可调用 `elevation` 的旧网格对象按 `0` 处理），在发射时按高低地冻结修正伤害。`damage <= 0` 或未启用地势时原样返回 |
+| `splash(w, shot, *, attacker=None)` | **已接入** `sim.combat.resolve`（在 `getattr(w, "battlefield", None)` 为 `Battlefield` 实例时启用） | 对每个到期原始弹先完成直接命中或落空判定，再以 `shot.aim` 为落点调用一次 `splash` 返回额外 `tuple[Shot, ...]`（按 `target` 升序）并追加到同一拍的 `due[extra.target]`。**只排除本拍被直击结算的原目标**（躲出 `shot.radius` 或精度落空的原目标仍按普通候选判定），排除 `inside` 驻扎者、逐目标计算防御，**不直接扣血、不递归溅射**。对配置在 `weapons` 中的兵种，`_launch` 生成 `FieldShot`（`frozen=True, slots=True` 的 `Shot` 子类，携带发射时冻结的 `attacker: Spec`），飞行中完成的研究不会改变爆炸伤害。未配置武器或无配置世界仍生成普通 `Shot`，不改变轨迹与 `checksum` |
+| `command(w, u, order)` | **已接入** `World._install`（经 `Systems.command` 处理 `order.verb == "heal"`） | 校验施治者、公开句柄与目标合法性，返回 `""` 表示接单，否则返回拒绝原因。`u.order` 一律保存公开句柄 `Order(u.id, "heal", handle)`，**不调用 `w._refresh()`**，只读本拍统一冻结的视野 |
+| `plan(w, u, moves)` | **已接入** `World.step`（经 `Systems.plan` 处理 `u.order.verb == "heal"`） | 基于同一份冻结视野校验目标有效性，超出治疗距离时调用 `combat.travel` 靠近，进入距离后逐拍治疗至满血并自动切回 `idle`，**不调用 `w._refresh()`** |
+| `state()` | **已接入** `World.checksum()`（经 `Systems.state()`） | 返回可 JSON 序列化的持久状态字典。本实现无额外运行时状态，返回 `{}`，配置随 `Systems.state()["settings"]` 参与摘要 |
 
-主控与战斗层接线：
+当前 `combat.py` 与 `World` 的实际接线如下。
 
 ```python
-# 1. sim/combat.py -> _launch（已内置，按需延迟导入以避免导入环和缺失文件报错）
-# 当 isinstance(getattr(w, "battlefield", None), Battlefield) 时：
+# 1. sim/combat.py -> _launch（已接入，按需延迟导入以避免导入环和缺失文件报错）
+# 当 isinstance(getattr(w, "battlefield", None), Battlefield) 时
 # - 调用 bf.adjust(w, u, target, base) 在发射时冻结地势修正伤害
-# - 若 u.kind in bf.weapons，生成 FieldShot(..., attacker=spec) 冻结武器属性；
+# - 若 u.kind in bf.weapons，生成 FieldShot(..., attacker=spec) 冻结武器属性
 #   否则保持普通 Shot，保证未配置或非溅射武器与旧 checksum 完全一致
 
-# 2. sim/combat.py -> resolve（已内置）
+# 2. sim/combat.py -> resolve（已接入）
 # 对每个到期原始弹先判定直接命中或 miss，再调用一次
 # bf.splash(w, shot, attacker=getattr(shot, "attacker", None))
 # 将额外命中追加到同拍 due[extra.target]（不递归、同拍扣血与阵亡）
 
-# 3. sim/world.py -> _install（由主控另接）
-if kind == "heal":
-    return self.battlefield.command(self, u, order) if getattr(self, "battlefield", None) else "unknown"
-
-# 4. sim/world.py -> step（由主控另接；本拍开头已统一 _refresh，规划阶段不再刷新）
-elif u.order.verb == "heal" and getattr(self, "battlefield", None):
-    self.battlefield.plan(self, u, moves)
+# 3. sim/world.py -> _install 与 step（已接入 sim/systems.py）
+# World(systems={"battlefield": config}) 通过 Systems.command 与 Systems.plan
+# 路由 "heal" 订单与治疗规划，本拍开头已统一 _refresh，规划阶段不再刷新视野
 ```
 
-> **统一冻结视野**：`command()` 与 `plan()` 只读取 `w.players[owner].visible` / `identities` 的当前内容，从不调用 `w._refresh()`。主控须在每拍决策前统一刷新一次视野（与 `observe()` 一致），保证同一拍内所有施治者、所有席位看到的是同一份快照，治疗顺序不会改变别人的可见性。独立测试同样在外层循环中显式调用 `w._refresh()`。
+> **统一冻结视野**。`command()` 与 `plan()` 只读取 `w.players[owner].visible` 与 `identities` 的当前内容，从不调用 `w._refresh()`。`World.issue` 与 `World.step` 会在每拍开头统一刷新一次视野（与 `observe()` 一致），保证同一拍内所有施治者、所有席位看到同一份快照，治疗顺序不会改变别人的可见性。独立测试同样在外层循环中显式调用 `w._refresh()`。
 >
-> **治疗关系**：若 `w` 提供可调用的 `w.partner(a, b)`（例如主控接入外交模块后转发到 `Relations.partner`），治疗资格优先以它判定；否则回退 `w.allied(a, b)`。因此休战（只提供战斗保护）不会被当作结盟而允许治疗。目标所属玩家已出局（`players[owner].defeated`）时一律拒绝。
+> **治疗关系**。治疗资格优先以 `w.partner(a, b)` 判定（启用 `relations` 模块时转发到 `Relations.partner`，未启用时退回 `w.allied(a, b)`），因此休战（只提供战斗保护）不会被当作结盟而允许治疗。目标所属玩家已出局（`players[owner].defeated`）时一律拒绝。
 
 > `World.observe()` 对非 `attack`/`gather` 订单原样透出 `u.order`。因此 `command()` 接收并写入 `u.order` 的目标始终是公开句柄（己方单位用本方 `Own.id`，同队盟友用 `View.visible` 中的 `Contact.id`），不会暴露其他席位的内部裁判编号。
 
@@ -82,7 +78,7 @@ elif u.order.verb == "heal" and getattr(self, "battlefield", None):
 
 | 字段 | 类型 | 必填 | 默认值 | 约束与说明 |
 |---|---|---|---|---|
-| `range` | `float` | 否/是 | 必填 | 须 `>= 0.0`。治疗边缘距离（格），按 `combat.separation` 判定 |
+| `range` | `float` | 是 | — | 须 `>= 0.0`。治疗边缘距离（格），按 `combat.separation` 判定 |
 | `rate` | `float` | 是 | — | 须 `> 0.0`。每秒回复生命值（HP/s），每拍回复 `rate / w.hz` |
 | `self_heal` | `bool` | 否 | `false` | 是否允许治疗自身 |
 | `exclude_groups` | `list[str]` | 否 | `[]` | 额外禁止治疗的兵种分组；`"building"` 与 `"siege"` 始终强制禁止 |
@@ -141,6 +137,7 @@ elif u.order.verb == "heal" and getattr(self, "battlefield", None):
   - `"garrisoned"`：己方目标处于驻扎状态（盟友驻扎不在视野内，返回 `"no_visible_target"`）。
   - `"self_target"`：目标为施治者自身且 `self_heal=False`。
   - `"ineligible_target"`：目标为建筑（含地基）、攻城类（`group == "siege"`）或位于 `exclude_groups` / `exclude_kinds`。
+  - 在 `Session` 启用 `battlefield` 时，手工 `heal` 命令进入 `World` 前要求 `target` 为本方单位 ID 或当前可见接触句柄，否则抛出 `ValueError`。
 - **靠近、治疗与打断**：
   - 接单时若 `u.order != Order(u.id, "heal", handle)` 则调用 `u.assign(...)`；重复下达相同治疗命令不清空已有路径。
   - 每拍 `plan` 按主控冻结的视野重新校验目标合法性；一旦目标阵亡、驻扎、所属玩家出局、伙伴关系解除、在最近一次统一刷新中脱离视野或已满血，立即切换为 `Order(u.id, "idle")`，绝不追踪迷雾位置。
@@ -151,7 +148,7 @@ elif u.order.verb == "heal" and getattr(self, "battlefield", None):
 
 - 地势修正采用单级阶梯倍率，不按高差层数线性叠加，也不提供坡面视线遮挡或射程变化。
 - 现有 `Shot` 不携带发射点坐标与发射高程，因此地势修正仅通过 `adjust()` 作用于主弹丸；`splash()` 不从存活发射者反推高程，确保发射者飞行中移动或阵亡均不影响溅射结果。
-- `FieldShot`（定义于 `sim/battlefield.py`）为 `frozen=True, slots=True` 的 `Shot` 子类，仅增加 `attacker: Spec` 字段；`dataclasses.asdict` 后可由 `World.checksum()` JSON 序列化并支持 `World.fork()` / `deepcopy`。`combat.py` 仅在挂载 `Battlefield` 实例且发射兵种配置于 `weapons` 时构造 `FieldShot`；`World.battlefield` 构造、治疗命令与治疗调度仍由主控 `World` 另接。
+- `FieldShot`（定义于 `sim/battlefield.py`）为 `frozen=True, slots=True` 的 `Shot` 子类，仅增加 `attacker: Spec` 字段（非 `Spec` 会抛出 `ValueError`），`dataclasses.asdict` 后可由 `World.checksum()` JSON 序列化并支持 `World.fork()` 与 `deepcopy`。`combat.py` 在挂载 `Battlefield` 实例且发射兵种配置于 `weapons` 时构造 `FieldShot`，`World(..., systems={"battlefield": ...})` 已统一接入构造、`heal` 命令分发、治疗规划与校验和。
 - `w.grid` 是裁判网格；各席 `w.routes[seat]` 导航层不携带高程，也不参与本模块计算。
 - 范围伤害按瞄准落点 `shot.aim` 结算，不模拟偏射随机落点偏移、障碍物遮挡或三维抛物线弹道。
 - 治疗按每拍固定速率 `rate / w.hz` 结算，未模拟多治疗者同目标递减、治疗冷却蓄力、自动索敌回血或修理建筑/攻城器械。
