@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from types import MappingProxyType
 
+from .growth import Growth, Ripe
 from .model import Node
 from .rules import RESOURCES, digest, integer, number
 
@@ -27,6 +28,7 @@ _SOURCE_KEYS = frozenset({
     "kinds",
     "medium",
     "gatherers",
+    "growth",
     "prep_seconds",
     "rate_multiplier",
     "gatherer_multipliers",
@@ -106,6 +108,7 @@ class SourceSpec:
     gatherer_capacities: tuple[tuple[str, int], ...] = ()
     decay_start: str = "none"
     decay_rate: float = 0.0
+    growth: Growth | None = None
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
@@ -117,6 +120,8 @@ class SourceSpec:
             or len(set(self.kinds)) != len(self.kinds)
         ):
             raise ValueError(f"invalid resource kinds for source {self.name!r}")
+        if self.growth is not None and not isinstance(self.growth, Growth):
+            raise ValueError("expected a growth specification")
         if self.medium not in MEDIA:
             raise ValueError(f"invalid medium {self.medium!r} for source {self.name!r}")
         if self.gatherers is not None:
@@ -197,6 +202,8 @@ class SourceSpec:
             row["gatherers"] = list(self.gatherers)
         if self.gatherer_multipliers:
             row["gatherer_multipliers"] = {k: v for k, v in self.gatherer_multipliers}
+        if self.growth is not None:
+            row["growth"] = self.growth.export()
         if self.gatherer_capacities:
             row["gatherer_capacities"] = {k: v for k, v in self.gatherer_capacities}
         return row
@@ -225,6 +232,7 @@ class _NodeState:
     tick_work_calls: int = 0
     tick_prep_start: Fraction = field(default_factory=lambda: Fraction(0))
     tick_decay_armed: bool = False
+    ripe: Ripe | None = None
 
     def export(self) -> dict:
         return {
@@ -252,6 +260,7 @@ class _NodeState:
             "tick_work_calls": self.tick_work_calls,
             "tick_prep_start": _pair(self.tick_prep_start),
             "tick_decay_armed": self.tick_decay_armed,
+            **({"ripe": self.ripe.export()} if self.ripe is not None else {}),
         }
 
 
@@ -312,6 +321,7 @@ def _parse_source(name: str, raw: dict) -> SourceSpec:
         gatherer_capacities=g_caps,
         decay_start=raw.get("decay_start", "none"),
         decay_rate=raw.get("decay_rate", 0),
+        growth=Growth.parse(raw["growth"]) if "growth" in raw else None,
     )
 
 
@@ -516,6 +526,7 @@ class Harvest:
             kind=node.kind,
             medium=node.medium,
             initial_amount=amount,
+            ripe=Ripe.start(spec.growth, w.tick, amount),
             prep_left=spec.prep_work,
             decay_active=active,
             decay_started_tick=w.tick if active else None,
@@ -574,7 +585,7 @@ class Harvest:
             return base
         return self.sources[entry.source].capacity_for(u.kind, base)
 
-    def work(self, w, u, node: Node, base: int) -> int:
+    def work(self, w, u, node: Node, base: int, *, space: int | None = None) -> int:
         """Return non-negative integer micro-units contributed by ``u`` this tick.
 
         The host converts accumulated work into integer units, deducts ``node.amount``,
@@ -611,7 +622,13 @@ class Harvest:
         entry.prep_left = Fraction(0)
         if spec.decay_start == "after_prep":
             self._arm(w, entry)
-        return (eff * share.numerator) // share.denominator
+        amount = (eff * share.numerator) // share.denominator
+        if entry.ripe is not None:
+            entry.ripe.advance(spec.growth, w, node)
+            if space is None:
+                space = self.capacity(u, node, w.spec(u).capacity) - u.cargo
+            return entry.ripe.limit(amount, u.work, w.hz * MICRO, space)
+        return amount
 
     @staticmethod
     def _arm(w, entry: _NodeState) -> None:
@@ -632,6 +649,10 @@ class Harvest:
         entry = self._nodes.get(node.id)
         if entry is None:
             return
+        if entry.ripe is not None:
+            if entry.ripe.amount < units:
+                raise AssertionError("harvest exceeds ripe stock")
+            entry.ripe.amount -= units
         entry.collected += units
         entry.collected_by_owner[u.owner] = entry.collected_by_owner.get(u.owner, 0) + units
 
@@ -645,6 +666,7 @@ class Harvest:
             return
         spec = self.sources[entry.source]
         entry.renewed += added
+        entry.ripe = Ripe.start(spec.growth, w.tick, node.amount)
         entry.depleted = False
         entry.depleted_tick = None
         entry.prep_left = spec.prep_work
@@ -667,6 +689,8 @@ class Harvest:
         if entry is None:
             return
         entry.destroyed += lost
+        if entry.ripe is not None:
+            entry.ripe.advance(self.sources[entry.source].growth, w, node)
         if node.amount == 0 and not entry.depleted:
             entry.depleted = True
             entry.depleted_tick = w.tick
@@ -728,6 +752,8 @@ class Harvest:
                             "remaining": node.amount,
                         })
 
+            if entry.ripe is not None:
+                entry.ripe.advance(spec.growth, w, node)
             if node.amount == 0 and not entry.depleted:
                 entry.depleted = True
                 entry.depleted_tick = w.tick
@@ -772,6 +798,10 @@ class Harvest:
             if node_id not in w.nodes:
                 raise AssertionError(f"registered node {node_id} missing from world")
             node = w.nodes[node_id]
+            if entry.ripe is not None:
+                limit = min(node.amount, self.sources[entry.source].growth.capacity)
+                if not 0 <= entry.ripe.amount <= limit or entry.ripe.tick > w.tick:
+                    raise AssertionError(f"invalid growth state on node {node_id}")
             if entry.prep_left < 0 or entry.decay_acc < 0:
                 raise AssertionError(f"negative accumulator on node {node_id}")
             if sum(entry.collected_by_owner.values()) != entry.collected:
@@ -817,7 +847,7 @@ class Harvest:
         for key, row in raw_nodes.items():
             if not isinstance(key, str) or not isinstance(row, dict):
                 raise ValueError("invalid node state entry")
-            if set(row) != _NODE_STATE_KEYS:
+            if set(row).difference({"ripe"}) != _NODE_STATE_KEYS:
                 raise ValueError(f"invalid keys in node state {key!r}")
             node_id = row["id"]
             if type(node_id) is not int or str(node_id) != key:
@@ -881,6 +911,11 @@ class Harvest:
                 or (entry.depleted != (entry.depleted_tick is not None))
             ):
                 raise ValueError(f"inconsistent harvest state for node {node_id}")
+            if ("ripe" in row) != (spec.growth is not None):
+                raise ValueError(f"growth state missing or unexpected for node {node_id}")
+            if spec.growth is not None:
+                remaining = entry.initial_amount + entry.renewed - entry.collected - entry.decayed - entry.destroyed
+                entry.ripe = Ripe.load(spec.growth, row["ripe"], remaining, last_finish_tick)
             restored[node_id] = entry
 
         self._nodes = restored
