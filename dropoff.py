@@ -1,4 +1,4 @@
-"""Reachable water dropoff selection and local barrier verification.
+"""Reachable land and water dropoff selection and local barrier verification.
 
 Planning uses only the seat's known route grid (``w.routes[u.owner]``). Actual
 delivery verifies real local passability on ``w.travel_grid(u.owner)``.
@@ -180,8 +180,13 @@ def _truncate_at_berth(start, path, berths, routes, medium):
     return path, goal
 
 
-def select_water_dropoff(w, u, drops, moves, *, reach=0.85):
-    """Deliver immediately if locally unobstructed, else steer toward the best reachable dock.
+def _blocked_key(drops, routes, u):
+    drop_ids = tuple(sorted(v.id for v in drops))
+    return ("dropoff_blocked", drop_ids, routes.revision, floor(u.x), floor(u.y))
+
+
+def select_dropoff(w, u, drops, moves, *, reach=0.85):
+    """Deliver immediately if locally unobstructed, else steer toward the best reachable depot.
 
     Returns the ``depot`` unit when immediate delivery is permitted, or ``None``
     after planning movement (or waiting blocked with cargo preserved).
@@ -189,17 +194,26 @@ def select_water_dropoff(w, u, drops, moves, *, reach=0.85):
     spec = w.spec(u)
     routes = w.routes[u.owner]
     physical = w.travel_grid(u.owner)
-    facing = w.players[u.owner].slot.facing or 1
+    axis = w.players[u.owner].slot.facing
+    facing = axis or 1
 
-    ordered = sorted(
-        drops,
-        key=lambda v: (
-            round(separation(u, v, spec, w.spec(v)), 9),
-            v.x * facing,
-            v.y,
-            v.id,
-        ),
-    )
+    if len(drops) == 1:
+        ordered = drops
+    elif axis:
+        ordered = sorted(
+            drops,
+            key=lambda v: (
+                round(separation(u, v, spec, w.spec(v)), 9),
+                v.x * axis,
+                v.y,
+                v.id,
+            ),
+        )
+    else:
+        ordered = sorted(
+            drops,
+            key=lambda v: (separation(u, v, spec, w.spec(v)), v.id),
+        )
 
     # 1. Immediate delivery check against real physical local passability.
     for depot in ordered:
@@ -209,14 +223,12 @@ def select_water_dropoff(w, u, drops, moves, *, reach=0.85):
         ):
             return depot
 
-    # 2. Reuse cached unreachable state until known obstacles or available docks change.
-    drop_ids = tuple(sorted(v.id for v in ordered))
-    blocked_key = ("dropoff_blocked", drop_ids, routes.revision, floor(u.x), floor(u.y))
-    if u.path_goal == blocked_key and u.blocked:
+    # 2. Reuse cached unreachable state until known obstacles or available depots change.
+    if u.blocked and u.path_goal == _blocked_key(ordered, routes, u):
         u.blocked += 1
         return None
 
-    # 3. Fast path: Euclidean-nearest dock is directly reachable in open water.
+    # 3. Fast path: Euclidean-nearest depot is directly reachable without barriers.
     nearest = ordered[0]
     nearest_direct = _direct_approach(routes, u, nearest, spec, w.spec(nearest), reach=reach)
     if nearest_direct is not None:
@@ -329,9 +341,12 @@ def select_water_dropoff(w, u, drops, moves, *, reach=0.85):
         travel(w, u, goal, stop, moves)
         return None
 
-    # No reachable dock on known routes: preserve cargo and report blocked once.
+    # No reachable depot on known routes: preserve cargo and report blocked once.
     w.event("blocked", u.id, pos=u.pos, destination=nearest.pos)
     u.path.clear()
-    u.path_goal = blocked_key
+    u.path_goal = _blocked_key(ordered, routes, u)
     u.blocked = 1
     return None
+
+
+select_water_dropoff = select_dropoff
