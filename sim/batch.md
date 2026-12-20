@@ -1,6 +1,6 @@
 # SIM-05 · CPU 批量运行与逐局校验
 
-[入口](batch.py) · [测试](tests/test_batch.py) · [模拟器](README.md)
+[入口](batch.py) · [测试](tests/test_batch.py) · [原生批量测试](tests/test_batch_native.py) · [原生绑定](native/binding.md) · [模拟器](README.md)
 
 同一组任务可在一个进程内串行运行，也可由多个独立进程分局执行。每局重新初始化地图、席位、控制器、单位与随机流。普通对局和局部场景允许非对称组队，竞技场按左右两支编队设置。两个后端均使用同一模拟内核。校验只回答批量执行是否改变了结果。
 
@@ -54,9 +54,28 @@ if __name__ == "__main__":
 - `config` 分别对应 [Arena](arena.py)、[Match](match.py) 或 [sim.scenario.v1](scenario.py)。普通对局可在行级 `book` 传入开局配置对象，默认使用 [openings.json](openings.json)。结果采用统一的 [run.report](run.py) 字段，不含各模式额外的进度表。
 - `--rules` 指定默认规则。命名的 `profiles` 可用内嵌 `sim.rules.v1` 或相对任务表的 JSON 路径。Python 的 `rules` 和 `profiles` 也接受 `Rules` 实例。缺少兵种、开局不兼容、未知规则等会单独标记，绝不自动套回参考档。
 
+## 可选本地原生内核
+
+批量执行支持显式启用 C ABI v1 本地动态库，用于单进程或多进程（`spawn`）的常规局、竞技场与局部场景批次：
+
+- **调用方式**：Python 传入 `run_batch(..., native_library=abs_path)`，命令行传入 `--native-library <abs-path>`。缺省时行为与输出格式完全不变（不加载动态库，不在 `summary` 添加原生字段）。
+- **信任边界**：只接受宿主显式传入的受信任本地绝对路径（`str` 或 `os.PathLike[str]`），校验规则与 [sim.native](native/binding.md) 一致；绝不读取环境变量，绝不从任务表 JSON、单局 `jobs[*]`、场景或回放文件读取库路径。输出 JSON 也不记录本机库路径。
+- **装载与隔离**：
+  - `workers=1`：在当前进程仅装载一次，运行结束后（含异常退出）恢复原有外部 `sim.native` 上下文；每局在独立 `copy_context()` 中执行，防止单局异常或上下文变动泄漏到后续任务。
+  - `workers>1`：先在主进程预检路径与 C ABI v1 装载（验证后立即退出上下文，不污染主进程），再仅把路径字符串传入各 `spawn` 子进程，绝不 `pickle` 动态库句柄；每个工作进程仅在初始化阶段装载一次并服务其后续全部任务。
+- **失败与统计**：无效路径、缺库、ABI 版本不匹配、缺符号或装载失败一律显式报错，不在主进程或子进程静默退回纯 Python，也不会在子进程池内循环重启 worker。启用原生库时，`summary["native_calls"]` 汇总批次内各原生接口（`visible`、`straight`、`route`、`advance`）的实际调用次数；该字段不影响 `rows`、`trajectory`、`state` 与 `compare()` 结果。
+- **对照校验**：`--verify` 会将当前配置（含 `--workers` 与可选 `--native-library`）与独立的单进程纯 Python 基线（在干净 `Context` 中运行，`sim.native.current()` 恒为 `None`）逐局比对。若同时指定 `--output`，目标文件已存在时直接拒绝覆盖并返回退出码 2。
+
+### 不支持的模式与限制
+
+- `sim.batch` 仅支持 `arena`、`match`、`scenario` 三种批处理模式，不支持未知模式，也不覆盖 `sim.session` 交互/回放会话、`sim.per` 独立入口或 `sim.viewer` 观战界面。
+- 不支持在任务表、单局 JSON、场景/回放数据或环境变量中声明原生库路径；不支持相对路径、裸库名、网络路径（`//...`、`\\...`）、`bytes`、空串、含 NUL 路径、自动搜索库路径或装载失败静默回退。
+- 不支持 `pickle` 或跨进程传递 `NativeAPI` / `ctypes.CDLL` 对象；未显式传入 `native_library` 时，`workers>1`（`spawn`）不会继承父进程外部的 `with use_native(...)` 上下文。
+- 主模拟循环对 `sim.native` 的实际接线由主控独立推进；在未接线前，启用原生库时 `summary["native_calls"]` 反映实际触发次数（默认全为 0）。
+
 ## 如何判读
 
-`--verify` 先执行单进程基线，再跑指定后端。省略 `--output` 会打印全部结果，指定输出时终端只列摘要。逐局数据在 `rows`，逐局比对在 `comparison.rows`。
+`--verify` 分别执行指定后端与单进程纯 Python 基线并逐局比对。省略 `--output` 会打印全部结果，指定输出时终端只列摘要。逐局数据在 `rows`，逐局比对在 `comparison.rows`。
 
 | 检查 | 含义 |
 |---|---|
