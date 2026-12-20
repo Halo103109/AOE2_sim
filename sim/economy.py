@@ -185,7 +185,8 @@ def _unload(w, u, dest):
 def _collect(w, u, moves):
     n = w.nodes[u.order.target]
     s = w.spec(u)
-    if u.cargo and (u.returning or u.cargo >= s.capacity or n.kind != u.cargo_kind or not n.amount):
+    exhausted = not w.players[u.owner].resources[n.id][3]
+    if u.cargo and (u.returning or u.cargo >= s.capacity or n.kind != u.cargo_kind or exhausted):
         u.returning = True
         drops = [v for v in w.units.values() if v.owner == u.owner and not v.builders_needed
                  and w.spec(v).medium == s.medium and u.cargo_kind in w.spec(v).accepts]
@@ -248,9 +249,14 @@ def plan(w, u, moves):
         w.players[host.owner].housing += target.housing
         host.hp = round(host.hp, 6)
         w.event("constructed", host.id, owner=u.owner, kind_name=target.name, pos=host.pos)
-        if target.name == "farm":
-            nid = w.resource("food", host.pos, 175, farm=host.id)
-            u.assign(Order(u.id, "gather", nid))
+        w.constructed[u.owner, host.kind] += 1
+        if target.name in w.rules.supplies:
+            kind, amount = w.rules.supplies[target.name]
+            nid = w.resource(kind, host.pos, amount, medium=target.medium, farm=host.id)
+            if kind in w.spec(u).gathers and w.spec(u).medium == target.medium:
+                u.assign(Order(u.id, "gather", nid))
+            else:
+                u.assign(Order(u.id, "idle"))
         else:
             u.assign(Order(u.id, "idle"))
 
@@ -261,6 +267,7 @@ def _complete_tech(w, p, tech):
     p.types = w.rules.apply(before, tech)
     if tech.new_age:
         p.age = tech.new_age
+        w.ages[p.slot.id][p.age] = w.tick
     for actor in w.units.values():
         if actor.owner == p.slot.id:
             old = before[actor.kind]
@@ -307,7 +314,7 @@ def on_death(w, u, source):
         w.event("interrupted", u.id, item=job.item)
     if u.cargo:
         p.log_cost("lost", _bundle(u.cargo_kind, u.cargo))
-    if u.kind == "farm":
+    if u.kind in w.rules.supplies:
         for node in w.nodes.values():
             if node.farm == u.id:
                 node.amount = 0
