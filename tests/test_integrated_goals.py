@@ -183,6 +183,49 @@ class Healing(unittest.TestCase):
         audit(w)
 
 
+    def test_with_relations_a_truce_never_counts_as_a_healing_alliance(self):
+        w = World(Grid.plain(30, 16), [Slot(1), Slot(3)], rules=healer_rules(), victory="conquest",
+                  limit_s=300, systems={"relations": {"locked_teams": False, "truce_s": 200},
+                                        "battlefield": {"healers": {"monk": {"range": 2.0, "rate": 4.0}}}})
+        w.spawn(1, "town_center", (3, 3))
+        w.spawn(3, "town_center", (27, 12))
+        monk = w.spawn(1, "monk", (8.5, 8.5))
+        hurt = w.spawn(3, "militia", (10.5, 8.5), hp=10)
+        envoy = w.spawn(3, "villager", (12.5, 8.5))
+        w.observe(1)
+        handle = w.contact_id(1, hurt)
+
+        def pact(offer, accept):
+            self.assertEqual(ids(w.issue({1: [Order(monk, offer, 3)]})), [""])
+            w.step()
+            self.assertEqual(ids(w.issue({3: [Order(envoy, accept, 1)]})), [""])
+            w.step()
+
+        self.assertEqual(ids(w.issue({1: [Order(monk, "heal", handle)]})), ["enemy_target"])
+        pact("offer_truce", "accept_truce")
+        self.assertTrue(w.allied(1, 3))
+        self.assertFalse(w.partner(1, 3))               # the real relations answer, not slot sides
+        self.assertEqual(ids(w.issue({1: [Order(monk, "heal", handle)]})), ["enemy_target"])
+        self.assertEqual(ids(w.issue({1: [Order(monk, "break_truce", 3)]})), [""])
+        w.step()
+        pact("offer_alliance", "accept_alliance")
+        self.assertTrue(w.partner(1, 3))
+        self.assertEqual(ids(w.issue({1: [Order(monk, "heal", handle)]})), [""])
+        w.advance(until=w.time + 2)
+        healed = w.units[hurt].hp
+        self.assertGreater(healed, 10)
+        # Downgraded mid-heal: the healer stops on the next plan.
+        self.assertEqual(ids(w.issue({3: [Order(envoy, "break_alliance", 1)]})), [""])
+        w.step()
+        self.assertFalse(w.partner(1, 3))
+        w.step()
+        self.assertEqual(w.units[monk].order.verb, "idle")
+        stopped = w.units[hurt].hp
+        w.advance(until=w.time + 2)
+        self.assertEqual(w.units[hurt].hp, stopped)
+        audit(w)
+
+
 class MixedMatches(unittest.TestCase):
     SCENARIO = {
         "schema": "sim.scenario.v1", "map": {"width": 40, "height": 24}, "limit_s": 90,
