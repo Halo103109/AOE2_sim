@@ -308,6 +308,17 @@ class World:
         return next((-i for i, key in enumerate(self.players[owner].resources, 1)
                      if key == node), None)
 
+    def _carried_pos(self, unit):
+        cur = unit
+        seen = {cur.id}
+        while cur.inside:
+            host = self.units.get(cur.inside)
+            if host is None or host.id in seen:
+                break
+            seen.add(host.id)
+            cur = host
+        return cur.pos
+
     def observe(self, owner):
         self._refresh()
         p = self.players[owner]
@@ -322,7 +333,7 @@ class World:
                 return Order(u.id, "gather", sites[u.order.target])
             return u.order
 
-        own = tuple(Own(u.id, u.kind, u.pos, u.hp, public_order(u), u.ready, u.inside, u.capacity_used,
+        own = tuple(Own(u.id, u.kind, self._carried_pos(u), u.hp, public_order(u), u.ready, u.inside, u.capacity_used,
                         not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind, sites.get(u.resource_id, 0))
                     for u in self.units.values() if u.owner == owner)
         building = tuple(sorted(p.handles[i] for i, site in p.work_seen.items()
@@ -419,6 +430,8 @@ class World:
             owner.housing -= spec.housing
         if spec.footprint:
             self.grid.remove(unit.pos, spec)
+        if unit.inside:
+            unit.x, unit.y = self._carried_pos(unit)
         self.event("death", unit.id, owner=unit.owner, kind_name=unit.kind,
                    source=source, pos=unit.pos, reason=reason)
         del self.units[unit.id]
