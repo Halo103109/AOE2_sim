@@ -23,7 +23,10 @@ _IDLE_TIME_REASON = (
 )
 _BLOCKED_TIME_REASON = "blocked events log onset only; unblock ticks are not explicitly logged"
 _DAMAGE_ERRS = frozenset(("invalid_damage_event", "unknown_damage_target"))
-_ECON_ERRS = frozenset(("invalid_delivery", "invalid_trade_event", "invalid_objective_event", "invalid_refund"))
+_ECON_ERRS = frozenset((
+    "invalid_delivery", "invalid_trade_event", "invalid_objective_event",
+    "invalid_refund", "invalid_repair_event",
+))
 _QUEUE_ERRS = frozenset((
     "queue_mismatch", "orphan_queue", "cancel_empty_queue", "invalid_cancel_index",
     "cancel_item_mismatch", "trained_empty_queue", "trained_item_mismatch",
@@ -206,7 +209,7 @@ def _new_player_trace() -> dict:
         "ev_spent": ZERO_VEC, "ev_refund": ZERO_VEC,
         "ev_delivered": ZERO_VEC, "ev_interrupted": ZERO_VEC,
         "ev_trade_in": ZERO_VEC, "ev_trade_out": ZERO_VEC, "ev_objective_in": ZERO_VEC,
-        "spent_cat": {c: ZERO_VEC for c in ("train", "research", "build", "renew")},
+        "spent_cat": {c: ZERO_VEC for c in ("train", "research", "build", "renew", "repair")},
         "cancel_count": 0, "cancel_by_item": Counter(),
         "boarded": 0, "unloaded": 0,
         "carrier_lost": Counter(), "destroyed_carriers": [],
@@ -415,6 +418,45 @@ def _replay_trace(world: World, errors: list[dict], unknowns: list[dict]) -> dic
             owner = ev.get("owner")
             if owner in pt:
                 pt[owner]["renewed"][ev.get("kind_name")] += 1
+
+        elif etype == "repair_paid":
+            owner = ev.get("owner")
+            worker = ev.get("worker")
+            target = ev.get("target")
+            raw_cost = ev.get("cost")
+            scope = f"player:{owner}" if type(owner) is int and owner in pt else "repair"
+            w_ent = registry.get(worker) if type(worker) is int else None
+            t_ent = registry.get(target) if type(target) is int else None
+            valid_cost = (
+                isinstance(raw_cost, (list, tuple))
+                and len(raw_cost) == len(RESOURCES)
+                and all(type(v) is int and v >= 0 for v in raw_cost)
+                and any(raw_cost)
+            )
+            if (
+                type(owner) is not int
+                or owner not in pt
+                or type(actor) is not int
+                or actor != worker
+                or w_ent is None
+                or not w_ent["alive"]
+                or w_ent["owner"] != owner
+                or t_ent is None
+                or not t_ent["alive"]
+                or target == worker
+                or not is_allied(owner, t_ent["owner"])
+                or not valid_cost
+            ):
+                _err(
+                    errors,
+                    "invalid_repair_event",
+                    scope,
+                    f"invalid repair_paid event at tick {tick}: owner={owner!r}, actor={actor!r}, worker={worker!r}, target={target!r}, cost={raw_cost!r}",
+                )
+                continue
+            cvec = tuple(raw_cost)
+            pt[owner]["ev_spent"] = _add_vec(pt[owner]["ev_spent"], cvec)
+            pt[owner]["spent_cat"]["repair"] = _add_vec(pt[owner]["spent_cat"]["repair"], cvec)
 
         elif etype == "delivery":
             ent = registry.get(actor)
@@ -821,7 +863,9 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
     stock_diff = _sub_vec(act_s, exp_s)
     cargo_diff = tuple(collected[i] - (delivered[i] + carrying[i] + cargo_lost[i]) for i in range(4))
 
-    econ_balanced = not unclassified
+    econ_balanced = not unclassified and not any(
+        e["scope"] == scope and e["code"] in _ECON_ERRS for e in errors
+    )
     if any(v < 0 for v in act_s):
         _err(errors, "negative_stock", scope, f"negative stock {act_s}")
         econ_balanced = flags["economy"] = False

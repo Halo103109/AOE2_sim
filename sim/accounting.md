@@ -35,7 +35,7 @@ json.dumps(report, allow_nan=False)
    - 库存：`stock == initial_stock + delivered + refund + trade_in + objective_in - spent - trade_out`（且库存非负）。
    - 携带：`collected == delivered + carrying + cargo_lost`。
    - `trade_in`、`trade_out`、`objective_in` 作为 `player.totals` 的可选账目单独呈现（`optional_ledgers` 标注是否出现），未知账目键直接标为对账错误。
-   - 完整 trace 下交叉核对 `spent`（按 `train`/`research`/`build`/`renew` 分类）、`refund`（`cancelled` 与 `build_cancelled`）、`delivered`（`delivery`）与 `interrupted`；当启用 `exchange`/`objectives` 或存在对应事件时，同步核对 `trade_in`/`trade_out`（`market_buy`/`market_sell`/`tribute`/`trade_delivered`）与 `objective_in`（`objective_income`）。
+   - 完整 trace 下交叉核对 `spent`（按 `train`/`research`/`build`/`renew`/`repair` 分类，其中付费修理按裁判侧 `repair_paid` 事件逐笔核算付款席位实付开销并校验事件合法性，缺失或异常触发 `event_spent_mismatch` / `invalid_repair_event`）、`refund`（`cancelled` 与 `build_cancelled`）、`delivered`（`delivery`）与 `interrupted`；当启用 `exchange`/`objectives` 或存在对应事件时，同步核对 `trade_in`/`trade_out`（`market_buy`/`market_sell`/`tribute`/`trade_delivered`）与 `objective_in`（`objective_income`）。
 3. **HP 分组、实际伤害与 Overkill**：
    - `hp` 按总计、`units`/`buildings`、`by_group` 与 `by_kind` 输出剩余 HP、最大 HP 与剩余资源价值。
    - `damage_dealt` / `damage_taken` 严格区分实际伤害 `actual`、溢出伤害 `overkill` 与原始伤害 `raw`，按 `units`/`buildings`、具体建筑（如 `town_center`、`castle`）、具体兵种（如 `ram`）、受害兵种与受害分组（如 `cavalry`、`building`）统计。
@@ -52,4 +52,4 @@ json.dumps(report, allow_nan=False)
 
 - 不直接读取或依赖游戏实机数据与未公开资产；规则参数与胜负结果仅代表当前加载的模拟规则。
 - 若未来引擎新增改变库存的新账目键（非 `trade_in`/`trade_out`/`objective_in`），需同步扩展已知账目列表以免触发 `unclassified_total_ledger`。
-- **已知引擎记账缺口（付费修理）**：当前 `sim/construction.py` 的 `Construction.plan` 在逐拍扣收修理费时仅调用 `economy._pay` 写入 `player.totals["spent"]`，既不发出携带扣费明细的事件，又会在修满（`repaired` 事件不含已付费用）或目标毁坏时删除 `_repair` 账本。因此任何发生实际扣费的修理对局都会如实报 `event_spent_mismatch`（`reconciliation.ok == false`），本模块不静默忽略或猜测未落盘支出。
+- `repair_paid` 仅记录在裁判侧事件流（`World.events`），不进入玩家 `View` 或 `sim.perspectives` 导出；若旧录像或被截断/篡改的事件流缺少或损坏修理扣费事件，对账仍严格报错而不静默忽略或猜测。
