@@ -1,12 +1,15 @@
 """Standalone unit tests for sim.battlefield (CORE-06).
 
 Exercises Battlefield directly against real World instances, combat.move,
-and synthetic rules/elevation grids without requiring host combat.py hooks.
+and synthetic rules on real ``Grid(rows, heights=...)`` elevation without requiring
+host combat.py hooks. Healing tests refresh the shared view at the outer tick level,
+as the host does, because Battlefield never refreshes sight on its own.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
-from math import floor, hypot
+from math import hypot
 import unittest
 
 from sim import Grid, Order, Rules, Slot, World
@@ -16,17 +19,18 @@ from sim.economy import audit
 from sim.model import Shot
 
 
-class ElevatedGrid(Grid):
-    """Test Grid subclass providing deterministic tile elevation."""
+def ElevatedGrid(rows, heights):
+    """Real ``sim.map.Grid`` carrying immutable integer tile heights."""
+    return Grid(rows, heights=heights)
 
-    def __init__(self, rows, heights):
-        super().__init__(rows)
-        self._heights = tuple(tuple(row) for row in heights)
 
-    def elevation(self, point):
-        x = max(0, min(self.width - 1, floor(point[0])))
-        y = max(0, min(self.height - 1, floor(point[1])))
-        return self._heights[y][x]
+class LegacyGrid:
+    """Grid-like stand-in from before elevation existed: no ``elevation`` attribute."""
+
+
+class InertGrid:
+    """Grid-like stand-in whose ``elevation`` attribute is not callable."""
+    elevation = None
 
 
 def siege_rules():
@@ -180,8 +184,15 @@ class ElevationTests(unittest.TestCase):
         w = World(Grid.plain(20, 20), [Slot(1), Slot(2)], rules=siege_rules())
         a = w.spawn(1, "archer", (4.5, 8.5))
         b = w.spawn(2, "archer", (8.5, 8.5))
-        self.assertFalse(hasattr(w.grid, "elevation"))
+        # A real Grid without explicit heights is flat: elevation is 0 everywhere.
+        self.assertTrue(callable(w.grid.elevation))
+        self.assertEqual(w.grid.elevation(w.units[a].pos), 0)
         self.assertEqual(bf.adjust(w, w.units[a], w.units[b], 12), 12)
+        # Objects without a (callable) elevation API keep the old zero default.
+        for legacy in (LegacyGrid(), InertGrid()):
+            with self.subTest(grid=type(legacy).__name__):
+                w.grid = legacy
+                self.assertEqual(bf.adjust(w, w.units[a], w.units[b], 12), 12)
 
     def test_high_low_equal_threshold_min_damage_and_zero(self):
         heights = [[0 if x < 8 else (1 if x < 12 else 3) for x in range(20)] for _ in range(16)]
@@ -364,12 +375,15 @@ class SplashTests(unittest.TestCase):
 
         shot = Shot(3, shooter, 1, "mangonel", primary, 40.0, aim, 0.45)
 
-        # Case 1: Primary target dodges outside shot.radius (0.45) but stays inside splash radius (2.0)
+        # Case 1: Primary target dodges outside shot.radius (0.45) but stays inside splash
+        # radius (2.0): the direct hit misses, so the blast still reaches it.
         dodged = w.fork()
         dodged.units[primary].x = 12.8
         extras_dodged = bf.splash(dodged, shot)
-        self.assertEqual([s.target for s in extras_dodged], [bystander])
-        self.assertEqual(extras_dodged[0].damage, 20.0)
+        self.assertEqual([s.target for s in extras_dodged], [primary, bystander])
+        archer_raw = base_damage(rules.types["mangonel"], rules.types["archer"])
+        self.assertEqual(extras_dodged[0].damage, archer_raw * 0.5)
+        self.assertEqual(extras_dodged[1].damage, 20.0)
 
         # Case 2: Primary target dies AND shooter dies in flight before impact
         both_dead = w.fork()
@@ -414,9 +428,13 @@ class SplashTests(unittest.TestCase):
                 }
             }
         )
+        # An accuracy miss is not a direct hit, so the untouched primary at the aim point
+        # is splashed like everyone else, scaled by miss_scale.
         extras = bf_stray.splash(w, missed_shot)
-        self.assertEqual([s.target for s in extras], [bystander])
-        self.assertAlmostEqual(extras[0].damage, 20.0)
+        self.assertEqual([s.target for s in extras], [primary, bystander])
+        archer_raw = base_damage(rules.types["mangonel"], rules.types["archer"])
+        self.assertAlmostEqual(extras[0].damage, archer_raw * 0.5)
+        self.assertAlmostEqual(extras[1].damage, 20.0)
 
     def test_friendly_fire_modes_and_self_damage_in_asymmetric_teams(self):
         rules = siege_rules()
@@ -617,6 +635,7 @@ class HealingTests(unittest.TestCase):
                         healed_ticks += 1
                     move(w, moves)
                     w._dirty = True
+                    w._refresh()  # host freezes the next tick's shared view
                     if w.units[monk].order.verb == "idle":
                         break
 
@@ -702,6 +721,7 @@ class HealingTests(unittest.TestCase):
         self.assertIn(monk, moves)
         move(w, moves)
         w._dirty = True
+        w._refresh()  # host freezes the next tick's shared view
 
         # Re-issuing identical order preserves existing path
         cached_path = list(w.units[monk].path)
@@ -712,6 +732,7 @@ class HealingTests(unittest.TestCase):
         w_vanish = w.fork()
         w_vanish.units[ally_near].x = 28.5
         w_vanish._dirty = True
+        w_vanish._refresh()  # host freezes the next tick's shared view
         pos_before = w_vanish.units[monk].pos
         moves = {}
         bf.plan(w_vanish, w_vanish.units[monk], moves)
@@ -777,6 +798,7 @@ class HealingTests(unittest.TestCase):
             bf.plan(w, w.units[monk], moves)
             move(w, moves)
             w._dirty = True
+            w._refresh()  # host freezes the next tick's shared view
             if w.units[monk].order.verb == "idle":
                 break
         self.assertEqual(w.units[ally_near].hp, 100.0)
@@ -905,6 +927,7 @@ class HealingTests(unittest.TestCase):
                 bf.plan(w, w.units[monk], moves)
                 move(w, moves)
                 w._dirty = True
+                w._refresh()  # host freezes the next tick's shared view
                 rows.append((
                     round(x(w.units[monk].x), 6),
                     round(w.units[monk].y, 6),
@@ -958,11 +981,19 @@ class HealingTests(unittest.TestCase):
             w.tick += 1
             move(w, {primary: (w.units[primary].x + 0.24, w.units[primary].y)})
             w._dirty = True
+            w._refresh()  # host freezes the next tick's shared view
         self.assertGreater(hypot(w.units[primary].x - aim[0], w.units[primary].y - aim[1]), shot.radius)
 
-        # Impact: primary dodged (miss), knight takes splash damage
+        # Impact: primary dodged the direct hit (miss) but is still inside the blast, so it
+        # takes exactly one splash hit (not the elevated direct 50) and dies; knight is hurt.
+        expected = {e.target: e.damage for e in bf.splash(w, shot)}
+        self.assertIn(primary, expected)
+        self.assertLess(expected[primary], elevated)
         apply_volley(w, bf, [shot])
-        self.assertEqual(w.units[primary].hp, 30.0)
+        primary_hits = [e for e in w.events if e["event"] == "damage" and e["target"] == primary]
+        self.assertEqual(len(primary_hits), 1)
+        self.assertEqual(primary_hits[0]["damage"] + primary_hits[0]["overkill"], expected[primary])
+        self.assertNotIn(primary, w.units)
         self.assertLess(w.units[survivor].hp, 100.0)
 
         # Defender monk heals wounded knight back to full HP
@@ -973,11 +1004,254 @@ class HealingTests(unittest.TestCase):
             bf.plan(w, w.units[monk], moves)
             move(w, moves)
             w._dirty = True
+            w._refresh()  # host freezes the next tick's shared view
             if w.units[monk].order.verb == "idle":
                 break
         self.assertEqual(w.units[survivor].hp, 100.0)
         self.assertEqual(w.units[monk].order.verb, "idle")
         audit(w)
+
+
+class IntegrationRegressionTests(unittest.TestCase):
+    """Regressions found while integrating CORE-03 terrain with CORE-06 battlefield."""
+
+    def splash_world(self, **weapon):
+        rules = siege_rules()
+        w = World(Grid.plain(32, 24), [Slot(1, team=1), Slot(2, team=2)], rules=rules)
+        cfg = {"radius": 2.0, "falloff": "flat", "scale": 0.5}
+        cfg.update(weapon)
+        bf = Battlefield({"weapons": {"mangonel": cfg}})
+        shooter = w.spawn(1, "mangonel", (4.5, 10.5))
+        aim = (12.0, 10.0)
+        primary = w.spawn(2, "archer", aim)
+        bystander = w.spawn(2, "villager", (12.5, 10.0))
+        return rules, w, bf, shooter, aim, primary, bystander
+
+    # --- elevation -------------------------------------------------------------------
+
+    def test_real_grid_heights_drive_adjust_and_survive_world_copy(self):
+        heights = [[3 if x < 6 else 0 for x in range(16)] for _ in range(12)]
+        grid = Grid(["." * 16] * 12, heights=heights)
+        w = World(grid, [Slot(1), Slot(2)], rules=siege_rules())
+        self.assertIsNot(w.grid, grid)
+        self.assertEqual(w.grid.heights, grid.heights)
+        bf = Battlefield({"elevation": {"high_multiplier": 1.5, "low_multiplier": 0.5,
+                                        "threshold": 2.0}})
+        hill = w.spawn(1, "archer", (2.5, 6.5))
+        flat = w.spawn(2, "archer", (10.5, 6.5))
+        self.assertEqual(w.grid.elevation(w.units[hill].pos), 3)
+        self.assertEqual(bf.adjust(w, w.units[hill], w.units[flat], 8), 12.0)
+        self.assertEqual(bf.adjust(w, w.units[flat], w.units[hill], 8), 4.0)
+        # Heights stay with the referee grid through snapshot and fork.
+        forked = w.fork(w.snapshot())
+        self.assertEqual(bf.adjust(forked, forked.units[hill], forked.units[flat], 8), 12.0)
+
+    def test_generated_landscape_heights_feed_elevation(self):
+        from sim.landscape import layout
+        from sim.match import Match, openings
+
+        book = dict(openings(), landscape={
+            "hills": {"count_per_seat": 2, "max_height": 3, "radius": 5}})
+        grid, _, _ = layout(Match(teams=(None, None), terrain="open"), False, book, seed=11)
+        cells = [(x, y) for y, row in enumerate(grid.rows) for x, c in enumerate(row) if c == "."]
+        top = max(cells, key=lambda c: (grid.heights[c[1]][c[0]], c))
+        low = min(cells, key=lambda c: (grid.heights[c[1]][c[0]], c))
+        self.assertGreater(grid.heights[top[1]][top[0]], grid.heights[low[1]][low[0]])
+        w = World(grid, [Slot(1), Slot(2)], rules=siege_rules())
+        a = w.spawn(1, "archer", (top[0] + 0.5, top[1] + 0.5))
+        b = w.spawn(2, "archer", (low[0] + 0.5, low[1] + 0.5))
+        bf = Battlefield({"elevation": {"high_multiplier": 1.25, "low_multiplier": 0.75}})
+        self.assertEqual(bf.adjust(w, w.units[a], w.units[b], 8), 10.0)
+        self.assertEqual(bf.adjust(w, w.units[b], w.units[a], 8), 6.0)
+
+    # --- splash primary-target handling ----------------------------------------------
+
+    def test_direct_hit_primary_is_excluded_and_hit_only_once(self):
+        rules, w, bf, shooter, aim, primary, bystander = self.splash_world()
+        shot = Shot(3, shooter, 1, "mangonel", primary, 10.0, aim, 0.45)
+        self.assertEqual([e.target for e in bf.splash(w, shot)], [bystander])
+        apply_volley(w, bf, [shot])
+        hits = [e for e in w.events if e["event"] == "damage" and e["target"] == primary]
+        self.assertEqual([h["damage"] for h in hits], [10.0])
+        # A shot without hit radius (melee, radius < 0) is a direct hit wherever it lands.
+        melee = Shot(3, shooter, 1, "mangonel", primary, 10.0, (12.3, 10.0), -1.0)
+        self.assertEqual([e.target for e in bf.splash(w, melee)], [bystander])
+
+    def test_dodged_primary_inside_blast_is_splashed_unless_ineligible(self):
+        rules, w, bf, shooter, aim, primary, bystander = self.splash_world()
+        shot = Shot(3, shooter, 1, "mangonel", primary, 40.0, aim, 0.45)
+        archer_raw = base_damage(rules.types["mangonel"], rules.types["archer"])
+
+        dodged = w.fork()
+        dodged.units[primary].x = 13.0
+        got = {e.target: e.damage for e in bf.splash(dodged, shot)}
+        self.assertEqual(got, {primary: archer_raw * 0.5, bystander: 20.0})
+        apply_volley(dodged, bf, [shot])
+        self.assertEqual(sum(1 for e in dodged.events
+                             if e["event"] == "damage" and e["target"] == primary), 1)
+        self.assertEqual(sum(1 for e in dodged.events
+                             if e["event"] == "miss" and e["target"] == primary), 1)
+
+        # Moved out of the blast entirely -> no splash on the primary.
+        fled = w.fork()
+        fled.units[primary].x = 16.0
+        self.assertEqual([e.target for e in bf.splash(fled, shot)], [bystander])
+
+        # Dead primary (removed) or garrisoned primary -> never splashed.
+        dead = w.fork()
+        dead.kill(dead.units[primary], 0)
+        self.assertEqual([e.target for e in bf.splash(dead, shot)], [bystander])
+        inside = w.fork()
+        tc = inside.spawn(2, "town_center", (24.0, 10.0))
+        inside.units[primary].x = 12.8
+        inside.units[primary].inside = tc
+        inside.units[tc].capacity_used = 1
+        self.assertEqual([e.target for e in bf.splash(inside, shot)], [bystander])
+
+        # Shooter died in flight: dodged primary still splashed with owner's definition.
+        orphan = w.fork()
+        orphan.units[primary].x = 13.0
+        orphan.kill(orphan.units[shooter], 0)
+        self.assertEqual({e.target: e.damage for e in bf.splash(orphan, shot)}, got)
+
+    def test_dodged_friendly_primary_follows_friendly_fire_rules(self):
+        rules = siege_rules()
+        w = World(Grid.plain(32, 24), [Slot(1, team=1), Slot(2, team=1), Slot(3, team=2)],
+                  rules=rules)
+        shooter = w.spawn(1, "mangonel", (4.5, 10.5))
+        aim = (12.0, 10.0)
+        own = w.spawn(1, "archer", (13.0, 10.0))     # dodged, own unit
+        ally = w.spawn(2, "archer", (11.0, 10.0))    # dodged, teammate
+        foe = w.spawn(3, "villager", (12.0, 11.0))
+        archer_raw = base_damage(rules.types["mangonel"], rules.types["archer"])
+        for target in (own, ally):
+            shot = Shot(3, shooter, 1, "mangonel", target, 40.0, aim, 0.45)
+            for mode, expect in (
+                ("none", set()),
+                ("own", {own}),
+                ("all", {own, ally}),
+            ):
+                with self.subTest(target=target, mode=mode):
+                    cfg = {"radius": 2.0, "falloff": "flat", "scale": 0.5, "friendly_fire": mode}
+                    if mode != "none":
+                        cfg["friendly_scale"] = 0.5
+                    bf = Battlefield({"weapons": {"mangonel": cfg}})
+                    got = {e.target: e.damage for e in bf.splash(w, shot)}
+                    self.assertEqual(set(got) - {foe}, expect)
+                    self.assertIn(foe, got)
+                    for victim in expect:
+                        self.assertEqual(got[victim], archer_raw * 0.25)
+
+    def test_accuracy_miss_obeys_on_miss_for_primary(self):
+        rules, w, bf_none, shooter, aim, primary, bystander = self.splash_world(on_miss="none")
+        missed = Shot(3, shooter, 1, "mangonel", primary, 0.0, aim, 0.45)
+        self.assertEqual(bf_none.splash(w, missed), ())
+
+        bf_miss = Battlefield({"weapons": {"mangonel": {
+            "radius": 2.0, "falloff": "flat", "scale": 0.5, "on_miss": "splash",
+            "miss_scale": 0.5}}})
+        archer_raw = base_damage(rules.types["mangonel"], rules.types["archer"])
+        got = {e.target: e.damage for e in bf_miss.splash(w, missed)}
+        self.assertEqual(got, {primary: archer_raw * 0.25, bystander: 10.0})
+        apply_volley(w, bf_miss, [missed])
+        hits = [e for e in w.events if e["event"] == "damage" and e["target"] == primary]
+        self.assertEqual([h["damage"] for h in hits], [archer_raw * 0.25])
+
+    def test_frozen_attacker_spec_ignores_research_during_flight(self):
+        rules, w, bf, shooter, aim, primary, bystander = self.splash_world()
+        frozen = w.players[1].types["mangonel"]
+        shot = Shot(3, shooter, 1, "mangonel", primary, 40.0, aim, 0.45)
+        before = bf.splash(w, shot)
+        # Research completes after launch and before impact.
+        w.players[1].types["mangonel"] = replace(frozen, attack=frozen.attack * 2)
+        upgraded = {e.target: e.damage for e in bf.splash(w, shot)}
+        self.assertEqual(upgraded[bystander], 40.0)   # default: owner's current definition
+        self.assertEqual(bf.splash(w, shot, attacker=frozen), before)
+        self.assertEqual(bf.splash(w, shot, attacker=None),
+                         tuple(e for e in bf.splash(w, shot)))
+        # The frozen spec still applies after the shooter dies in flight.
+        w.kill(w.units[shooter], 0)
+        self.assertEqual(bf.splash(w, shot, attacker=frozen), before)
+        for bad in ("mangonel", 1, {"attack": 40}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bf.splash(w, shot, attacker=bad)
+
+    # --- healing: frozen view, partner, defeated ---------------------------------------
+
+    def heal_world(self, slots):
+        rules = siege_rules()
+        w = World(Grid.plain(48, 20), slots, rules=rules, hz=4)
+        bf = Battlefield({"healers": {"monk": {"range": 3.0, "rate": 8.0}}})
+        monk = w.spawn(1, "monk", (6.5, 10.5))
+        ally = w.spawn(2, "knight", (8.5, 10.5), hp=60.0)
+        w._refresh()
+        return w, bf, monk, ally, w.contact_id(1, ally)
+
+    def test_heal_never_refreshes_and_uses_the_frozen_view(self):
+        w, bf, monk, ally, handle = self.heal_world([Slot(1, team=1), Slot(2, team=1)])
+        calls = []
+        real = w._refresh
+        w._refresh = lambda: calls.append(w.tick)
+        self.assertEqual(bf.command(w, w.units[monk], Order(monk, "heal", handle)), "")
+
+        # The ally walks out of sight after the view was frozen this tick.
+        w.units[ally].x = 40.5
+        w._dirty = True
+        bf.command(w, w.units[monk], Order(monk, "heal", handle))
+        bf.plan(w, w.units[monk], {})
+        self.assertEqual(calls, [])
+        self.assertTrue(w._dirty)
+        self.assertIn(ally, w.players[1].visible)
+        self.assertEqual(w.units[monk].order, Order(monk, "heal", handle))
+
+        # Only the host's outer refresh changes what the healer can see.
+        w._refresh = real
+        w._refresh()
+        bf.plan(w, w.units[monk], {})
+        self.assertEqual(w.units[monk].order.verb, "idle")
+        self.assertEqual(bf.command(w, w.units[monk], Order(monk, "heal", handle)),
+                         "no_visible_target")
+
+        # A unit that appeared since the last refresh cannot be targeted until refreshed.
+        fresh = w.spawn(2, "knight", (7.5, 11.5), hp=50.0)
+        self.assertNotIn(fresh, w.players[1].handles)
+        self.assertIsNone(w.players[1].handles.get(fresh))
+
+    def test_partner_overrides_allied_for_healing(self):
+        w, bf, monk, ally, handle = self.heal_world([Slot(1, team=1), Slot(2, team=2)])
+        self.assertEqual(bf.command(w, w.units[monk], Order(monk, "heal", handle)), "enemy_target")
+
+        # Truce: combat protection says allied, but there is no partnership.
+        w.allied = lambda a, b: True
+        self.assertEqual(bf.command(w, w.units[monk], Order(monk, "heal", handle)), "")
+        w.partner = lambda a, b: w.players[a].slot.side == w.players[b].slot.side
+        self.assertEqual(bf.command(w, w.units[monk], Order(monk, "heal", handle)), "enemy_target")
+
+        # A cross-team alliance is a partner even if allied() were to disagree.
+        w.allied = lambda a, b: w.players[a].slot.side == w.players[b].slot.side
+        w.partner = lambda a, b: True
+        self.assertEqual(bf.command(w, w.units[monk], Order(monk, "heal", handle)), "")
+        bf.plan(w, w.units[monk], {})
+        self.assertEqual(w.units[ally].hp, 62.0)
+
+        # Alliance downgraded to truce mid-heal -> healer stops at once.
+        w.allied = lambda a, b: True
+        w.partner = lambda a, b: a == b
+        bf.plan(w, w.units[monk], {})
+        self.assertEqual(w.units[ally].hp, 62.0)
+        self.assertEqual(w.units[monk].order.verb, "idle")
+
+    def test_units_of_defeated_players_cannot_be_healed(self):
+        w, bf, monk, ally, handle = self.heal_world([Slot(1, team=1), Slot(2, team=1)])
+        self.assertEqual(bf.command(w, w.units[monk], Order(monk, "heal", handle)), "")
+        bf.plan(w, w.units[monk], {})
+        self.assertEqual(w.units[ally].hp, 62.0)
+        w.players[2].defeated = True
+        bf.plan(w, w.units[monk], {})
+        self.assertEqual(w.units[ally].hp, 62.0)
+        self.assertEqual(w.units[monk].order.verb, "idle")
+        self.assertEqual(bf.command(w, w.units[monk], Order(monk, "heal", handle)),
+                         "defeated_target")
 
 
 class InvalidConfigTests(unittest.TestCase):

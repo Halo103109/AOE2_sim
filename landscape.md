@@ -119,12 +119,16 @@ for kind, pos, amount, medium, blocks in nodes:
     if blocks:
         forest_nodes[nid] = (floor(pos[0]), floor(pos[1]))
 
-# 2. 再设置初始森林障碍；采伐枯竭后按存活集合更新 set_forest 即可开路
+# 2. 再只在裁判网格上设置初始森林障碍；采伐枯竭后按存活集合更新即可开路
 active_forest = set(forest_nodes.values())
 world.grid.set_forest(active_forest)
-for route_grid in world.routes.values():
-    route_grid.set_forest(active_forest)
+
+# 3. 不要把 active_forest 直接拷贝到 world.routes[seat]：那会把该席从未见过的动态
+#    森林写进它的导航层，泄露迷雾信息。各席导航层只能包含它已观测到的森林格，
+#    这部分分席同步（首次看见、看到枯竭后移除）由主控在 World 视野刷新中实现。
 ```
+
+> 上例只演示裁判层。本模块不提供分席森林同步；在主控接线前，各席 `world.routes[seat]` 保持不含动态森林，寻路可能规划穿过未见森林，由裁判层 `world.grid` 的实际阻挡在移动时纠正。
 
 ## 算法与不变量
 
@@ -144,7 +148,7 @@ python3 -E -S -B -m unittest sim.tests.test_navigation sim.tests.test_symmetry s
 ## 主干接线说明与已知限制
 
 - **资源注册顺序**：`World.resource` 会校验 `grid.allows(pos, medium)`，因此主控须先注册 `blocks=True` 节点，再调用 `w.grid.set_forest(...)` 与各席 `w.routes[seat].set_forest(...)`。
-- **同席可见层**：本模块仅提供 `Grid.set_forest(cells)` 底层障碍更新接口；森林枯竭在迷雾中的分席同步（只向观测到枯竭的席位移除对应森林格）由主干 `World._refresh` 接线实现。
+- **同席可见层**：本模块仅提供 `Grid.set_forest(cells)` 底层障碍更新接口。不得把裁判层的动态森林集合整体拷贝到每席 `w.routes[seat]`；各席只应得到自己观测到的森林格，森林出现与枯竭在迷雾中的分席同步（只向观测到变化的席位更新对应森林格）全部由主干 `World._refresh` 接线实现。
 - **建筑指令与浅滩**：`Grid.place` 已通过 `Grid.buildable` 拒绝在 `=` 上落盘；但本任务未改动的 `sim/economy.py`（`_foundation`）与 `sim/settlement.py`（`Decisions.site`）目前仍检查 `grid.open`，主干接线时应改为检查 `grid.buildable`，以免建造命令先扣款后触发 `Grid.place` 异常。
 - **高程消费与渲染**：`Grid.heights` 与 `Grid.elevation(point)` 仅提供离散非负整数高程查询；高地战斗加成与查看器可视化由对应模块单独接入。
 - **河道适用地形**：`river` 仅在 `terrain="open"` 生效；在 `coast` 与 `islands` 复用同一份推荐 JSON 时会自动跳过内陆河道，以免改变 `Governor.shore` 或破坏岛屿隔离。
