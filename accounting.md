@@ -1,0 +1,53 @@
+# Post-Match Accounting (`sim/accounting.py`)
+
+只读裁判侧赛后对账接口，用于在 `trace=True` 的完整对局后核对任意人数、任意席位 ID 与任意队伍组合的经济、兵力/建筑存量、实际伤害、运输载具折损、闲置与卡阻状态及阵营结算。
+
+- **只读与隔离**：`summarize(world)` 仅读取 `World` 状态与裁判事件，不修改 `world`（也不触发 `_refresh()`），不向任何玩家控制器暴露视野外信息。
+- **独立标准库**：仅依赖 Python 3.11+ 标准库与 `sim` 内部模块，返回结果严格可 JSON 序列化（`sim.accounting.v1`）。
+
+## 接口
+
+```python
+import json
+from sim.accounting import summarize
+from sim.match import Match, setup
+from sim.run import run
+
+w, bots = setup(Match(teams=(1, 1, 2), limit_s=120), seed=7, trace=True)
+run(w, bots, interval=3)
+report = summarize(w)
+json.dumps(report, allow_nan=False)
+```
+
+### `summarize(world, *, partial=False) -> dict`
+
+- **完整 trace（默认 `partial=False`）**：校验 `world.trace` 为真且 `world.events` 的事件总数与各类事件计数同 `world.counts` 完全一致。若 `trace=False` 或 `world.events` 已被清空/截断（例如 `sim.batch` 分段清空），直接抛出 `ValueError` 明确拒绝，避免把缺失账目静默归零。
+- **部分结果（`partial=True`）**：当 trace 关闭或被截断时，仍输出基于终局状态可核对的库存、携带、人口、剩余 HP、终局闲置/卡阻快照与世界累计计数；所有依赖完整事件流的字段（伤害、击杀、取消明细、分类支出、升级转化、事件计数、全量实体闭环）显式输出 `null`，绝不默认填 `0`，且 `reconciliation.ok` 为 `false`、`trace.complete` 为 `false`。
+
+## 对账规则
+
+1. **实体生命周期闭环**（按玩家及兵种/建筑分别核对）：
+   `initial + trained + foundations + direct_spawn + upgraded_in - upgraded_out - deaths = alive`（`removed == 0`）。
+   - 科技兵线升级（`researched` 触发的 `convert`/`conversions`）记录在 `upgraded_in`/`upgraded_out` 与 `upgrades` 清单，不计为死亡。
+   - 地基（`foundation`）与建成（`constructed`）、补种（`reseeding`/`renewed`）分开统计；同时复核 `world.produced`、`world.constructed`、`world.renewed`、`world.losses` 与活跃队列。
+2. **经济与携带闭环**（每类资源 `food`/`wood`/`gold`/`stone` 与 `total`）：
+   - 库存：`stock == initial_stock + delivered + refund + trade_in + objective_in - spent - trade_out`（且库存非负）。
+   - 携带：`collected == delivered + carrying + cargo_lost`。
+   - `trade_in`、`trade_out`、`objective_in` 作为 `player.totals` 的可选账目单独呈现（`optional_ledgers` 标注是否出现），未知账目键直接标为对账错误。
+   - 完整 trace 下交叉核对 `spent`（按 `train`/`research`/`build`/`renew` 分类）、`refund`（`cancelled`）、`delivered`（`delivery`）与 `interrupted`。
+3. **HP 分组、实际伤害与 Overkill**：
+   - `hp` 按总计、`units`/`buildings`、`by_group` 与 `by_kind` 输出剩余 HP、最大 HP 与剩余资源价值。
+   - `damage_dealt` / `damage_taken` 严格区分实际伤害 `actual`、溢出伤害 `overkill` 与原始伤害 `raw`，按 `units`/`buildings`、具体建筑（如 `town_center`、`castle`）、具体兵种（如 `ram`）、受害兵种与受害分组（如 `cavalry`、`building`）统计。
+   - 兼容共用 `"damage"` 事件的溅射模式（同拍次要目标、显式 `splash=True` 或多命中列表 `hits`/`targets`），单独汇总 `splash` 与 `friendly_fire`。
+4. **载具与驻军**：
+   - 跟踪 `boarded`/`unloaded`、`currently_inside`、沉船或被毁载具导致的 `carrier_lost` 伤亡及对应载具记录，并校验 `capacity_used`。
+5. **闲置与卡阻（未知项明示）**：
+   - 终局快照精确报告 `end_idle_units`（细分工人与军事单位）、`end_blocked_units`（含连续阻塞拍数/秒数 `blocked_ticks`/`blocked_s`）、无人继续施工的 `end_stalled_foundations` 和无交付点的 `end_stranded_gatherers`，完整 trace 下另附 `blocked`/`sidestep`/`depleted`/`rejected` 事件计数。
+   - 由于引擎存在不写事件的静默转闲置路径（如完工后工人转 `idle`、攻击目标脱离记忆、建筑目标消失）且 `blocked` 仅记录起阻时刻，整局累计 `idle_time` 与 `blocked_time_total` 在 `tick > 0` 时显式标为 `status: "unknown"`（数值为 `null`），并记入顶层 `unknowns`，绝不猜测。无法确定来源的伤害或死亡同理标为 `"unknown"`。
+6. **阵营与队伍结算**：
+   - `players` 以字符串席位 ID 为键；`teams` 按固定队伍 `team:<id>` 或独立席位 `solo:<id>` 聚合胜负、淘汰、经济、实体、HP、伤害、伤亡与终局闲置/卡阻，支持任意人数与非连续席位 ID。
+
+## 局限
+
+- 不直接读取或依赖游戏实机数据与未公开资产；规则参数与胜负结果仅代表当前加载的模拟规则。
+- 若未来引擎新增改变库存的新账目键（非 `trade_in`/`trade_out`/`objective_in`），需同步扩展已知账目列表以免触发 `unclassified_total_ledger`。
