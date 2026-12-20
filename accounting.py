@@ -6,9 +6,12 @@ idle/stuck forces, and team outcomes. Never mutates World or leaks player views.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from math import isfinite
+from collections import Counter, defaultdict, deque
+from copy import copy
+from math import floor, isfinite
 
+from .dropoff import adjacent_berths
+from .map import CARDINAL
 from .rules import RESOURCES
 from .world import World
 
@@ -786,6 +789,121 @@ def _duration_note(world: World, reason: str) -> dict:
     return {"status": "unknown", "ticks": None, "seconds": None, "reason": reason}
 
 
+def _access_grid(world: World, pid: int):
+    """Read-only physical passability grid for ``pid``, including current gate grants."""
+    relations = world.systems.relations if world.systems is not None else None
+    if relations is None or not relations.gates:
+        return world.grid
+    grants = {
+        uid
+        for uid, unit in world.units.items()
+        if unit.kind in relations.gates and relations.passable(world, pid, unit)
+    }
+    if not grants:
+        return world.grid
+    layer = copy(world.grid)
+    layer.walkable = world.grid.walkable | grants
+    return layer
+
+
+def _stranded_gatherers(world: World, pid: int, units: list, returning: list) -> list[int]:
+    """Return IDs of returning gatherers with no physically reachable own completed depot."""
+    if not returning:
+        return []
+    depots: dict[tuple[str, str], list[tuple]] = defaultdict(list)
+    for u in units:
+        if u.builders_needed or u.inside:
+            continue
+        spec = _spec(world, pid, u.kind)
+        if spec is None or not spec.accepts:
+            continue
+        for res in spec.accepts:
+            depots[(spec.medium, res)].append((u, spec))
+
+    grid = None
+    berths_by_depot: dict[int, set[tuple[int, int]]] = {}
+    targets_by_key: dict[tuple[str, str], set[tuple[int, int]]] = {}
+    comps_by_medium: dict[str, dict[tuple[int, int], int]] = {}
+    next_cid: dict[str, int] = defaultdict(int)
+
+    def component(medium: str, start: tuple[int, int]) -> int:
+        comp = comps_by_medium.setdefault(medium, {})
+        cid = comp.get(start)
+        if cid is not None:
+            return cid
+        cid = next_cid[medium]
+        next_cid[medium] = cid + 1
+        comp[start] = cid
+        queue = deque((start,))
+        while queue:
+            cx, cy = queue.popleft()
+            for dx, dy in CARDINAL:
+                nx, ny = cx + dx, cy + dy
+                nxt = (nx, ny)
+                if nxt not in comp and grid.open(nx, ny, medium):
+                    comp[nxt] = cid
+                    queue.append(nxt)
+        return cid
+
+    def targets_for(medium: str, cargo_kind: str) -> set[tuple[int, int]]:
+        key = (medium, cargo_kind)
+        cached = targets_by_key.get(key)
+        if cached is not None:
+            return cached
+        cells: set[tuple[int, int]] = set()
+        for depot, dspec in depots.get(key, ()):
+            dcells = berths_by_depot.get(depot.id)
+            if dcells is None:
+                if dspec.footprint:
+                    dcells = adjacent_berths(grid, depot, dspec, medium, include_footprint=True)
+                else:
+                    dx, dy = floor(depot.x), floor(depot.y)
+                    if grid.open(dx, dy, medium):
+                        dcells = {(dx, dy)}
+                    else:
+                        dcells = {
+                            (dx + ox, dy + oy)
+                            for ox, oy in CARDINAL
+                            if grid.open(dx + ox, dy + oy, medium)
+                        }
+                berths_by_depot[depot.id] = dcells
+            cells.update(dcells)
+        targets_by_key[key] = cells
+        return cells
+
+    stranded: list[int] = []
+    for u, spec in returning:
+        key = (spec.medium, u.cargo_kind)
+        if key not in depots:
+            stranded.append(u.id)
+            continue
+        if grid is None:
+            grid = _access_grid(world, pid)
+        targets = targets_for(spec.medium, u.cargo_kind)
+        if not targets:
+            stranded.append(u.id)
+            continue
+        sx, sy = floor(u.x), floor(u.y)
+        if grid.open(sx, sy, spec.medium):
+            seeds = ((sx, sy),)
+        else:
+            seeds = tuple(
+                (sx + dx, sy + dy)
+                for dx, dy in CARDINAL
+                if grid.open(sx + dx, sy + dy, spec.medium)
+            )
+        if not seeds:
+            stranded.append(u.id)
+            continue
+        if any(cell in targets for cell in seeds):
+            continue
+        comp = comps_by_medium.setdefault(spec.medium, {})
+        seed_cids = {component(spec.medium, cell) for cell in seeds}
+        if not any(comp.get(cell) in seed_cids for cell in targets):
+            stranded.append(u.id)
+    return stranded
+
+
 def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, replayed: dict | None,
                   winners_set: set[int], errors: list[dict], flags: dict[str, bool]) -> dict:
     p = world.players[pid]
@@ -1092,14 +1210,8 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
     }
 
     # 7. Idle & stuck snapshot + event counts + explicit unknown durations.
-    depots = {
-        (spec.medium, res)
-        for u in units if not u.builders_needed
-        for spec in (_spec(world, pid, u.kind),) if spec is not None
-        for res in spec.accepts
-    }
     finish_targets = {u.order.target for u in units if not u.inside and u.order.verb == "finish"}
-    end_idle, end_blocked, stalled, stranded = [], [], [], []
+    end_idle, end_blocked, stalled, returning = [], [], [], []
     end_idle_workers = end_idle_military = 0
     end_idle_kind, end_blocked_kind = Counter(), Counter()
     for u in units:
@@ -1122,8 +1234,9 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
         if u.blocked > 0:
             end_blocked_kind[u.kind] += 1
             end_blocked.append({"id": u.id, "kind": u.kind, "verb": u.order.verb, "blocked_ticks": u.blocked, "blocked_s": _num(u.blocked / world.hz)})
-        if u.order.verb == "gather" and u.returning and u.cargo > 0 and (spec.medium, u.cargo_kind) not in depots:
-            stranded.append(u.id)
+        if u.order.verb == "gather" and u.returning and u.cargo > 0:
+            returning.append((u, spec))
+    stranded = _stranded_gatherers(world, pid, units, returning)
 
     idle_stuck_out = {
         "end_idle_units": len(end_idle), "end_idle_workers": end_idle_workers, "end_idle_military": end_idle_military,
