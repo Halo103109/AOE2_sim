@@ -50,5 +50,7 @@ def report(w):
                                lost=lost, loss_value=sum(sum(p.types[k].cost)*n for k, n in lost.items()),
                                produced=made, stock=tuple(p.stock), age=p.age, techs=tuple(p.techs),
                                pop=p.pop, housing=p.limit, totals={k: tuple(v) for k,v in p.totals.items()})
+        if p.slot.civ:
+            rows[str(slot)]["civ"] = p.slot.civ
     result["players"] = rows
     return result

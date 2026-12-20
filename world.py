@@ -43,7 +43,9 @@ class World:
         self.renewed = Counter()
         self.ages = {}
         self.peak_pop = Counter()
-        self._producers = frozenset(s.producer for s in self.rules.types.values() if s.producer)
+        self._producers = frozenset(
+            name for s in self.rules.types.values() for name in (s.producer, *s.producers) if name
+        )
         self._next_node = 1
         self.routes = {}
         self._mapped = {}
@@ -57,15 +59,29 @@ class World:
             self.ages[s.id] = {s.age: 0}
             self.routes[s.id] = Grid(self.grid.rows)
             self._mapped[s.id] = frozenset()
+            initial = sorted((t for t in self.rules.techs.values() if 0 < t.new_age <= s.age),
+                             key=lambda t: t.new_age)
+            for tech in initial:
+                if tech.upgrades or tech.changes or tech.effects or tech.rates or tech.supplies:
+                    p.techs.append(tech.name)
             for name in s.techs:
-                tech = self.rules.techs[name]
-                if tech.new_age or name in p.techs:
-                    raise ValueError("set starting age on slot and specify unique upgrades")
-                p.types = self.rules.apply(p.types, tech)
+                tech = self.rules.techs.get(name)
+                if tech is None or tech.new_age or name in p.techs:
+                    raise ValueError("set starting age on slot and specify unique known upgrades")
                 p.techs.append(name)
+            self._configure(p)
         if not self.players or (victory != "sandbox" and
                 len({p.slot.side for p in self.players.values()}) < 2):
             raise ValueError("competitive modes require at least two different sides")
+
+    def _configure(self, p):
+        """Rebuild independent seat definitions from immutable inputs in research order."""
+        p.types, p.definitions, p.rates, p.supplies, p.aliases, p.disabled = (
+            self.rules.profile(p.slot.civ, p.techs)
+        )
+        faction = self.rules.civilizations.get(p.slot.civ)
+        if faction:
+            p.extra_housing = p.slot.cap if faction.free_housing else faction.housing
 
     def rng(self, stream):
         """Names isolate maps, independent events, and exploratory decisions."""
@@ -87,6 +103,9 @@ class World:
 
     def spawn(self, owner, kind, pos, *, hp=None, garrison=0, foundation=False):
         p = self.players[owner]
+        kind = p.aliases.get(kind, kind)
+        if kind in p.disabled:
+            raise ValueError(f"disabled unit or structure {kind}")
         spec = p.types[kind]
         if not self.grid.contains(pos) or p.defeated:
             raise ValueError("invalid spawn")
@@ -118,7 +137,7 @@ class World:
         else:
             p.housing += spec.housing
             if kind in self.rules.supplies:
-                resource, amount = self.rules.supplies[kind]
+                resource, amount = p.supplies[kind]
                 self.resource(resource, pos, amount, medium=spec.medium, farm=uid)
         p.pop += spec.pop
         self.peak_pop[owner] = max(self.peak_pop[owner], p.pop)
@@ -240,7 +259,9 @@ class World:
                     tuple(p.stock), p.age, p.pop, p.limit, tuple(p.techs), own,
                     tuple(p.memory[k] for k in sorted(p.visible, key=p.handles.__getitem__)),
                     tuple(c for k, c in p.memory.items() if k not in p.visible),
-                    tuple((sites[node], *row[1:]) for node, row in p.resources.items()), building)
+                    tuple((sites[node], *row[1:]) for node, row in p.resources.items()), building,
+                    tuple(k for k, other in self.players.items() if not other.defeated),
+                    p.slot.cap, p.slot.civ, tuple(sorted(p.disabled)))
 
     def _install(self, owner, order):
         p = self.players[owner]
@@ -390,7 +411,8 @@ class World:
                            profile=self.rules.fingerprint, rows=self.grid.rows, revision=self.grid.revision,
                            units=[asdict(u) for u in self.units.values()],
                            nodes=[asdict(n) for n in self.nodes.values()], shots=[asdict(s) for s in self.shots],
-                           players=[dict(slot=asdict(p.slot), stock=p.stock, age=p.age, techs=p.techs,
+                           players=[dict(slot={k:v for k,v in asdict(p.slot).items() if k != "civ" or v},
+                                         stock=p.stock, age=p.age, techs=p.techs,
                                          seq=p.next_id, pop=p.pop, housing=p.housing, reserved=p.reserved,
                                          handles=p.handles, path_revision=self.routes[p.slot.id].revision,
                                          memory=[asdict(c) for c in p.memory.values()], defeated=p.defeated,

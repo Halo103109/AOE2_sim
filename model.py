@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from .rules import Cost, FREE, Spec, integer, cost
+from .rules import Cost, FREE, Spec, Tech, integer, cost
 
 Point = tuple[float, float]
 
@@ -17,9 +17,12 @@ class Slot:
     cap: int = 200
     techs: tuple[str, ...] = ()
     facing: int = 0  # optional local positive x for spatial tie breaks
+    civ: str = ""
 
     def __post_init__(self):
         integer(self.id, 1)
+        if not isinstance(self.civ, str):
+            raise ValueError("civilization must be a string")
         if type(self.facing) is not int or self.facing not in (-1,0,1):
             raise ValueError("facing must be -1, 0 or 1")
         if self.team is not None:
@@ -165,6 +168,10 @@ class View:
     resources: tuple[tuple[int, str, Point, int, str, int], ...]
     # Seat-local visible worker handles only. No command or work-site identity.
     building_workers: tuple[int, ...] = ()
+    active_players: tuple[int, ...] = ()
+    pop_cap: int = 0
+    civ: str = ""
+    disabled: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -187,10 +194,16 @@ class Player:
     housing: int = 0
     reserved: int = 0
     defeated: bool = False
+    definitions: dict[str, Tech] = field(default_factory=dict)
+    rates: dict[str, float] = field(default_factory=dict)
+    supplies: dict[str, tuple[str, int]] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
+    disabled: frozenset[str] = frozenset()
+    extra_housing: int = 0
 
     @property
     def limit(self):
-        return min(self.slot.cap, self.housing)
+        return min(self.slot.cap, self.housing + self.extra_housing)
 
     def log_cost(self, reason, delta):
         acc = self.totals.setdefault(reason, [0, 0, 0, 0])
