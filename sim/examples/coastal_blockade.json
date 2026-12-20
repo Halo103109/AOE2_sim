@@ -1,0 +1,102 @@
+{
+  "schema": "sim.scenario.v1",
+  "map": {
+    "width": 52,
+    "height": 34,
+    "water_y": 16
+  },
+  "slots": [
+    {
+      "id": 2,
+      "team": 1,
+      "age": 2,
+      "facing": 1
+    },
+    {
+      "id": 7,
+      "team": 2,
+      "age": 2,
+      "facing": -1,
+      "stock": [
+        0,
+        270,
+        90,
+        0
+      ]
+    }
+  ],
+  "seed": 53,
+  "hz": 4,
+  "victory": "sandbox",
+  "limit_s": 115.0,
+  "units": [
+    {
+      "label": "dock_0",
+      "owner": 7,
+      "kind": "dock",
+      "pos": [
+        16.5,
+        17.5
+      ]
+    },
+    {
+      "label": "house_0_0",
+      "owner": 7,
+      "kind": "house",
+      "pos": [
+        14.0,
+        10.0
+      ]
+    },
+    {
+      "label": "blockader_0",
+      "owner": 2,
+      "kind": "galley",
+      "pos": [
+        22.5,
+        20.0
+      ]
+    },
+    {
+      "label": "blockader_1",
+      "owner": 2,
+      "kind": "galley",
+      "pos": [
+        22.5,
+        22.0
+      ]
+    },
+    {
+      "label": "blockader_2",
+      "owner": 2,
+      "kind": "galley",
+      "pos": [
+        20.5,
+        23.5
+      ]
+    }
+  ],
+  "orders": [
+    {
+      "owner": 7,
+      "actor": "dock_0",
+      "verb": "train",
+      "item": "galley"
+    },
+    {
+      "owner": 2,
+      "actor": "blockader_0",
+      "verb": "guard"
+    },
+    {
+      "owner": 2,
+      "actor": "blockader_1",
+      "verb": "guard"
+    },
+    {
+      "owner": 2,
+      "actor": "blockader_2",
+      "verb": "guard"
+    }
+  ]
+}
