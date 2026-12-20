@@ -72,19 +72,11 @@ def _validate_actors(actors):
 
 
 def _effective_types(rules, view):
-    known_techs = tuple(t for t in view.techs if t in rules.techs)
-    civ = getattr(view, "civ", "")
-    if hasattr(rules, "profile") and (not civ or civ in getattr(rules, "civilizations", ())):
-        return rules.profile(civ, known_techs)[0]
-    types = dict(rules.types)
-    for tech_name in known_techs:
-        types = rules.apply(types, rules.techs[tech_name])
-    return types
+    return rules.profile(view.civ, view.techs)[0]
 
 
-def _known_grid(rows, view, rules):
-    """Build a seat-local navigation grid using only public terrain and known buildings."""
-    grid = _validate_rows(rows)
+def _mapped_obstacles(view, rules):
+    """Collect seat-known solid buildings using only public rules and this seat's View."""
     mapped = []
     for u in view.own:
         spec = rules.types.get(u.kind)
@@ -94,12 +86,23 @@ def _known_grid(rows, view, rules):
         spec = rules.types.get(c.kind)
         if spec and spec.footprint and c.kind not in rules.supplies:
             mapped.append((c.kind, c.pos, -c.id))
+    return mapped, frozenset((kind, pos) for kind, pos, _ in mapped)
+
+
+def _stamp_grid(grid, mapped, rules):
     for kind, pos, uid in mapped:
         spec = rules.types[kind]
         for cell in grid.footprint(pos, spec.footprint):
             if 0 <= cell[0] < grid.width and 0 <= cell[1] < grid.height:
                 grid.solid[cell] = uid
-    return grid, frozenset((kind, pos) for kind, pos, _ in mapped)
+    return grid
+
+
+def _known_grid(rows, view, rules):
+    """Build a seat-local navigation grid using only public terrain and known buildings."""
+    grid = _validate_rows(rows)
+    mapped, grid_sig = _mapped_obstacles(view, rules)
+    return _stamp_grid(grid, mapped, rules), grid_sig
 
 
 def _quantize(point, width, height, facing):
@@ -703,10 +706,14 @@ def _plan_all(
     locked_headings=None,
     prev_slots=None,
     sticky_bonus=0.0,
+    grid=None,
+    types=None,
 ):
-    grid, grid_sig = _known_grid(rows, view, rules)
+    if grid is None:
+        grid, _ = _known_grid(rows, view, rules)
     dest = _validate_destination(grid, destination)
-    types = _effective_types(rules, view)
+    if types is None:
+        types = _effective_types(rules, view)
 
     own_by_id = {u.id: u for u in view.own}
     controllable = []
@@ -764,7 +771,7 @@ def _plan_all(
                 headings[medium] = heading
             component_meta.append((medium, tuple(u.id for u in members), used_anchor, heading, dist_field))
 
-    return assignments, headings, component_meta, grid, grid_sig, types
+    return assignments, headings, component_meta
 
 
 def orders(view, rules, rows, actors, destination, *, shape="line", verb="move", spacing=1.0, facing=1):
@@ -802,7 +809,7 @@ def orders(view, rules, rows, actors, destination, *, shape="line", verb="move",
     facing = _validate_facing(facing)
     actor_ids = _validate_actors(actors)
 
-    assignments, _, _, _, _, _ = _plan_all(
+    assignments, _, _ = _plan_all(
         view, rules, rows, actor_ids, destination, shape, spacing, facing
     )
     return tuple(Order(uid, verb, point=assignments[uid]) for uid in sorted(assignments))
@@ -872,9 +879,27 @@ class Formation:
         self._holding: set[int] = set()
         self._last_issue: dict[int, int] = {}
         self._progress: dict[int, tuple[float, int]] = {}
+        self._grid: Grid | None = None
         self._grid_sig = None
-        self._planned_members: frozenset[int] = frozenset()
+        self._profile_key = None
+        self._types = None
+        self._planned_sig = None
         self._dirty = True
+
+    def _types_for(self, view):
+        key = (view.civ, view.techs)
+        if key != self._profile_key:
+            self._types = self.rules.profile(*key)[0]
+            self._profile_key = key
+        return self._types
+
+    def _grid_for(self, view):
+        mapped, grid_sig = _mapped_obstacles(view, self.rules)
+        if self._grid is None or grid_sig != self._grid_sig:
+            self._grid = _stamp_grid(Grid(self.rows), mapped, self.rules)
+            self._grid_sig = grid_sig
+            return self._grid, grid_sig, True
+        return self._grid, grid_sig, False
 
     @property
     def members(self):
@@ -916,7 +941,7 @@ class Formation:
 
     def set_destination(self, destination, *, shape=None, verb=None, spacing=None):
         """Redirect the formation, optionally updating shape, verb, or spacing."""
-        grid = Grid(self.rows)
+        grid = self._grid if self._grid is not None else Grid(self.rows)
         new_dest = _validate_destination(grid, destination)
         new_shape = self.shape if shape is None else _validate_shape(shape)
         new_verb = self.verb if verb is None else _validate_verb(verb)
@@ -937,11 +962,14 @@ class Formation:
         if not isinstance(view, View):
             raise ValueError("expected a View")
         own_by_id = {u.id: u for u in view.own}
-        types = _effective_types(self.rules, view)
+        types = self._types_for(view)
         active = [
             own_by_id[uid]
             for uid in self._members
-            if uid in own_by_id and not own_by_id[uid].inside and types[own_by_id[uid].kind].speed > 0
+            if uid in own_by_id
+            and not own_by_id[uid].inside
+            and (spec := types.get(own_by_id[uid].kind)) is not None
+            and spec.speed > 0
         ]
         if not active:
             return False
@@ -982,7 +1010,7 @@ class Formation:
                 self._dirty = True
 
         own_by_id = {u.id: u for u in view.own}
-        types = _effective_types(self.rules, view)
+        types = self._types_for(view)
 
         # Permanently prune dead or non-own IDs; keep living garrisoned units in roster but skip until unloaded.
         kept = []
@@ -1011,26 +1039,27 @@ class Formation:
                 self._progress.pop(uid, None)
 
         if not active_units:
-            self._planned_members = frozenset()
+            self._planned_sig = None
             self._components = ()
             self._dirty = False
             return ()
 
-        grid, grid_sig = _known_grid(self.rows, view, self.rules)
+        grid, grid_sig, grid_changed = self._grid_for(view)
+        planned_sig = (self._profile_key, frozenset((u.id, u.kind) for u in active_units))
         slot_blocked = any(
             uid not in self._slots or not grid.allows(self._slots[uid], types[own_by_id[uid].kind].medium)
             for uid in active_set
         )
         needs_plan = (
             self._dirty
-            or active_set != self._planned_members
+            or planned_sig != self._planned_sig
             or slot_blocked
-            or (self._grid_sig is not None and grid_sig != self._grid_sig)
+            or grid_changed
         )
 
         if needs_plan:
             sticky = 0.5 if self._slots else 0.0
-            assignments, headings, comp_meta, grid, grid_sig, types = _plan_all(
+            assignments, headings, comp_meta = _plan_all(
                 view,
                 self.rules,
                 self.rows,
@@ -1042,13 +1071,14 @@ class Formation:
                 locked_headings=self._headings if self._headings else None,
                 prev_slots=self._slots if sticky > 0 else None,
                 sticky_bonus=sticky,
+                grid=grid,
+                types=types,
             )
             self._slots = assignments
             for m, h in headings.items():
                 self._headings.setdefault(m, h)
             self._components = comp_meta
-            self._grid_sig = grid_sig
-            self._planned_members = active_set
+            self._planned_sig = planned_sig
             self._dirty = False
 
         # Pace coordination: wait for slower siege units / stragglers within each connected component.

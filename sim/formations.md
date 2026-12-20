@@ -92,7 +92,7 @@ print("arrived:", squad.arrived(world.observe(1)), "tick:", world.tick, "members
 ### `orders(view, rules, rows, actors, destination, *, shape="line", verb="move", spacing=1.0, facing=1) -> tuple[Order, ...]`
 
 - `view`：`World.observe(owner)` 返回的只读 `View`。
-- `rules`：`Rules` 实例，按 `rules.types` 与 `view.techs`（通过 `rules.apply`）计算本席当前生效的射程、半径、速度与介质。
+- `rules`：`Rules` 实例，按 `rules.profile(view.civ, view.techs)` 统一计算本席当前生效的文明效果、科技属性变更与科技兵种替换（射程、半径、速度、生命与介质）。
 - `rows`：公开地形字符串序列（仅含 `.`、`~`、`#`）。
 - `actors`：本席单位 ID 的可迭代对象。重复 ID 会去重；非本席 ID、敌我接触句柄、已阵亡单位、建筑（`speed == 0`）和驻扎/登船中的单位（`inside != 0`）会被静默忽略，确保绝不控制非本方对象且不触发拒单。
 - `destination`：地图边界内的有限二维坐标 `(x, y)`。
@@ -111,7 +111,7 @@ print("arrived:", squad.arrived(world.observe(1)), "tick:", world.tick, "members
 
 有状态协同队列对象，支持 `deepcopy((world, formation))` 跟随世界快照分支：
 
-- `update(view, *, actors=None) -> tuple[Order, ...]`：根据最新 `View` 裁剪阵亡/非本方 ID、响应增援或新发现的障碍，仅对需要变更的单位输出最小增量 `Order`。`__call__(view)` 直接委托给 `update(view)`，可作为 `sim.run.run` 控制器使用。
+- `update(view, *, actors=None) -> tuple[Order, ...]`：根据最新 `View` 裁剪阵亡/非本方 ID、响应增援、新发现障碍以及科技研发/兵种替换后的属性变化，仅对需要变更的单位输出最小增量 `Order`。`__call__(view)` 直接委托给 `update(view)`，可作为 `sim.run.run` 控制器使用，并可由 `sim.armies` 按席位可选启用。
 - `add(actors)` / `remove(actors)`：增援或移除成员，在下一次 `update` 时补位重排。
 - `set_destination(destination, *, shape=None, verb=None, spacing=None)`：切换目标、阵型、动作或间距，重置朝向锁与等待状态。
 - `arrived(view) -> bool`：判断所有当前可机动的在编成员是否均已进入各自目标格的 `rally_tolerance` 范围内。

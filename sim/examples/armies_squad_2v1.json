@@ -1,0 +1,56 @@
+{
+  "schema": "sim.armies.v1",
+  "map": {
+    "terrain": "open",
+    "width": 52,
+    "height": 40
+  },
+  "limit_s": 180,
+  "hz": 4,
+  "interval": 1,
+  "jitter": 0.1,
+  "seats": [
+    {
+      "id": 2,
+      "team": 1,
+      "age": 3,
+      "techs": ["forging"],
+      "tactic": "charge",
+      "formation": {
+        "shape": "line",
+        "spacing": 1.3
+      },
+      "roster": {
+        "pikeman": 7,
+        "ram": 1
+      }
+    },
+    {
+      "id": 5,
+      "team": 1,
+      "age": 3,
+      "techs": ["fletching"],
+      "tactic": "kite",
+      "formation": {
+        "shape": "flank",
+        "spacing": 1.25
+      },
+      "roster": "crossbowman:6"
+    },
+    {
+      "id": 9,
+      "team": 2,
+      "age": 4,
+      "techs": ["forging", "scale"],
+      "tactic": "focus",
+      "formation": {
+        "shape": "box",
+        "spacing": 1.2
+      },
+      "roster": [
+        ["knight", 4],
+        ["skirmisher", 3]
+      ]
+    }
+  ]
+}
