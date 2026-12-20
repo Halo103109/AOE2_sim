@@ -10,11 +10,42 @@ def names(raw):
     return tuple(s.strip() for s in raw.split(',') if s.strip())
 
 
+def civs(raw):
+    if raw is None:
+        return ()
+    values = []
+    for part in raw.split(','):
+        item = part.strip()
+        if not item:
+            raise ValueError('expected a civilization key or "-" for every seat')
+        values.append('' if item == '-' else item)
+    return tuple(values)
+
+
+def ages(raw):
+    if raw is None:
+        return ()
+    values = []
+    for part in raw.split(','):
+        item = part.strip()
+        if not item:
+            raise ValueError('expected a starting age for every seat')
+        if not (item.isascii() and item.isdigit()):
+            raise ValueError(f'expected a positive integer age, got {item!r}')
+        age = int(item)
+        if age < 1:
+            raise ValueError(f'expected a positive integer age, got {item!r}')
+        values.append(age)
+    return tuple(values)
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest='mode', required=True)
     game = commands.add_parser('match', help='economy, production and tactical orders')
     game.add_argument('--teams', default='-,-', help="team IDs, '-' for free-for-all")
+    game.add_argument('--civs', help="civilization key per seat, '-' for none")
+    game.add_argument('--ages', help='starting age per seat')
     game.add_argument('--strategies', default='')
     game.add_argument('--openings', type=Path)
     game.add_argument('--terrain', choices=match.TERRAINS, default='open')
@@ -26,6 +57,8 @@ def parser():
     for name in ('left', 'right'):
         duel.add_argument('--'+name, required=True)
         duel.add_argument('--'+name+'-ai', choices=arena.TACTICS, default='charge')
+        duel.add_argument('--'+name+'-civ', default='', help='civilization key in profile')
+        duel.add_argument('--'+name+'-age', type=int, default=4)
         duel.add_argument('--'+name+'-tech', default='')
     duel.add_argument('--distance', type=float, default=12)
     duel.add_argument('--terrain', choices=arena.TERRAINS, default='auto')
@@ -66,12 +99,14 @@ def generate(args):
         stock = tuple(map(int, args.stock.split(','))) if args.stock else None
         config = match.Match(teams, names(args.strategies), terrain=args.terrain, spacing=args.spacing,
                              cap=args.cap, stock=stock, rotation=args.rotation, limit_s=args.seconds or 600,
-                             hz=args.hz, interval=args.interval)
+                             hz=args.hz, interval=args.interval, civs=civs(args.civs), ages=ages(args.ages))
         world, controllers = match.setup(config, seed=args.seed or 0, reverse=args.reverse,
                                          book=args.openings, rules=rules, trace=False)
     else:
         def army(side):
-            return arena.Army(getattr(args, side), getattr(args, side+'_ai'), names(getattr(args, side+'_tech')))
+            return arena.Army(getattr(args, side), getattr(args, side+'_ai'),
+                              names(getattr(args, side+'_tech')),
+                              civ=getattr(args, side+'_civ'), age=getattr(args, side+'_age'))
 
         config = arena.Arena(army('left'), army('right'), distance=args.distance, terrain=args.terrain,
                              limit_s=args.seconds or 120, hz=args.hz, interval=args.interval,
