@@ -25,10 +25,10 @@ assert current() is None
 
 ## Python 接口与观测计数
 
-- `api.calls -> dict[str, int]`：返回 `{"visible", "straight", "route", "advance"}` 四个原生函数的实际调用次数浅拷贝；Python 侧参数校验失败不计入，已触发的 C ABI 调用计入。
+- `api.calls -> dict[str, int]`：返回 `{"visible", "straight", "route", "advance"}` 四个原生函数的实际调用次数浅拷贝；Python 侧参数校验失败不计入，已触发的 C ABI 调用计入（`route` 扩容重试的每次调用都计入）。
 - `api.visible(watches, points, seats) -> bytearray`：`watches` 与 `points` 接受任意扁平有限数值可迭代对象（`array('d')` 走零拷贝路径），输出 `seats * (len(points) // 2)` 字节、席位优先。
 - `api.straight(grid, a, b, medium) -> bool`：返回严格布尔值；合法有限的越界坐标直接交由内核返回 `0`（`False`）。
-- `api.route(grid, start, end, medium, radius, facing=1) -> list[tuple[float, float]]`：返回与 `Grid.route` 一致的坐标点列表，无路径返回 `[]`；目标坐标允许位于地图外。起点位于地图外（`[0, width) × [0, height)` 之外）时直接返回 `[]`，不调用原生函数、不生成掩码、不计入 `calls`；半径、朝向等参数错误仍先抛出异常。
+- `api.route(grid, start, end, medium, radius, facing=1) -> list[tuple[float, float]]`：返回与 `Grid.route` 一致的坐标点列表，无路径返回 `[]`；目标坐标允许位于地图外。起点位于地图外（`[0, width) × [0, height)` 之外）时直接返回 `[]`，不调用原生函数、不生成掩码、不计入 `calls`；半径、朝向等参数错误仍先抛出异常。输出缓冲区按需扩容：首次按 256 个点分配，内核返回 `-2` 时容量翻倍重试，上限为 `width*height+1` 个点；同一 `NativeAPI` 记住已返回的最长路径点数，后续调用从该容量起步，只有出现更长的路径才会重试。每次调用自行分配缓冲区，不跨调用或跨线程共用。
 - `api.advance(grid, ids, bodies, hz, sidestep=True) -> array.array`：`ids` 与 `bodies` 接受扁平可迭代对象（`array('Q')` / `array('d')` 走零拷贝路径），返回长度为 `5 * n` 的扁平 `array('d')`；允许越界提案与移动由内核按直达判定处理。
 
 ## C ABI v1 映射与内存布局
@@ -40,7 +40,7 @@ assert current() is None
 | `aoes_version` | `() -> I` | 必须返回 `1` |
 | `aoes_visible` | `(D* watches, Z nw, D* points, Z np, Z seats, B* out, Z no) -> J` | `watches` 每 4 列 `[seat, x, y, radius]`；`points` 每 2 列 `[x, y]`；`out` 长度 `seats*(np/2)` 席位优先；返回 `1` 成功，`-1` 报错 |
 | `aoes_straight` | `(B* mask, Z nc, Z width, Z height, D x, D y, D tx, D ty) -> J` | `mask` 行优先 `y*width+x`（`1` 可通行、`0` 不可通行）；返回 `1` 直达、`0` 阻塞（含越界）、`-1` 报错 |
-| `aoes_route` | `(B* mask, Z nc, Z width, Z height, D x, D y, D tx, D ty, D r, J facing, D* out, Z no) -> J` | `facing` 为 `±1`；`out` 交错 `[x0, y0, ...]`，容量 `no = 2*(width*height+1)`；返回点数（`0` 无路径），`-1` 与 `-2`（空间不足）均显式抛出 `RuntimeError` |
+| `aoes_route` | `(B* mask, Z nc, Z width, Z height, D x, D y, D tx, D ty, D r, J facing, D* out, Z no) -> J` | `facing` 为 `±1`；`out` 交错 `[x0, y0, ...]`，`no` 为 `2*容量`，容量从 256 个点起按需翻倍，最多 `width*height+1` 个点；返回点数（`0` 无路径），`-2` 时扩容重试，满容量仍为 `-2` 或返回 `-1` 时显式抛出 `RuntimeError` |
 | `aoes_advance` | `(U* ids, Z n, D* bodies, Z nb, I hz, B sidestep, B* land, Z nl, B* water, Z nw, Z width, Z height, D* out, Z no) -> J` | `bodies` 每行 9 列 `[原x, 原y, 提案x, 提案y, 半径, 速度, 朝向, 提案0/1, 介质0陆1水]`；`out` 每行 5 列 `[x, y, 侧移0/1, 原始侧移目标x, 原始侧移目标y]`；返回 `1` 成功，`-1` 报错 |
 
 ## 掩码缓存与参数校验

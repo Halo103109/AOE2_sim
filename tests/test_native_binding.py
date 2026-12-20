@@ -452,6 +452,86 @@ class NativeABICallAndLayoutTests(unittest.TestCase):
                 self.assertEqual(lib.aoes_route.call_count, 2)
                 self.assertEqual(api.calls["route"], 2)
 
+    def test_route_buffer_grows_on_demand_and_remembers_size(self):
+        need = {"points": 10}
+        sizes = []
+
+        def fake_route(mask, nc, width, height, x, y, tx, ty, r, facing, out, no):
+            sizes.append(no)
+            n = need["points"]
+            if no < 2 * n:
+                return -2
+            for i in range(n):
+                out[2 * i] = float(i)
+                out[2 * i + 1] = float(i) + 0.5
+            return n
+
+        grid = Grid.plain(40, 40)  # up to 1601 points
+        lib = _make_fake_lib(route=fake_route)
+        with patch("ctypes.CDLL", return_value=lib):
+            with use_native(_fake_path()) as api:
+                # A short path fits the initial buffer: one call, no full-size allocation.
+                path = api.route(grid, (0.5, 0.5), (9.5, 0.5), "land", 0.0)
+                self.assertEqual(len(path), 10)
+                self.assertEqual(sizes, [2 * 256])
+                self.assertEqual(api.calls["route"], 1)
+
+                # A longer path doubles the buffer until it fits; each try is a native call.
+                sizes.clear()
+                need["points"] = 700
+                path = api.route(grid, (0.5, 0.5), (39.5, 39.5), "land", 0.0)
+                self.assertEqual(sizes, [512, 1024, 2048])
+                self.assertEqual(path, [(float(i), i + 0.5) for i in range(700)])
+                self.assertEqual(api.calls["route"], 4)
+
+                # The next call starts at the largest size seen, so it does not retry.
+                sizes.clear()
+                path = api.route(grid, (0.5, 0.5), (39.5, 39.5), "land", 0.0)
+                self.assertEqual(len(path), 700)
+                self.assertEqual(sizes, [1400])
+
+                # Growth stops at width * height + 1 points.
+                sizes.clear()
+                need["points"] = 1601
+                path = api.route(grid, (0.5, 0.5), (39.5, 39.5), "land", 0.0)
+                self.assertEqual(len(path), 1601)
+                self.assertEqual(sizes, [1400, 2800, 3202])
+
+                # A smaller map caps the remembered size at its own maximum.
+                sizes.clear()
+                need["points"] = 5
+                small = Grid.plain(4, 4)
+                self.assertEqual(len(api.route(small, (0.5, 0.5), (3.5, 3.5), "land", 0.0)), 5)
+                self.assertEqual(sizes, [2 * 17])
+
+                # No path never retries.
+                sizes.clear()
+                lib.aoes_route.side_effect = lambda *a: (sizes.append(a[11]), 0)[1]
+                self.assertEqual(api.route(grid, (0.5, 0.5), (39.5, 39.5), "land", 0.0), [])
+                self.assertEqual(sizes, [3202])
+
+    def test_route_minus_2_at_full_capacity_and_overlong_count_raise(self):
+        sizes = []
+
+        def always_short(mask, nc, width, height, x, y, tx, ty, r, facing, out, no):
+            sizes.append(no)
+            return -2
+
+        grid = Grid.plain(30, 30)  # up to 901 points
+        with patch("ctypes.CDLL", return_value=_make_fake_lib(route=always_short)):
+            with use_native(_fake_path()) as api:
+                with self.assertRaisesRegex(RuntimeError, "-2"):
+                    api.route(grid, (0.5, 0.5), (29.5, 29.5), "land", 0.0)
+                self.assertEqual(sizes, [512, 1024, 1802])
+                self.assertEqual(api.calls["route"], 3)
+
+        # A count larger than the buffer offered is rejected, and not remembered.
+        with patch("ctypes.CDLL", return_value=_make_fake_lib(route=lambda *a: 257)):
+            with use_native(_fake_path()) as api:
+                with self.assertRaisesRegex(RuntimeError, "exceeding capacity 256"):
+                    api.route(grid, (0.5, 0.5), (29.5, 29.5), "land", 0.0)
+                self.assertEqual(api._route_hint, 0)
+
     def test_advance_layout_u64_oob_empty_and_return_type(self):
         captured = []
 

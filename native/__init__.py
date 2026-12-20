@@ -36,6 +36,10 @@ _U64_MAX = (1 << 64) - 1
 _U32_MAX = (1 << 32) - 1
 _I32_MAX = (1 << 31) - 1
 
+# Route output starts with room for this many points and doubles on -2, up to
+# the width * height + 1 points the C ABI can return.
+_ROUTE_INITIAL_POINTS = 256
+
 _SIGNATURES = {
     "aoes_visible": (
         (_DOUBLE_P, ctypes.c_size_t, _DOUBLE_P, ctypes.c_size_t,
@@ -191,6 +195,7 @@ class NativeAPI:
         "_advance",
         "_calls",
         "_masks",
+        "_route_hint",
     )
 
     def __init__(self, path: str, lib, fns: dict):
@@ -202,6 +207,8 @@ class NativeAPI:
         self._advance = fns["aoes_advance"]
         self._calls = {"visible": 0, "straight": 0, "route": 0, "advance": 0}
         self._masks: WeakKeyDictionary = WeakKeyDictionary()
+        # Largest route returned so far, in points: the next call starts there.
+        self._route_hint = 0
 
     @property
     def path(self) -> str:
@@ -296,21 +303,35 @@ class NativeAPI:
         if not (0.0 <= sx < width and 0.0 <= sy < height):
             return []
         _buf, mask_ptr, nc, width, height = self._mask(grid, medium)
-        out = _ZERO_DOUBLE * no
-        out_ptr = _double_ptr(out)
-        self._calls["route"] += 1
-        rc = self._route(mask_ptr, nc, width, height, sx, sy, ex, ey, rad, facing, out_ptr, no)
-        if type(rc) is int:
+        # Grow on demand: each call owns its buffer (ctypes releases the GIL, so
+        # a shared one could race), and only a path longer than any seen before
+        # costs a retry. The native search is pure, so retrying is safe.
+        capacity = min(max_points, max(_ROUTE_INITIAL_POINTS, self._route_hint))
+        while True:
+            no = capacity * 2
+            out = _ZERO_DOUBLE * no
+            out_ptr = _double_ptr(out)
+            self._calls["route"] += 1
+            rc = self._route(mask_ptr, nc, width, height, sx, sy, ex, ey, rad, facing, out_ptr, no)
+            if type(rc) is not int:
+                break
+            if rc == -2 and capacity < max_points:
+                capacity = min(max_points, capacity * 2)
+                continue
             if rc == 0:
                 return []
             if rc > 0:
-                if rc > max_points:
-                    raise RuntimeError(f"aoes_route returned {rc} points exceeding capacity {max_points}")
+                if rc > capacity:
+                    raise RuntimeError(f"aoes_route returned {rc} points exceeding capacity {capacity}")
+                if rc > self._route_hint:
+                    self._route_hint = rc
                 return [(out[i], out[i + 1]) for i in range(0, rc * 2, 2)]
             if rc == -2:
-                raise RuntimeError("aoes_route output buffer insufficient (error code -2)")
+                raise RuntimeError(
+                    f"aoes_route output buffer insufficient at full capacity {max_points} (error code -2)")
             if rc == -1:
                 raise RuntimeError("aoes_route failed (error code -1)")
+            break
         raise RuntimeError(f"aoes_route returned unexpected status {rc!r}")
 
     def advance(self, grid, ids, bodies, hz: int, sidestep=True) -> array.array:
