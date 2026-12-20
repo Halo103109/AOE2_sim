@@ -219,6 +219,34 @@ def _spec_for(world: World, owner: int | None, kind: str | None):
     return world.rules.types.get(kind)
 
 
+def _pair(a: int, b: int) -> tuple[int, int]:
+    return (a, b) if a < b else (b, a)
+
+
+def _reciprocal_pairs(edges: set[tuple[str, str]]) -> list[list[str]]:
+    return sorted([a, b] for a, b in edges if a < b and (b, a) in edges)
+
+
+def _has_directed_cycle(edges: set[tuple[str, str]]) -> bool:
+    adj: dict[str, list[str]] = {}
+    for src, dst in edges:
+        if src == dst:
+            return True
+        adj.setdefault(src, []).append(dst)
+    state: dict[str, int] = {}
+
+    def dfs(node: str) -> bool:
+        state[node] = 1
+        for nxt in adj.get(node, ()):
+            st = state.get(nxt, 0)
+            if st == 1 or (st == 0 and dfs(nxt)):
+                return True
+        state[node] = 2
+        return False
+
+    return any(state.get(node, 0) == 0 and dfs(node) for node in adj)
+
+
 def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str]):
     """Replay complete World.events to gather defeat ticks, mobile-unit timeline, and recent combat."""
     actor_owner: dict[int, int] = {u.id: u.owner for u in world.units.values()}
@@ -228,12 +256,20 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
     last_mobile_lost_tick: dict[int, int | None] = {k: None for k in world.players}
     mobile_reconstruct_ok = True
 
+    active_pacts: set[tuple[int, int]] = set()
+    pending_hostile_shots: Counter[tuple[int, int, int]] = Counter()
+    hostile_damage_hits: set[tuple[int, int, int]] = set()
+
+    def allied_then(a: int, b: int) -> bool:
+        return side_by_seat.get(a) == side_by_seat.get(b) or _pair(a, b) in active_pacts
+
     defeats_from_trace: dict[int, dict] = {}
     last_ticks = {
         "fire": None,
         "damage": None,
         "death": None,
         "hostile_combat": None,
+        "hostile_effective_damage": None,
         "trained": None,
         "constructed": None,
         "delivery": None,
@@ -243,18 +279,22 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
         "window_start_tick": recent_start,
         "window_end_tick": world.tick,
         "fire": 0,
+        "miss": 0,
         "damage": 0,
         "damage_actual": 0.0,
         "death": 0,
         "hostile_fire": 0,
+        "hostile_miss": 0,
         "hostile_damage": 0,
+        "hostile_effective_damage": 0,
+        "hostile_zero_damage": 0,
         "hostile_damage_actual": 0.0,
         "hostile_deaths": 0,
         "trained": 0,
         "constructed": 0,
         "delivery": 0,
-        "attacker_sides": set(),
-        "victim_sides": set(),
+        "fire_edges": set(),
+        "damage_edges": set(),
         "unattributed_combat_events": 0,
         "per_seat_damage_dealt": Counter(),
         "per_seat_damage_taken": Counter(),
@@ -266,7 +306,7 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
         kind = ev["event"]
         tick = ev.get("tick")
         actor = ev.get("actor")
-        in_recent = isinstance(tick, int) and tick >= recent_start
+        in_recent = isinstance(tick, int) and recent_start <= tick <= world.tick
 
         if kind == "spawn":
             owner = ev.get("owner")
@@ -282,6 +322,16 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
                     no_mobile_since[owner] = None
                 else:
                     actor_is_mobile[actor] = False
+        elif kind == "pact_began":
+            owner = ev.get("owner")
+            peer = ev.get("peer")
+            if isinstance(owner, int) and isinstance(peer, int):
+                active_pacts.add(_pair(owner, peer))
+        elif kind == "pact_ended":
+            owner = ev.get("owner")
+            peer = ev.get("peer")
+            if isinstance(owner, int) and isinstance(peer, int):
+                active_pacts.discard(_pair(owner, peer))
         elif kind == "defeated":
             owner = ev.get("owner")
             if owner in world.players and owner not in defeats_from_trace:
@@ -314,17 +364,54 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
             victim = actor_owner.get(target)
             a_side = side_by_seat.get(attacker) if attacker is not None else None
             v_side = side_by_seat.get(victim) if victim is not None else None
-            hostile = a_side is not None and v_side is not None and a_side != v_side
-            if hostile and isinstance(tick, int):
-                last_ticks["hostile_combat"] = tick
+            hostile = (
+                attacker is not None
+                and victim is not None
+                and a_side is not None
+                and v_side is not None
+                and not allied_then(attacker, victim)
+            )
+            if hostile:
+                if isinstance(tick, int):
+                    last_ticks["hostile_combat"] = tick
+                impact = ev.get("impact")
+                shots = int(ev.get("shots", 1) or 1)
+                if isinstance(actor, int) and isinstance(target, int) and isinstance(impact, int):
+                    pending_hostile_shots[(actor, target, impact)] += max(1, shots)
             if in_recent:
                 recent["fire"] += 1
                 if attacker is not None:
                     recent["per_seat_fires"][attacker] += 1
                 if hostile:
                     recent["hostile_fire"] += 1
-                    recent["attacker_sides"].add(a_side)
-                    recent["victim_sides"].add(v_side)
+                    recent["fire_edges"].add((a_side, v_side))
+                elif a_side is None or v_side is None:
+                    recent["unattributed_combat_events"] += 1
+        elif kind == "miss":
+            attacker = actor_owner.get(actor)
+            target = ev.get("target")
+            victim = actor_owner.get(target)
+            a_side = side_by_seat.get(attacker) if attacker is not None else None
+            v_side = side_by_seat.get(victim) if victim is not None else None
+            shot_key = (
+                (actor, target, tick)
+                if isinstance(actor, int) and isinstance(target, int) and isinstance(tick, int)
+                else None
+            )
+            was_pending_hostile = bool(shot_key and pending_hostile_shots.get(shot_key, 0) > 0)
+            if was_pending_hostile:
+                pending_hostile_shots[shot_key] -= 1
+            hostile = (
+                attacker is not None
+                and victim is not None
+                and a_side is not None
+                and v_side is not None
+                and (was_pending_hostile or not allied_then(attacker, victim))
+            )
+            if in_recent:
+                recent["miss"] += 1
+                if hostile:
+                    recent["hostile_miss"] += 1
                 elif a_side is None or v_side is None:
                     recent["unattributed_combat_events"] += 1
         elif kind == "damage":
@@ -336,9 +423,27 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
             victim = actor_owner.get(target)
             a_side = side_by_seat.get(attacker) if attacker is not None else None
             v_side = side_by_seat.get(victim) if victim is not None else None
-            hostile = a_side is not None and v_side is not None and a_side != v_side
+            shot_key = (
+                (actor, target, tick)
+                if isinstance(actor, int) and isinstance(target, int) and isinstance(tick, int)
+                else None
+            )
+            was_pending_hostile = bool(shot_key and pending_hostile_shots.get(shot_key, 0) > 0)
+            if was_pending_hostile:
+                pending_hostile_shots[shot_key] -= 1
+            hostile = (
+                attacker is not None
+                and victim is not None
+                and a_side is not None
+                and v_side is not None
+                and (was_pending_hostile or not allied_then(attacker, victim))
+            )
             if hostile and isinstance(tick, int):
                 last_ticks["hostile_combat"] = tick
+                if actual > 0:
+                    last_ticks["hostile_effective_damage"] = tick
+                    if isinstance(actor, int) and isinstance(target, int):
+                        hostile_damage_hits.add((actor, target, tick))
             if in_recent:
                 recent["damage"] += 1
                 recent["damage_actual"] += actual
@@ -349,8 +454,11 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
                 if hostile:
                     recent["hostile_damage"] += 1
                     recent["hostile_damage_actual"] += actual
-                    recent["attacker_sides"].add(a_side)
-                    recent["victim_sides"].add(v_side)
+                    if actual > 0:
+                        recent["hostile_effective_damage"] += 1
+                        recent["damage_edges"].add((a_side, v_side))
+                    else:
+                        recent["hostile_zero_damage"] += 1
                 elif a_side is None or v_side is None:
                     recent["unattributed_combat_events"] += 1
         elif kind in ("death", "removed"):
@@ -372,17 +480,30 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
                 a_side = side_by_seat.get(attacker) if attacker is not None else None
                 v_side = side_by_seat.get(owner) if owner is not None else None
                 combat_death = reason in ("combat", "carrier_lost")
-                hostile = combat_death and a_side is not None and v_side is not None and a_side != v_side
+                matched_hit = (
+                    isinstance(source, int)
+                    and isinstance(actor, int)
+                    and isinstance(tick, int)
+                    and (source, actor, tick) in hostile_damage_hits
+                )
+                hostile = (
+                    combat_death
+                    and attacker is not None
+                    and owner is not None
+                    and a_side is not None
+                    and v_side is not None
+                    and (matched_hit or not allied_then(attacker, owner))
+                )
                 if hostile and isinstance(tick, int):
                     last_ticks["hostile_combat"] = tick
+                    last_ticks["hostile_effective_damage"] = tick
                 if in_recent:
                     recent["death"] += 1
                     if owner is not None:
                         recent["per_seat_deaths"][owner] += 1
                     if hostile:
                         recent["hostile_deaths"] += 1
-                        recent["attacker_sides"].add(a_side)
-                        recent["victim_sides"].add(v_side)
+                        recent["damage_edges"].add((a_side, v_side))
                     elif combat_death and (a_side is None or v_side is None):
                         recent["unattributed_combat_events"] += 1
 
@@ -395,11 +516,19 @@ def _replay_trace(world: World, recent_start: int, side_by_seat: dict[int, str])
             mobile_reconstruct_ok = False
             break
 
+    relations = world.systems.relations if world.systems is not None else None
+    diplomacy_timeline_ok = True
+    if relations is not None:
+        actual_pacts = {_pair(a, b) for a, b in relations._pacts}
+        if active_pacts != actual_pacts:
+            diplomacy_timeline_ok = False
+
     return {
         "defeats": defeats_from_trace,
         "last_ticks": last_ticks,
         "recent": recent,
         "mobile_timeline_ok": mobile_reconstruct_ok,
+        "diplomacy_timeline_ok": diplomacy_timeline_ok,
         "no_mobile_since": no_mobile_since,
         "last_mobile_lost_tick": last_mobile_lost_tick,
     }
@@ -410,41 +539,66 @@ def _evaluate_production(world: World, seat: int, own_units: list, occupied) -> 
     completed_buildings = [u for u in own_units if world.spec(u).footprint and not u.builders_needed]
     complete_kinds = {u.kind for u in completed_buildings}
     completed_by_kind = Counter(u.kind for u in completed_buildings)
-    free_slot_kinds = {u.kind for u in completed_buildings if len(u.queue) < 5}
+    free_slot_buildings = [b for b in completed_buildings if len(b.queue) < 5]
+    free_slot_kinds = {b.kind for b in free_slot_buildings}
 
     queued_units = []
     queued_techs = []
     queue_pop_blocked = 0
     queue_spawn_blocked = 0
+    queue_head_blocked = 0
+    unblocked_queued_units = 0
+    unblocked_queued_techs = 0
     ticks_to_next_unit = None
+    building_head_blocked: dict[int, bool] = {}
+    building_projected_pop: dict[int, int] = {}
 
     for b in sorted(completed_buildings, key=lambda u: u.id):
         cum_ticks = 0
-        first_unit_seen = False
-        for idx, job in enumerate(b.queue):
-            cum_ticks += job.ticks
+        head_blocked = False
+        projected_pop = p.pop
+        first_deliverable_seen = False
+        for job in b.queue:
+            step_ticks = job.ticks if job.ticks > 0 else 1
             if job.item in world.rules.techs:
+                blocked_by_head = head_blocked
+                if not blocked_by_head:
+                    cum_ticks += step_ticks
+                    unblocked_queued_techs += 1
                 queued_techs.append({
                     "building_id": b.id,
                     "building_kind": b.kind,
                     "item": job.item,
                     "ticks_remaining": job.ticks,
+                    "blocked_by_head": blocked_by_head,
                 })
             else:
                 resolved = p.aliases.get(job.item, job.item)
                 item_spec = p.types[resolved]
-                pop_blocked = bool(item_spec.pop and p.pop + item_spec.pop > p.limit)
-                spawn_blocked = (
-                    idx == 0 and not _can_spawn_from(world, b, item_spec, occupied)
-                )
+                blocked_by_head = head_blocked
+                # Align with economy.produce(): `if p.pop + item.pop > p.limit: continue`
+                # even when item.pop == 0 if existing pop already exceeds limit.
+                pop_blocked = projected_pop + item_spec.pop > p.limit
+                spawn_blocked = not _can_spawn_from(world, b, item_spec, occupied)
+                deliverable = not blocked_by_head and not pop_blocked and not spawn_blocked
                 if pop_blocked:
                     queue_pop_blocked += 1
                 if spawn_blocked:
                     queue_spawn_blocked += 1
-                if not first_unit_seen:
-                    first_unit_seen = True
-                    if ticks_to_next_unit is None or cum_ticks < ticks_to_next_unit:
-                        ticks_to_next_unit = cum_ticks
+                if blocked_by_head:
+                    queue_head_blocked += 1
+                if deliverable:
+                    cum_ticks += step_ticks
+                    projected_pop += item_spec.pop
+                    unblocked_queued_units += 1
+                    eta_ticks = cum_ticks
+                    if not first_deliverable_seen:
+                        first_deliverable_seen = True
+                        if ticks_to_next_unit is None or cum_ticks < ticks_to_next_unit:
+                            ticks_to_next_unit = cum_ticks
+                else:
+                    head_blocked = True
+                    eta_ticks = None
                 queued_units.append({
                     "building_id": b.id,
                     "building_kind": b.kind,
@@ -453,7 +607,12 @@ def _evaluate_production(world: World, seat: int, own_units: list, occupied) -> 
                     "pop": job.pop,
                     "pop_blocked": pop_blocked,
                     "spawn_blocked": spawn_blocked,
+                    "blocked_by_head": blocked_by_head,
+                    "deliverable": deliverable,
+                    "eta_ticks": eta_ticks,
                 })
+        building_head_blocked[b.id] = head_blocked
+        building_projected_pop[b.id] = projected_pop
 
     # Determine which buildings are capable of producing any unit type in this seat's ruleset
     seat_unit_makers = set()
@@ -466,9 +625,12 @@ def _evaluate_production(world: World, seat: int, own_units: list, occupied) -> 
     trainable_candidates = []
     queueable_units = []
     queueable_workers = []
+    deliverable_units = []
+    deliverable_workers = []
     blocked_by_stock = []
     blocked_by_pop = []
     blocked_by_queue_full = []
+    new_delivery_reasons: set[str] = set()
     cheapest_shortfall = None
 
     if not p.defeated:
@@ -486,12 +648,35 @@ def _evaluate_production(world: World, seat: int, own_units: list, occupied) -> 
                 continue
             trainable_candidates.append(name)
             has_slot = any(site in free_slot_kinds for site in sites)
+            # Align queueing strictly with economy._queue(): `if pop and p.pop + p.reserved + pop > p.limit`
             pop_ok = (spec.pop == 0) or (p.pop + p.reserved + spec.pop <= p.limit)
             stock_ok = all(p.stock[i] >= spec.cost[i] for i in range(len(RESOURCES)))
             if has_slot and pop_ok and stock_ok:
                 queueable_units.append(name)
                 if spec.gathers:
                     queueable_workers.append(name)
+                candidate_buildings = [b for b in free_slot_buildings if b.kind in sites]
+                can_deliver_name = False
+                reasons_for_name: set[str] = set()
+                for b in candidate_buildings:
+                    b_head = building_head_blocked[b.id]
+                    b_pop = building_projected_pop[b.id] + spec.pop > p.limit
+                    b_spawn = not _can_spawn_from(world, b, spec, occupied)
+                    if not b_head and not b_pop and not b_spawn:
+                        can_deliver_name = True
+                        break
+                    if b_pop:
+                        reasons_for_name.add("population_cap")
+                    if b_spawn:
+                        reasons_for_name.add("spawn_blocked")
+                    if b_head:
+                        reasons_for_name.add("queue_head_blocked")
+                if can_deliver_name:
+                    deliverable_units.append(name)
+                    if spec.gathers:
+                        deliverable_workers.append(name)
+                else:
+                    new_delivery_reasons |= reasons_for_name
             else:
                 if not has_slot:
                     blocked_by_queue_full.append(name)
@@ -528,12 +713,46 @@ def _evaluate_production(world: World, seat: int, own_units: list, occupied) -> 
                 if blocked_by_queue_full:
                     blockers.append("queue_full")
 
-    unblocked_queued_units = sum(
-        1 for j in queued_units if not j["pop_blocked"] and not j["spawn_blocked"]
-    )
     can_queue_any = bool(queueable_units)
     can_queue_worker = bool(queueable_workers)
-    can_continue = bool(not p.defeated and (can_queue_any or unblocked_queued_units > 0))
+    can_deliver_queued = unblocked_queued_units > 0
+    can_deliver_new = bool(deliverable_units)
+    can_deliver_any = bool(not p.defeated and (can_deliver_new or can_deliver_queued))
+    can_deliver_worker = bool(
+        not p.defeated
+        and (
+            deliverable_workers
+            or any(j["deliverable"] and p.types[j["item"]].gathers for j in queued_units)
+        )
+    )
+    can_continue = can_deliver_any
+
+    delivery_blockers: list[str] = []
+    if p.defeated:
+        delivery_blockers.append("defeated")
+    elif not can_deliver_any:
+        reason_pool: set[str] = set()
+        if queued_units:
+            if queue_pop_blocked:
+                reason_pool.add("population_cap")
+            if queue_spawn_blocked:
+                reason_pool.add("spawn_blocked")
+            if queue_head_blocked:
+                reason_pool.add("queue_head_blocked")
+        if can_queue_any:
+            reason_pool |= new_delivery_reasons
+        elif not reason_pool:
+            reason_pool.update(blockers)
+        order = (
+            "no_completed_producer",
+            "all_units_locked",
+            "population_cap",
+            "spawn_blocked",
+            "queue_head_blocked",
+            "insufficient_stock",
+            "queue_full",
+        )
+        delivery_blockers = [r for r in order if r in reason_pool]
 
     exchange = world.systems.exchange if world.systems is not None else None
     market_info = {"enabled": exchange is not None, "has_market": False,
@@ -569,16 +788,25 @@ def _evaluate_production(world: World, seat: int, own_units: list, occupied) -> 
         "queued_units_unblocked": unblocked_queued_units,
         "queued_units_pop_blocked": queue_pop_blocked,
         "queued_units_spawn_blocked": queue_spawn_blocked,
+        "queued_units_head_blocked": queue_head_blocked,
+        "queued_techs_unblocked": unblocked_queued_techs,
         "ticks_to_next_queued_unit": ticks_to_next_unit,
         "queued_units": queued_units,
         "queued_techs": queued_techs,
         "trainable_candidates": trainable_candidates,
         "queueable_units_now": queueable_units,
         "queueable_workers_now": queueable_workers,
+        "deliverable_units_now": deliverable_units,
+        "deliverable_workers_now": deliverable_workers,
         "can_queue_any_unit": can_queue_any,
         "can_queue_worker": can_queue_worker,
+        "can_deliver_queued_unit": can_deliver_queued,
+        "can_deliver_new_unit": can_deliver_new,
+        "can_deliver_any_unit": can_deliver_any,
+        "can_deliver_worker": can_deliver_worker,
         "can_continue_producing": can_continue,
         "blockers": blockers,
+        "delivery_blockers": delivery_blockers,
         "closest_unaffordable_unit": (
             None
             if cheapest_shortfall is None or "insufficient_stock" not in blockers
@@ -596,6 +824,7 @@ def _evaluate_end_state_combat(world: World, side_by_seat: dict[int, str], activ
     shots_by_side = Counter()
     shots_targeting_side = Counter()
     shots_between_active_sides = 0
+    shot_edges_in_flight: set[tuple[str, str]] = set()
     for s in world.shots:
         s_side = side_by_seat.get(s.owner)
         if s_side:
@@ -606,6 +835,7 @@ def _evaluate_end_state_combat(world: World, side_by_seat: dict[int, str], activ
             shots_targeting_side[t_side] += 1
         if s_side in active_sides and t_side in active_sides and s_side != t_side:
             shots_between_active_sides += 1
+            shot_edges_in_flight.add((s_side, t_side))
 
     active_outside = [
         u for u in world.units.values()
@@ -615,8 +845,7 @@ def _evaluate_end_state_combat(world: World, side_by_seat: dict[int, str], activ
     attack_orders_live_enemy = 0
     assault_orders = 0
     in_firing_range = 0
-    attacking_sides_now = set()
-    targeted_sides_now = set()
+    attack_intent_edges: set[tuple[str, str]] = set()
     per_seat_orders = {k: Counter() for k in world.players}
     per_seat_idle_workers = Counter()
     per_seat_idle_non_workers = Counter()
@@ -643,12 +872,11 @@ def _evaluate_end_state_combat(world: World, side_by_seat: dict[int, str], activ
                 a_side = side_by_seat[u.owner]
                 t_side = side_by_seat[target.owner]
                 if a_side in active_sides and t_side in active_sides and a_side != t_side:
-                    attacking_sides_now.add(a_side)
-                    targeted_sides_now.add(t_side)
+                    attack_intent_edges.add((a_side, t_side))
         elif verb == "assault":
             assault_orders += 1
 
-    # Pure read-only range check for active combat-ordered armed entities
+    # Pure read-only range check for active combat-ordered armed entities (intent/posture only, not fired)
     combat_verbs = ("attack", "assault", "guard")
     armed_outside = [
         u for u in active_outside
@@ -668,40 +896,23 @@ def _evaluate_end_state_combat(world: World, side_by_seat: dict[int, str], activ
                 hit_any = True
                 v_side = side_by_seat[v.owner]
                 if u_side in active_sides and v_side in active_sides and u_side != v_side:
-                    attacking_sides_now.add(u_side)
-                    targeted_sides_now.add(v_side)
+                    attack_intent_edges.add((u_side, v_side))
         if hit_any:
             in_firing_range += 1
-
-    for s_side in shots_by_side:
-        if s_side in active_sides:
-            # Count shot as attacking an active enemy if any shot targets an active enemy side
-            if any(
-                side_by_seat.get(s.owner) == s_side
-                and (t := world.units.get(s.target)) is not None
-                and side_by_seat.get(t.owner) in active_sides
-                and side_by_seat.get(t.owner) != s_side
-                for s in world.shots
-            ):
-                attacking_sides_now.add(s_side)
-    for s in world.shots:
-        s_side = side_by_seat.get(s.owner)
-        target = world.units.get(s.target)
-        t_side = side_by_seat.get(target.owner) if target is not None else None
-        if s_side in active_sides and t_side in active_sides and s_side != t_side:
-            targeted_sides_now.add(t_side)
 
     return {
         "shots_in_flight": len(world.shots),
         "shots_between_active_sides": shots_between_active_sides,
         "shots_by_side": dict(sorted(shots_by_side.items())),
         "shots_targeting_side": dict(sorted(shots_targeting_side.items())),
+        "shot_edges_in_flight": sorted([a, b] for a, b in shot_edges_in_flight),
         "attack_orders_total": attack_orders_total,
         "attack_orders_live_enemy": attack_orders_live_enemy,
         "assault_orders": assault_orders,
         "armed_units_in_firing_range": in_firing_range,
-        "attacking_sides_now": sorted(attacking_sides_now),
-        "targeted_sides_now": sorted(targeted_sides_now),
+        "attack_intent_edges": sorted([a, b] for a, b in attack_intent_edges),
+        "attack_intent_sides": sorted({a for a, _ in attack_intent_edges}),
+        "targeted_intent_sides": sorted({b for _, b in attack_intent_edges}),
         "_per_seat_orders": per_seat_orders,
         "_per_seat_idle_workers": per_seat_idle_workers,
         "_per_seat_idle_non_workers": per_seat_idle_non_workers,
@@ -731,7 +942,7 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
 
     side_by_seat = {k: side_label(p.slot) for k, p in world.players.items()}
     recent_ticks = max(1, world.ticks(recent_s))
-    recent_start = max(0, world.tick - recent_ticks)
+    recent_start = max(0, world.tick - recent_ticks + 1)
 
     trace_data = (
         _replay_trace(world, recent_start, side_by_seat)
@@ -897,7 +1108,21 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
         if elimination_enabled:
             alive_mobile = alive_buckets["mobile_outside"] + alive_buckets["garrisoned"]
             only_buildings = bool(alive_count > 0 and alive_mobile == 0)
+            # Physical building-type classification (independent of which survival rule kept them alive).
             only_producer_buildings = bool(
+                alive_count > 0
+                and alive_mobile == 0
+                and alive_buckets["foundations"] == 0
+                and all(u.kind in makers for u, _, _ in alive_units)
+            )
+            only_non_producer_buildings = bool(
+                alive_count > 0
+                and alive_mobile == 0
+                and all(u.kind not in makers for u, _, _ in alive_units)
+            )
+            # Survival-rule criterion: whether the active victory rule specifically kept the seat alive
+            # solely via the producer-building rule (false in last_standing / economy / listed_building).
+            kept_alive_by_producer_rule = bool(
                 alive_count > 0
                 and alive_mobile == 0
                 and alive_buckets["foundations"] == 0
@@ -908,11 +1133,6 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             )
             only_foundations = bool(
                 alive_count > 0 and alive_buckets["foundations"] == alive_count
-            )
-            only_non_producer_buildings = bool(
-                alive_count > 0
-                and alive_mobile == 0
-                and alive_by_reason["producer_building"] == 0
             )
             survival_out = {
                 "applicable": True,
@@ -929,9 +1149,10 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
         else:
             only_buildings = False
             only_producer_buildings = False
+            only_non_producer_buildings = False
+            kept_alive_by_producer_rule = False
             only_garrisoned = False
             only_foundations = False
-            only_non_producer_buildings = False
             survival_out = {
                 "applicable": False,
                 "defeated": p.defeated,
@@ -948,6 +1169,16 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
         production_out = _evaluate_production(world, seat, own, occupied)
 
         # Timeline for mobile-unit depletion
+        seat_total_losses = sum(
+            cnt for (owner, _), cnt in world.losses.items() if owner == seat and cnt > 0
+        )
+        seat_mobile_losses = sum(
+            cnt
+            for (owner, kind), cnt in world.losses.items()
+            if owner == seat
+            and cnt > 0
+            and ((sp := _spec_for(world, seat, kind)) is None or not sp.footprint)
+        )
         if trace_data is not None and trace_data["mobile_timeline_ok"]:
             no_mobile_tick = trace_data["no_mobile_since"][seat] if mobile_total == 0 else None
             no_mobile_duration_s = (
@@ -965,15 +1196,36 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
                 "last_mobile_lost_s": _num(last_mob_lost / world.hz) if last_mob_lost is not None else None,
             }
         elif mobile_total > 0:
-            timeline_out = {
-                "status": "ok",
-                "no_mobile_since_tick": None,
-                "no_mobile_since_s": None,
-                "no_mobile_duration_s": None,
-                "last_mobile_lost_tick": None,
-                "last_mobile_lost_s": None,
-            }
-        elif world.peak_pop[seat] == 0 and world.counts.get("death", 0) == 0 and world.counts.get("removed", 0) == 0:
+            if seat_mobile_losses == 0 and world.counts.get("removed", 0) == 0:
+                timeline_out = {
+                    "status": "ok",
+                    "no_mobile_since_tick": None,
+                    "no_mobile_since_s": None,
+                    "no_mobile_duration_s": None,
+                    "last_mobile_lost_tick": None,
+                    "last_mobile_lost_s": None,
+                }
+            else:
+                timeline_reason = (
+                    "mobile_timeline_reconstruct_mismatch"
+                    if trace_data is not None
+                    else (trace_info["reason"] or "trace_unavailable")
+                )
+                timeline_out = {
+                    "status": "partial",
+                    "reason": timeline_reason,
+                    "no_mobile_since_tick": None,
+                    "no_mobile_since_s": None,
+                    "no_mobile_duration_s": None,
+                    "last_mobile_lost_tick": None,
+                    "last_mobile_lost_s": None,
+                }
+                unknowns.append({
+                    "field": f"players.{seat}.timeline.last_mobile_lost_tick",
+                    "scope": f"seat:{seat}",
+                    "reason": timeline_reason,
+                })
+        elif world.counts.get("death", 0) == 0 and world.counts.get("removed", 0) == 0:
             timeline_out = {
                 "status": "ok",
                 "no_mobile_since_tick": 0,
@@ -1011,6 +1263,7 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             "only_buildings": only_buildings,
             "only_producer_buildings": only_producer_buildings,
             "only_non_producer_buildings": only_non_producer_buildings,
+            "kept_alive_by_producer_rule": kept_alive_by_producer_rule,
             "only_garrisoned": only_garrisoned,
             "only_foundations": only_foundations,
             "has_garrisoned_units": garrisoned > 0,
@@ -1085,7 +1338,7 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
                 "recent_deaths": (
                     int(trace_data["recent"]["per_seat_deaths"][seat])
                     if trace_data is not None
-                    else (0 if world.counts.get("death", 0) == 0 else None)
+                    else (0 if world.counts.get("death", 0) == 0 or seat_total_losses == 0 else None)
                 ),
             },
             "timeline": timeline_out,
@@ -1127,6 +1380,7 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
         total_mobile = sum(r["entities"]["mobile_total"] for r in active_rows)
         total_workers = sum(r["entities"]["workers_total"] for r in active_rows)
         total_queued_units = sum(r["production"]["queued_unit_count"] for r in active_rows)
+        total_queued_units_unblocked = sum(r["production"]["queued_units_unblocked"] for r in active_rows)
         can_produce_side = any(r["production"]["can_continue_producing"] for r in active_rows)
 
         sides_out[slabel] = {
@@ -1145,6 +1399,7 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
                 r["entities"]["producer_buildings_completed"] for r in active_rows
             ),
             "total_queued_units": total_queued_units,
+            "total_queued_units_unblocked": total_queued_units_unblocked,
             "can_continue_producing": can_produce_side,
             "flags": {
                 "all_active_zero_pop": bool(active_in_side) and total_pop == 0,
@@ -1158,6 +1413,15 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
                     and side_alive_count
                     and all(
                         r["flags"]["only_producer_buildings"]
+                        for r in active_rows
+                        if r["survival"]["alive_entity_count"] > 0
+                    )
+                ),
+                "kept_alive_by_producer_rule": bool(
+                    elimination_enabled
+                    and side_alive_count
+                    and all(
+                        r["flags"]["kept_alive_by_producer_rule"]
                         for r in active_rows
                         if r["survival"]["alive_entity_count"] > 0
                     )
@@ -1178,64 +1442,95 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             },
         }
 
-    # Combat & engagement summary
+    # Combat & engagement summary (strictly actual event evidence; never count order intent as fired)
     total_fires = int(world.counts.get("fire", 0))
+    total_misses = int(world.counts.get("miss", 0))
     total_damage = int(world.counts.get("damage", 0))
     total_deaths = int(world.counts.get("death", 0))
-    any_combat_in_match = (total_fires + total_damage + total_deaths) > 0
+    any_combat_in_match = (total_fires + total_misses + total_damage + total_deaths) > 0
 
     if trace_data is not None:
         r = trace_data["recent"]
         lt = trace_data["last_ticks"]
+        if not trace_data["diplomacy_timeline_ok"]:
+            unknowns.append({
+                "field": "combat.diplomacy_timeline",
+                "scope": "match",
+                "reason": "relations_pact_state_mismatch",
+            })
         if r["unattributed_combat_events"] > 0:
             unknowns.append({
                 "field": "combat.recent.unattributed_combat_events",
                 "scope": "match",
                 "reason": "combat_events_missing_owner_mapping",
             })
-        recent_active_attackers = sorted(
-            (r["attacker_sides"] & active_sides_set) | set(end_combat["attacking_sides_now"])
-        )
-        recent_active_victims = sorted(
-            (r["victim_sides"] & active_sides_set) | set(end_combat["targeted_sides_now"])
-        )
-        recent_active_damaged = sorted(r["victim_sides"] & active_sides_set)
 
-        if len(recent_active_attackers) >= 2:
+        fire_edges_all = set(r["fire_edges"])
+        damage_edges_all = set(r["damage_edges"])
+        active_fire_edges = {
+            (a, b) for a, b in fire_edges_all
+            if a in active_sides_set and b in active_sides_set and a != b
+        }
+        active_damage_edges = {
+            (a, b) for a, b in damage_edges_all
+            if a in active_sides_set and b in active_sides_set and a != b
+        }
+        reciprocal_damage_pairs = _reciprocal_pairs(active_damage_edges)
+        has_damage_cycle = _has_directed_cycle(active_damage_edges)
+        mutual_combat = bool(active_damage_edges) and has_damage_cycle
+        mutual_attrition = mutual_combat
+        one_sided_combat = bool(active_damage_edges) and not has_damage_cycle
+        any_hostile_in_match = lt["hostile_combat"] is not None
+
+        if mutual_combat:
             combat_status = "mutual_combat"
-        elif len(recent_active_attackers) == 1 and recent_active_victims:
+        elif one_sided_combat:
             combat_status = "one_sided_combat"
         elif end_combat["shots_between_active_sides"] > 0 or end_combat["shots_in_flight"] > 0:
             combat_status = "shots_in_flight_only"
-        elif any_combat_in_match:
+        elif active_fire_edges:
+            combat_status = "no_effective_damage"
+        elif any_hostile_in_match:
             combat_status = "combat_ceased"
         else:
             combat_status = "no_combat"
 
+        all_edges = fire_edges_all | damage_edges_all
         last_hostile = lt["hostile_combat"]
+        last_effective = lt["hostile_effective_damage"]
         recent_out = {
             "status": "ok",
             "window_s": _num(recent_s),
             "window_start_tick": r["window_start_tick"],
             "window_end_tick": r["window_end_tick"],
             "fire": r["fire"],
+            "miss": r["miss"],
             "damage": r["damage"],
             "damage_actual": _num(r["damage_actual"]),
             "death": r["death"],
             "hostile_fire": r["hostile_fire"],
+            "hostile_miss": r["hostile_miss"],
             "hostile_damage": r["hostile_damage"],
+            "hostile_effective_damage": r["hostile_effective_damage"],
+            "hostile_zero_damage": r["hostile_zero_damage"],
             "hostile_damage_actual": _num(r["hostile_damage_actual"]),
             "hostile_deaths": r["hostile_deaths"],
             "trained": r["trained"],
             "constructed": r["constructed"],
             "delivery": r["delivery"],
-            "attacker_sides": sorted(r["attacker_sides"]),
-            "victim_sides": sorted(r["victim_sides"]),
-            "active_attacker_sides": recent_active_attackers,
-            "active_victim_sides": recent_active_victims,
-            "mutual_combat": len(recent_active_attackers) >= 2,
-            "mutual_attrition": len(recent_active_damaged) >= 2,
-            "one_sided_combat": len(recent_active_attackers) == 1 and bool(recent_active_victims),
+            "fire_edges": sorted([a, b] for a, b in fire_edges_all),
+            "damage_edges": sorted([a, b] for a, b in damage_edges_all),
+            "active_fire_edges": sorted([a, b] for a, b in active_fire_edges),
+            "active_damage_edges": sorted([a, b] for a, b in active_damage_edges),
+            "reciprocal_damage_pairs": reciprocal_damage_pairs,
+            "has_damage_cycle": has_damage_cycle,
+            "attacker_sides": sorted({a for a, _ in all_edges}),
+            "victim_sides": sorted({b for _, b in all_edges}),
+            "active_attacker_sides": sorted({a for a, _ in active_damage_edges}),
+            "active_victim_sides": sorted({b for _, b in active_damage_edges}),
+            "mutual_combat": mutual_combat,
+            "mutual_attrition": mutual_attrition,
+            "one_sided_combat": one_sided_combat,
             "unattributed_combat_events": r["unattributed_combat_events"],
         }
         last_ticks_out = {
@@ -1244,8 +1539,12 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             "damage_tick": lt["damage"],
             "death_tick": lt["death"],
             "hostile_combat_tick": last_hostile,
+            "hostile_effective_damage_tick": last_effective,
             "since_last_hostile_combat_s": (
                 _num((world.tick - last_hostile) / world.hz) if last_hostile is not None else None
+            ),
+            "since_last_effective_damage_s": (
+                _num((world.tick - last_effective) / world.hz) if last_effective is not None else None
             ),
             "trained_tick": lt["trained"],
             "constructed_tick": lt["constructed"],
@@ -1253,12 +1552,8 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             "defeated_tick": lt["defeated"],
         }
     elif not any_combat_in_match:
-        if end_combat["shots_in_flight"] > 0:
+        if end_combat["shots_between_active_sides"] > 0 or end_combat["shots_in_flight"] > 0:
             combat_status = "shots_in_flight_only"
-        elif len(end_combat["attacking_sides_now"]) >= 2:
-            combat_status = "mutual_combat"
-        elif len(end_combat["attacking_sides_now"]) == 1 and end_combat["targeted_sides_now"]:
-            combat_status = "one_sided_combat"
         else:
             combat_status = "no_combat"
 
@@ -1267,58 +1562,78 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             + world.counts.get("constructed", 0)
             + world.counts.get("delivery", 0)
         ) > 0
+        defeated_tick_known = (
+            max((d["tick"] for d in eg.defeats.values() if d.get("tick") is not None), default=None)
+            if eg is not None
+            else None
+        )
+        defeated_tick_unknown = world.counts.get("defeated", 0) > 0 and defeated_tick_known is None
         recent_out = {
             "status": "partial" if econ_events_present else "ok",
             "window_s": _num(recent_s),
             "window_start_tick": recent_start,
             "window_end_tick": world.tick,
             "fire": 0,
+            "miss": 0,
             "damage": 0,
             "damage_actual": 0,
             "death": 0,
             "hostile_fire": 0,
+            "hostile_miss": 0,
             "hostile_damage": 0,
+            "hostile_effective_damage": 0,
+            "hostile_zero_damage": 0,
             "hostile_damage_actual": 0,
             "hostile_deaths": 0,
             "trained": None if world.counts.get("trained", 0) else 0,
             "constructed": None if world.counts.get("constructed", 0) else 0,
             "delivery": None if world.counts.get("delivery", 0) else 0,
+            "fire_edges": [],
+            "damage_edges": [],
+            "active_fire_edges": [],
+            "active_damage_edges": [],
+            "reciprocal_damage_pairs": [],
+            "has_damage_cycle": False,
             "attacker_sides": [],
             "victim_sides": [],
-            "active_attacker_sides": list(end_combat["attacking_sides_now"]),
-            "active_victim_sides": list(end_combat["targeted_sides_now"]),
-            "mutual_combat": len(end_combat["attacking_sides_now"]) >= 2,
+            "active_attacker_sides": [],
+            "active_victim_sides": [],
+            "mutual_combat": False,
             "mutual_attrition": False,
-            "one_sided_combat": (
-                len(end_combat["attacking_sides_now"]) == 1
-                and bool(end_combat["targeted_sides_now"])
-            ),
+            "one_sided_combat": False,
             "unattributed_combat_events": 0,
         }
+        reason = trace_info["reason"] or "trace_unavailable"
         if econ_events_present:
             unknowns.append({
                 "field": "combat.recent.economy_activity",
                 "scope": "match",
-                "reason": trace_info["reason"] or "trace_unavailable",
+                "reason": reason,
+            })
+        if defeated_tick_unknown:
+            unknowns.append({
+                "field": "combat.last_ticks.defeated_tick",
+                "scope": "match",
+                "reason": reason,
             })
         last_ticks_out = {
-            "status": "partial" if econ_events_present else "ok",
+            "status": "partial" if (econ_events_present or defeated_tick_unknown) else "ok",
             "fire_tick": None,
             "damage_tick": None,
             "death_tick": None,
             "hostile_combat_tick": None,
+            "hostile_effective_damage_tick": None,
             "since_last_hostile_combat_s": None,
+            "since_last_effective_damage_s": None,
             "trained_tick": None,
             "constructed_tick": None,
             "delivery_tick": None,
-            "defeated_tick": None,
+            "defeated_tick": defeated_tick_known,
         }
     else:
         # Combat happened according to world.counts, but trace is missing or incomplete.
-        if len(end_combat["attacking_sides_now"]) >= 2:
-            combat_status = "mutual_combat"
-        else:
-            combat_status = "unknown"
+        # Never fabricate mutual/one-sided combat from end-state attack intent without trace.
+        combat_status = "unknown"
         reason = trace_info["reason"] or "trace_unavailable"
         unknowns.append({
             "field": "combat.recent",
@@ -1330,6 +1645,11 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             "scope": "match",
             "reason": reason,
         })
+        defeated_tick_known = (
+            max((d["tick"] for d in eg.defeats.values() if d.get("tick") is not None), default=None)
+            if eg is not None
+            else None
+        )
         recent_out = {
             "status": "unknown",
             "reason": reason,
@@ -1337,21 +1657,31 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             "window_start_tick": recent_start,
             "window_end_tick": world.tick,
             "fire": None,
+            "miss": None,
             "damage": None,
             "damage_actual": None,
             "death": None,
             "hostile_fire": None,
+            "hostile_miss": None,
             "hostile_damage": None,
+            "hostile_effective_damage": None,
+            "hostile_zero_damage": None,
             "hostile_damage_actual": None,
             "hostile_deaths": None,
             "trained": None if world.counts.get("trained", 0) else 0,
             "constructed": None if world.counts.get("constructed", 0) else 0,
             "delivery": None if world.counts.get("delivery", 0) else 0,
+            "fire_edges": None,
+            "damage_edges": None,
+            "active_fire_edges": None,
+            "active_damage_edges": None,
+            "reciprocal_damage_pairs": None,
+            "has_damage_cycle": None,
             "attacker_sides": None,
             "victim_sides": None,
             "active_attacker_sides": None,
             "active_victim_sides": None,
-            "mutual_combat": True if len(end_combat["attacking_sides_now"]) >= 2 else None,
+            "mutual_combat": None,
             "mutual_attrition": None,
             "one_sided_combat": None,
             "unattributed_combat_events": None,
@@ -1363,11 +1693,13 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             "damage_tick": None,
             "death_tick": None,
             "hostile_combat_tick": None,
+            "hostile_effective_damage_tick": None,
             "since_last_hostile_combat_s": None,
+            "since_last_effective_damage_s": None,
             "trained_tick": None,
             "constructed_tick": None,
             "delivery_tick": None,
-            "defeated_tick": None,
+            "defeated_tick": defeated_tick_known,
         }
 
     # Check whether active sides are diplomatically prevented from fighting (relations)
@@ -1394,6 +1726,7 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
         ended_reason = "timeout"
 
     timed_out = ended_status == "timeout"
+    all_allied_now = hostile_active_side_pairs == 0 and allied_active_side_pairs > 0
     factors = []
     if mode == "sandbox":
         factors.append("sandbox_no_elimination")
@@ -1403,11 +1736,11 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             factors.append("teammate_still_alive")
         if any(sides_out[s]["flags"]["all_active_zero_pop"] for s in active_sides_list):
             factors.append("zero_pop_side_kept_alive_by_rules")
-        if any(sides_out[s]["flags"]["only_producer_buildings"] for s in active_sides_list):
+        if any(sides_out[s]["flags"]["kept_alive_by_producer_rule"] for s in active_sides_list):
             factors.append("side_kept_alive_only_by_producer_buildings")
         if any(
             sides_out[s]["flags"]["only_buildings"]
-            and not sides_out[s]["flags"]["only_producer_buildings"]
+            and not sides_out[s]["flags"]["kept_alive_by_producer_rule"]
             for s in active_sides_list
         ):
             factors.append("side_kept_alive_only_by_buildings")
@@ -1417,18 +1750,27 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             factors.append("side_kept_alive_only_by_foundations")
         if any(sides_out[s]["flags"]["unable_to_produce_or_gather"] for s in active_sides_list):
             factors.append("side_unable_to_produce_or_gather")
-        if any(sides_out[s]["total_queued_units"] > 0 for s in active_sides_list):
+        if any(sides_out[s]["total_queued_units_unblocked"] > 0 for s in active_sides_list):
             factors.append("production_queue_active")
-        if hostile_active_side_pairs == 0 and allied_active_side_pairs > 0:
+        if any(
+            sides_out[s]["total_queued_units"] > 0
+            and sides_out[s]["total_queued_units_unblocked"] == 0
+            for s in active_sides_list
+        ):
+            factors.append("production_queue_blocked")
+        if all_allied_now:
             factors.append("active_sides_currently_allied")
-        if combat_status == "mutual_combat":
-            factors.append("ongoing_mutual_combat")
-        elif combat_status == "one_sided_combat":
-            factors.append("ongoing_one_sided_combat")
-        elif combat_status == "shots_in_flight_only":
-            factors.append("shots_in_flight")
-        elif combat_status == "unknown":
-            factors.append("combat_activity_unknown")
+        else:
+            if combat_status == "mutual_combat":
+                factors.append("ongoing_mutual_combat")
+            elif combat_status == "one_sided_combat":
+                factors.append("ongoing_one_sided_combat")
+            elif combat_status == "shots_in_flight_only":
+                factors.append("shots_in_flight")
+            elif combat_status == "no_effective_damage":
+                factors.append("fire_without_effective_damage")
+            elif combat_status == "unknown":
+                factors.append("combat_activity_unknown")
     elif timed_out and end_combat["shots_in_flight"] > 0 and rules_info["await_shots"]:
         factors.append("timeout_while_awaiting_shots")
 
@@ -1437,8 +1779,8 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
         for k in active_seats_all
     )
     any_active_queues = any(
-        players_out[str(k)]["production"]["queued_unit_count"] > 0
-        or players_out[str(k)]["production"]["queued_tech_count"] > 0
+        players_out[str(k)]["production"]["queued_units_unblocked"] > 0
+        or players_out[str(k)]["production"]["queued_techs_unblocked"] > 0
         for k in active_seats_all
     )
     any_side_unable_to_produce = any(
@@ -1451,7 +1793,7 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
         primary_category = "sandbox_time_limit"
     elif len(active_sides_list) <= 1 and end_combat["shots_in_flight"] > 0 and rules_info["await_shots"]:
         primary_category = "timeout_awaiting_shots"
-    elif len(active_sides_list) >= 2 and hostile_active_side_pairs == 0 and allied_active_side_pairs > 0:
+    elif len(active_sides_list) >= 2 and all_allied_now:
         primary_category = "diplomatic_truce_or_alliance"
     elif combat_status == "mutual_combat":
         primary_category = "active_combat_mutual"
@@ -1459,6 +1801,8 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
         primary_category = "active_combat_one_sided"
     elif combat_status == "shots_in_flight_only":
         primary_category = "active_combat_shots_in_flight"
+    elif combat_status == "no_effective_damage":
+        primary_category = "combat_no_effective_damage"
     elif combat_status == "unknown":
         primary_category = "activity_unknown"
     elif any_active_queues or any_active_orders:
@@ -1496,6 +1840,7 @@ def summarize(world: World, *, endgame: Endgame | None = None, recent_s: float =
             "status": combat_status,
             "totals": {
                 "fire": total_fires,
+                "miss": total_misses,
                 "damage": total_damage,
                 "death": total_deaths,
                 "any_combat_in_match": any_combat_in_match,
