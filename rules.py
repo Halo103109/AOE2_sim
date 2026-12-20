@@ -334,7 +334,18 @@ class Rules:
         if self.supplies:
             result["supplies"] = dict(self.supplies)
         if self.civilizations:
-            result["civilizations"] = {k: asdict(v) for k, v in self.civilizations.items()}
+            def civ_row(civ):
+                row = asdict(civ)
+                if civ.on_research:
+                    row["on_research"] = {tech: list(items) for tech, items in row["on_research"]}
+                else:
+                    row.pop("on_research", None)
+                if civ.starting_supplies:
+                    row["starting_supplies"] = dict(row["starting_supplies"])
+                else:
+                    row.pop("starting_supplies", None)
+                return row
+            result["civilizations"] = {k: civ_row(v) for k, v in self.civilizations.items()}
         return result
 
     def profile(self, civ="", researched=()):

@@ -77,10 +77,13 @@ class World:
             self.ages[s.id] = {s.age: 0}
             self.routes[s.id] = Grid(self.grid.rows, self.grid.heights)
             self._mapped[s.id] = frozenset()
+            faction = self.rules.civilizations.get(s.civ)
+            triggers = dict(faction.on_research) if faction else {}
             initial = sorted((t for t in self.rules.techs.values() if 0 < t.new_age <= s.age),
-                             key=lambda t: t.new_age)
+                             key=lambda t: (t.new_age, t.name))
             for tech in initial:
-                if tech.upgrades or tech.changes or tech.effects or tech.rates or tech.supplies:
+                if (tech.upgrades or tech.changes or tech.effects or tech.rates or tech.supplies
+                        or tech.name in triggers):
                     p.techs.append(tech.name)
             for name in s.techs:
                 tech = self.rules.techs.get(name)

@@ -34,14 +34,20 @@ INTEGRAL = {"hp", "capacity", "garrison", "transport", "housing", "shots"}
 def pairs(rows, keys, *, kind="factor"):
     if not isinstance(rows, (dict, list, tuple)):
         raise ValueError("expected a mapping or list of pairs")
+    items = rows.items() if isinstance(rows, dict) else rows
     normalized = []
-    for name, n in rows.items() if isinstance(rows, dict) else rows:
+    for row in items:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            raise ValueError(f"expected a (key, value) pair for {kind}")
+        name, n = row
         if not isinstance(name, str) or not name or (keys is not None and name not in keys):
             raise ValueError(f"unknown {kind} key {name}")
         if kind == "increment":
             number(n, -1e6)
         elif kind == "supply":
             integer(n)
+        elif kind == "starting_supply":
+            integer(n, 1)
         else:
             number(n, 0 if kind == "cost" else 0.000001)
         normalized.append((name, n))
@@ -112,6 +118,19 @@ class Effect:
         return replace(spec, **changes)
 
 
+def _triggers(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("on_research must be a mapping of technology to effects")
+    normalized = []
+    for tech, items in raw.items():
+        if not isinstance(tech, str) or not tech:
+            raise ValueError(f"invalid trigger technology {tech!r}")
+        if not isinstance(items, (list, tuple)) or not items:
+            raise ValueError(f"on_research for {tech!r} must be a non-empty list of effects")
+        normalized.append((tech, tuple(Effect.parse(e) for e in items)))
+    return tuple(sorted(normalized, key=lambda pair: pair[0]))
+
+
 @dataclass(frozen=True, slots=True)
 class Civilization:
     label: str
@@ -121,6 +140,8 @@ class Civilization:
     free_housing: bool = False
     housing: int = 0
     replacements: tuple = ()
+    on_research: tuple[tuple[str, tuple[Effect, ...]], ...] = ()
+    starting_supplies: tuple[tuple[str, int], ...] = ()
 
     @classmethod
     def parse(cls, key, record):
@@ -134,6 +155,8 @@ class Civilization:
             "housing",
             "free_housing",
             "replacements",
+            "on_research",
+            "starting_supplies",
         }:
             raise ValueError(f"invalid civilization option in {key}")
         label = record.get("label", key)
@@ -147,6 +170,12 @@ class Civilization:
         aliases = tuple(sorted((a, b) for a, b in aliases))
         if len(dict(aliases)) != len(aliases):
             raise ValueError("duplicate replacement")
+        on_research = _triggers(record["on_research"]) if "on_research" in record else ()
+        starting_supplies = (
+            pairs(record["starting_supplies"], None, kind="starting_supply")
+            if "starting_supplies" in record
+            else ()
+        )
         return cls(
             label,
             names(record.get("disabled", ())),
@@ -155,6 +184,8 @@ class Civilization:
             free,
             integer(record.get("housing", 0)),
             aliases,
+            on_research,
+            starting_supplies,
         )
 
 
@@ -206,7 +237,26 @@ def check(rules):
             compatible(types, a, b)
             if resolve(dict(c.replacements), a) in c.disabled:
                 raise ValueError("unavailable replacement")
-        apply(c.effects, dict(types), dict(techs))
+        civ_types, civ_techs = dict(types), dict(techs)
+        apply(c.effects, civ_types, civ_techs)
+        if len(dict(c.on_research)) != len(c.on_research):
+            raise ValueError("duplicate on_research technology")
+        for tech_name, effects in c.on_research:
+            if tech_name not in techs or tech_name in c.disabled:
+                raise ValueError(f"invalid on_research technology {tech_name!r}")
+            if not effects:
+                raise ValueError(f"empty on_research effects for {tech_name!r}")
+            tech = civ_techs[tech_name]
+            t_types = rules.apply(dict(civ_types), tech)
+            t_techs = dict(civ_techs)
+            apply(tech.effects, t_types, t_techs)
+            apply(effects, t_types, t_techs)
+        if len(dict(c.starting_supplies)) != len(c.starting_supplies):
+            raise ValueError("duplicate starting supply")
+        for supply_name, amount in c.starting_supplies:
+            if supply_name not in rules.supplies or supply_name in c.disabled:
+                raise ValueError(f"invalid starting supply {supply_name!r}")
+            integer(amount, 1)
     for t in techs.values():
         if set(dict(t.supplies)) - rules.supplies.keys():
             raise ValueError("unknown renewable supply")
@@ -224,6 +274,7 @@ def derive(rules, civ="", researched=()):
     faction = rules.civilizations.get(civ)
     disabled = frozenset(faction.disabled) if faction else frozenset()
     lines = dict(faction.replacements) if faction else {}
+    triggers = dict(faction.on_research) if faction else {}
 
     def adjust(modifiers):
         for k, n in modifiers:
@@ -232,12 +283,21 @@ def derive(rules, civ="", researched=()):
     if faction:
         apply(faction.effects, types, techs)
         adjust(faction.rates)
+        for k, amount in faction.starting_supplies:
+            resource, _ = supplies[k]
+            supplies[k] = resource, amount
+    seen = set()
     for key in researched:
         if key in disabled or key not in techs:
             raise ValueError(f"invalid starting technology {key!r}")
+        if key in seen:
+            raise ValueError(f"duplicate technology {key!r}")
+        seen.add(key)
         tech = techs[key]
         types = rules.apply(types, tech)
         apply(tech.effects, types, techs)
+        if key in triggers:
+            apply(triggers[key], types, techs)
         adjust(tech.rates)
         for k, n in tech.supplies:
             resource, base = supplies[k]
