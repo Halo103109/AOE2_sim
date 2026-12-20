@@ -192,7 +192,7 @@ class BatchNativeCompatibilityTests(_BatchNativeTestCase):
             "AOE_NATIVE_LIBRARY": _fake_path("env.so"),
             "SIM_NATIVE_LIBRARY": _fake_path("env2.so"),
         }
-        with patch.dict(os.environ, env), patch("sim.native.ctypes.CDLL") as cdll:
+        with patch.object(os, "environ", {**os.environ, **env}), patch("sim.native.ctypes.CDLL") as cdll:
             serial = run_batch(jobs)
             parallel = run_batch(jobs, workers=2)
         cdll.assert_not_called()
