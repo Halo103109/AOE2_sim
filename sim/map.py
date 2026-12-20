@@ -1,0 +1,135 @@
+"""Tile navigation with continuous travel between waypoints.
+
+Immutable terrain is common knowledge. Buildings are inserted when built. Units
+occupy a separate soft-collision layer. No diagonal corner cuts in tile paths.
+"""
+from __future__ import annotations
+
+import heapq
+from math import floor, hypot, ceil, isfinite
+from .rules import integer
+
+CARDINAL = ((1, 0), (0, 1), (-1, 0), (0, -1))
+DIAGONAL = ((1, 1), (-1, 1), (-1, -1), (1, -1))
+SYMBOL = {"land": ".", "water": "~"}
+
+
+class Grid:
+    def __init__(self, rows):
+        self.rows = tuple(rows)
+        if not self.rows or not self.rows[0] or any(
+                not isinstance(row, str) or len(row) != len(self.rows[0]) or set(row) - set(".~#")
+                for row in self.rows):
+            raise ValueError("map must be rectangular with '.', '~' or '#'")
+        self.width, self.height = len(self.rows[0]), len(self.rows)
+        self.solid = {}
+        self.revision = 0
+
+    @classmethod
+    def plain(cls, width, height, *, water_y=None):
+        integer(width, 1)
+        integer(height, 1)
+        if water_y is not None and integer(water_y) > height:
+            raise ValueError("shore outside map")
+        shore = height if water_y is None else water_y
+        return cls(["." * width] * shore + ["~" * width] * (height - shore))
+
+    def contains(self, point):
+        return (isinstance(point, (list, tuple)) and len(point) == 2
+                and all(type(v) in (int, float) and isfinite(v) for v in point)
+                and 0 <= point[0] < self.width and 0 <= point[1] < self.height)
+
+    def open(self, x, y, medium):
+        return (0 <= x < self.width and 0 <= y < self.height and
+                self.rows[y][x] == SYMBOL[medium] and (x, y) not in self.solid)
+
+    def allows(self, point, medium):
+        return self.open(floor(point[0]), floor(point[1]), medium)
+
+    @staticmethod
+    def footprint(point, width):
+        left, top = point[0] - width / 2, point[1] - width / 2
+        if left != int(left) or top != int(top):
+            raise ValueError("footprint must align with tile edges")
+        return tuple((x, y) for y in range(int(top), int(top) + width)
+                     for x in range(int(left), int(left) + width))
+
+    def place(self, point, spec, uid):
+        tiles = self.footprint(point, spec.footprint)
+        if not all(self.open(x, y, spec.medium) for x, y in tiles):
+            raise ValueError("illegal footprint")
+        for tile in tiles:
+            self.solid[tile] = uid
+        self.revision += 1
+
+    def remove(self, point, spec):
+        for tile in self.footprint(point, spec.footprint):
+            del self.solid[tile]
+        self.revision += 1
+
+    def straight(self, a, b, medium):
+        """Supercover traversal. Check both neighbors when crossing a corner."""
+        x, y = floor(a[0]), floor(a[1])
+        ex, ey = floor(b[0]), floor(b[1])
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        sx, sy = (1 if dx >= 0 else -1), (1 if dy >= 0 else -1)
+        while (x, y) != (ex, ey):
+            vx = abs((x + (sx > 0) - a[0]) * dy) if x != ex else float("inf")
+            vy = abs((y + (sy > 0) - a[1]) * dx) if y != ey else float("inf")
+            if vx == vy and not (self.open(x+sx, y, medium) and self.open(x, y+sy, medium)):
+                return False
+            if vx <= vy:
+                x += sx
+            if vy <= vx:
+                y += sy
+            if not self.open(x, y, medium):
+                return False
+        return True
+
+    def route(self, start, end, medium, radius):
+        """A* to any valid cell within reach, including the shore of a water tile."""
+        sx, sy = floor(start[0]), floor(start[1])
+        ex, ey = floor(end[0]), floor(end[1])
+        frontier = [(0., 0., sx, sy)]
+        via = {(sx, sy): None}
+        costs = {(sx, sy): 0.}
+        while frontier:
+            _, score, x, y = heapq.heappop(frontier)
+            if costs[x, y] < score:
+                continue
+            if (x == ex and y == ey) or hypot(end[0] - x - .5, end[1] - y - .5) <= radius:
+                cell = (x, y)
+                path = []
+                while via[cell] is not None:
+                    path.append((cell[0] + .5, cell[1] + .5))
+                    cell = via[cell]
+                path.reverse()
+                if (x, y) == (ex, ey):
+                    path.append(end)
+                return path
+            for dx, dy in CARDINAL + DIAGONAL:
+                nx, ny = x + dx, y + dy
+                if not self.open(nx, ny, medium):
+                    continue
+                if dx and dy and not (self.open(x+dx, y, medium) and self.open(x, y+dy, medium)):
+                    continue
+                next_cost = score + (1.41421356237 if dx and dy else 1)
+                if next_cost >= costs.get((nx, ny), float("inf")):
+                    continue
+                costs[nx, ny] = next_cost
+                via[nx, ny] = (x, y)
+                h = max(0., hypot(end[0] - nx - .5, end[1] - ny - .5) - radius)
+                heapq.heappush(frontier, (next_cost + h, next_cost, nx, ny))
+        return []
+
+    def around(self, point, r, medium, avoid=frozenset()):
+        """Free spawn cells, closest first."""
+        x0, y0 = point
+        cells = []
+        for y in range(max(0, floor(y0-r)), min(self.height, ceil(y0+r))):
+            for x in range(max(0, floor(x0-r)), min(self.width, ceil(x0+r))):
+                if (x, y) not in avoid and self.open(x, y, medium):
+                    d = hypot(x+.5-x0, y+.5-y0)
+                    if d <= r:
+                        cells.append((d, x+.5, y+.5))
+        return [(x, y) for _, x, y in sorted(cells)]

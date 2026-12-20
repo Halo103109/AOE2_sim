@@ -1,0 +1,314 @@
+"""Deterministic reference world for all modes.
+
+One tick freezes each view, accepts independent player input, plans movement
+and fire, commits movement, then resolves the entire volley together.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from copy import deepcopy
+from dataclasses import asdict
+from math import ceil
+from random import Random
+
+from . import combat, economy
+from .map import Grid
+from .model import Contact, Node, Order, Own, Player, Unit, View
+from .rules import Rules, RESOURCES, digest, integer, number
+
+
+class World:
+    def __init__(self, grid: Grid, slots, *, seed=0, rules=None, hz=4,
+                 victory="sandbox", limit_s=300, trace=True):
+        self.grid = deepcopy(grid)
+        self.rules = rules or Rules.load()
+        self.seed = integer(seed)
+        self.hz = integer(hz, 1)
+        self.tick = 0
+        self.limit = self.ticks(number(limit_s, .001))
+        if victory not in ("sandbox", "last_standing", "conquest"):
+            raise ValueError("unknown victory condition")
+        self.victory = victory
+        self.outcome = None
+        self.players = {}
+        self.units = {}
+        self.nodes = {}
+        self.shots = []
+        self.events = []
+        self.trace = trace
+        self.counts = Counter()
+        self.losses = Counter()
+        self.produced = Counter()
+        self.streams = {}
+        self._dirty = True
+        for s in sorted(slots, key=lambda e: e.id):
+            if s.id in self.players:
+                raise ValueError("duplicate slot")
+            p = Player(s, list(s.stock), dict(self.rules.types), s.age)
+            self.players[s.id] = p
+            for name in s.techs:
+                tech = self.rules.techs[name]
+                if tech.new_age or name in p.techs:
+                    raise ValueError("set starting age on slot and specify unique upgrades")
+                p.types = self.rules.apply(p.types, tech)
+                p.techs.append(name)
+        if not self.players or (victory != "sandbox" and
+                len({p.slot.side for p in self.players.values()}) < 2):
+            raise ValueError("competitive modes require at least two different sides")
+
+    def rng(self, stream):
+        """Names isolate maps, independent events, and exploratory decisions."""
+        if stream not in self.streams:
+            self.streams[stream] = Random(f"{self.seed}/{stream}")
+        return self.streams[stream]
+
+    def ticks(self, seconds):
+        return ceil(seconds*self.hz - 1e-10)
+
+    @property
+    def time(self):
+        return self.tick / self.hz
+
+    def event(self, kind, actor, **payload):
+        self.counts[kind] += 1
+        if self.trace:
+            self.events.append(dict(tick=self.tick, event=kind, actor=actor, **payload))
+
+    def spawn(self, owner, kind, pos, *, hp=None, garrison=0, foundation=False):
+        p = self.players[owner]
+        spec = p.types[kind]
+        if not self.grid.contains(pos) or p.defeated:
+            raise ValueError("invalid spawn")
+        hp = hp if hp is not None else spec.hp
+        if not 0 < number(hp) <= spec.hp or integer(garrison) > spec.garrison:
+            raise ValueError("invalid health or crew")
+        if foundation and not spec.footprint:
+            raise ValueError("only structures can be foundations")
+        # Per-player sequence: hidden enemy production cannot change our next id.
+        uid = (owner << 32) + p.next_id
+        if spec.footprint:
+            self.grid.place(pos, spec, uid)
+        elif not self.grid.allows(pos, spec.medium):
+            raise ValueError(f"cannot place {kind} at {pos}")
+        p.next_id += 1
+        unit = Unit(uid, owner, kind, *pos, hp, Order(uid, "guard" if spec.footprint else "idle"),
+                    capacity_used=garrison)
+        self.units[uid] = unit
+        self._dirty = True
+        if foundation:
+            unit.builders_needed = max(self.ticks(spec.seconds), 1)
+        else:
+            p.housing += spec.housing
+        p.pop += spec.pop
+        self.event("spawn", uid, owner=owner, kind_name=kind, pos=tuple(pos), hp=hp,
+                   garrison=garrison, foundation=foundation)
+        return uid
+
+    def resource(self, kind, pos, amount, *, medium="land", farm=0):
+        if kind not in RESOURCES or not self.grid.contains(pos) or medium not in ("land", "water"):
+            raise ValueError("bad resource")
+        if not farm and not self.grid.allows(pos, medium):
+            raise ValueError("resource on invalid terrain")
+        uid = -len(self.nodes)-1
+        self.nodes[uid] = Node(uid, kind, tuple(pos), integer(amount, 1), medium, farm)
+        self._dirty = True
+        return uid
+
+    def spec(self, unit):
+        return self.players[unit.owner].types[unit.kind]
+
+    def allied(self, a, b):
+        return self.players[a].slot.side == self.players[b].slot.side
+
+    def _refresh(self):
+        if not self._dirty:
+            return
+        buckets = {}
+        for u in self.units.values():
+            if not u.inside:
+                buckets.setdefault((int(u.x//8), int(u.y//8)), []).append(
+                    (u.owner, u.x, u.y, self.spec(u).sight if not u.builders_needed else 2.))
+        reach = ceil(max((s.sight for p in self.players.values() for s in p.types.values()), default=1)/8)
+        sources = {}
+
+        def watchers(point):
+            x, y = point
+            cell = int(x//8), int(y//8)
+            if cell not in sources:
+                sources[cell] = [row for i in range(cell[0]-reach, cell[0]+reach+1)
+                                 for j in range(cell[1]-reach, cell[1]+reach+1)
+                                 for row in buckets.get((i, j), ())]
+            return sources[cell]
+
+        def seen(owner, point):
+            x, y = point
+            return any(player == owner and (x-ox)**2 + (y-oy)**2 <= sight*sight
+                       for player, ox, oy, sight in watchers(point))
+
+        for owner, p in self.players.items():
+            p.visible.clear()
+            for u in self.units.values():
+                if u.owner == owner or u.inside or not seen(owner, u.pos):
+                    continue
+                p.visible.add(u.id)
+                p.memory[u.id] = Contact(u.id, u.owner, u.kind, u.pos, u.hp, self.tick,
+                                         not u.builders_needed)
+            for uid, remembered in tuple(p.memory.items()):
+                if uid not in p.visible and seen(owner, remembered.pos):
+                    del p.memory[uid]
+            for n in self.nodes.values():
+                if seen(owner, n.pos):
+                    p.resources[n.id] = (n.id, n.kind, n.pos, n.amount, n.medium, self.tick)
+        self._dirty = False
+
+    def observe(self, owner):
+        self._refresh()
+        p = self.players[owner]
+        own = tuple(Own(u.id, u.kind, u.pos, u.hp, u.order, u.ready, u.inside, u.capacity_used,
+                        not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind)
+                    for u in self.units.values() if u.owner == owner)
+        return View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
+                    tuple(p.stock), p.age, p.pop, p.limit, tuple(p.techs), own,
+                    tuple(p.memory[k] for k in sorted(p.visible)),
+                    tuple(c for k, c in p.memory.items() if k not in p.visible),
+                    tuple(p.resources.values()))
+
+    def _install(self, owner, order):
+        p = self.players[owner]
+        u = self.units.get(order.actor)
+        if not u or u.owner != owner or u.inside or p.defeated:
+            return "unavailable"
+        kind = order.verb
+        spec = self.spec(u)
+        if kind in ("train", "research", "cancel", "gather", "build", "finish", "board", "unload"):
+            return economy.command(self, u, order)
+        if kind not in ("attack", "move", "assault", "guard", "idle"):
+            return "unknown"
+        if kind in ("move", "assault"):
+            if not spec.speed or not self.grid.contains(order.point):
+                return "invalid_destination"
+        if kind == "attack":
+            if not spec.attack or order.target not in p.visible or self.allied(
+                    owner, self.units[order.target].owner):
+                return "no_visible_enemy"
+        if u.order != order:
+            u.assign(order)
+            if kind == "attack":
+                u.last_target = self.units[order.target].pos
+        return ""
+
+    def issue(self, intents):
+        """Freeze sight before resolving conflicting orders; tuple order breaks own budget ties."""
+        if self.outcome is not None:
+            raise ValueError("closed world")
+        self._refresh()
+        pending = []
+        for owner, orders in intents.items():
+            if owner not in self.players:
+                raise ValueError(f"unknown player {owner}")
+            for o in orders:
+                if not isinstance(o, Order):
+                    raise TypeError("expected Order")
+                if o.point is not None:
+                    o = Order(o.actor, o.verb, o.target, tuple(o.point), o.item)
+                pending.append((owner, o))
+        counts = Counter((owner, o.actor) for owner, o in pending)
+        result = []
+        for owner, o in sorted(pending, key=lambda pair: pair[0]):
+            reason = "conflict" if counts[owner, o.actor] > 1 else self._install(owner, o)
+            result.append((owner, o.actor, reason))
+            self.event("rejected" if reason else "accepted", o.actor, owner=owner, verb=o.verb,
+                       target=o.target, point=o.point, item=o.item, reason=reason)
+        return tuple(result)
+
+    def kill(self, unit, source, reason="combat"):
+        spec = self.spec(unit)
+        owner = self.players[unit.owner]
+        self.losses[unit.owner, unit.kind] += 1
+        owner.pop -= spec.pop
+        if not unit.builders_needed:
+            owner.housing -= spec.housing
+        if spec.footprint:
+            self.grid.remove(unit.pos, spec)
+        self.event("death", unit.id, owner=unit.owner, kind_name=unit.kind,
+                   source=source, pos=unit.pos, reason=reason)
+        del self.units[unit.id]
+        economy.on_death(self, unit, source)
+        self._dirty = True
+
+    def _finish(self):
+        if self.victory != "sandbox":
+            living = set()
+            for u in self.units.values():
+                spec = self.spec(u)
+                if (self.victory == "last_standing" or not spec.footprint or
+                        (not u.builders_needed and any(t.producer == u.kind for t in self.rules.types.values()))):
+                    living.add(u.owner)
+            for k, p in self.players.items():
+                if k not in living and not p.defeated:
+                    p.defeated = True
+                    self.event("defeated", 0, owner=k)
+            sides = {self.players[k].slot.side for k in living}
+            if len(sides) <= 1 and not self.shots:
+                self.outcome = {"status": "win" if sides else "draw", "winners":
+                                [k for k, p in self.players.items() if p.slot.side in sides]}
+        if self.outcome is None and self.tick >= self.limit:
+            self.outcome = dict(status="timeout", winners=[])
+        if self.outcome is not None:
+            self.event("ended", 0, **self.outcome)
+
+    def step(self, intents=None):
+        if self.outcome is not None:
+            raise ValueError("cannot step a finished match")
+        self._refresh()
+        if intents:
+            self.issue(intents)
+        self.tick += 1
+        moves = {}
+        for u in list(self.units.values()):
+            if u.inside or u.builders_needed or self.players[u.owner].defeated:
+                continue
+            if u.order.verb in ("gather", "finish", "board"):
+                economy.plan(self, u, moves)
+            elif u.order.verb != "idle":
+                combat.plan(self, u, moves)
+        combat.move(self, moves)
+        combat.resolve(self)
+        economy.produce(self)
+        self._dirty = True
+        self._finish()
+
+    def advance(self, intents=None, *, until):
+        """Advance to an absolute time (seconds). The last tick can end sooner on victory."""
+        tick = self.ticks(number(until))
+        if tick < self.tick or abs(tick / self.hz - until) > 1e-8:
+            raise ValueError("until must be a future tick boundary")
+        receipts = self.issue(intents) if intents else ()
+        while self.tick < tick and self.outcome is None:
+            self.step()
+        return receipts
+
+    def result(self):
+        return dict(time=self.time, tick=self.tick, seed=self.seed, rules=self.rules.label,
+                    fingerprint=self.rules.fingerprint, events=dict(self.counts),
+                    **deepcopy(self.outcome or dict(status="running", winners=[])))
+
+    def snapshot(self):
+        return deepcopy(self)
+
+    def fork(self, snapshot=None):
+        return deepcopy(self if snapshot is None else snapshot)
+
+    def checksum(self):
+        """State for deterministic comparisons, including queues, hidden memory and RNG."""
+        self._refresh()
+        return digest(dict(seed=self.seed, hz=self.hz, tick=self.tick, limit=self.limit, mode=self.victory,
+                           profile=self.rules.fingerprint, rows=self.grid.rows, revision=self.grid.revision,
+                           units=[asdict(u) for u in self.units.values()],
+                           nodes=[asdict(n) for n in self.nodes.values()], shots=[asdict(s) for s in self.shots],
+                           players=[dict(slot=asdict(p.slot), stock=p.stock, age=p.age, techs=p.techs,
+                                         seq=p.next_id, pop=p.pop, housing=p.housing, reserved=p.reserved,
+                                         memory=[asdict(c) for c in p.memory.values()], defeated=p.defeated,
+                                         resources=p.resources, totals=p.totals)
+                                    for p in self.players.values()],
+                           rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome))

@@ -1,0 +1,344 @@
+"""Shared resource, construction and production clocks.
+
+Stocks/cargo are integer resources. Work is fixed-point and unusable until a
+worker completes the return trip. Interruptions preserve delivered inventory.
+"""
+from __future__ import annotations
+
+from math import floor, hypot
+
+from .combat import separation, travel
+from .model import Job, Order
+from .rules import RESOURCES
+
+
+def _pay(p, price):
+    if any(v < q for v, q in zip(p.stock, price)):
+        return False
+    for i, q in enumerate(price):
+        p.stock[i] -= q
+    p.log_cost("spent", price)
+    return True
+
+
+def _credit(p, amount, reason):
+    for i, v in enumerate(amount):
+        p.stock[i] += v
+    p.log_cost(reason, amount)
+
+
+def _bundle(resource, amount):
+    return tuple(amount if r == resource else 0 for r in RESOURCES)
+
+
+def unlocked(w, p, item):
+    if item.age > p.age:
+        return False
+    if not item.requires:
+        return True
+    complete = {u.kind for u in w.units.values() if u.owner == p.slot.id and not u.builders_needed}
+    return set(item.requires) <= (complete | set(p.techs))
+
+
+def upgraded(w, p, name):
+    for key in p.techs:
+        upgrade = w.rules.techs[key].convert
+        if upgrade and upgrade[0] == name:
+            name = upgrade[1]
+    return name
+
+
+def _queue(w, p, u, order):
+    if u.builders_needed or len(u.queue) >= 5:
+        return "queue_unavailable"
+    name = order.item
+    if order.verb == "research":
+        item = w.rules.techs.get(name)
+        if not item or (item.new_age and item.age != p.age):
+            return "unknown_or_outdated_tech"
+        if name in p.techs or any(u2.owner == u.owner and any(j.item == name for j in u2.queue)
+                                for u2 in w.units.values()):
+            return "duplicate_tech"
+        pop = 0
+    else:
+        item = p.types.get(name)
+        if not item or item.footprint or upgraded(w, p, name) != name:
+            return "unknown_or_outdated_unit"
+        pop = item.pop
+    if item.producer != u.kind or not unlocked(w, p, item):
+        return "locked"
+    if pop and p.pop + p.reserved + pop > p.limit:
+        return "population"
+    if not _pay(p, item.cost):
+        return "resources"
+    p.reserved += pop
+    u.queue.append(Job(name, max(1, w.ticks(item.seconds)), item.cost, pop))
+    w.event("queued", u.id, item=name, cost=item.cost)
+    return ""
+
+
+def _foundation(w, p, u, order):
+    from .map import CARDINAL
+
+    item = p.types.get(order.item)
+    if (not item or not item.footprint or not unlocked(w, p, item)
+            or not w.grid.contains(order.point) or w.spec(u).medium != "land"
+            or not w.spec(u).gathers):
+        return "locked"
+    if hypot(u.x - order.point[0], u.y - order.point[1]) > w.spec(u).sight:
+        return "unseen_site"
+    try:
+        cells = set(w.grid.footprint(order.point, item.footprint))
+    except ValueError:
+        return "bad_alignment"
+    if (not all(w.grid.open(x, y, item.medium) for x, y in cells)
+            or any(not other.inside and (floor(other.x), floor(other.y)) in cells for other in w.units.values())
+            or any(n.amount and (floor(n.pos[0]), floor(n.pos[1])) in cells for n in w.nodes.values())):
+        return "occupied"
+    if item.medium == "water" and not any(w.grid.open(x+dx, y+dy, "land")
+                                          for x, y in cells for dx, dy in CARDINAL):
+        return "no_shore"
+    if not _pay(p, item.cost):
+        return "resources"
+    uid = w.spawn(u.owner, order.item, order.point, hp=1, foundation=True)
+    u.assign(Order(u.id, "finish", uid))
+    w.event("foundation", uid, builder=u.id, cost=item.cost)
+    return ""
+
+
+def command(w, u, order):
+    p = w.players[u.owner]
+    if order.verb in ("research", "train"):
+        return _queue(w, p, u, order)
+    if order.verb == "cancel":
+        if not u.queue:
+            return "empty"
+        job = u.queue.pop(0)
+        p.reserved -= job.pop
+        _credit(p, job.spent, "refund")
+        w.event("cancelled", u.id, item=job.item, refund=job.spent)
+        return ""
+    if order.verb == "build":
+        return _foundation(w, p, u, order)
+    if order.verb == "gather":
+        n = p.resources.get(order.target)
+        if not n or n[1] not in w.spec(u).gathers or n[4] != w.spec(u).medium:
+            return "unknown_resource"
+        if u.order != order:
+            u.assign(order)
+            if u.mine != order.target:
+                u.work = 0
+                u.mine = order.target
+        return ""
+    if order.verb == "unload":
+        return _unload(w, u, order.point)
+    other = w.units.get(order.target)
+    if not other or other.owner != u.owner or u.id == other.id:
+        return "unavailable"
+    if order.verb == "board":
+        host = w.spec(other)
+        if (other.builders_needed or not _can_board(w.spec(u), host)
+                or other.capacity_used >= (host.transport or host.garrison)):
+            return "cannot_board"
+    elif not other.builders_needed or not w.spec(u).gathers or w.spec(u).medium != "land":
+        return "not_building"
+    u.assign(order)
+    return ""
+
+
+def _can_board(spec, host):
+    if spec.footprint:
+        return False
+    if host.transport:
+        return spec.medium == "land"
+    return host.garrison and spec.medium == host.medium
+
+
+def _occupied(w):
+    return {(floor(v.x), floor(v.y)) for v in w.units.values() if not v.inside}
+
+
+def _unload(w, u, dest):
+    spec = w.spec(u)
+    if not spec.transport and not spec.garrison:
+        return "not_a_carrier"
+    shore = dest or u.pos
+    if not w.grid.contains(shore) or hypot(u.x-shore[0], u.y-shore[1]) > 2:
+        return "too_far"
+    count = 0
+    taken = _occupied(w)
+    for passenger in w.units.values():
+        if passenger.inside != u.id:
+            continue
+        cells = w.grid.around(shore, 1.75+spec.footprint/2, w.spec(passenger).medium, taken)
+        if cells:
+            passenger.x, passenger.y = cells[0]
+            passenger.inside = 0
+            taken.add((floor(passenger.x), floor(passenger.y)))
+            u.capacity_used -= 1
+            count += 1
+            w.event("unloaded", passenger.id, carrier=u.id, pos=passenger.pos)
+    w._dirty = True
+    return "" if count else "no_landing"
+
+
+def _collect(w, u, moves):
+    n = w.nodes[u.order.target]
+    s = w.spec(u)
+    if u.cargo and (u.returning or u.cargo >= s.capacity or n.kind != u.cargo_kind or not n.amount):
+        u.returning = True
+        drops = [v for v in w.units.values() if v.owner == u.owner and not v.builders_needed
+                 and w.spec(v).medium == s.medium and u.cargo_kind in w.spec(v).accepts]
+        if not drops:
+            return
+        depot = min(drops, key=lambda v: separation(u, v, s, w.spec(v)))
+        building = w.spec(depot)
+        if separation(u, depot, s, building) > .85:
+            travel(w, u, depot.pos, .8 + s.radius + building.footprint/2, moves)
+            return
+        _credit(w.players[u.owner], _bundle(u.cargo_kind, u.cargo), "delivered")
+        w.event("delivery", u.id, target=depot.id, resource=u.cargo_kind, amount=u.cargo)
+        u.cargo, u.cargo_kind, u.returning = 0, "", False
+        u.path.clear()
+        return
+    radius = 1 + (w.spec(w.units[n.farm]).footprint/2 if n.farm in w.units else 0)
+    if hypot(u.x-n.pos[0], u.y-n.pos[1]) > radius + 1e-8:
+        travel(w, u, n.pos, radius, moves)
+        return
+    if not n.amount:
+        u.assign(Order(u.id, "idle"))
+        w.event("depleted", u.id, target=n.id)
+        return
+    u.work += round(w.rules.rates[n.kind] * 1000000)
+    units = min(n.amount, s.capacity - u.cargo, u.work // (w.hz * 1000000))
+    if units:
+        u.work -= units * w.hz * 1000000
+        u.cargo_kind = n.kind
+        u.cargo += units
+        n.amount -= units
+        w.players[u.owner].log_cost("collected", _bundle(n.kind, units))
+
+
+def plan(w, u, moves):
+    if u.order.verb == "gather":
+        _collect(w, u, moves)
+        return
+    host = w.units.get(u.order.target)
+    boarding = u.order.verb == "board"
+    if not host or (not boarding and not host.builders_needed):
+        u.assign(Order(u.id, "idle"))
+        return
+    target = w.spec(host)
+    if separation(u, host, w.spec(u), target) > .9:
+        stop = .8 + w.spec(u).radius + (target.footprint/2 or target.radius)
+        travel(w, u, host.pos, stop, moves)
+        return
+    if boarding:
+        if host.capacity_used < (target.transport or target.garrison):
+            host.capacity_used += 1
+            u.inside = host.id
+            w.event("boarded", u.id, carrier=host.id)
+        else:
+            w.event("full", u.id, carrier=host.id)
+        u.assign(Order(u.id, "idle"))
+        return
+    host.builders_needed -= 1
+    host.hp = min(target.hp, host.hp + (target.hp - 1) / max(w.ticks(target.seconds), 1))
+    if not host.builders_needed:
+        w.players[host.owner].housing += target.housing
+        host.hp = round(host.hp, 6)
+        w.event("constructed", host.id, owner=u.owner, kind_name=target.name, pos=host.pos)
+        if target.name == "farm":
+            nid = w.resource("food", host.pos, 175, farm=host.id)
+            u.assign(Order(u.id, "gather", nid))
+        else:
+            u.assign(Order(u.id, "idle"))
+
+
+def _complete_tech(w, p, tech):
+    before = p.types
+    p.techs.append(tech.name)
+    p.types = w.rules.apply(before, tech)
+    if tech.new_age:
+        p.age = tech.new_age
+    for actor in w.units.values():
+        if actor.owner == p.slot.id:
+            old = before[actor.kind]
+            actor.kind = upgraded(w, p, actor.kind)
+            new = p.types[actor.kind]
+            if old.hp != new.hp:
+                actor.hp = max(1, new.hp*actor.hp/old.hp)
+            p.pop += new.pop-old.pop
+    w.event("researched", 0, owner=p.slot.id, item=tech.name, age=p.age)
+
+
+def produce(w):
+    for u in list(w.units.values()):
+        if not u.queue:
+            continue
+        p = w.players[u.owner]
+        job = u.queue[0]
+        if job.ticks > 0:
+            job.ticks -= 1
+        if job.ticks:
+            continue
+        if job.item in w.rules.techs:
+            _complete_tech(w, p, w.rules.techs[job.item])
+        else:
+            name = upgraded(w, p, job.item)
+            item = p.types[name]
+            if p.pop + item.pop > p.limit:
+                continue
+            cells = w.grid.around(u.pos, 2.5+w.spec(u).footprint/2, item.medium, _occupied(w))
+            if not cells:
+                continue
+            uid = w.spawn(u.owner, name, cells[0])
+            w.produced[u.owner, name] += 1
+            w.event("trained", u.id, owner=u.owner, kind_name=name, target=uid)
+        p.reserved -= job.pop
+        u.queue.pop(0)
+
+
+def on_death(w, u, source):
+    p = w.players[u.owner]
+    for job in u.queue:
+        p.reserved -= job.pop
+        p.log_cost("interrupted", job.spent)
+        w.event("interrupted", u.id, item=job.item)
+    if u.cargo:
+        p.log_cost("lost", _bundle(u.cargo_kind, u.cargo))
+    if u.kind == "farm":
+        for node in w.nodes.values():
+            if node.farm == u.id:
+                node.amount = 0
+    if u.capacity_used:
+        if not w.spec(u).transport:
+            _unload(w, u, None)
+        for passenger in list(w.units.values()):
+            if passenger.inside == u.id:
+                w.kill(passenger, source, "carrier_lost")
+
+
+def audit(w):
+    """Double-entry checks, independent of whether tracing is enabled."""
+    for k, p in w.players.items():
+        own = [v for v in w.units.values() if v.owner == k]
+        reserved = sum(job.pop for u in own for job in u.queue)
+        if p.reserved != reserved or p.pop != sum(w.spec(u).pop for u in own):
+            raise AssertionError("population mismatch")
+        if p.housing != sum(w.spec(u).housing for u in own if not u.builders_needed):
+            raise AssertionError("housing mismatch")
+        for i, kind in enumerate(RESOURCES):
+            def metric(name):
+                return p.totals.get(name, (0, 0, 0, 0))[i]
+            held = sum(v.cargo for v in own if v.cargo_kind == kind)
+            if metric("collected") != metric("delivered") + held + metric("lost"):
+                raise AssertionError(f"unaccounted cargo for {k} {kind}")
+            if (p.stock[i] < 0 or p.stock[i] != p.slot.stock[i] + metric("delivered")
+                    + metric("refund") - metric("spent")):
+                raise AssertionError(f"unbalanced {kind} for {k}")
+        for u in own:
+            if u.hp <= 0 or u.hp > w.spec(u).hp + .00001 or (u.inside and u.inside not in w.units):
+                raise AssertionError(f"invalid entity {u.id}")
+            if not u.inside and not w.spec(u).footprint and not w.grid.allows(u.pos, w.spec(u).medium):
+                raise AssertionError(f"invalid position {u.id}")
