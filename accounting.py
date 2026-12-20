@@ -95,12 +95,23 @@ def _spec(world: World, owner: int | None, kind: str | None):
 
 
 def _initial_techs(world: World, slot) -> list[str]:
+    faction = world.rules.civilizations.get(slot.civ)
+    triggers = dict(faction.on_research) if faction else {}
+    disabled = frozenset(faction.disabled) if faction else frozenset()
     initial = sorted(
         (t for t in world.rules.techs.values() if 0 < t.new_age <= slot.age),
-        key=lambda t: t.new_age,
+        key=lambda t: (t.new_age, t.name),
     )
-    techs = [t.name for t in initial if t.upgrades or t.changes or t.effects or t.rates or t.supplies]
-    techs.extend(slot.techs)
+    techs = [
+        t.name
+        for t in initial
+        if (t.upgrades or t.changes or t.effects or t.rates or t.supplies or t.name in triggers)
+        and t.name not in disabled
+    ]
+    for name in slot.techs:
+        tech = world.rules.techs.get(name)
+        if tech is not None and not tech.new_age and name not in techs and name not in disabled:
+            techs.append(name)
     return techs
 
 
