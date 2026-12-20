@@ -40,18 +40,28 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_exchange*.py'
 | `cancel(w, u)` | 其他命令替换商路时调用。未入库的货物作废 |
 | `on_death(w, u)` | 任何单位从 `w.units` 移除后调用。清理商路，本方站点被毁时结束依赖它的商路 |
 | `state()` | 返回配置、价格、商路、细分指标和计数，全部可 JSON 序列化 |
-| `Exchange.restore(state)` | `state()` 的逆操作 |
+| `Exchange.restore(state)` | `state()` 的逆操作，校验结构与数值，见[恢复与校验](#恢复与校验) |
+| `bind(w)` | 用恢复出的状态核对 World。恢复后第一次调用任一接口时自动执行 |
 | `quotes()` | 当前公开报价，`Quote(item, lot, buy, sell)` 组成的元组，下一笔交易前保持不变 |
 | `route_value(distance, ship=False)` | 给定两站距离时单趟的金币收益 |
-| `check(w)` | 账目自检：各席 `trade_in`/`trade_out` 必须等于细分指标之和，进贡总量守恒 |
+| `check(w)` | 账目自检：各席 `trade_in`/`trade_out` 必须等于细分指标之和，进贡对四类资源分别守恒 |
 
 Order 不扩字段：
 
 - `Order(market, "buy"/"sell", item=资源)`：actor 是本方已完工的市场。`gold` 是计价货币，不能买卖。
 - `Order(market, "tribute", target=玩家编号, item=资源)`：可进贡四种资源。
-- `Order(cart_or_ship, "trade", target=句柄)`：句柄取自本席当前可见的同盟市场或码头，由 `p.identities` 和 `p.visible` 解析。真实 ID 一律按未见处理。开启 `own_routes` 后才接受本方站点的真实 ID，因为本方 ID 在 `View.own` 中本就公开。`u.order` 只保存公开句柄。
+- `Order(cart_or_ship, "trade", target=句柄)`：句柄取自本席当前可见的通商伙伴市场或码头，由 `p.identities` 和 `p.visible` 解析。真实 ID 一律按未见处理。开启 `own_routes` 后才接受本方站点的真实 ID，因为本方 ID 在 `View.own` 中本就公开。`u.order` 只保存公开句柄。
 
-拒绝原因：`unknown`、`unavailable`、`not_market`、`not_tradable`、`resources`、`unknown_player`、`self_tribute`、`not_allied`、`defeated_player`、`unknown_item`、`not_trader`、`no_visible_station`、`not_station`、`no_home_station`、`too_close`。看不见的句柄、已从记忆中消失的句柄和敌方真实 ID 都返回 `no_visible_station`，不区分是否存在。
+拒绝原因：`unknown`、`unavailable`、`not_market`、`not_tradable`、`resources`、`unknown_player`、`self_tribute`、`not_partner`、`defeated_player`、`unknown_item`、`not_trader`、`no_visible_station`、`not_station`、`no_home_station`、`too_close`。看不见的句柄、已从记忆中消失的句柄和敌方真实 ID 都返回 `no_visible_station`，不区分是否存在。
+
+## 通商许可
+
+进贡和商路都要求双方是通商伙伴：
+
+- World 若提供 `partner(a, b)` 方法，以它为准。
+- 早期版本没有该方法，退回 `w.allied(a, b)`。
+- 休战或结盟不等于通商。提供 `partner` 时，结盟但无协议会被拒绝，未结盟但有协议则允许。
+- 已出局的伙伴不能接收进贡，也不能作为新商路的目的地。商路进行中伙伴出局或协议取消时，下一拍以 `partner_lost` 结束，已装货物作废，不再得金。出局和协议视为公开的外交事实，不涉及站点本身的状态。
 
 ## 账目
 
@@ -62,7 +72,29 @@ Order 不扩字段：
 - 进贡：发出方 `trade_out` 记一手，接收方 `trade_in` 记扣税后的数量。税额被销毁，记在发出方的 `tribute_tax` 指标里。
 - 商路：完成往返时 `trade_in` 记金币。
 
-细分指标只存在 `state()["metrics"]`，不写入 `p.totals`，包括 `market_bought`、`market_paid`、`market_sold`、`market_earned`、`tribute_sent`、`tribute_received`、`tribute_tax`、`route_income`、`route_lost`。`route_lost` 记录因打断、站毁或阵亡作废的已装货价值，不影响库存。计数在 `state()["counts"]`。
+细分指标只存在 `state()["metrics"]`，不写入 `p.totals`，包括 `market_bought`、`market_paid`、`market_sold`、`market_earned`、`tribute_sent`、`tribute_received`、`tribute_tax`、`route_income`、`route_lost`。`route_lost` 记录因打断、站毁、伙伴失效或阵亡作废的已装货价值，不影响库存。计数在 `state()["counts"]`。
+
+## 恢复与校验
+
+`Exchange.restore(state)` 先做结构校验，不涉及 World：
+
+- 顶层键、商路字段必须完整且不多余。类型要精确匹配，布尔值不能当整数用。
+- 价格必须在上下限内，指标向量是四个非负整数，计数是非负整数，玩家键是规范的正整数字符串。
+- 单位、母站、目的站的真实 ID 必须与 `owner` 一致，三者互不相同。
+- 本方互贸路线须在开启 `own_routes` 时才能存在。伙伴路线的句柄必须是小于真实 ID 区间的正整数。
+- 只有返程阶段可以带货。返程时 `anchor`（装货时本席所知的目的站位置）和 `span`（母站到该位置的距离）必须存在，且 `cargo` 必须等于 `route_value(span)`。
+
+恢复后第一次调用 `command`/`plan`/`cancel`/`on_death`/`check` 时，自动执行 `bind(w)` 核对 World，也可以手动调用：
+
+- 贸易单位须存在，属于该玩家，类型与 `ship` 一致，订单正是公开的 `trade` 句柄。
+- 母站须是本方已完工的对应站点。
+- 句柄须在 `p.identities` 中映射到记录的目的站。本方互贸时目的站须存在。
+- 返程货物的 `span` 须等于母站到 `anchor` 的距离。若本席仍记得目的站，或目的站仍存在，其位置须等于 `anchor`。
+- 各席 `trade_in`/`trade_out` 须等于细分指标，进贡对每类资源分别守恒。
+
+核对失败抛出 `ValueError`，World 和模块状态均不改变，之后的调用会再次核对并拒绝。核对会读取裁判侧数据，但只用来接受或拒绝状态，不把任何信息返回给策略。`on_death` 触发首次核对时，刚移除的单位仍按存在处理。
+
+**不提供来源认证**：状态没有签名。若伪造的状态与所应用的 World 自洽，例如目的站已被毁且本席已遗忘，又把 `anchor` 改到地图内另一点并同步改写 `span` 和 `cargo`，这样的状态无法识别。只应恢复可信来源的存档。
 
 ## 每拍顺序
 
@@ -108,6 +140,6 @@ Order 不扩字段：
 - 收益按站点直线距离计算，不按实际路径。绕路、封路只增加耗时。
 - 贸易单位视野需大于站点半宽加接触距离，否则到站后看不到目的站，会停在原地等待。
 - 默认不允许本方站点互贸，单挑中商路没有收益，需要时开启 `own_routes`。
-- 目的站属于盟友时，盟友不分成。进贡即时到账，没有在途时间。
-- `state()` 含裁判侧真实 ID，只供存档和复现，不能交给策略。
+- 目的站属于伙伴时，伙伴不分成。进贡即时到账，没有在途时间。
+- `state()` 含裁判侧真实 ID 和装货位置，只供存档和复现，不能交给策略。恢复不做来源认证。
 - 贸易单位的训练、成本和人口由规则文件和 economy 管理，本模块不检查。
