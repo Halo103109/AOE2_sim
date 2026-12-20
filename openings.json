@@ -1,0 +1,37 @@
+{
+  "schema": "sim.openings.v1",
+  "site_variation": 0.08,
+  "tactics": {"camp_distance":5,"min_remaining":220,"shelter":8,"danger":6,"search_s":120,"siege_cap":4},
+  "stock": [200, 200, 100, 150],
+  "base": "town_center", "house": "house", "worker": "villager",
+  "fisher": "fishing_ship", "port": "dock", "field": "farm",
+  "start": [["villager", -1.5, 2.5], ["villager", -0.5, 2.5], ["villager", 0.5, 2.5], ["scout", 2.5, -0.5]],
+  "sites": [
+    ["food", -2.5, 0.5, 670], ["food", -4.5, -2.5, 920], ["food", -7.5, -1.5, 2100],
+    ["wood", 3.5, 2.5, 350], ["wood", 6.5, -3.5, 3400], ["wood", -9.5, -4.5, 2800],
+    ["gold", 3.5, -2.5, 520], ["gold", -1.5, -7.5, 3100], ["stone", -6.5, 2.5, 1600],
+    ["food", -3.5, 7.5, 1800, "water"], ["food", 5.5, 8.5, 1800, "water"]
+  ],
+  "depots": {"food": "mill", "wood": "lumber_camp", "gold": "mining_camp"},
+  "labor": [[65, 35, 0, 0], [46, 32, 22, 0], [40, 32, 28, 0], [36, 34, 30, 0]],
+  "develop": [["lumber_camp", "mill"], ["mining_camp", "barracks", "smith"], ["workshop"], []],
+  "upgrades": ["crossbows", "pikes", "fletching", "forging", "scale"],
+  "default": "balanced",
+  "plans": {
+    "balanced": {
+      "workers": [14, 21, 28, 32], "force": [0, 5, 13, 34], "wave": 7, "fish": 2,
+      "army": [[], ["archer", "spearman"], ["knight", "crossbowman", "pikeman", "ram"], ["knight", "crossbowman", "pikeman", "ram"]],
+      "fleet": [[], ["galley"], ["galley", "fire_ship"], ["galley", "fire_ship", "cannon_galleon"]]
+    },
+    "rush": {
+      "workers": [12, 18, 22, 26], "force": [2, 10, 19, 32], "wave": 3, "fish": 1,
+      "army": [["militia"], ["scout", "spearman", "scout"], ["knight", "knight", "ram", "pikeman"], ["knight", "ram", "pikeman"]],
+      "fleet": [[], ["galley"], ["fire_ship"], ["fire_ship", "cannon_galleon"]]
+    },
+    "boom": {
+      "workers": [16, 24, 34, 42], "force": [0, 2, 6, 46], "wave": 12, "fish": 3,
+      "army": [[], ["spearman"], ["crossbowman", "knight", "pikeman"], ["knight", "knight", "crossbowman", "ram", "ram", "pikeman"]],
+      "fleet": [[], ["galley"], ["galley", "fire_ship"], ["cannon_galleon", "galley", "fire_ship"]]
+    }
+  }
+}

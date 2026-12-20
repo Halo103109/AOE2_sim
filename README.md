@@ -4,6 +4,34 @@
 
 这是带有明确近似的实验模型。内置 `reference.json` 用于可复现的开发对照，包含简化的费用、前置、伤害、驻军和建造参数。未做决定版实机校准。报告同时给出规则标签与参数摘要。不要把模拟局数解释成真实比赛或官方 AI 的胜率。
 
+## 常规对局
+
+```powershell
+py -3.11 -m sim match --strategies boom,balanced --seed 9 --seconds 3600
+py -3.11 -m sim match --teams 1,1,2 --strategies rush,balanced,boom --terrain coast --seed 21 --output build/three.json
+py -3.11 -m sim match --teams=-,-,- --seed 22 --reverse --seconds 3300
+py -3.11 -m sim match --openings sim/openings.json --stock 200,200,100,150 --interval 3 --cap 100 --trace --output build/full.json
+```
+
+`--teams` 每个位置对应一位玩家。相同数字为同队，`-` 各自为战。省略时默认两人单挑。`open` 在环上布置基地，`coast` 沿连续海岸排列，有共同陆路和海路。`--spacing` 控制相邻基地间距，`--rotation` 循环换位，`--reverse` 左右镜像开局。种子影响矿位和资源量。初始地形和出生区域公开，各方仅能用本席位视野确定敌人是否仍在原地。内陆、海岸同用 `conquest`，超时没有赢家。单条海岸的中间与两端并不等价。
+
+[开局册](openings.json) 控制资源点、初始成员、建筑和兵种名、工人比例、各时代生产上限、集结规模与驻守阈值。`rush`、`balanced`、`boom` 都是可替换的研究对照。新规则的采集建筑产出在 `supplies` 写成建筑名到 `[资源名, 总量]` 的映射。`--rules` 决定实际可用的对象、时代前置、生产时间和成本。规则与开局的名字必须对应。任意手工地形与开局可使用 `scenario` 或 `World`。
+
+```python
+from sim.match import Match, openings, setup
+from sim.run import run
+
+book = openings()
+book["plans"]["boom"]["wave"] = 10
+cfg = Match(teams=(4,4,9), strategies=("rush","boom","balanced"), terrain="coast")
+world, bots = setup(cfg, seed=41, book=book)
+# 可替换 bots[3] 为只收 View 并返回若干 Order 的可调用对象。
+result = run(world, bots, interval=cfg.interval)
+print(result["status"], result["players"]["3"]["era_s"])
+```
+
+输出含每席位的实际升代时间 `era_s`、已建成建筑 `built`、训练、损失、峰值人口和资源收支。计数保留已建成后被摧毁的建筑。`--trace` 另存命令、接单、实际交付、生产与伤害事件。原始策略没有读写游戏和训练代码的接口。后续见[批量对照](batch.md)和[常规测试](tests/test_match.py)。
+
 ## 自选兵种对战
 
 ```powershell

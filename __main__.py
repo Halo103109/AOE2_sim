@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .arena import Arena, Army, TACTICS, TERRAINS, play, series
+from . import match
 from .rules import Rules
 from .scenario import reset
 from .run import run
@@ -19,11 +20,13 @@ def parser():
     scenario.add_argument("--seed", type=int)
     arena = commands.add_parser("arena", help="pit two formations against each other")
     for side in ("left", "right"):
-        arena.add_argument("--"+side, required=True, help="e.g. knight:4,crossbowman:6")
-        arena.add_argument("--"+side+"-ai", choices=TACTICS, default="charge")
-        arena.add_argument("--"+side+"-tech", help="comma separated starting technologies")
+        arena.add_argument("--" + side, required=True, help="e.g. knight:4,crossbowman:6")
+        arena.add_argument("--" + side + "-ai", choices=TACTICS, default="charge")
+        arena.add_argument("--" + side + "-tech", help="comma separated starting technologies")
     arena.add_argument("--terrain", choices=TERRAINS, default="auto")
-    arena.add_argument("--distance", type=float, default=12, help="distance between front ranks, in tiles")
+    arena.add_argument(
+        "--distance", type=float, default=12, help="distance between front ranks, in tiles"
+    )
     arena.add_argument("--gap", type=int, default=3, help="choke width in tiles")
     arena.add_argument("--jitter", type=float, default=0, help="random formation offset in [0, 0.45]")
     arena.add_argument("--pairs", type=int, help="number of seeds, two physical orientations each")
@@ -31,31 +34,83 @@ def parser():
     arena.add_argument("--seconds", type=int, default=180)
     arena.add_argument("--hz", type=int, default=4)
     arena.add_argument("--interval", type=float, default=1, help="controller interval, seconds")
-    for cmd in (catalog, arena, scenario):
+    game = commands.add_parser("match", help="economy, development and combat from an opening")
+    game.add_argument("--teams", default="-,-", help="comma-separated teams, '-' for solo")
+    game.add_argument("--strategies", help="one plan per seat, e.g. rush,boom,balanced")
+    game.add_argument("--terrain", choices=match.TERRAINS, default="open")
+    game.add_argument("--openings", type=Path, help="sim.openings.v1 plan file")
+    game.add_argument("--stock", help="starting food,wood,gold,stone")
+    game.add_argument("--seed", type=int, default=0)
+    game.add_argument("--seconds", type=int, default=3000)
+    game.add_argument("--hz", type=int, default=2)
+    game.add_argument("--interval", type=float, default=3)
+    game.add_argument("--cap", type=int, default=100)
+    game.add_argument("--spacing", type=int, default=36)
+    game.add_argument("--rotation", type=int, default=0, help="cyclically move seats along the map")
+    game.add_argument("--reverse", action="store_true", help="mirror initial map and armies")
+    for cmd in (catalog, arena, scenario, game):
         cmd.add_argument("--rules", type=Path, help="custom sim.rules.v1 profile")
         cmd.add_argument("--output", type=Path, help="write JSON to a new file")
-    for cmd in (arena, scenario):
+    for cmd in (arena, scenario, game):
         cmd.add_argument("--trace", action="store_true", help="include event log for one run")
     return cli
 
 
 def _army(args, name):
-    techs = getattr(args, name+"_tech")
-    return Army(getattr(args, name), getattr(args, name+"_ai"),
-                tuple(t.strip() for t in techs.split(",")) if techs else ())
+    techs = getattr(args, name + "_tech")
+    return Army(
+        getattr(args, name),
+        getattr(args, name + "_ai"),
+        tuple(t.strip() for t in techs.split(",")) if techs else (),
+    )
 
 
 def execute(args):
     rules = Rules.load(args.rules)
+    if args.command == "match":
+        teams = tuple(None if t.strip() == "-" else int(t) for t in args.teams.split(","))
+        plans = tuple(t.strip() for t in args.strategies.split(",")) if args.strategies else ()
+        stock = tuple(int(n) for n in args.stock.split(",")) if args.stock else None
+        config = match.Match(
+            teams,
+            plans,
+            terrain=args.terrain,
+            spacing=args.spacing,
+            limit_s=args.seconds,
+            hz=args.hz,
+            interval=args.interval,
+            cap=args.cap,
+            stock=stock,
+            rotation=args.rotation,
+        )
+        return match.play(
+            config,
+            seed=args.seed,
+            rules=rules,
+            book=args.openings,
+            reverse=args.reverse,
+            trace=args.trace,
+        )
     if args.command == "list":
-        return dict(profile=rules.label, fingerprint=rules.fingerprint,
-                    units=[asdict(t) for t in rules.types.values() if not t.footprint],
-                    buildings=[s.name for s in rules.types.values() if s.footprint],
-                    techs=list(rules.techs))
+        return dict(
+            profile=rules.label,
+            fingerprint=rules.fingerprint,
+            units=[asdict(t) for t in rules.types.values() if not t.footprint],
+            buildings=[s.name for s in rules.types.values() if s.footprint],
+            techs=list(rules.techs),
+        )
     if args.command == "arena":
-        config = Arena(_army(args, "left"), _army(args, "right"),
-                       distance=args.distance, terrain=args.terrain, limit_s=args.seconds, hz=args.hz,
-                       interval=args.interval, gap=args.gap, jitter=args.jitter)
+        config = Arena(
+            _army(args, "left"),
+            _army(args, "right"),
+            distance=args.distance,
+            terrain=args.terrain,
+            limit_s=args.seconds,
+            hz=args.hz,
+            interval=args.interval,
+            gap=args.gap,
+            jitter=args.jitter,
+        )
         if args.pairs is not None:
             if args.trace:
                 raise ValueError("use --trace for a single run")

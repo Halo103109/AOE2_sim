@@ -1,0 +1,84 @@
+# SIM-05 · CPU 批量运行与逐局校验
+
+[入口](batch.py) · [测试](tests/test_batch.py) · [模拟器](README.md)
+
+同一组任务可在一个进程内串行运行，也可由多个独立进程分局执行。每局重新初始化地图、席位、控制器、单位与随机流。普通对局和局部场景允许非对称组队，竞技场按左右两支编队设置。两个后端均使用同一模拟内核。校验只回答批量执行是否改变了结果。
+
+## 快速复现
+
+从 `sim/` 的上级目录运行 Python 3.11，无需额外依赖。结果路径选用新文件名，避免覆盖旧实验。
+
+```powershell
+py -3.11 -m unittest discover -s sim/tests -p test_batch.py -v
+py -3.11 -m sim.batch --workers 2 --verify --repeats 8 --output build/bench/run-1.json
+```
+
+默认 `--workers 1`。多个进程时使用 [ProcessPoolExecutor](https://docs.python.org/3.11/library/concurrent.futures.html#processpoolexecutor) 与 `spawn`，每个工作进程重建一次不可变规则。只向子进程分发声明式输入。直接在 Python 中调用时使用可导入的脚本和标准入口保护。
+
+```python
+from sim.batch import run_batch, compare
+
+if __name__ == "__main__":
+    jobs = [
+        {"id": "field", "mode": "arena", "seed": 71,
+         "config": {"left": "knight:3", "right": {"roster": "pikeman:5", "tactic": "focus"}}},
+        {"id": "coast", "mode": "match", "seed": 72, "reverse": True,
+         "config": {"teams": [1, 1, 2], "strategies": ["rush", "balanced", "boom"],
+                    "terrain": "coast", "limit_s": 90, "hz": 2, "interval": 3}},
+    ]
+    serial = run_batch(jobs)
+    parallel = run_batch(jobs, workers=2)
+    print(compare(serial, parallel)["all_match"])
+```
+
+也可以把任务表保存为 JSON，运行 `py -3.11 -m sim.batch my-jobs.json --workers 2 --verify`。
+
+```json
+{
+  "schema": "sim.batch.v1",
+  "profiles": {"base": "sim/reference.json"},
+  "jobs": [
+    {"id":"sea", "mode":"arena", "profile":"base", "seed":77,
+     "config":{"left":"galley:2", "right":"fire_ship:2", "terrain":"water", "limit_s":30}},
+    {"id":"test", "mode":"scenario",
+     "config":{"schema":"sim.scenario.v1", "map":{"width":24,"height":16},
+               "slots":[{"id":3},{"id":8}], "limit_s":8,
+               "units":[{"label":"rider","owner":3,"kind":"knight","pos":[4,8]},
+                        {"label":"target","owner":8,"kind":"villager","pos":[7,8]}],
+               "orders":[{"owner":3,"actor":"rider","verb":"attack","target":"target"}]}}
+  ]
+}
+```
+
+- 每行 `id` 须为唯一非空字符串，也是两轮结果的配对键。缺少 ID、重复 ID、空表或非法并行度会拒绝整个批次。输出顺序遵循原表。每行的 `seed` 优先，缺省时使用场景种子或 0。换边必须另给 ID，竞技场或普通对局可设 `reverse`。局部场景需显式镜像地图和坐标。
+- `config` 分别对应 [Arena](arena.py)、[Match](match.py) 或 [sim.scenario.v1](scenario.py)。普通对局可在行级 `book` 传入开局配置对象，默认使用 [openings.json](openings.json)。结果采用统一的 [run.report](run.py) 字段，不含各模式额外的进度表。
+- `--rules` 指定默认规则。命名的 `profiles` 可用内嵌 `sim.rules.v1` 或相对任务表的 JSON 路径。Python 的 `rules` 和 `profiles` 也接受 `Rules` 实例。缺少兵种、开局不兼容、未知规则等会单独标记，绝不自动套回参考档。
+
+## 如何判读
+
+`--verify` 先执行单进程基线，再跑指定后端。省略 `--output` 会打印全部结果，指定输出时终端只列摘要。逐局数据在 `rows`，逐局比对在 `comparison.rows`。
+
+| 检查 | 含义 |
+|---|---|
+| `same.job / rules / outcome` | 配对输入和规则指纹相同，胜方、超时或平手相同 |
+| `same.trajectory` | 逐控制周期对全部事件和每个现存单位的位置、生命、载具、携带量做有序摘要，比较采样次数、事件总数和滚动 SHA-256。包含初态及终态。纯场景每秒采样一次。两个采样点之间仍保留事件的顺序与发生拍数，不逐拍保存所有连续位置 |
+| `same.state / report` | 比较终局 `World.checksum()` 和全局报告。终局检查包括随机流、排队、弹丸和玩家记忆 |
+| `tick_error / hp_error / stock_error` | 分别为结束拍数绝对差、按玩家与兵种合计后最大的剩余生命绝对差、按玩家与资源计算的最大库存绝对差。总体取可配对局的最大值，没有可配对局时留空 |
+
+通过条件是整表逐项完全一致。`unsupported` 与 `error` 分开记录输入不兼容和执行错误。失败或缺失的局标为 `uncompared`，不计作胜负也不能通过校验。任一失败或比对不通过时，命令先输出结果再返回退出码 1。命令行或整表结构错误返回 2。单局异常隔离不涵盖操作系统强杀或进程池崩溃。需要看事件细节时，用原配置和种子单独开启追踪。
+
+## 本机性能记录
+
+2026-12-20，Windows 10，Python 3.11.5，内置参考档。每个种子有 8 局，野战、窄口、海战各跑两个朝向，另有一局岸堡场景和一局两人对一人的开局。竞技场限 90 游戏秒、4 Hz，阵形扰动 0.12 格。岸堡场景限 60 秒。普通对局限 90 秒、2 Hz，陆地与沿岸交替。8 个种子为 71 至 78。重复运行同一批只用于计时。每轮时间包括装载规则、进程启动和回收、轨迹摘要、结局检查，不包括比对与最终写盘。
+
+| 64 局重复 | 单进程秒 | 双进程秒 | 单进程局/秒 | 双进程局/秒 | 双进程每秒推进拍数 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 2.677 | 1.720 | 23.909 | 37.215 | 6227 |
+| 2 | 2.641 | 1.721 | 24.234 | 37.196 | 6223 |
+| 3 | 2.724 | 1.696 | 23.497 | 37.729 | 6312 |
+
+每轮共 10,708 拍、19,838 条事件和 2,633 次轨迹采样。48 局决出胜方，16 局到时停止。三轮的单进程与双进程均为 64/64 一致，结束拍数、剩余生命和资源库存最大误差均为 0。双进程中位吞吐约为单进程的 1.56 倍。单独的 8 局启动试跑中，单进程耗时 0.355 秒，双进程耗时 0.486 秒。小批次优先直接运行。
+
+本机单进程峰值为 25.67 至 25.92 MiB，双进程测试的主进程为 25.99 至 26.26 MiB，每个工作进程为 25.04 至 25.58 MiB。Windows 用 [PeakWorkingSetSize](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters) 取进程自启动以来的峰值。串行执行器与主进程是同一进程。并行执行器在每局完成时上报峰值，不同进程各自的最高值不能当作同一时刻的总占用。主进程保留所有结局，工作进程按控制周期清理已摘要的事件。以上结果只适用于该短局混合负载，不能据此预计长局、大军团或模型训练的吞吐。
+
+本轮 `Rules.fingerprint` 为 `f78108ffa1e8861df764187050b287775558f6647a0fa1d6cd5e5069215e2fd4`。三次 64 局结果的 `sim.rules.digest(report["rows"])` 均为 `21206e79849fe435dbce164e56ca113e5a18b1c9e8e80df5521ee30a3afdd535`。更改内核、开局、参数或评测脚本后，应重做对照并区分不同版本。
