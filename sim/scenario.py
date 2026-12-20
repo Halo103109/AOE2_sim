@@ -15,7 +15,7 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
     if not isinstance(scenario,dict) or scenario.get("schema") != "sim.scenario.v1":
         raise ValueError("unsupported scenario format")
     unknown = set(scenario)-{"schema", "map", "slots", "seed", "hz", "victory", "limit_s",
-                             "units", "nodes", "orders"}
+                             "units", "nodes", "orders", "systems"}
     if unknown:
         raise ValueError(f"unknown scenario options: {sorted(unknown)}")
     for section in ("slots","units","nodes","orders"):
@@ -27,7 +27,8 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
     slot_list = [Slot(**s) for s in scenario["slots"]] if slots is None else list(slots)
     w = World(grid, slot_list, rules=rules, trace=trace,
               seed=scenario.get("seed", 0) if seed is None else seed, hz=scenario.get("hz", 4),
-              victory=scenario.get("victory", "sandbox"), limit_s=scenario.get("limit_s", 300))
+              victory=scenario.get("victory", "sandbox"), limit_s=scenario.get("limit_s", 300),
+              systems=scenario.get("systems"))
     ids = {}
     for row, spawn in [(row, w.spawn) for row in scenario.get("units", [])] + [
             (row, w.resource) for row in scenario.get("nodes", [])]:

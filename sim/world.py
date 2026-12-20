@@ -7,24 +7,31 @@ from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from math import ceil, floor
 from random import Random
 
 from . import combat, economy
 from .map import Grid
-from .model import Contact, Node, Order, Own, Player, Unit, View
+from .model import Contact, Node, Order, Own, Player, SystemsView, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
+from .systems import Systems
 
 
 class World:
     def __init__(self, grid: Grid, slots, *, seed=0, rules=None, hz=4,
-                 victory="sandbox", limit_s=300, trace=True):
+                 victory="sandbox", limit_s=300, trace=True, systems=None):
         self.grid = deepcopy(grid)
         self.rules = rules or Rules.load()
         self.seed = integer(seed)
         self.hz = integer(hz, 1)
         self.tick = 0
+        # None or {} keeps the original engine. Otherwise the endgame, when present,
+        # owns the one effective victory mode and time limit.
+        self.systems = Systems.create(systems)
+        if self.systems is not None:
+            victory = self.systems.victory(victory)
+            limit_s = self.systems.limit_s(limit_s)
         self.limit = self.ticks(number(limit_s, .001))
         if victory not in ("sandbox", "last_standing", "conquest"):
             raise ValueError("unknown victory condition")
@@ -167,6 +174,15 @@ class World:
         return self.players[unit.owner].types[unit.kind]
 
     def allied(self, a, b):
+        """Combat protection: same Slot side, or a relations alliance or truce."""
+        if self.systems is not None and self.systems.relations is not None:
+            return self.systems.allied(self, a, b)
+        return self.players[a].slot.side == self.players[b].slot.side
+
+    def partner(self, a, b):
+        """Full partner for tribute, trade and shared sight. A truce does not qualify."""
+        if self.systems is not None and self.systems.relations is not None:
+            return self.systems.partner(self, a, b)
         return self.players[a].slot.side == self.players[b].slot.side
 
     def _refresh(self):
@@ -182,12 +198,17 @@ class World:
                 for j in range(int((u.y-sight)//8), int((u.y+sight)//8)+1):
                     buckets.setdefault((u.owner, i, j), []).append(watch)
 
+        # Shared sight comes only from direct partners, never from a partner's partner.
+        sharers = ({k: self.systems.vision(self, k) for k in self.players}
+                   if self.systems is not None else {})
+
         def seen(owner, point):
             x, y = point
-            for ox, oy, radius2 in buckets.get((owner, int(x//8), int(y//8)), ()):
-                dx, dy = x-ox, y-oy
-                if dx*dx + dy*dy <= radius2:
-                    return True
+            for viewer in sharers.get(owner, (owner,)):
+                for ox, oy, radius2 in buckets.get((viewer, int(x//8), int(y//8)), ()):
+                    dx, dy = x-ox, y-oy
+                    if dx*dx + dy*dy <= radius2:
+                        return True
             return False
 
         for owner, p in self.players.items():
@@ -255,19 +276,35 @@ class World:
                     for u in self.units.values() if u.owner == owner)
         building = tuple(sorted(p.handles[i] for i, site in p.work_seen.items()
                                 if i in p.visible and site in p.visible))
-        return View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
+        view = View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),
                     tuple(p.stock), p.age, p.pop, p.limit, tuple(p.techs), own,
                     tuple(p.memory[k] for k in sorted(p.visible, key=p.handles.__getitem__)),
                     tuple(c for k, c in p.memory.items() if k not in p.visible),
                     tuple((sites[node], *row[1:]) for node, row in p.resources.items()), building,
                     tuple(k for k, other in self.players.items() if not other.defeated),
                     p.slot.cap, p.slot.civ, tuple(sorted(p.disabled)))
+        if self.systems is None:
+            return view
+        base = {f.name: getattr(view, f.name) for f in fields(View)}
+        return SystemsView(**base, **self.systems.view(self, owner))
 
     def _install(self, owner, order):
         p = self.players[owner]
         u = self.units.get(order.actor)
         if not u or u.owner != owner or u.inside or p.defeated:
             return "unavailable"
+        if self.systems is None:
+            return self._command(owner, p, u, order)
+        before = u.order
+        if order.verb in self.systems.verbs:
+            reason = self.systems.command(self, u, order)
+        else:
+            reason = self._command(owner, p, u, order)
+        if not reason:
+            self.systems.replaced(self, u, before)
+        return reason
+
+    def _command(self, owner, p, u, order):
         kind = order.verb
         spec = self.spec(u)
         if kind in ("train", "research", "cancel", "gather", "build", "renew", "finish", "board", "unload"):
@@ -336,8 +373,26 @@ class World:
         del self.units[unit.id]
         economy.on_death(self, unit, source)
         self._dirty = True
+        # Class-level dispatch: a subclass may override the hook; deaths never reach a
+        # per-instance attribute that only endgame clearing looks up.
+        type(self).on_removed(self, unit)
+
+    def on_removed(self, unit):
+        """One hook for every unit leaving the world: deaths (World.kill) and endgame
+        clearing (sim.endgame, after economy.on_death). Dispatches to the systems."""
+        if self.systems is not None:
+            self.systems.on_removed(self, unit)
 
     def _finish(self):
+        systems = self.systems
+        if systems is not None and systems.endgame is not None:
+            systems.endgame.finish(self)
+        else:
+            self._settle()
+        if systems is not None:
+            systems.finish(self)
+
+    def _settle(self):
         if self.victory != "sandbox":
             living = set()
             for u in self.units.values():
@@ -374,6 +429,8 @@ class World:
                 continue
             if u.order.verb in ("gather", "finish", "board"):
                 economy.plan(self, u, moves)
+            elif u.order.verb == "trade" and self.systems is not None and self.systems.exchange:
+                self.systems.plan(self, u, moves)
             elif u.order.verb != "idle":
                 combat.plan(self, u, moves, committed)
         combat.move(self, moves)
@@ -423,4 +480,5 @@ class World:
                            ages=self.ages,
                            produced=sorted(self.produced.items()), losses=sorted(self.losses.items()),
                            peak=self.peak_pop, next_node=self._next_node,
-                           rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome))
+                           rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome,
+                           **({} if self.systems is None else {"systems": self.systems.state()})))
