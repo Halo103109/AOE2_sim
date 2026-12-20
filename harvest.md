@@ -157,7 +157,7 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_harvest*.py' -v
 
 ## 边界与限制
 
-- 区域移动、寻路与下单路由仍由 `World`、`economy` 与 `combat` 负责，本模块不向 `Node` 增加字段。可采伐树木的动态通行与森林格同步（`Grid.set_forest`）尚未接入本模块或 `World`，由主控另行实现。
+- 区域移动、寻路与下单路由仍由 `World`、`economy` 与 `combat` 负责，本模块不向 `Node` 增加字段。可采伐树木的动态阻挡与清除已由 `World` 与 `sim/passage.py`（`Passage`）接入：通过 `World.resource(..., blocks=True)` 经 `Passage.validate` / `Passage.register` 写入物理 `w.grid.forest`；每拍 `World.step` 在 `_finish()` 之后调用 `Passage.harvested(w)`，当阻塞树木余量清零时发出 `tree_cleared` 并调用 `w.grid.set_forest` 释放物理通行；各席寻路图 `w.routes[owner].forest` 由 `World._refresh` 调用 `Passage.update` 按本席观测记忆同步，实际移动由 `combat.travel` / `combat._sidestep` / `combat.move` 经 `World.travel_grid(owner)` 判定。`Harvest` 本身仍不直接修改 `Grid.forest`。
 - 准备工时与腐败累计均以精确有理数 `Fraction` 表示，配置数值按 `1e-6` 量化。在采集者于同一拍边界开工、经过相同时间时，各节点的剩余量、采集量、腐败量和余数跨 `hz` 一致（测试覆盖 1、2、4、5、8、10 Hz）。
 - 多人同拍完成准备时，节点总工作量精确，但完成那一拍的折算工作量按主控遍历单位的确定顺序归给跨过零点的那名采集者；`after_prep` 腐败按全员并行折算起点。若各人倍率不同，个人产出可能因 `hz` 有微单位级差异，节点守恒不受影响。
 - 腐败只在拍末 `finish(w)` 结算；同拍被采走与腐败竞争时以 `min(node.amount, whole)` 截断，不产生负数。

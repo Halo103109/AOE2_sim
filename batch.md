@@ -88,7 +88,7 @@ if __name__ == "__main__":
 - `sim.batch` 仅支持 `arena`、`match`、`scenario`、`armies`、`coastal` 五种内联 JSON 批处理模式，不支持未知模式或以文件路径作为 `config` / `book` 的隐式输入，也不覆盖 `sim.session` 交互/回放会话、`sim.per` 独立入口、`sim.viewer` 观战界面或 `sim.matrix` 矩阵自动展开。
 - 不支持在任务表、单局 JSON、场景/回放数据或环境变量中声明原生库路径；不支持相对路径、裸库名、网络路径（`//...`、`\\...`）、`bytes`、空串、含 NUL 路径、自动搜索库路径或装载失败静默回退。
 - 不支持 `pickle` 或跨进程传递 `NativeAPI` / `ctypes.CDLL` 对象；未显式传入 `native_library` 时，`workers>1`（`spawn`）不会继承父进程外部的 `with use_native(...)` 上下文。
-- 主模拟循环对 `sim.native` 的实际接线由主控独立推进；在未接线前，启用原生库时 `summary["native_calls"]` 反映实际触发次数（默认全为 0）。
+- 主模拟循环已接入 `sim.native`（`World._visibility` 经 `sim.native.engine.visibility` 调用 `visible`，`Grid.straight`（曼哈顿格距 `> 3`）与 `Grid.route` 调用 `straight` / `route`，`combat.move` 经 `sim.native.engine.steering` 调用 `advance`；短距离直线检查留在 Python）；启用原生库时 `summary["native_calls"]` 反映批次内各接口的实际触发次数。
 
 ## 如何判读
 

@@ -80,7 +80,7 @@ print(w.outcome, w.observe(1).modules, w.units[ally].hp)
 | `tribute` | 其他在场席位的席位号 | 只能进贡给完全伙伴，即同队或结盟的席位；休战不算。 |
 | `trade` | 本席视野中的站点句柄 | 使用原始裁判 ID 会被拒绝，返回 `no_visible_station`。 |
 | `offer_*` / `accept_*` / `break_*` / `withdraw_offer` / `decline_offer` | 其他在场席位 | `locked_teams` 为真时返回 `teams_locked`。 |
-| `gate_*` | `0` 或伙伴席位 | `gate_lock` 与 `gate_unlock` 取 `0`，`gate_allow` 与 `gate_revoke` 取在场伙伴席位。目前只修改关系权限状态，动态城门物理通行未接入寻路层，由主控另行实现。 |
+| `gate_*` | `0` 或伙伴席位 | `gate_lock` 与 `gate_unlock` 取 `0`，`gate_allow` 与 `gate_revoke` 取在场伙伴席位。权限变更在拍末由 `Relations.finish` 提交后，`World._refresh` 调用 `Passage.update` 按本席可见或己方城门查询 `Relations.passable`（雾中城门保留既有记忆），分别更新寻路层 `w.routes[owner].walkable` 与物理层 `World.travel_grid(owner)`（`Passage.physical[owner]`），供 `combat.travel`、`combat._sidestep` 与 `combat.move` 判定实际通行。 |
 
 `Session` 的人工命令在进入 World 之前还会做一次寻址检查，不合格时抛出 `ValueError`，整批命令都不会推进：`resign` 只能指向本席；`tribute` 和外交命令必须指向其他在场席位；`trade` 必须使用视野中的句柄或本席自己的 ID；`buy`、`sell`、`tribute` 必须带 `item`。
 
@@ -134,7 +134,10 @@ print(w.outcome, w.observe(1).modules, w.units[ally].hp)
 
 `World(systems={"battlefield": ...})` 已接入实例化（同步设置 `w.battlefield`）、`heal` 命令分派、`Battlefield.plan` 与状态校验和。`sim/combat.py` 已在 `_launch` 和 `resolve` 中接入 `Battlefield.adjust`（读取 `Grid.elevation` 高程）与 `Battlefield.splash`（配置在 `weapons` 中的兵种发射 `FieldShot` 冻结属性）。治疗资格优先使用 `World.partner`，未挂接关系模块时委托 `World.allied`，与同队判断一致，休战不算伙伴。
 
-动态城门物理通行（`Relations.passable` 接入寻路）、可采伐树木动态阻挡与清除（`Grid.set_forest` 同步）以及开局地形生成（`sim.landscape.layout`）尚未接入 `World` 或 `match.setup`，留待主控另行实现与验收。
+动态城门物理通行、可采伐树木动态阻挡与开局地形生成均已接入引擎：
+- **动态城门通行**（`sim/passage.py`）：`World._refresh` 在更新视野与记忆后调用 `Passage.update(w, owner, mapped, seen)`，对本席己方或当前可见的城门查询 `Relations.passable(w, owner, uid)`，雾中已记城门保持原记忆不泄露远端权限变更；同步更新寻路层 `w.routes[owner].walkable` 并为持有可见许可门的席位缓存物理层 `Passage.physical[owner]`（经 `World.travel_grid(owner)` 返回）。`combat.travel` 先在 `w.routes[u.owner]` 上规划路径，再与 `combat._sidestep`、`combat._steering`（及原生 `sim.native.engine.steering`）一起按 `w.travel_grid(u.owner)` 做实际移动与直线通行校验。
+- **可采伐树木动态阻挡**（`sim/passage.py`）：`World.resource(..., blocks=True)` 经 `Passage.validate` / `Passage.register` 将木节点登记进物理 `w.grid.forest`；每拍 `World.step` 在 `World._finish()` 之后调用 `Passage.harvested(w)`，当阻塞树木余量归零时发出 `tree_cleared` 并调用 `w.grid.set_forest` 开放物理格；各席寻路层 `w.routes[owner].forest` 由 `World._refresh` 调用 `Passage.update` 按本席资源记忆与已发现静态林地同步。
+- **开局地形生成**：`match.setup` 在开局书配置了 `landscape` 时调用 `sim.landscape.layout(cfg, reverse, book, seed)` 生成高程、浅滩与林地资源点，并按需带 `blocks` 与 `landscape_sources` 写入 `World.resource`。
 
 ## 审计与校验和
 
