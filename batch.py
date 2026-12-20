@@ -16,7 +16,7 @@ from time import perf_counter
 
 from . import native
 from .arena import Arena, Army, setup as arena_setup
-from .rules import RESOURCES, Rules, digest, integer
+from .rules import RESOURCES, Rules, digest, integer, number
 from .run import run
 from .scenario import reset
 
@@ -110,23 +110,50 @@ def _setup(job, profiles):
     reverse = job.get("reverse", False)
     if type(reverse) is not bool:
         raise ValueError("reverse must be boolean")
-    seed = integer(job.get("seed", config.get("seed", 0)))
+    seed = integer(job["seed"]) if "seed" in job else None
     if mode == "scenario":
         if reverse:
             raise ValueError("mirror scenario geometry explicitly")
+        seed = integer(config.get("seed", 0)) if seed is None else seed
         return reset(config, seed=seed, rules=rules, trace=True), {}, 1
-    if mode == "arena":
+    if mode == "coastal":
+        from dataclasses import replace
+        from .coastal import check_limits, setup
+        cfg = check_limits(config, rules=rules)
+        changes = {}
+        if seed is not None:
+            changes["seed"] = seed
+        if "reverse" in job:
+            changes["reverse"] = reverse
+        if changes:
+            cfg = replace(cfg, **changes)
+        w, controllers = setup(cfg, rules=rules, trace=True)
+        interval = cfg.interval_s
+    elif mode == "armies":
+        from .armies import setup
+        from .session.codec import Limits
+        w, controllers = setup(config, seed=0 if seed is None else seed, rules=rules,
+                               reverse=reverse, trace=True, limits=Limits())
+        interval = config.get("interval", 1.0)
+    elif mode == "arena":
         options = dict(config)
         spec = Arena(_army(options.pop("left")), _army(options.pop("right")), **options)
-        setup = arena_setup
+        w, controllers = arena_setup(spec, seed=0 if seed is None else seed, rules=rules,
+                                     reverse=reverse, trace=True)
+        interval = spec.interval
     elif mode == "match":
         from .match import Match, setup
         spec = Match(**config)
+        options = {"book": job["book"]} if "book" in job else {}
+        w, controllers = setup(spec, seed=0 if seed is None else seed, rules=rules,
+                               reverse=reverse, trace=True, **options)
+        interval = spec.interval
     else:
         raise ValueError(f"unsupported batch mode {mode!r}")
-    options = {"book": job["book"]} if "book" in job else {}
-    w, controllers = setup(spec, seed=seed, rules=rules, reverse=reverse, trace=True, **options)
-    return w, controllers, spec.interval
+    every = w.ticks(number(interval, .001))
+    if abs(every / w.hz - interval) > 1e-8:
+        raise ValueError("interval must align with world ticks")
+    return w, controllers, interval
 
 
 class _Trajectory:
