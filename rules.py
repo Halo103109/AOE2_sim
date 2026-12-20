@@ -83,6 +83,7 @@ class Spec:
     min_required: int = 1
     bypass_any: tuple[str, ...] = ()
     producers: tuple[str, ...] = ()
+    work_multiplier: float = 1.0
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name or self.medium not in ("land", "water"):
@@ -114,6 +115,19 @@ class Spec:
                 number(value, -65536)
         if type(self.pierce) is not bool or type(self.needs_crew) is not bool:
             raise ValueError("pierce and needs_crew must be boolean")
+        if type(self.work_multiplier) not in (int, float):
+            raise ValueError(f"expected positive finite float for work_multiplier, got {self.work_multiplier!r}")
+        try:
+            wm = float(self.work_multiplier)
+        except OverflowError as exc:
+            raise ValueError(
+                f"expected positive finite float for work_multiplier, got {self.work_multiplier!r}"
+            ) from exc
+        if not isfinite(wm) or wm <= 0:
+            raise ValueError(f"expected positive finite float for work_multiplier, got {self.work_multiplier!r}")
+        if wm != 1.0 and (self.footprint or not self.gathers):
+            raise ValueError(f"non-default work_multiplier requires a gatherer unit: {self.name}")
+        object.__setattr__(self, "work_multiplier", wm)
         object.__setattr__(self, "cost", cost(self.cost))
 
 
@@ -309,7 +323,8 @@ class Rules:
         def rows(items):
             # Omit neutral optional keys so the original reference fingerprint is stable.
             optional = {"requires_any": (), "min_required": 1, "bypass_any": (), "conversions": (),
-                        "effects": (), "rates": (), "supplies": (), "producers": ()}
+                        "effects": (), "rates": (), "supplies": (), "producers": (),
+                        "work_multiplier": 1.0}
             return {key: {k: v for k, v in asdict(item).items() if k != "name" and
                           (k not in optional or v != optional[k])}
                     for key, item in items.items()}

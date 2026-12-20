@@ -30,6 +30,7 @@ _SOURCE_KEYS = frozenset({
     "prep_seconds",
     "rate_multiplier",
     "gatherer_multipliers",
+    "gatherer_capacities",
     "decay_start",
     "decay_rate",
 })
@@ -102,6 +103,7 @@ class SourceSpec:
     prep_seconds: float = 0.0
     rate_multiplier: float = 1.0
     gatherer_multipliers: tuple[tuple[str, float], ...] = ()
+    gatherer_capacities: tuple[tuple[str, int], ...] = ()
     decay_start: str = "none"
     decay_rate: float = 0.0
 
@@ -141,6 +143,19 @@ class SourceSpec:
                 raise ValueError(f"gatherer multiplier must be > 0 for {self.name!r}:{g_name!r}")
             if self.gatherers is not None and g_name not in self.gatherers:
                 raise ValueError(f"gatherer multiplier for disallowed unit {g_name!r} in {self.name!r}")
+        if not isinstance(self.gatherer_capacities, tuple):
+            raise ValueError(f"invalid gatherer_capacities for source {self.name!r}")
+        seen_cap = set()
+        for entry in self.gatherer_capacities:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError(f"invalid gatherer_capacities entry {entry!r} for source {self.name!r}")
+            g_name, cap = entry
+            if not isinstance(g_name, str) or not g_name or g_name in seen_cap:
+                raise ValueError(f"invalid gatherer_capacities key {g_name!r} for source {self.name!r}")
+            seen_cap.add(g_name)
+            integer(cap, 1)
+            if self.gatherers is not None and g_name not in self.gatherers:
+                raise ValueError(f"gatherer capacity for disallowed unit {g_name!r} in {self.name!r}")
         if self.decay_start not in DECAY_STARTS:
             raise ValueError(f"invalid decay_start {self.decay_start!r} for source {self.name!r}")
         number(self.decay_rate, 0)
@@ -163,6 +178,12 @@ class SourceSpec:
                 return mult
         return self.rate_multiplier
 
+    def capacity_for(self, unit_kind: str, base: int) -> int:
+        for name, cap in self.gatherer_capacities:
+            if name == unit_kind:
+                return cap
+        return base
+
     def export(self) -> dict:
         row = {
             "kinds": list(self.kinds),
@@ -176,6 +197,8 @@ class SourceSpec:
             row["gatherers"] = list(self.gatherers)
         if self.gatherer_multipliers:
             row["gatherer_multipliers"] = {k: v for k, v in self.gatherer_multipliers}
+        if self.gatherer_capacities:
+            row["gatherer_capacities"] = {k: v for k, v in self.gatherer_capacities}
         return row
 
 
@@ -268,6 +291,16 @@ def _parse_source(name: str, raw: dict) -> SourceSpec:
             raise ValueError(f"gatherer_multipliers must be a dict for source {name!r}")
         g_mults = tuple((k, g_mult_raw[k]) for k in sorted(g_mult_raw))
 
+    g_cap_raw = raw.get("gatherer_capacities")
+    if g_cap_raw is None:
+        g_caps = ()
+    else:
+        if not isinstance(g_cap_raw, dict):
+            raise ValueError(f"gatherer_capacities must be a dict for source {name!r}")
+        if not all(isinstance(k, str) for k in g_cap_raw):
+            raise ValueError(f"gatherer_capacities keys must be strings for source {name!r}")
+        g_caps = tuple((k, g_cap_raw[k]) for k in sorted(g_cap_raw))
+
     return SourceSpec(
         name=name,
         kinds=kinds,
@@ -276,6 +309,7 @@ def _parse_source(name: str, raw: dict) -> SourceSpec:
         prep_seconds=raw.get("prep_seconds", 0),
         rate_multiplier=raw.get("rate_multiplier", 1.0),
         gatherer_multipliers=g_mults,
+        gatherer_capacities=g_caps,
         decay_start=raw.get("decay_start", "none"),
         decay_rate=raw.get("decay_rate", 0),
     )
@@ -529,6 +563,16 @@ class Harvest:
         if spec.gatherers is not None:
             return u.kind in spec.gatherers
         return node.medium == unit_spec.medium
+
+    def capacity(self, u, node: Node, base: int) -> int:
+        """Return positive integer carry capacity for ``u`` when gathering ``node``."""
+        base = integer(base, 1)
+        if not isinstance(node, Node):
+            raise ValueError("node must be a Node instance")
+        entry = self._nodes.get(node.id)
+        if entry is None:
+            return base
+        return self.sources[entry.source].capacity_for(u.kind, base)
 
     def work(self, w, u, node: Node, base: int) -> int:
         """Return non-negative integer micro-units contributed by ``u`` this tick.
