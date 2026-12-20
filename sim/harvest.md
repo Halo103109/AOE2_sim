@@ -119,6 +119,7 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_harvest*.py' -v
 | `prep_seconds` | 初始准备工时（人·秒） | 默认 `0`，须为 `>= 0` 有限数；多人协作按总工时推进，中断后保留剩余工时 |
 | `rate_multiplier` | 采集速度倍率 | 默认 `1.0`，须为 `> 0` 有限数 |
 | `gatherer_multipliers` | 可选的按采集者覆盖倍率字典 | 键须在 `gatherers` 允许范围内，值须为 `> 0` 有限数 |
+| `gatherer_capacities` | 可选的按采集者覆盖携带上限字典 | 缺省为空（沿用单位 `capacity`）；键须在 `gatherers` 允许范围内，值须为正整数（拒绝 `bool`）；给出该来源的绝对携带上限，为空时导出省略，不改变旧配置导出值与指纹 |
 | `decay_start` | 腐败起点 | 默认 `"none"`，可选 `"none"`、`"on_register"`（注册即开始）、`"on_harvest"`（首次有人开工）、`"after_prep"`（准备工时完成） |
 | `decay_rate` | 腐败速率（单位/秒） | 默认 `0`，须 `>= 0`；`decay_start == "none"` 时必须为 `0`，非 `"none"` 时必须 `> 0` |
 
@@ -133,6 +134,7 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_harvest*.py' -v
 - `register(w, node, source)` 在节点创建后将其与来源绑定，校验节点存在于 `w.nodes`、未重复注册且种类与介质兼容，非法时抛出 `ValueError`。不向 `Node` 添加字段，也不修改视野或玩家记忆。
 - `source(node_id) -> str | None` 供裁判侧按内部 `node_id` 查询来源标识，未注册返回 `None`。
 - `allowed(w, u, node) -> bool` 判断单位 `u` 是否可采集 `node`。未注册节点等价于既有规则（非建筑、未装载、已完工、`node.kind in spec.gathers` 且 `node.medium == spec.medium`）。已注册节点按配置的 `kinds`、`medium` 与 `gatherers` 判定，不检查场外动态余量 `node.amount`，避免下单阶段泄露隐藏信息。`economy.command` 中被本方法拒绝的 `gather` 命令返回 `"unknown_resource"`。
+- `capacity(u, node, base) -> int` 返回单位 `u` 采集 `node` 时的正整数携带上限，`base` 须为正整数（拒绝 `bool`）。未注册节点或来源未配置该单位的 `gatherer_capacities` 时返回 `base`，否则返回来源配置的绝对上限。`economy._collect` 仅通过 `_tracked(w, n)` 对已注册节点接入该上限用于回仓判定与本拍最多开采量；换岗到更低上限来源时不会修剪或丢弃已超上限的整数货物，而是先将现有货物完整交付（仍遵循交付占一拍契约）。
 - `work(w, u, node, base) -> int` 返回本拍贡献的非负整数微单位，`base` 为原有 `round(rate * 1_000_000)` 整数。未注册节点返回 `base`（若 `node.amount <= 0` 或不可采返回 `0`）。已注册节点按精确有理数扣减准备工时（每名在场采集者每拍扣 `1/hz` 人·秒），在准备完成的同一拍只给完成那名采集者按剩余比例折算有效工作量，并按 `decay_start` 激活腐败。**本方法不扣减 `node.amount`，也不修改 `u.work` 或 `u.cargo`，由 `economy._collect` 统一换算与记账。**
 - `finish(w) -> tuple[dict, ...]` 在每拍末尾由 `Systems.settle` 调用，按 `node_id` 升序结算已激活节点的腐败与枯竭事件（同拍幂等，不重复扣减，遇到负余量抛出 `AssertionError`）。腐败扣减以 `min(node.amount, whole)` 截断，绝不产生负数，余量变化时标记 `w._dirty = True`（仅视野内席位在下次 `observe` 时更新）。在 `w.event(...)` 中记录裁判事件 `harvest_decay`（负载含 `source`、`resource`、`amount`、`remaining`）与 `harvest_depleted`（负载含 `source`、`resource`、`cause`、`collected`、`decayed`）。
 
@@ -142,7 +144,7 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_harvest*.py' -v
 
 - `World.resource(..., source=None)` 与场景 `nodes` 的 `"source"` 字段在创建节点前先经 `Harvest.check` 校验，未启用采集系统或校验失败时抛出 `ValueError` 且不改动 `w.nodes` 与节点序号。农田未显式指定 `source` 时取 `farm_sources[建筑名]`。
 - `on_collect(w, u, node, units)` 在 `economy._collect` 扣减 `n.amount` 并增加 `u.cargo` 后调用，登记 `collected` 及分席位 `collected_by_owner`，绝不重复扣减 `node.amount`。
-- `on_renew(w, node, added)` 在 `economy.plan` 完成已注册农田续种后调用，累计 `renewed` 并重置枯竭、准备工时与腐败状态。
+- `on_renew(w, node, added)` 在 `economy.plan` 完成已注册农田续种后调用，累计 `renewed` 并重置枯竭、准备工时与腐败状态。建成农田与续种自动分配采集时同时更新 `u.mine` 并清零小数 `u.work`（续种时清除旧作物进度），保留整数货物。
 - `on_destroy(w, node, lost)` 在 `economy.on_death` 清零已注册供给建筑库存处调用一次（不经 `on_removed`，避免与投降清除重复记账），累计 `destroyed` 并标记枯竭。
 - `audit(w)` 已接入 `economy.audit(w)`，核对全部世界节点 `node.amount >= 0` 并校验已注册节点守恒等式 `initial_amount + renewed == node.amount + collected + decayed + destroyed`，不符时抛出 `AssertionError`。
 - `World.observe(owner)` 在 `SystemsView.harvest_sources` 中暴露经 `observed_sources(w, owner)` 过滤的 `(本席资源句柄, 来源名)`，`World.checksum()` 包含 `Harvest.state()`。
