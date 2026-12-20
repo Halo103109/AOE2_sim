@@ -17,7 +17,7 @@ from .model import Order, View
 from .rules import Rules, integer, number
 from .run import report
 from .scenario import reset as reset_scenario
-from .session import Limits, Session, Step
+from .session import Limits, ReplayError, Session, Step
 from .world import World
 
 SCENARIO_KINDS = ("lure", "blockade", "landing")
@@ -324,7 +324,123 @@ def _require_spec(rules: Rules, kind: str, *, medium: str | None = None, structu
     return spec
 
 
+def _blockade_houses(train_count: int, house_spec) -> int:
+    return max(1, (train_count + 4) // max(1, house_spec.housing))
+
+
+def _landing_party_size(offense_count: int, trans_spec) -> int:
+    return min(max(1, offense_count), trans_spec.transport)
+
+
+def _prepare_config(config: CoastalConfig | Mapping, limits: Limits) -> CoastalConfig:
+    if not isinstance(limits, Limits):
+        raise TypeError("limits must be a Limits instance")
+    if isinstance(config, CoastalConfig):
+        cfg = _resolve_config(config)
+    elif isinstance(config, Mapping):
+        raw = dict(config)
+        offense = raw.get("offense")
+        defense = raw.get("defense")
+        if isinstance(offense, (list, tuple)) and len(offense) > limits.entities:
+            raise ReplayError("coastal offense seats exceed entity budget")
+        if isinstance(defense, (list, tuple)) and len(defense) > limits.entities:
+            raise ReplayError("coastal defense seats exceed entity budget")
+        if (
+            isinstance(offense, (list, tuple))
+            and isinstance(defense, (list, tuple))
+            and len(offense) + len(defense) > limits.entities
+        ):
+            raise ReplayError("coastal slots exceed entity budget")
+        rows = raw.get("map_rows")
+        if isinstance(rows, (list, tuple)):
+            if len(rows) > limits.cells:
+                raise ReplayError("map exceeds cell budget")
+            if rows and isinstance(rows[0], str) and rows[0]:
+                limits.grid(len(rows[0]), len(rows))
+        cfg = _resolve_config(CoastalConfig.from_dict(raw))
+    else:
+        raise TypeError("expected a CoastalConfig or mapping")
+
+    if cfg.map_rows is not None:
+        height = len(cfg.map_rows)
+        width = len(cfg.map_rows[0]) if height else 0
+        if not height or not width:
+            raise ValueError("map must be rectangular with '.', '~', '#' or '='")
+        limits.grid(width, height)
+        for row in cfg.map_rows:
+            if len(row) != width:
+                raise ValueError("map must be rectangular with '.', '~', '#' or '='")
+    else:
+        limits.grid(cfg.width, cfg.height)
+
+    slots = len(cfg.offense) + len(cfg.defense)
+    if slots > limits.entities:
+        raise ReplayError("coastal slots exceed entity budget")
+    if (
+        cfg.offense_count > limits.entities
+        or cfg.defense_count > limits.entities
+        or cfg.train_count > limits.entities
+    ):
+        raise ReplayError("coastal group count exceeds entity budget")
+    return cfg
+
+
+def check_limits(
+    config: CoastalConfig | Mapping,
+    *,
+    rules: Rules | None = None,
+    limits: Limits = Limits(),
+) -> CoastalConfig:
+    """Validate conservative map, entity, and initial-order upper bounds before expansion."""
+    cfg = _prepare_config(config, limits)
+    active_rules = Rules.load() if rules is None else rules
+    n_off = len(cfg.offense)
+    n_def = len(cfg.defense)
+    slots = n_off + n_def
+
+    if cfg.kind == "lure":
+        total_def = max(cfg.defense_count, n_def)
+        total_off = max(cfg.offense_count, n_off)
+        fort = 1 if cfg.threat else 0
+        nodes = 1 if (cfg.threat and cfg.fort_kind in active_rules.supplies) else 0
+        entities = slots + fort + nodes + total_def + total_off
+        orders = total_def + total_off
+    elif cfg.kind == "blockade":
+        house_spec = _require_spec(active_rules, "house", medium="land", structure=True)
+        houses_per_seat = _blockade_houses(cfg.train_count, house_spec)
+        per_def_nodes = (1 if "dock" in active_rules.supplies else 0) + (
+            houses_per_seat if "house" in active_rules.supplies else 0
+        )
+        per_def_total = 1 + houses_per_seat + per_def_nodes + cfg.train_count
+        if per_def_total > limits.entities:
+            raise ReplayError("coastal per-seat blockade count exceeds entity budget")
+        total_off = max(cfg.offense_count, n_off) if cfg.threat else 0
+        entities = slots + n_def * per_def_total + total_off
+        orders = (n_def if cfg.train_count >= 1 else 0) + total_off
+    else:  # landing
+        trans_spec = _require_spec(active_rules, cfg.transport_kind, medium="water", structure=False)
+        if trans_spec.transport < 1:
+            raise ValueError(f"{cfg.transport_kind} must have transport capacity >= 1")
+        total_def = max(cfg.defense_count, n_def)
+        party_size = _landing_party_size(cfg.offense_count, trans_spec)
+        bombard = 1 if cfg.threat else 0
+        escorts = n_off - 1
+        nodes = (1 if cfg.fort_kind in active_rules.supplies else 0) + (
+            2 if "house" in active_rules.supplies else 0
+        )
+        entities = slots + 3 + nodes + total_def + 1 + party_size + bombard + escorts
+        orders = total_def + party_size + bombard + escorts
+
+    if entities > limits.entities:
+        raise ReplayError("coastal scenario exceeds entity budget")
+    if orders > limits.orders:
+        raise ReplayError("coastal initial orders exceed order budget")
+    return cfg
+
+
 def _check_techs(rules: Rules, techs: tuple[str, ...]):
+    if len(techs) > len(rules.techs):
+        raise ValueError("too many starting upgrade techs")
     for name in techs:
         tech = rules.techs.get(name)
         if tech is None or tech.new_age:
@@ -371,10 +487,10 @@ def _min_age(rules: Rules, kinds: list[str], techs: tuple[str, ...]) -> int:
     return age
 
 
-def _plan(config: CoastalConfig | Mapping, rules: Rules | None = None):
+def _plan(config: CoastalConfig | Mapping, rules: Rules | None = None, *, limits: Limits = Limits()):
     """Build both the sim.scenario.v1 document and strictly public per-seat briefs."""
-    cfg = _resolve_config(config)
-    rules = rules or Rules.load()
+    rules = Rules.load() if rules is None else rules
+    cfg = check_limits(config, rules=rules, limits=limits)
     _check_techs(rules, cfg.offense_techs)
     _check_techs(rules, cfg.defense_techs)
 
@@ -512,7 +628,7 @@ def _plan(config: CoastalConfig | Mapping, rules: Rules | None = None):
             d_pos_raw = (dock_raw[0] + offset_x, dock_raw[1])
             dock_label = f"dock_{d_idx}"
             add_structure(dock_label, seat, "dock", d_pos_raw, require_shore=True)
-            houses_needed = max(1, (cfg.train_count + 4) // max(1, house_spec.housing))
+            houses_needed = _blockade_houses(cfg.train_count, house_spec)
             for h_idx in range(houses_needed):
                 h_raw = _align_pos((max(3.0, d_pos_raw[0] - 2.0 + 3.0 * h_idx), max(4.0, wy - 6.0)),
                                    house_spec.footprint)
@@ -607,7 +723,7 @@ def _plan(config: CoastalConfig | Mapping, rules: Rules | None = None):
 
         transport_seat = cfg.offense[0]
         add_unit("transport_0", transport_seat, cfg.transport_kind, staging_wet_raw)
-        party_size = min(max(1, cfg.offense_count), trans_spec.transport)
+        party_size = _landing_party_size(cfg.offense_count, trans_spec)
         for idx in range(party_size):
             px = staging_beach_raw[0] - 1.0 + idx * 1.0
             py = staging_beach_raw[1]
@@ -712,9 +828,11 @@ def _plan(config: CoastalConfig | Mapping, rules: Rules | None = None):
     return scenario, briefs
 
 
-def build_scenario(config: CoastalConfig | Mapping, *, rules: Rules | None = None) -> dict:
+def build_scenario(
+    config: CoastalConfig | Mapping, *, rules: Rules | None = None, limits: Limits = Limits()
+) -> dict:
     """Return a valid sim.scenario.v1 dictionary ready for scenario.reset or Session.scenario."""
-    scenario, _ = _plan(config, rules=rules)
+    scenario, _ = _plan(config, rules=rules, limits=limits)
     return scenario
 
 
@@ -977,28 +1095,54 @@ class CoastalPolicy:
         return tuple(orders.values())
 
 
-def controllers(config: CoastalConfig | Mapping, *, rules: Rules | None = None) -> dict[int, CoastalPolicy]:
+def controllers(
+    config: CoastalConfig | Mapping, *, rules: Rules | None = None, limits: Limits = Limits()
+) -> dict[int, CoastalPolicy]:
     """Build strictly isolated per-seat controllers using only public rules and public briefs."""
-    rules = rules or Rules.load()
-    _, briefs = _plan(config, rules=rules)
+    rules = Rules.load() if rules is None else rules
+    _, briefs = _plan(config, rules=rules, limits=limits)
     return {seat: CoastalPolicy(rules, brief) for seat, brief in sorted(briefs.items())}
 
 
 def setup(
-    config: CoastalConfig | Mapping, *, rules: Rules | None = None, trace: bool = True
+    config: CoastalConfig | Mapping,
+    *,
+    rules: Rules | None = None,
+    trace: bool = True,
+    limits: Limits = Limits(),
 ) -> tuple[World, dict[int, CoastalPolicy]]:
     """Construct a fresh World and isolated seat controllers for a coastal scenario."""
-    rules = rules or Rules.load()
-    scenario, briefs = _plan(config, rules=rules)
+    rules = Rules.load() if rules is None else rules
+    scenario, briefs = _plan(config, rules=rules, limits=limits)
     world = reset_scenario(scenario, rules=rules, trace=trace)
     bots = {seat: CoastalPolicy(rules, brief) for seat, brief in sorted(briefs.items())}
     return world, bots
 
 
+def make_factory(limits: Limits = Limits()):
+    """Return a Session factory for mode='coastal-v1' enforcing the given Limits."""
+    if not isinstance(limits, Limits):
+        raise TypeError("limits must be a Limits instance")
+
+    def _factory(
+        cfg: dict, *, seed: int, rules: Rules, reverse: bool
+    ) -> tuple[World, dict[int, CoastalPolicy]]:
+        config = replace(check_limits(cfg, rules=rules, limits=limits), seed=seed, reverse=reverse)
+        return setup(config, rules=rules, trace=True, limits=limits)
+
+    return _factory
+
+
+def factories(limits: Limits = Limits()) -> dict[str, Callable]:
+    """Return a Session factory registry for mode='coastal-v1' enforcing the given Limits."""
+    return {"coastal-v1": make_factory(limits)}
+
+
 def factory(cfg: dict, *, seed: int, rules: Rules, reverse: bool) -> tuple[World, dict[int, CoastalPolicy]]:
-    """Declarative Session factory for mode='coastal-v1'."""
-    config = replace(CoastalConfig.from_dict(cfg), seed=seed, reverse=reverse)
-    return setup(config, rules=rules, trace=True)
+    """Declarative Session factory for mode='coastal-v1' using default Limits()."""
+    limits = Limits()
+    config = replace(check_limits(cfg, rules=rules, limits=limits), seed=seed, reverse=reverse)
+    return setup(config, rules=rules, trace=True, limits=limits)
 
 
 FACTORIES = {"coastal-v1": factory}
@@ -1013,7 +1157,7 @@ def session(
     limits: Limits = Limits(),
 ) -> Session:
     """Create a Session for a coastal scenario with native policies and optional manual takeover."""
-    cfg = _resolve_config(config)
+    cfg = _prepare_config(config, limits)
     return Session.create(
         "coastal-v1",
         cfg.to_dict(),
@@ -1023,7 +1167,7 @@ def session(
         reverse=cfg.reverse,
         interval=cfg.interval_s,
         rules=rules,
-        factories=FACTORIES,
+        factories=factories(limits),
         limits=limits,
     )
 
