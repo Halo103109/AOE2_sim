@@ -70,6 +70,17 @@
       <div id="hint">点选单位查看详情</div>
     </div>
     <div class="legend" id="legend"></div>
+    <nav id="events" aria-label="裁判关键事件" hidden>
+      <div class="eventHead">
+        <strong>关键事件</strong>
+        <span id="eventNote" aria-live="polite"></span>
+        <div class="skip">
+          <button id="older" aria-label="上个关键事件" title="上个关键事件">‹</button>
+          <button id="newer" aria-label="下个关键事件" title="下个关键事件">›</button>
+        </div>
+      </div>
+      <div id="markers"></div>
+    </nav>
     <div class="transport">
       <button id="play" title="播放或暂停" aria-label="播放">
         <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">

@@ -114,11 +114,58 @@ def capture(world, controllers=None, *, interval=1, until=None, every=1, seat=No
     run(world, controllers, interval=interval, until=until, sample=sample)
     return dict(schema='sim.viewer.v1', mode=mode, hz=world.hz, interval=interval, every=every,
                 terrain=list(world.grid.rows), rules=world.rules.fingerprint,
-                frames=frames, stop=(world.outcome or {}).get('status', 'sample'))
+                frames=frames, stop=(world.outcome or {}).get('status', 'sample') if seat is None else 'sample')
+
+
+def marked(record, markers):
+    """Return a recording with exact, referee-only bookmarks. Never tag a single-seat file."""
+    frames = record['frames']
+    if not frames or 'ref' not in frames[0]['views']:
+        raise ValueError('markers require a referee recording')
+    if not isinstance(markers, (tuple, list)) or not 1 <= len(markers) <= 64:
+        raise ValueError('expected 1 to 64 time markers')
+    views = set(frames[0]['views'])
+    previous, ticks, extra = -1, set(), set()
+    for frame_data in frames:
+        tick = frame_data['tick']
+        if type(tick) is not int or not previous < tick <= 2**53-1:
+            raise ValueError('frame times must increase')
+        previous = tick
+        ticks.add(tick)
+        current = set(frame_data['views'])
+        if current != views:
+            if current != {'ref'}:
+                raise ValueError('an extra frame must only contain the referee view')
+            extra.add(tick)
+    if previous in extra:
+        raise ValueError('the final frame needs every recorded seat')
+    clean, previous = [], -1
+    for entry in markers:
+        if (not isinstance(entry, dict) or not {'tick', 'label'} <= entry.keys()
+                or entry.keys() - {'tick', 'label', 'note'}):
+            raise ValueError('expected tick, label and an optional note')
+        tick = entry['tick']
+        if type(tick) is not int or tick not in ticks or tick <= previous:
+            raise ValueError('use increasing, distinct ticks with an actual frame')
+        for key, limit in (('label', 24), ('note', 96)):
+            if key not in entry:
+                continue
+            value = entry[key]
+            if (type(value) is not str or not 1 <= len(value) <= limit
+                    or not value.isprintable() or value != value.strip()):
+                raise ValueError('expected short printable marker text')
+        clean.append(dict(entry))
+        extra.discard(tick)
+        previous = tick
+    if extra:
+        raise ValueError('every extra referee frame needs an event')
+    return dict(record, markers=clean)
 
 
 def render(record):
     """Self-contained HTML. Script hashes are for the bundled UI, never supplied data."""
+    if 'markers' in record:
+        record = marked(record, record['markers'])
     template = (HERE/'page.html').read_text(encoding='utf8')
     css = (HERE/'viewer.css').read_text(encoding='utf8')
     script = (HERE/'viewer.js').read_text(encoding='utf8')
