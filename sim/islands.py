@@ -9,12 +9,16 @@ from .model import Order
 from .rules import integer, number
 from .settlement import Governor
 
+# Land offsets in the opening are base-relative. Water offsets refer to the original coastline.
+DEFAULT_SHORE_DISTANCE = 5
+
 
 def layout(count, spacing, settings):
     """One island per start, with connected water between and around all land masses."""
     if not isinstance(settings, dict) or set(settings) - {
         "half_width",
         "depth",
+        "shore_distance",
         "north_water",
         "south_water",
         "edge_water",
@@ -22,13 +26,16 @@ def layout(count, spacing, settings):
         raise ValueError("unexpected island layout option")
     half = integer(settings.get("half_width", 11), 11)
     depth = integer(settings.get("depth", 18), 15)
+    distance = integer(settings.get("shore_distance", DEFAULT_SHORE_DISTANCE), 3)
+    if depth - distance < 8:
+        raise ValueError("not enough land behind the starting base")
     north = integer(settings.get("north_water", 2), 1)
     south = integer(settings.get("south_water", 16), 7)
     edge = integer(settings.get("edge_water", 5), 1)
     if spacing <= 2 * half:
         raise ValueError("island width must leave a water channel")
     width = 2 * (half + edge) + (count - 1) * spacing
-    points = [(edge + half + i * spacing, north + depth - 5) for i in range(count)]
+    points = [(edge + half + i * spacing, north + depth - distance) for i in range(count)]
     row = ["~"] * width
     for x, _ in points:
         row[x - half : x + half] = ["."] * (2 * half)

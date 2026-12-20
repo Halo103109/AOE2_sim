@@ -56,6 +56,29 @@ class IslandsTests(unittest.TestCase):
             ValueError, setup, Match(terrain="islands"), book=dict(book, islands={"height": 0})
         )
 
+    def test_inland_start_anchors_fish_to_shore_and_workers_to_base(self):
+        cfg = Match(terrain="islands", spacing=52)
+
+        def opening(distance):
+            geometry = dict(half_width=20, depth=40, shore_distance=distance)
+            return setup(cfg, seed=14, book=dict(openings(), islands=geometry))
+
+        coast, c = opening(5)
+        inland, d = opening(20)
+        self.assertEqual(coast.grid.rows, inland.grid.rows)
+        for seat in c:
+            self.assertEqual(d[seat].shore, c[seat].shore)
+            self.assertEqual(c[seat].home[1] - d[seat].home[1], 15)
+        for i, item in coast.nodes.items():
+            alt = inland.nodes[i]
+            self.assertEqual(
+                (item.amount, item.kind, item.medium, item.pos[0]),
+                (alt.amount, alt.kind, alt.medium, alt.pos[0]),
+            )
+            self.assertEqual(item.pos[1] - alt.pos[1], 0 if item.medium == "water" else 15)
+        for invalid in (False, 2.9, 2, 33, 60):
+            self.assertRaises(ValueError, opening, invalid)
+
     def test_knowledge_updates_retarget_a_blocked_beach(self):
         from sim.model import Contact
 

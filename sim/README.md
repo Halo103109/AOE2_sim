@@ -43,10 +43,12 @@ print(result["status"], result["players"]["3"]["era_s"])
 
 ```json
 {
-  "islands": {"half_width": 11, "depth": 18, "north_water": 2, "south_water": 16, "edge_water": 5},
+  "islands": {"half_width": 11, "depth": 18, "shore_distance": 5, "north_water": 2, "south_water": 16, "edge_water": 5},
   "crossing": {"enabled": true, "carrier": "transport", "party": 3, "min_age": 2, "wait_s": 36, "escort": 1}
 }
 ```
+
+`shore_distance` 表示初始城镇中心到南岸的距离，默认为 5，最小为 3，并应在北侧留出至少 8 格。更换开局册也要保证单位和资源实际放得下。调整时陆地资源跟随城镇中心，水上资源相对南岸的位置不变。比如将 `half_width`、`depth`、`shore_distance` 设为 20、40、20，配合 `--spacing 52`，可测试拥有内陆纵深的岛屿。
 
 `--spacing` 需要大于岛宽，即 `2 * half_width`，才能留出水道。`enabled=false` 禁用示例控制器的运输船计划，战舰与渔船仍可生产。`carrier` 可换为规则内由本方港口生产且能载人的船。`party` 不能超过该船容量。此开局面向小图开发，炮舰可能覆盖整座岛的经济区，扩大岛屿的影响应独立验证。详见[可独立运行的岛屿测试](tests/test_islands.py)。
 
