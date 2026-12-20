@@ -362,9 +362,9 @@ class SystemAccountsTest(unittest.TestCase):
                                      {"carrier_lost": 2, "combat": 1, "resigned": 4})
 
     def test_paid_repair_engine_trace_gap_repro_and_free_repair_reconciles(self):
-        # Minimal reproduction of upstream sim/construction.py defect:
-        # Construction.plan debits player.totals["spent"] via economy._pay without emitting a
-        # spend event, and drops _repair[host.id] upon completion/death (repaired has no cost).
+        # Paid repair emits a repair_paid event on each actual non-zero debit so
+        # mid-repair, completed, and halted repairs reconcile cleanly without
+        # duplicating cost on repaired or relying on the transient _repair ledger.
         w = World(Grid.plain(24, 16), [Slot(1, stock=(0, 100, 0, 0)), Slot(2)],
                   rules=STANDARD_RULES, systems={"construction": {}}, trace=True)
         house = w.spawn(1, "house", (10, 8), hp=200)
@@ -376,15 +376,22 @@ class SystemAccountsTest(unittest.TestCase):
         self.assertGreater(paid_mid, 0)
         self.assertLess(w.units[house].hp, 550)
 
+        paid_mid_ev = [e for e in w.events if e["event"] == "repair_paid"]
+        self.assertEqual(len(paid_mid_ev), paid_mid)
+        self.assertTrue(all(
+            e["owner"] == 1 and e["actor"] == vil and e["worker"] == vil
+            and e["target"] == house and e["cost"] == (0, 1, 0, 0)
+            for e in paid_mid_ev
+        ))
         rep_mid = _summarize_immutable(self, w)
-        self.assertFalse(rep_mid["reconciliation"]["ok"])
-        self.assertEqual(rep_mid["reconciliation"]["checks"]["economy"], "error")
-        self.assertIn("event_spent_mismatch", {e["code"] for e in rep_mid["reconciliation"]["errors"]})
+        self.assertTrue(rep_mid["reconciliation"]["ok"], rep_mid["reconciliation"]["errors"])
+        self.assertEqual(rep_mid["reconciliation"]["checks"]["economy"], "ok")
         self.assertEqual(rep_mid["players"]["1"]["economy"]["stock_diff"]["total"], 0)
         self.assertEqual(rep_mid["players"]["1"]["economy"]["spent"]["wood"], paid_mid)
-        self.assertEqual(rep_mid["players"]["1"]["economy"]["event_totals"]["spent"]["wood"], 0)
+        self.assertEqual(rep_mid["players"]["1"]["economy"]["event_totals"]["spent"]["wood"], paid_mid)
+        self.assertEqual(rep_mid["players"]["1"]["economy"]["spent_by_category"]["repair"]["wood"], paid_mid)
 
-        # Completing repair deletes the internal repair ledger while still omitting cost in events.
+        # Completing repair deletes the internal repair ledger while keeping repaired cost-free.
         w.advance(until=40)
         audit(w)
         self.assertEqual(w.units[house].hp, 550.0)
@@ -392,9 +399,74 @@ class SystemAccountsTest(unittest.TestCase):
         repaired_ev = [e for e in w.events if e["event"] == "repaired"]
         self.assertEqual(len(repaired_ev), 1)
         self.assertNotIn("cost", repaired_ev[0])
+        paid_done = w.players[1].totals["spent"][1]
+        self.assertEqual(paid_done, 8)
+        paid_done_ev = [e for e in w.events if e["event"] == "repair_paid"]
+        self.assertEqual([e["cost"] for e in paid_done_ev], [(0, 1, 0, 0)] * paid_done)
+        self.assertEqual(sum(e["cost"][1] for e in paid_done_ev), paid_done)
         rep_done = _summarize_immutable(self, w)
-        self.assertFalse(rep_done["reconciliation"]["ok"])
-        self.assertIn("event_spent_mismatch", {e["code"] for e in rep_done["reconciliation"]["errors"]})
+        self.assertTrue(rep_done["reconciliation"]["ok"], rep_done["reconciliation"]["errors"])
+        self.assertEqual(rep_done["reconciliation"]["checks"]["economy"], "ok")
+        self.assertEqual(rep_done["players"]["1"]["economy"]["spent"]["wood"], paid_done)
+        self.assertEqual(rep_done["players"]["1"]["economy"]["event_totals"]["spent"]["wood"], paid_done)
+        self.assertEqual(rep_done["players"]["1"]["economy"]["spent_by_category"]["repair"]["wood"], paid_done)
+
+        # Insufficient resources: pay exact affordable debits, then halt without extra debit event.
+        w_halt = World(Grid.plain(24, 16), [Slot(1, stock=(0, 2, 0, 0)), Slot(2)],
+                       rules=STANDARD_RULES, systems={"construction": {}}, trace=True)
+        h_halt = w_halt.spawn(1, "house", (10, 8), hp=200)
+        v_halt = w_halt.spawn(1, "villager", (8.5, 8.5))
+        w_halt.issue({1: [Order(v_halt, "repair", h_halt)]})
+        w_halt.advance(until=15)
+        audit(w_halt)
+        self.assertEqual(w_halt.players[1].stock, [0, 0, 0, 0])
+        self.assertEqual(w_halt.units[v_halt].order.verb, "idle")
+        self.assertEqual(w_halt.counts["repair_halted"], 1)
+        self.assertEqual(w_halt.counts["repair_paid"], 2)
+        self.assertEqual(
+            [e["cost"] for e in w_halt.events if e["event"] == "repair_paid"],
+            [(0, 1, 0, 0), (0, 1, 0, 0)],
+        )
+        rep_halt = _summarize_immutable(self, w_halt)
+        self.assertTrue(rep_halt["reconciliation"]["ok"], rep_halt["reconciliation"]["errors"])
+        self.assertEqual(rep_halt["players"]["1"]["economy"]["spent"]["wood"], 2)
+        self.assertEqual(rep_halt["players"]["1"]["economy"]["event_totals"]["spent"]["wood"], 2)
+        self.assertEqual(rep_halt["players"]["1"]["economy"]["spent_by_category"]["repair"]["wood"], 2)
+
+        # Dropping or tampering repair_paid must still raise the original reconciliation failures.
+        w_trunc = deepcopy(w)
+        drop_idx = next(i for i, e in enumerate(w_trunc.events) if e["event"] == "repair_paid")
+        w_trunc.events.pop(drop_idx)
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            summarize(w_trunc)
+
+        w_dropped = deepcopy(w_trunc)
+        w_dropped.counts["repair_paid"] -= 1
+        rep_dropped = summarize(w_dropped)
+        self.assertFalse(rep_dropped["reconciliation"]["ok"])
+        self.assertEqual(rep_dropped["reconciliation"]["checks"]["economy"], "error")
+        self.assertIn("event_spent_mismatch", {e["code"] for e in rep_dropped["reconciliation"]["errors"]})
+        self.assertEqual(rep_dropped["players"]["1"]["economy"]["stock_diff"]["total"], 0)
+        self.assertEqual(rep_dropped["players"]["1"]["economy"]["spent"]["wood"], paid_done)
+        self.assertEqual(rep_dropped["players"]["1"]["economy"]["event_totals"]["spent"]["wood"], paid_done - 1)
+
+        w_tampered = deepcopy(w)
+        tamper_ev = next(e for e in w_tampered.events if e["event"] == "repair_paid")
+        tamper_ev["cost"] = (0, 2, 0, 0)
+        rep_tampered = summarize(w_tampered)
+        self.assertFalse(rep_tampered["reconciliation"]["ok"])
+        self.assertEqual(rep_tampered["reconciliation"]["checks"]["economy"], "error")
+        self.assertIn("event_spent_mismatch", {e["code"] for e in rep_tampered["reconciliation"]["errors"]})
+
+        w_invalid = deepcopy(w)
+        invalid_ev = next(e for e in w_invalid.events if e["event"] == "repair_paid")
+        invalid_ev["cost"] = (0, -1, 0, 0)
+        rep_invalid = summarize(w_invalid)
+        self.assertFalse(rep_invalid["reconciliation"]["ok"])
+        self.assertEqual(rep_invalid["reconciliation"]["checks"]["economy"], "error")
+        invalid_codes = {e["code"] for e in rep_invalid["reconciliation"]["errors"]}
+        self.assertIn("invalid_repair_event", invalid_codes)
+        self.assertIn("event_spent_mismatch", invalid_codes)
 
         # Contrast: free repair (repair_cost_ratio=0) + damaged building HP value reconcile cleanly.
         w_free = World(Grid.plain(24, 16), [Slot(1, stock=(0, 100, 0, 0)), Slot(2)],
@@ -405,8 +477,11 @@ class SystemAccountsTest(unittest.TestCase):
         w_free.issue({1: [Order(v_free, "repair", h_free)]})
         w_free.advance(until=10)
         audit(w_free)
+        self.assertEqual(w_free.counts["repair_paid"], 0)
         rep_free = _summarize_immutable(self, w_free)
         self.assertTrue(rep_free["reconciliation"]["ok"], rep_free["reconciliation"]["errors"])
+        self.assertEqual(rep_free["players"]["1"]["economy"]["spent"]["total"], 0)
+        self.assertEqual(rep_free["players"]["1"]["economy"]["spent_by_category"]["repair"]["total"], 0)
         self.assertGreater(rep_free["players"]["1"]["hp"]["by_kind"]["house"]["hp"], 200)
         self.assertLess(rep_free["players"]["1"]["hp"]["by_kind"]["house"]["hp"], 550)
 
