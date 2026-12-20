@@ -29,14 +29,14 @@ class Governor:
         self.siege_site_extra = integer(economy.get("siege_site_extra", 0))
         self.shore = next((i for i, row in enumerate(terrain) if "~" in row), None)
         siting = book.get("siting", {})
-        flags = ("remember_structures", "avoid_fire", "avoid_harvest_fire")
+        flags = ("remember_structures", "avoid_fire", "avoid_harvest_fire",
+                 "clear_exits", "survey_building")
         if (not isinstance(siting, dict)
                 or set(siting) - set(flags) - {"mobile_memory_s", "retry_s"}
                 or any(type(siting.get(k, False)) is not bool for k in flags)):
             raise ValueError("invalid siting settings")
-        self.remember_structures, self.avoid_fire, self.avoid_harvest_fire = (
-            siting.get(k, False) for k in flags
-        )
+        for key in flags:
+            setattr(self, key, siting.get(key, False))
         self.mobile_memory_s = integer(siting.get("mobile_memory_s", 0))
         self.retry_s = integer(siting.get("retry_s", 0))
         self.placements = {}
@@ -78,7 +78,7 @@ class Decisions:
             (u.pos, self.types[u.kind]) for u in (*view.visible, *view.memory)
             if u.owner not in view.allies and self.types[u.kind].footprint
             and self.types[u.kind].attack and self.types[u.kind].reach >= 1
-        ] if gov.avoid_fire or gov.avoid_harvest_fire else []
+        ] if gov.avoid_fire or gov.avoid_harvest_fire or gov.clear_exits else []
         self.land = []
         self.ships = []
         self.pending_land = 0
@@ -306,6 +306,13 @@ class Decisions:
             return None, set()
         return min(candidates, key=lambda pair: pair[0])[1], occupied
 
+    def survey(self, point, width):
+        """Tile centers that no finished, unembarked observer can check right now."""
+        observers = [(u.pos, self.types[u.kind].sight) for u in self.view.own
+                     if u.finished and not u.inside]
+        return tuple((x + .5, y + .5) for x, y in self.gov.grid.footprint(point, width)
+                     if not any(dist((x + .5, y + .5), pos) <= reach for pos, reach in observers))
+
     def builder(self, available, point):
         def rank(u):
             # Keep a builder who is already approaching this site.
@@ -433,7 +440,9 @@ class Decisions:
             ):
                 continue
             u = self.builder(available, p)
-            if dist(u.pos, p) <= self.types[u.kind].sight:
+            sight = self.types[u.kind].sight
+            unseen = self.survey(p, s.footprint) if self.gov.survey_building else ()
+            if not unseen and dist(u.pos, p) <= sight:
                 self.send(u, "build", point=p, item=name)
                 self.pay(s)
                 if name == rescue:
@@ -441,8 +450,10 @@ class Decisions:
             else:
                 occupied.update(self.gov.grid.footprint(p, s.footprint))
                 approach = self.gov.grid.around(
-                    p, self.types[u.kind].sight, "land", occupied, self.gov.facing
+                    p, sight, "land", occupied, self.gov.facing
                 )
+                if unseen:
+                    approach = [q for q in approach if all(dist(q, tile) <= sight for tile in unseen)]
                 if not approach:
                     if self.siege and name == self.siege.producer:
                         self.site_failed = True
@@ -553,6 +564,56 @@ class Decisions:
                 if self.queue(name):
                     break
 
+    def release_workers(self, host):
+        """Use observed occupancy to free a real doorway. Never revoke a worker's paid trip."""
+        crew = [u for u in self.view.own if u.inside == host.id]
+        if not crew:
+            return
+        grid = Grid(self.gov.grid.rows)
+        def cell(p):
+            return floor(p[0]), floor(p[1])
+
+        taken = Counter()
+        for u in (*self.view.own, *self.view.visible):
+            spec = self.types[u.kind]
+            if spec.footprint:
+                if u.kind not in self.gov.rules.supplies:
+                    for tile in grid.footprint(u.pos, spec.footprint):
+                        grid.solid[tile] = 1
+            elif not getattr(u, "inside", 0) and spec.medium == "land":
+                taken[cell(u.pos)] += 1
+        reach = 1.75 + self.types[host.kind].footprint / 2
+        doors = {cell(p) for p in grid.around(host.pos, reach, "land")}
+        if doors - taken.keys():
+            self.send(host, "unload")
+            return
+        candidates = [
+            u for u in self.workers if u.order.verb == "idle" and u.id not in self.sent
+            and not u.cargo and cell(u.pos) in doors and taken[cell(u.pos)] == 1
+        ]
+        if not candidates:
+            return
+        # Stay close, on a clear line and out of known fire. No direct assignment
+        # of positions or inquiry about whether the engine would accept an order.
+        destinations = [
+            p for p in grid.around(host.pos, reach + 2.5, "land", doors | taken.keys(), self.gov.facing)
+            if not self.exposed(p) and not any(
+                self.types[e.kind].attack and not self.types[e.kind].gathers
+                and dist(p, e.pos) <= self.opts["danger"] for e in self.enemies
+            )
+        ]
+        options = sorted(
+            (round(dist(u.pos, p), 6), u.id, i, u)
+            for u in candidates for i, p in enumerate(destinations)
+            if grid.straight(u.pos, p, "land")
+        )
+        chosen = set()
+        for _, _, i, worker in options:
+            if i not in chosen and self.send(worker, "move", point=destinations[i]):
+                chosen.add(i)
+                if len(chosen) >= len(crew):
+                    return
+
     def shelter(self):
         """Under local pressure, exchange a few worker-seconds for defensive fire."""
         for host in self.by_type[self.book["base"]]:
@@ -567,7 +628,10 @@ class Decisions:
             )
             if not danger:
                 if host.capacity_used:
-                    self.send(host, "unload")
+                    if self.gov.clear_exits:
+                        self.release_workers(host)
+                    else:
+                        self.send(host, "unload")
                 continue
             pending = sum(u.order.verb == "board" and u.order.target == host.id for u in self.view.own)
             room = min(s.garrison, self.opts["shelter"]) - host.capacity_used - pending
