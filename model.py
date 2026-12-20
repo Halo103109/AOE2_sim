@@ -163,6 +163,8 @@ class View:
     visible: tuple[Contact, ...]
     memory: tuple[Contact, ...]
     resources: tuple[tuple[int, str, Point, int, str, int], ...]
+    # Seat-local visible worker handles only. No command or work-site identity.
+    building_workers: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -173,6 +175,7 @@ class Player:
     age: int
     techs: list[str] = field(default_factory=list)
     visible: set[int] = field(default_factory=set)
+    work_seen: dict[int, int] = field(default_factory=dict)
     # Referee IDs stay private. Handles are assigned in order of actual contact.
     handles: dict[int, int] = field(default_factory=dict)
     identities: dict[int, int] = field(default_factory=dict)

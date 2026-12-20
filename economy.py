@@ -328,6 +328,11 @@ def plan(w, u, moves):
             w.event("full", u.id, carrier=host.id)
         u.assign(Order(u.id, "idle"))
         return
+    # Record executed work, not approach, intent, or the target in a public order.
+    # Reseeding uses the same construction signal. Both objects must be in sight.
+    for observer in w.players.values():
+        if u.id in observer.visible and host.id in observer.visible:
+            observer.work_seen[u.id] = host.id
     host.builders_needed -= 1
     if host.renewing:
         # Sowing costs time and resources. It does not repair structural damage.
