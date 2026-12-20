@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from math import dist, floor, hypot
+from .harvest import Harvest
 from .map import Grid, CARDINAL
 from .model import Order
 from .progression import plan_step, progression_enabled
@@ -23,6 +24,34 @@ def _detect_shore(terrain, terrain_kind, home):
     if terrain_kind == "coast" or all(set(row) == {"~"} for row in terrain[first:]):
         return first
     return None
+
+
+def _harvest_config(book):
+    systems = book.get("systems")
+    if systems is None:
+        return {}, {}
+    if not isinstance(systems, dict):
+        raise ValueError("expected systems settings")
+    if "harvest" not in systems:
+        return {}, {}
+    harvest = Harvest.from_settings(systems["harvest"])
+    return dict(harvest.sources), dict(harvest.farm_sources)
+
+
+def _gather_capacity(spec, unit_spec, role, kind, medium):
+    """Estimate carry capacity for ``role`` on a node, or ``None`` if disallowed."""
+    if kind not in unit_spec.gathers:
+        return None
+    if spec is None:
+        return unit_spec.capacity if medium == unit_spec.medium else None
+    if kind not in spec.kinds or medium != spec.medium:
+        return None
+    if spec.gatherers is not None:
+        if role not in spec.gatherers:
+            return None
+    elif medium != unit_spec.medium:
+        return None
+    return spec.capacity_for(role, unit_spec.capacity)
 
 
 class Governor:
@@ -62,6 +91,7 @@ class Governor:
             setattr(self, key, siting.get(key, False))
         self.mobile_memory_s = integer(siting.get("mobile_memory_s", 0))
         self.retry_s = integer(siting.get("retry_s", 0))
+        self.harvest_sources, self.farm_sources = _harvest_config(book)
         self.placements = {}
         self._seat_key = None
         self._profile = None
@@ -154,6 +184,8 @@ class Decisions:
             spec = self.types[u.kind]
             if not spec.gathers and not u.inside and spec.speed and spec.attack:
                 (self.land if spec.medium == "land" else self.ships).append(u)
+        sources = getattr(gov, "harvest_sources", {})
+        observed_sources = dict(getattr(view, "harvest_sources", ()) or ()) if sources else {}
         for node in view.resources:
             target, kind, _, amount, medium, _ = node
             if not amount or (target in self.fields and not self.fields[target].finished):
@@ -161,10 +193,12 @@ class Decisions:
             if medium == "land" and gov.avoid_harvest_fire and self.exposed(node[2]):
                 continue
             role = self.book["worker" if medium == "land" else "fisher"]
-            if kind not in self.types[role].gathers:
+            source_name = observed_sources.get(target)
+            spec = sources.get(source_name) if source_name is not None else None
+            capacity = _gather_capacity(spec, self.types[role], role, kind, medium)
+            if capacity is None:
                 continue
             self.nodes[medium, kind].append(node)
-            capacity = self.types[role].capacity
             trips = (amount + capacity - 1) // capacity
             self.slots[target] = 1 if target in self.fields else min(gov.limits[medium], trips)
         for values in self.nodes.values():
@@ -228,10 +262,13 @@ class Decisions:
         field = self.book["field"]
         item = self.types[field]
         supply = self.supplies.get(field)
+        worker = self.book["worker"]
+        farm_source = getattr(self.gov, "farm_sources", {}).get(field)
+        farm_spec = getattr(self.gov, "harvest_sources", {}).get(farm_source) if farm_source else None
         if (
             not supply
             or supply[0] != "food"
-            or "food" not in self.types[self.book["worker"]].gathers
+            or _gather_capacity(farm_spec, self.types[worker], worker, supply[0], item.medium) is None
             or item.medium != "land"
             or item.age > self.view.age
         ):
@@ -583,7 +620,7 @@ class Decisions:
     def assign_sites(self, workers, medium):
         """Keep paid trips and existing claims. Redistribute surplus workers only."""
         sites = {kind: self.nodes[medium, kind] for kind in RESOURCES}
-        free = dict(self.slots)
+        free = {n[0]: self.slots[n[0]] for nodes in sites.values() for n in nodes}
         for target in self.claims & self.fields.keys():
             if target in free:
                 free[target] = 0  # A new owner can take over on the next observation.
