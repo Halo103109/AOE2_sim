@@ -8,7 +8,7 @@ from __future__ import annotations
 from math import floor, hypot
 
 from .combat import separation, travel
-from .dropoff import adjacent_berths, select_dropoff, select_water_dropoff
+from .dropoff import adjacent_berths, path_length, select_dropoff
 from .model import Job, Order
 from .rules import RESOURCES, prerequisites, producers
 
@@ -281,15 +281,6 @@ def _beach_goal(cell, host_pos, max_dist):
     return None
 
 
-def _path_length(start, path):
-    total = 0.0
-    prev = start
-    for point in path:
-        total += hypot(point[0] - prev[0], point[1] - prev[1])
-        prev = point
-    return total
-
-
 def _trim_beach_path(start, path, goals, host_pos, max_dist, routes):
     limit = round(max_dist, 9)
     for idx, pt in enumerate(path):
@@ -437,7 +428,7 @@ def _board_transport(w, u, host, moves):
                 break
             trimmed, goal = _trim_beach_path(u.pos, path, goals, host.pos, max_dist, routes)
             gcell = (floor(goal[0]), floor(goal[1]))
-            score = _path_length(u.pos, trimmed) + 2.0 * crowd.get(gcell, 0)
+            score = path_length(u.pos, trimmed) + 2.0 * crowd.get(gcell, 0)
             rank = (round(score, 9), goal[0] * facing, goal[1])
             if best is None or rank < best[0]:
                 best = (rank, goal, trimmed)
@@ -570,7 +561,7 @@ def plan(w, u, moves):
         _board_transport(w, u, host, moves)
         return
     if boarding and not target.transport and w.spec(u).medium == "water" and target.medium == "water":
-        if select_water_dropoff(w, u, [host], moves, reach=0.9) is None:
+        if select_dropoff(w, u, [host], moves, reach=0.9) is None:
             return
     elif separation(u, host, w.spec(u), target) > .9:
         stop = .8 + w.spec(u).radius + (target.footprint/2 or target.radius)
