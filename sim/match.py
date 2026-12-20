@@ -167,6 +167,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         trace=trace,
         limit_s=cfg.limit_s,
         victory="conquest",
+        systems=book.get("systems"),
     )
     policy = Governor
     shift_water = 0

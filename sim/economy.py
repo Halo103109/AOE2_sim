@@ -451,10 +451,16 @@ def audit(w):
             if metric("collected") != metric("delivered") + held + metric("lost"):
                 raise AssertionError(f"unaccounted cargo for {k} {kind}")
             if (p.stock[i] < 0 or p.stock[i] != p.slot.stock[i] + metric("delivered")
-                    + metric("refund") - metric("spent")):
+                    + metric("refund") - metric("spent")
+                    + metric("trade_in") - metric("trade_out")):
                 raise AssertionError(f"unbalanced {kind} for {k}")
+            if metric("trade_in") < 0 or metric("trade_out") < 0:
+                raise AssertionError(f"negative trade ledger for {k} {kind}")
         for u in own:
             if u.hp <= 0 or u.hp > w.spec(u).hp + .00001 or (u.inside and u.inside not in w.units):
                 raise AssertionError(f"invalid entity {u.id}")
             if not u.inside and not w.spec(u).footprint and not w.grid.allows(u.pos, w.spec(u).medium):
                 raise AssertionError(f"invalid position {u.id}")
+    systems = getattr(w, "systems", None)
+    if systems is not None:
+        systems.audit(w)
