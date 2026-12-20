@@ -522,20 +522,20 @@ class ProfileAndRuntimeBehaviorTests(unittest.TestCase):
             hz=4,
             limit_s=120,
         )
-        # Seat 1 (land_civ) builds a farm & grove; Seat 2 (sea_civ) builds a shoreline fish_trap & farm;
-        # Seat 3 (plain_civ) builds a farm & shoreline fish_trap.
+        # Seat 1 (land_civ) builds a farm & grove; Seat 2 (sea_civ) builds a water fish_trap (via fishing_ship) & farm;
+        # Seat 3 (plain_civ) builds a farm & water fish_trap (via fishing_ship).
         mill1 = w.spawn(1, "mill", (5, 7))
         v1 = w.spawn(1, "villager", (7.5, 7.5))
         v1_wood = w.spawn(1, "villager", (11.5, 7.5))
 
         w.spawn(2, "mill", (18, 7))
         dock2 = w.spawn(2, "dock", (18.5, 13.5))
-        v2_shore = w.spawn(2, "villager", (21.5, 11.2))
+        s2_a = w.spawn(2, "fishing_ship", (21.5, 13.5))
         v2_land = w.spawn(2, "villager", (20.5, 7.5))
 
         w.spawn(3, "mill", (29, 7))
         v3_land = w.spawn(3, "villager", (31.5, 7.5))
-        v3_shore = w.spawn(3, "villager", (32.5, 11.2))
+        s3_a = w.spawn(3, "fishing_ship", (32.5, 13.5))
 
         receipts = w.issue({
             1: [
@@ -543,17 +543,17 @@ class ProfileAndRuntimeBehaviorTests(unittest.TestCase):
                 Order(v1_wood, "build", point=(12.5, 7.5), item="grove"),
             ],
             2: [
-                Order(v2_shore, "build", point=(21.5, 12.5), item="fish_trap"),
+                Order(s2_a, "build", point=(21.5, 12.5), item="fish_trap"),
                 Order(v2_land, "build", point=(22, 8), item="farm"),
             ],
             3: [
                 Order(v3_land, "build", point=(33, 8), item="farm"),
-                Order(v3_shore, "build", point=(32.5, 12.5), item="fish_trap"),
+                Order(s3_a, "build", point=(32.5, 12.5), item="fish_trap"),
             ],
         })
         self.assertTrue(all(reason == "" for _, _, reason in receipts), receipts)
 
-        # Let villagers finish foundations (0.5s = 2 ticks plus short approach).
+        # Let villagers and fishing ships finish foundations (0.5s = 2 ticks plus short approach) and auto-gather.
         for _ in range(10):
             w.step()
 
@@ -573,43 +573,56 @@ class ProfileAndRuntimeBehaviorTests(unittest.TestCase):
         self.assertEqual(w.nodes[g1.resource_id].amount + w.units[v1_wood].cargo, 140)
         self.assertEqual(w.nodes[t2_a.resource_id].kind, "food")
         self.assertEqual(w.nodes[t2_a.resource_id].medium, "water")
-        self.assertEqual(w.nodes[t2_a.resource_id].amount, 1000)
+        self.assertEqual(w.units[s2_a].order.verb, "gather")
+        self.assertGreater(w.units[s2_a].cargo, 0)
+        self.assertEqual(w.players[2].totals.get("delivered", (0, 0, 0, 0))[0], 0)
+        self.assertEqual(w.nodes[t2_a.resource_id].amount + w.units[s2_a].cargo, 1000)
         self.assertEqual(w.nodes[f2_a.resource_id].amount + w.units[v2_land].cargo, 175)
         self.assertEqual(w.nodes[f3_a.resource_id].amount + w.units[v3_land].cargo, 175)
-        self.assertEqual(w.nodes[t3_a.resource_id].amount, 715)
+        self.assertEqual(w.units[s3_a].order.verb, "gather")
+        self.assertGreater(w.units[s3_a].cargo, 0)
+        self.assertEqual(w.players[3].totals.get("delivered", (0, 0, 0, 0))[0], 0)
+        self.assertEqual(w.nodes[t3_a.resource_id].amount + w.units[s3_a].cargo, 715)
 
         # Research horse_collar on seat 1 (+75 -> 335) and deep_traps on seat 2 (+185 -> 1185).
         receipts = w.issue({
             1: [Order(mill1, "research", item="horse_collar")],
             2: [Order(dock2, "research", item="deep_traps")],
         })
-        self.assertTrue(all(reason == "" for _, _, reason in receipts))
+        self.assertTrue(all(reason == "" for _, _, reason in receipts), receipts)
         for _ in range(3):
             w.step()
         self.assertIn("horse_collar", w.players[1].techs)
         self.assertIn("deep_traps", w.players[2].techs)
 
-        # Build a second field for each seat after research; old fields keep prior amount, new fields get upgraded totals.
+        # Build a second field for each seat after research; old fields keep prior total, new fields get upgraded totals.
         v1_b = w.spawn(1, "villager", (7.5, 4.0))
-        v2_b = w.spawn(2, "villager", (24.5, 11.2))
-        v3_b = w.spawn(3, "villager", (35.5, 11.2))
+        s2_b = w.spawn(2, "fishing_ship", (24.5, 13.5))
+        s3_b = w.spawn(3, "fishing_ship", (35.5, 13.5))
         receipts = w.issue({
             1: [Order(v1_b, "build", point=(9, 4), item="farm")],
-            2: [Order(v2_b, "build", point=(24.5, 12.5), item="fish_trap")],
-            3: [Order(v3_b, "build", point=(35.5, 12.5), item="fish_trap")],
+            2: [Order(s2_b, "build", point=(24.5, 12.5), item="fish_trap")],
+            3: [Order(s3_b, "build", point=(35.5, 12.5), item="fish_trap")],
         })
-        self.assertTrue(all(reason == "" for _, _, reason in receipts))
-        for _ in range(6):
+        self.assertTrue(all(reason == "" for _, _, reason in receipts), receipts)
+        for _ in range(10):
             w.step()
 
         f1_b = next(u for u in fields_of(1, "farm") if u.id != f1_a.id)
         t2_b = next(u for u in fields_of(2, "fish_trap") if u.id != t2_a.id)
         t3_b = next(u for u in fields_of(3, "fish_trap") if u.id != t3_a.id)
 
+        self.assertEqual(w.players[2].totals.get("delivered", (0, 0, 0, 0))[0], 0)
+        self.assertEqual(w.players[3].totals.get("delivered", (0, 0, 0, 0))[0], 0)
         self.assertEqual(w.nodes[f1_b.resource_id].amount + w.units[v1_b].cargo, 335)
-        self.assertEqual(w.nodes[t2_b.resource_id].amount, 1185)
-        self.assertEqual(w.nodes[t3_b.resource_id].amount, 715)
-        self.assertEqual(w.nodes[t2_a.resource_id].amount, 1000)
+        self.assertEqual(w.units[s2_b].order.verb, "gather")
+        self.assertGreater(w.units[s2_b].cargo, 0)
+        self.assertEqual(w.nodes[t2_b.resource_id].amount + w.units[s2_b].cargo, 1185)
+        self.assertEqual(w.units[s3_b].order.verb, "gather")
+        self.assertGreater(w.units[s3_b].cargo, 0)
+        self.assertEqual(w.nodes[t3_b.resource_id].amount + w.units[s3_b].cargo, 715)
+        self.assertEqual(w.nodes[t2_a.resource_id].amount + w.units[s2_a].cargo, 1000)
+        self.assertEqual(w.nodes[t3_a.resource_id].amount + w.units[s3_a].cargo, 715)
 
         # Verify renew refills a spent field to the civ's starting_supplies + researched tech increment.
         small = _land_water_supply_rules(
@@ -683,6 +696,7 @@ class SessionReplayAndForkTests(unittest.TestCase):
                 {"label": "dock2", "owner": 2, "kind": "dock", "pos": [18.5, 13.5]},
                 {"label": "v2", "owner": 2, "kind": "villager", "pos": [21.5, 11.2]},
                 {"label": "s2", "owner": 2, "kind": "fishing_ship", "pos": [21.5, 13.5]},
+                {"label": "s2_b", "owner": 2, "kind": "fishing_ship", "pos": [23.5, 13.5]},
                 {"label": "tc3", "owner": 3, "kind": "town_center", "pos": [32, 7]},
                 {"label": "v3", "owner": 3, "kind": "villager", "pos": [34.5, 7.0]},
             ],
@@ -695,7 +709,7 @@ class SessionReplayAndForkTests(unittest.TestCase):
                 {"owner": 1, "actor": "tc1", "verb": "research", "item": "feudal"},
                 {"owner": 1, "actor": "v1_b", "verb": "build", "point": [9, 4], "item": "farm"},
                 {"owner": 2, "actor": "dock2", "verb": "research", "item": "deep_traps"},
-                {"owner": 2, "actor": "v2", "verb": "build", "point": [21.5, 12.5], "item": "fish_trap"},
+                {"owner": 2, "actor": "s2", "verb": "build", "point": [21.5, 12.5], "item": "fish_trap"},
                 {"owner": 3, "actor": "v3", "verb": "gather", "target": "f3"},
                 {"owner": 3, "actor": "tc3", "verb": "research", "item": "feudal"},
             ],
@@ -706,14 +720,24 @@ class SessionReplayAndForkTests(unittest.TestCase):
         self.assertEqual(s.observe(2).techs, ("feudal", "castle_age"))
         v2_init = next(u for u in s.observe(2).own if u.kind == "villager")
         self.assertEqual(v2_init.hp, 30)
+        s2_id, s2_b_id = (
+            u.id for u in sorted(
+                (u for u in s.observe(2).own if u.kind == "fishing_ship"),
+                key=lambda u: u.pos[0],
+            )
+        )
 
-        # Step 2 ticks (mid-research for seat 1 & 3 feudal; seat 2 finishes deep_traps on tick 2).
+        # Step 2 ticks (mid-research for seat 1 & 3 feudal; seat 2 finishes fish_trap in plan() then deep_traps in produce()).
         for _ in range(2):
             s.step({1: [], 2: [], 3: []})
         mid_turn = s.turn.index
         self.assertEqual(s.observe(1).age, 1)
         self.assertIn("deep_traps", s.observe(2).techs)
         self.assertAlmostEqual(s._world.players[2].types["fishing_ship"].work_multiplier, 1.2)
+        trap2_mid = next(u for u in s._world.units.values() if u.owner == 2 and u.kind == "fish_trap")
+        self.assertEqual(trap2_mid.builders_needed, 0)
+        self.assertEqual(s._world.nodes[trap2_mid.resource_id].amount, 950)
+        self.assertEqual(s._world.units[s2_id].order.verb, "gather")
 
         # Complete feudal on tick 4, then queue horse_collar on seat 1.
         for _ in range(2):
@@ -722,6 +746,7 @@ class SessionReplayAndForkTests(unittest.TestCase):
         self.assertEqual(s.observe(3).age, 2)
         mill1 = next(u.id for u in s.observe(1).own if u.kind == "mill")
         s.step({1: [Order(mill1, "research", item="horse_collar")], 2: [], 3: []})
+        self.assertEqual([(r.accepted, r.reason) for r in s.receipts(1)], [(True, "")])
 
         # Step through horse_collar, build completion, and post-research farm construction.
         for _ in range(10):
@@ -731,10 +756,13 @@ class SessionReplayAndForkTests(unittest.TestCase):
         self.assertEqual(s._world.players[1].types["villager"].hp, 42)
         self.assertAlmostEqual(s._world.players[1].types["villager"].work_multiplier, 1.5)
         self.assertEqual(s._world.players[1].supplies["farm"], ("food", 325))
-        # Seat 2: first fish_trap finished in plan() on tick 2 before produce() finished deep_traps -> 950;
-        # deep_traps then raised seat 2's fish_trap supply to 950 + 185 = 1135.
+        # Seat 2: first fish_trap finished in plan() on tick 2 before produce() finished deep_traps -> 950,
+        # then s2 auto-gathered from it at 1.2x work_multiplier; deep_traps raised seat 2's fish_trap supply to 1135.
         trap2 = next(u for u in s._world.units.values() if u.owner == 2 and u.kind == "fish_trap")
-        self.assertEqual(s._world.nodes[trap2.resource_id].amount, 950)
+        self.assertEqual(s._world.players[2].totals.get("delivered", (0, 0, 0, 0))[0], 0)
+        self.assertEqual(s._world.units[s2_id].order.verb, "gather")
+        self.assertGreater(s._world.units[s2_id].cargo, 0)
+        self.assertEqual(s._world.nodes[trap2.resource_id].amount + s._world.units[s2_id].cargo, 950)
         self.assertEqual(s._world.players[2].supplies["fish_trap"], ("food", 1135))
         # Seat 3: neutral civ stays 25 HP, 1.0x work, default 175/715 supplies.
         self.assertEqual(s._world.players[3].types["villager"].hp, 25)
@@ -744,12 +772,13 @@ class SessionReplayAndForkTests(unittest.TestCase):
 
         # Seat 1 builds a second farm AFTER horse_collar (-> 325) and seat 2 builds a second fish_trap AFTER deep_traps (-> 1135).
         v1_b = next(u.id for u in s.observe(1).own if u.kind == "villager" and u.hp == 42)
-        v2 = next(u.id for u in s.observe(2).own if u.kind == "villager")
         s.step({
             1: [Order(v1_b, "build", point=(6, 4), item="farm")],
-            2: [Order(v2, "build", point=(23.5, 12.5), item="fish_trap")],
+            2: [Order(s2_b_id, "build", point=(23.5, 12.5), item="fish_trap")],
             3: [],
         })
+        self.assertEqual([(r.accepted, r.reason) for r in s.receipts(1)], [(True, "")])
+        self.assertEqual([(r.accepted, r.reason) for r in s.receipts(2)], [(True, "")])
         for _ in range(10):
             s.step({1: [], 2: [], 3: []})
 
@@ -765,8 +794,15 @@ class SessionReplayAndForkTests(unittest.TestCase):
         self.assertEqual(len(traps2), 2)
         self.assertEqual(s._world.players[1].supplies["farm"], ("food", 325))
         self.assertGreater(s._world.nodes[farms1[1].resource_id].amount, 250)
-        self.assertEqual(s._world.nodes[traps2[0].resource_id].amount, 950)
-        self.assertEqual(s._world.nodes[traps2[1].resource_id].amount, 1135)
+        self.assertEqual(s._world.players[2].totals.get("delivered", (0, 0, 0, 0))[0], 0)
+        self.assertGreater(s._world.units[s2_id].cargo, 0)
+        self.assertGreater(s._world.units[s2_b_id].cargo, 0)
+        self.assertEqual(s._world.nodes[traps2[0].resource_id].amount + s._world.units[s2_id].cargo, 950)
+        self.assertEqual(s._world.nodes[traps2[1].resource_id].amount + s._world.units[s2_b_id].cargo, 1135)
+        self.assertEqual(
+            s._world.players[2].totals["collected"][0],
+            s._world.units[s2_id].cargo + s._world.units[s2_b_id].cargo,
+        )
 
         # Save, verify, full replay, reload lockstep, and mid-research fork.
         with TemporaryDirectory() as tmp:
@@ -775,6 +811,8 @@ class SessionReplayAndForkTests(unittest.TestCase):
             self.assertEqual(Session.verify(path, expected=digest), s.turn)
             frames = Session.replay(path, 1, expected=digest)
             self.assertEqual(frames[-1].view, s.observe(1))
+            frames_2 = Session.replay(path, 2, expected=digest)
+            self.assertEqual(frames_2[-1].view, s.observe(2))
 
             rebuilt = Session.load(path, expected=digest)
             self.assertEqual(rebuilt.checksum, s.checksum)
