@@ -311,6 +311,8 @@ class World:
                      if key == node), None)
 
     def _carried_pos(self, unit):
+        if not unit.inside:
+            return unit.pos
         cur = unit
         seen = {cur.id}
         while cur.inside:

@@ -24,7 +24,7 @@ def _approach_point(pos, dest, stop):
     return (pos[0] + (dest[0] - pos[0]) * ratio, pos[1] + (dest[1] - pos[1]) * ratio)
 
 
-def _path_length(start, path):
+def path_length(start, path):
     total = 0.0
     prev = start
     for point in path:
@@ -249,7 +249,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
                     return None
                 break
 
-    # 5. Evaluate reachable docks on known routes (direct candidates first, then berth A*).
+    # 5. Evaluate reachable depots on known routes (direct candidates first, then berth A*).
     best = None  # (rank, goal, stop, precomputed_path)
     best_cost = float("inf")
     direct_ids = set()
@@ -277,7 +277,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
             path = routes.route(u.pos, depot.pos, spec.medium, stop, facing)
             if not path:
                 continue
-            cost = _path_length(u.pos, path)
+            cost = path_length(u.pos, path)
             rank = (round(cost, 9), depot.x * facing, depot.y, depot.id)
             if best is None or rank < best[0]:
                 best = (rank, depot.pos, stop, path)
@@ -310,7 +310,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
                 # Entire locally connected berth group is unreachable on known routes.
                 continue
             trimmed, goal = _truncate_at_berth(u.pos, path, berths, routes, spec.medium)
-            cost = _path_length(u.pos, trimmed)
+            cost = path_length(u.pos, trimmed)
             rank = (round(cost, 9), goal[0] * facing, goal[1], depot.id)
             if best is None or rank < best[0]:
                 best = (rank, goal, 0.0, trimmed)
@@ -326,7 +326,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
                     continue
                 trimmed, goal = _truncate_at_berth(u.pos, alt, berths, routes, spec.medium)
                 checked_faces.add(berths.get((floor(goal[0]), floor(goal[1]))))
-                cost = _path_length(u.pos, trimmed)
+                cost = path_length(u.pos, trimmed)
                 rank = (round(cost, 9), goal[0] * facing, goal[1], depot.id)
                 if best is None or rank < best[0]:
                     best = (rank, goal, 0.0, trimmed)
