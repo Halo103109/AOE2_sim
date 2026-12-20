@@ -249,7 +249,10 @@ def move(w, moves):
                         continue
                     dist = hypot(x-ox, y-oy)
                     if dist < r + s.radius:
-                        if dist < 1e-8:
+                        # At sub-microtile separation, dividing by the distance
+                        # can amplify mirrored route roundoff past our position
+                        # grid. Resolve these contacts like coincident centers.
+                        if dist < 1e-6:
                             axis = w.players[w.units[min(uid,other)].owner].slot.facing
                             pair = uid + other
                             angle = (pair & 0xffffffff if axis else pair) % 180
