@@ -283,7 +283,7 @@ def _collect(w, u, moves):
     n = w.nodes[u.order.target]
     s = w.spec(u)
     harvest = _tracked(w, n)
-    capacity = s.capacity if harvest is None else harvest.capacity(u, n, s.capacity)
+    capacity = s.capacity if harvest is None else harvest.capacity(u, n, s.capacity, w=w)
     exhausted = not w.players[u.owner].resources[n.id][3]
     if exhausted and not u.cargo:
         u.assign(Order(u.id, "idle"))
