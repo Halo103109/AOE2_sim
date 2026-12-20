@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from ..rules import digest
 from ..run import run
 
 HERE = Path(__file__).resolve().parent
@@ -20,7 +21,31 @@ PROFILES = {
     'ca2769c22bcd3995a75a60fc0bf3976955d19617fb7c5658d77db8172b15f052': 'DAT 188329 · 帝王基础档',
     'ac24adb4f4a17bec107b9f743b16ebd1273afc032b1236f99f1b33f9f87fc6d8': 'DAT 188329 · 竞技场转换档',
 }
+HARVEST_PROFILES = {
+    '52755b17c2d786cf6a3a1c14b1291704ba7494044e2a57abb4ba8c6513e19946': '示例采集 · 无田地绑定',
+    'ff4bc9faf2cf228dad6536eca373a5671f0b22910a98944e98fcd307de70561c': '示例采集',
+}
 
+
+def harvest_fingerprint(system):
+    """Hash the public settings, including the field bindings excluded from the source hash."""
+    if system is None:
+        return None
+    return digest(dict(config=system.fingerprint, bindings=dict(system.farm_sources)))
+
+
+def _source_label(record):
+    rules = record['rules']
+    label = PROFILES.get(rules, '自定义规则 · 来源未核实')
+    if 'harvest' not in record:
+        # Older frozen campaigns must still reproduce their original HTML byte for byte.
+        return label
+    key = record['harvest']
+    if key is None:
+        return label + ' · 通用采集' if label.startswith('DAT ') else label
+    if not isinstance(key, str) or len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
+        raise ValueError('invalid harvest fingerprint')
+    return label + ' · ' + HARVEST_PROFILES.get(key, '采集来源未核实')
 
 
 def _point(pos):
@@ -145,6 +170,7 @@ def capture(world, controllers=None, *, interval=1, until=None, every=1, seat=No
     run(world, controllers, interval=interval, until=until, sample=sample)
     record = dict(schema='sim.viewer.v1', mode=mode, hz=world.hz, interval=interval, every=every,
                   terrain=list(world.grid.rows), rules=world.rules.fingerprint,
+                  harvest=harvest_fingerprint(getattr(world, 'harvest', None)),
                   frames=frames, stop=(world.outcome or {}).get('status', 'sample') if seat is None else 'sample')
     if seat is None and world.outcome and world.outcome.get('winners'):
         record['winners'] = [str(k) for k in world.outcome['winners']]
@@ -309,7 +335,7 @@ def render(record):
     css = (HERE/'viewer.css').read_text(encoding='utf8')
     script = (HERE/'viewer.js').read_text(encoding='utf8')
     checksum = b64encode(sha256(script.encode()).digest()).decode('ascii')
-    tagged = dict(record, profile=PROFILES.get(record['rules'], '自定义规则 · 来源未核实'))
+    tagged = dict(record, profile=_source_label(record))
     payload = (_json(tagged).replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
                .replace('\u2028', r'\u2028').replace('\u2029', r'\u2029'))
     return (template.replace('__STYLE__', css).replace('__HASH__', checksum)

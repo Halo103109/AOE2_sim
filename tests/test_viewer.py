@@ -105,6 +105,44 @@ class ViewerTests(unittest.TestCase):
         args.highlights = False
         self.assertNotIn('winners', generate(args))
 
+    def test_harvest_settings_and_field_bindings_have_a_separate_identity(self):
+        from sim.harvest import default_config
+
+        def shot(config, seat=None):
+            w = World(Grid.plain(20, 12), [Slot(1), Slot(2)], limit_s=1, systems={'harvest': config})
+            w.spawn(1, 'villager', (3, 5))
+            w.spawn(2, 'villager', (17, 5))
+            return viewer.capture(w, seat=seat)
+
+        demo = shot({'farm_sources': {'farm': 'farm'}})
+        unbound = shot({})
+        self.assertIn('示例采集 · 无田地绑定', viewer.render(unbound))
+        self.assertIn('内置参考参数 · 示例采集', viewer.render(demo))
+        self.assertNotEqual(demo['harvest'], unbound['harvest'])
+        cfg = default_config()
+        cfg['farm_sources'] = {'farm': 'farm'}
+        self.assertEqual(demo['harvest'], shot(cfg, 1)['harvest'])
+        cfg['sources']['farm']['rate_multiplier'] = 1.25
+        changed = shot(cfg)
+        self.assertEqual(changed['rules'], demo['rules'])
+        self.assertNotEqual(changed['harvest'], demo['harvest'])
+        page = viewer.render(dict(changed, profile='my fake source'))
+        self.assertIn('采集来源未核实', page)
+        self.assertNotIn('my fake source', page)
+        self.assertNotIn('farm_sources', page)
+        with self.assertRaisesRegex(ValueError, 'harvest fingerprint'):
+            viewer.render(dict(changed, harvest='bad hash'))
+
+    def test_old_recording_is_distinct_from_disabled_harvest(self):
+        raw = viewer.capture(custom())
+        self.assertIsNone(raw['harvest'])
+        dat = next(k for k, v in viewer.PROFILES.items() if '常规转换档' in v)
+        changed = dict(raw, rules=dat)
+        self.assertIn('常规转换档 · 通用采集', viewer.render(changed))
+        del changed['harvest']
+        self.assertNotIn('常规转换档 · 通用采集', viewer.render(changed))
+        self.assertIn('常规转换档', viewer.render(changed))
+
     def test_rule_provenance_is_by_fingerprint_not_by_filename_or_label(self):
         original = viewer.capture(custom())
         self.assertIn('内置参考参数', viewer.render(original))
