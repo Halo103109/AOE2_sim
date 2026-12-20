@@ -412,6 +412,7 @@ def plan(w, u, moves):
 
 def _complete_tech(w, p, tech):
     before = p.types
+    before_supplies = p.supplies
     p.techs.append(tech.name)
     w._configure(p)
     if tech.new_age:
@@ -436,6 +437,9 @@ def _complete_tech(w, p, tech):
                     job.pop = pop
     w.peak_pop[p.slot.id] = max(w.peak_pop[p.slot.id], p.pop)
     w.event("researched", 0, owner=p.slot.id, item=tech.name, age=p.age)
+    harvest = _system(w, "harvest")
+    if harvest is not None:
+        harvest.on_supply_upgrade(w, p, tech.name, before_supplies, p.supplies)
 
 
 def produce(w):
