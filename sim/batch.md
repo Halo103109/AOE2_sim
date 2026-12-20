@@ -1,8 +1,8 @@
 # SIM-05 · CPU 批量运行与逐局校验
 
-[入口](batch.py) · [测试](tests/test_batch.py) · [原生批量测试](tests/test_batch_native.py) · [原生绑定](native/binding.md) · [模拟器](README.md)
+[入口](batch.py) · [测试](tests/test_batch.py) · [多模式测试](tests/test_batch_modes.py) · [原生批量测试](tests/test_batch_native.py) · [原生绑定](native/binding.md) · [模拟器](README.md)
 
-同一组任务可在一个进程内串行运行，也可由多个独立进程分局执行。每局重新初始化地图、席位、控制器、单位与随机流。普通对局和局部场景允许非对称组队，竞技场按左右两支编队设置。两个后端均使用同一模拟内核。校验只回答批量执行是否改变了结果。
+同一组任务可在一个进程内串行运行，也可由多个独立进程分局执行。每局重新初始化地图、席位、控制器、单位与随机流。支持竞技场（`arena`）、普通对局（`match`）、局部场景（`scenario`）、多人自选编成（`armies`，含编队行军）与三种海岸对抗（`coastal`：`lure` / `blockade` / `landing`）。所有后端共用同一模拟内核与各模式原生控制器。校验只回答批量执行是否改变了结果。
 
 ## 快速复现
 
@@ -50,9 +50,26 @@ if __name__ == "__main__":
 }
 ```
 
-- 每行 `id` 须为唯一非空字符串，也是两轮结果的配对键。缺少 ID、重复 ID、空表或非法并行度会拒绝整个批次。输出顺序遵循原表。每行的 `seed` 优先，缺省时使用场景种子或 0。换边必须另给 ID，竞技场或普通对局可设 `reverse`。局部场景需显式镜像地图和坐标。
-- `config` 分别对应 [Arena](arena.py)、[Match](match.py) 或 [sim.scenario.v1](scenario.py)。普通对局可在行级 `book` 传入开局配置对象，默认使用 [openings.json](openings.json)。结果采用统一的 [run.report](run.py) 字段，不含各模式额外的进度表。
-- `--rules` 指定默认规则。命名的 `profiles` 可用内嵌 `sim.rules.v1` 或相对任务表的 JSON 路径。Python 的 `rules` 和 `profiles` 也接受 `Rules` 实例。缺少兵种、开局不兼容、未知规则等会单独标记，绝不自动套回参考档。
+- 每行 `id` 须为唯一非空字符串，也是两轮结果的配对键。缺少 ID、重复 ID、空表或非法并行度会拒绝整个批次。输出顺序遵循原表。行级 `seed` 优先，缺省时：`scenario` 取 `config.seed` 或 `0`，`coastal` 沿用 `config.seed` 或 `CoastalConfig` 默认值（`41`），其余模式为 `0`。换边须另给 ID：`arena`、`match`、`armies` 通过行级 `reverse` 控制；`coastal` 若提供行级 `reverse` 则覆盖，否则保留 `config.reverse`（默认 `false`）；`scenario` 须显式镜像几何。
+- `config` 必须是内联 JSON 对象（不接受文件路径），分别对应 [Arena](arena.py)、[Match](match.py)、[sim.scenario.v1](scenario.py)、[sim.armies.v1](armies.py)（含席位 `formation` 编队与 `rotation` 轮换）或 [CoastalConfig](coastal.py)（`kind` 取 `lure` / `blockade` / `landing`，控制周期取 `interval_s`）。`armies` 与 `coastal` 直接复用各自 `setup` 与默认 `Limits()` 预检，不另做控制器或物理。`book` 仅允许在 `match` 模式作为内联对象传入，默认使用 [openings.json](openings.json)。结果采用统一的 [run.report](run.py) 字段，不含各模式额外的进度表。
+- `--rules` 指定默认规则。命名的 `profiles` 可用内嵌 `sim.rules.v1` 或相对任务表的 JSON 路径。Python 的 `rules` 和 `profiles` 也接受 `Rules` 实例。缺少兵种、开局不兼容、未知模式/参数、非法 `interval` 对齐、超预算或未知规则会按单行 `unsupported` 隔离报告，绝不自动套回参考档或取消同批其他任务。
+
+`armies` 与 `coastal` 行示例（`config` 为内联对象）：
+
+```json
+{
+  "schema": "sim.batch.v1",
+  "jobs": [
+    {"id": "armies-2v1-rev", "mode": "armies", "seed": 7, "reverse": true,
+     "config": {"schema": "sim.armies.v1", "limit_s": 24, "interval": 1,
+                "seats": [{"id": 2, "team": 1, "roster": "pikeman:4"},
+                          {"id": 5, "team": 1, "formation": "line", "roster": "archer:4"},
+                          {"id": 9, "team": 2, "tactic": "focus", "roster": "knight:4"}]}},
+    {"id": "coastal-landing", "mode": "coastal", "seed": 67, "reverse": false,
+     "config": {"kind": "landing", "limit_s": 30, "interval_s": 1.0}}
+  ]
+}
+```
 
 ## 可选本地原生内核
 
@@ -68,7 +85,7 @@ if __name__ == "__main__":
 
 ### 不支持的模式与限制
 
-- `sim.batch` 仅支持 `arena`、`match`、`scenario` 三种批处理模式，不支持未知模式，也不覆盖 `sim.session` 交互/回放会话、`sim.per` 独立入口或 `sim.viewer` 观战界面。
+- `sim.batch` 仅支持 `arena`、`match`、`scenario`、`armies`、`coastal` 五种内联 JSON 批处理模式，不支持未知模式或以文件路径作为 `config` / `book` 的隐式输入，也不覆盖 `sim.session` 交互/回放会话、`sim.per` 独立入口、`sim.viewer` 观战界面或 `sim.matrix` 矩阵自动展开。
 - 不支持在任务表、单局 JSON、场景/回放数据或环境变量中声明原生库路径；不支持相对路径、裸库名、网络路径（`//...`、`\\...`）、`bytes`、空串、含 NUL 路径、自动搜索库路径或装载失败静默回退。
 - 不支持 `pickle` 或跨进程传递 `NativeAPI` / `ctypes.CDLL` 对象；未显式传入 `native_library` 时，`workers>1`（`spawn`）不会继承父进程外部的 `with use_native(...)` 上下文。
 - 主模拟循环对 `sim.native` 的实际接线由主控独立推进；在未接线前，启用原生库时 `summary["native_calls"]` 反映实际触发次数（默认全为 0）。
