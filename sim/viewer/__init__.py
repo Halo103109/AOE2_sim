@@ -13,7 +13,10 @@ from ..run import run
 HERE = Path(__file__).resolve().parent
 MAX_BYTES = 64 * 1024 * 1024
 # Keys identify normalized rule content. Paths and user-supplied labels do not prove provenance.
+WORK_RULES = '4da297de72422d480e791b3e7b696edd29ec0d380149ddc7995cdaa1b4d97ed4'
+WORK_HARVEST = 'c590d0dcf8065ef53f319920172672d36c29784f69325f3007e50ddb970bf9ab'
 PROFILES = {
+    WORK_RULES: 'DAT 188329 · 工种转换档',
     'f78108ffa1e8861df764187050b287775558f6647a0fa1d6cd5e5069215e2fd4': '内置参考参数',
     '24ddde3f958eca968e93975b2f2f37be3dfd255d7c7562459f721c00cb6d9583': '内置扩展示例',
     '95514f8a1d7b4049c8109f4c6c197150ff1719f184c678ccf2ae66365916dadc': 'DAT 188329 · 常规转换档',
@@ -45,6 +48,8 @@ def _source_label(record):
         return label + ' · 通用采集' if label.startswith('DAT ') else label
     if not isinstance(key, str) or len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
         raise ValueError('invalid harvest fingerprint')
+    if key == WORK_HARVEST and rules == WORK_RULES:
+        return label + ' · 工种采集 · 待实机校准'
     return label + ' · ' + HARVEST_PROFILES.get(key, '采集来源未核实')
 
 

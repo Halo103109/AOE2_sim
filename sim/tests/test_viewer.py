@@ -133,6 +133,17 @@ class ViewerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'harvest fingerprint'):
             viewer.render(dict(changed, harvest='bad hash'))
 
+    def test_work_profile_needs_both_verified_inputs(self):
+        base = viewer.capture(custom())
+        row = dict(base, rules=viewer.WORK_RULES, harvest=viewer.WORK_HARVEST)
+        self.assertIn('DAT 188329 · 工种转换档 · 工种采集 · 待实机校准', viewer.render(row))
+        for rule in (base['rules'], '0' * 64):
+            wrong = viewer.render(dict(row, rules=rule))
+            self.assertIn('采集来源未核实', wrong)
+            self.assertNotIn('工种采集', wrong)
+        self.assertIn('工种转换档 · 采集来源未核实', viewer.render(dict(row, harvest='1' * 64)))
+        self.assertNotIn('工种采集', viewer.render(dict(row, harvest=None)))
+
     def test_old_recording_is_distinct_from_disabled_harvest(self):
         raw = viewer.capture(custom())
         self.assertIsNone(raw['harvest'])
