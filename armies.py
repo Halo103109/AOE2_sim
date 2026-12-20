@@ -13,12 +13,15 @@ import json
 from math import ceil, cos, floor, hypot, isfinite, sin, sqrt, tau
 from pathlib import Path
 import sys
+from typing import NamedTuple
 
 from .combat import can_target, separation
+from .formations import Formation, SHAPES
 from .map import Grid
 from .model import Order, Slot
 from .rules import Rules, digest, integer, number
 from .run import run
+from .session.codec import Limits, ReplayError
 from .world import World
 
 SCHEMA = "sim.armies.v1"
@@ -29,6 +32,11 @@ VICTORIES = ("last_standing", "conquest", "sandbox")
 _MEDIA = ("land", "water")
 _Q = 1 << 28
 _EDGE = 0.0625  # exact 1/16 tile margin for bit-exact horizontal reflection
+
+
+class _Pt(NamedTuple):
+    x: float
+    y: float
 
 
 def _is_point(value):
@@ -119,6 +127,30 @@ def _parse_seat_pos(value):
     raise ValueError("seat pos must be [x, y] or a non-empty mapping of 'land'/'water' to [x, y]")
 
 
+def _parse_formation(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value not in SHAPES:
+            raise ValueError(f"unknown formation shape {value!r}; expected one of {SHAPES}")
+        return dict(shape=value, spacing=1.0)
+    if isinstance(value, dict):
+        allowed = {"shape", "spacing"}
+        unknown = set(value) - allowed
+        if unknown:
+            raise ValueError(f"unknown formation options: {sorted(unknown)}")
+        if not value:
+            raise ValueError("formation must specify shape or spacing")
+        shape = value.get("shape", "line")
+        if not isinstance(shape, str) or shape not in SHAPES:
+            raise ValueError(f"unknown formation shape {shape!r}; expected one of {SHAPES}")
+        spacing = value.get("spacing", 1.0)
+        if type(spacing) not in (int, float) or not isfinite(spacing) or spacing <= 0:
+            raise ValueError(f"formation spacing must be a finite number > 0, got {spacing!r}")
+        return dict(shape=shape, spacing=float(spacing))
+    raise ValueError("formation must be a shape name or {shape, spacing} object")
+
+
 def _parse_units(rows, rules):
     if rows is None:
         return ()
@@ -186,7 +218,9 @@ def load(source):
     return data
 
 
-def _parse_config(config, rules, rotation_override=None):
+def _parse_config(config, rules, rotation_override=None, limits=None):
+    if limits is not None and not isinstance(limits, Limits):
+        raise TypeError("limits must be a Limits instance")
     if not isinstance(config, dict):
         raise ValueError("armies config must be a dict")
     allowed = {"schema", "map", "seats", "limit_s", "hz", "interval", "jitter", "rotation", "victory"}
@@ -199,6 +233,8 @@ def _parse_config(config, rules, rotation_override=None):
 
     limit_s = number(config.get("limit_s", 180), 0.001)
     hz = integer(config.get("hz", 4), 1)
+    if not isfinite(limit_s * hz):
+        raise ValueError("limit_s * hz must be finite")
     interval = number(config.get("interval", 1.0), 0.001)
     every = ceil(interval * hz - 1e-10)
     if abs(every / hz - interval) > 1e-8:
@@ -214,7 +250,10 @@ def _parse_config(config, rules, rotation_override=None):
     raw_seats = config.get("seats")
     if not isinstance(raw_seats, (list, tuple)) or len(raw_seats) < 2:
         raise ValueError("seats must be a list of at least two seat definitions")
-    seat_allowed = {"id", "team", "age", "techs", "tactic", "roster", "units", "pos"}
+    if limits is not None and len(raw_seats) > limits.entities:
+        raise ReplayError("armies exceeds entity budget")
+    total_entities = len(raw_seats)
+    seat_allowed = {"id", "team", "age", "techs", "tactic", "roster", "units", "pos", "formation"}
     seats = []
     seen_ids = set()
     media = set()
@@ -248,19 +287,38 @@ def _parse_config(config, rules, rotation_override=None):
         tactic = row.get("tactic", "charge")
         if tactic not in TACTICS:
             raise ValueError(f"unknown tactic {tactic!r}")
-        roster = _parse_roster(row.get("roster"))
-        for kind, _ in roster:
+        raw_roster = row.get("roster")
+        if limits is not None:
+            if isinstance(raw_roster, str) and raw_roster.count(",") >= limits.entities:
+                raise ReplayError("armies exceeds entity budget")
+            if isinstance(raw_roster, (dict, list, tuple)) and len(raw_roster) > limits.entities:
+                raise ReplayError("armies exceeds entity budget")
+        roster = _parse_roster(raw_roster)
+        for kind, count in roster:
             if kind not in rules.types:
                 raise ValueError(f"unknown unit type {kind!r}")
             if rules.types[kind].footprint:
                 raise ValueError(f"expected mobile unit in roster, got structure {kind!r}; use units")
             media.add(rules.types[kind].medium)
-        units = _parse_units(row.get("units"), rules)
+            if limits is not None:
+                total_entities += count
+                if total_entities > limits.entities:
+                    raise ReplayError("armies exceeds entity budget")
+        raw_units = row.get("units")
+        if limits is not None and isinstance(raw_units, (list, tuple)) and len(raw_units) > limits.entities:
+            raise ReplayError("armies exceeds entity budget")
+        units = _parse_units(raw_units, rules)
         for u in units:
             media.add(rules.types[u["kind"]].medium)
+            if limits is not None:
+                per_unit = 2 if (not u["foundation"] and u["kind"] in rules.supplies) else 1
+                total_entities += u["count"] * per_unit
+                if total_entities > limits.entities:
+                    raise ReplayError("armies exceeds entity budget")
         if not roster and not units:
             raise ValueError(f"seat {sid} must specify at least one unit in roster or units")
         pos = _parse_seat_pos(row.get("pos"))
+        formation = _parse_formation(row.get("formation"))
         seats.append(
             dict(
                 id=sid,
@@ -271,6 +329,7 @@ def _parse_config(config, rules, rotation_override=None):
                 roster=roster,
                 units=units,
                 pos=pos,
+                formation=formation,
             )
         )
 
@@ -299,6 +358,10 @@ def _parse_config(config, rules, rotation_override=None):
             raise ValueError("rows can only be used with custom terrain")
         if any(k in map_cfg for k in ("width", "height", "water_y")):
             raise ValueError("custom map rows cannot be combined with width, height, or water_y")
+        if not isinstance(rows, (list, tuple)) or not rows or not isinstance(rows[0], str) or not rows[0]:
+            raise ValueError("map must be rectangular with '.', '~' or '#'")
+        if limits is not None:
+            limits.grid(len(rows[0]), len(rows))
         grid_preview = Grid(rows)
         rows = grid_preview.rows
         width = height = water_y = None
@@ -390,6 +453,8 @@ def _export_config(parsed):
                 row["pos"] = list(s["pos"]["*"])
             else:
                 row["pos"] = {k: list(v) for k, v in s["pos"].items()}
+        if s["formation"] is not None:
+            row["formation"] = dict(s["formation"])
         seats_doc.append(row)
     return dict(
         schema=SCHEMA,
@@ -417,17 +482,37 @@ def _formation_queue(seat, rules):
     return groups
 
 
+def _formation_metrics_from_stats(count, max_r, jitter):
+    if not count:
+        return 0.0, 1.1, 1, 0
+    step = max(1.1, 2 * max_r + 2 * jitter + 0.06)
+    files = max(1, ceil(sqrt(count * 2)))
+    depths = ceil(count / files)
+    half_x = (depths - 1) * step / 2 + max_r + jitter + 0.6
+    half_y = (files - 1) * step / 2 + max_r + jitter + 0.6
+    return max(half_x, half_y), step, files, depths
+
+
 def _formation_metrics(entries, rules, jitter):
     if not entries:
         return 0.0, 1.1, 1, 0
     max_r = max(rules.types[k].radius for k, _, _ in entries)
-    step = max(1.1, 2 * max_r + 2 * jitter + 0.06)
-    n = len(entries)
-    files = max(1, ceil(sqrt(n * 2)))
-    depths = ceil(n / files)
-    half_x = (depths - 1) * step / 2 + max_r + jitter + 0.6
-    half_y = (files - 1) * step / 2 + max_r + jitter + 0.6
-    return max(half_x, half_y), step, files, depths
+    return _formation_metrics_from_stats(len(entries), max_r, jitter)
+
+
+def _seat_medium_stats(seat, rules):
+    counts = {"land": 0, "water": 0}
+    max_r = {"land": 0.0, "water": 0.0}
+    for kind, count in seat["roster"]:
+        spec = rules.types[kind]
+        counts[spec.medium] += count
+        max_r[spec.medium] = max(max_r[spec.medium], spec.radius)
+    for u in seat["units"]:
+        if u["pos"] is None and u["offset"] is None:
+            spec = rules.types[u["kind"]]
+            counts[spec.medium] += u["count"]
+            max_r[spec.medium] = max(max_r[spec.medium], spec.radius)
+    return counts, max_r
 
 
 def _nearest_open(grid, point, medium, avoid=frozenset(), facing=1):
@@ -447,16 +532,22 @@ def _nearest_open(grid, point, medium, avoid=frozenset(), facing=1):
     return best
 
 
-def _build_grid_and_anchors(parsed, rules):
+def _build_grid_and_anchors(parsed, rules, limits=None):
     """Build canonical (un-reversed) Grid and per-seat public anchors (after rotation)."""
     mcfg = parsed["map"]
     seats = parsed["seats"]
     n = len(seats)
     jitter = parsed["jitter"]
 
-    queues = [_formation_queue(s, rules) for s in seats]
-    land_r = max((_formation_metrics(q["land"], rules, jitter)[0] for q in queues), default=0.0)
-    water_r = max((_formation_metrics(q["water"], rules, jitter)[0] for q in queues), default=0.0)
+    stats = [_seat_medium_stats(s, rules) for s in seats]
+    land_r = max(
+        (_formation_metrics_from_stats(c["land"], r["land"], jitter)[0] for c, r in stats),
+        default=0.0,
+    )
+    water_r = max(
+        (_formation_metrics_from_stats(c["water"], r["water"], jitter)[0] for c, r in stats),
+        default=0.0,
+    )
     max_r = max(land_r, water_r, 1.5)
     margin = max(6, ceil(max_r) + 3)
 
@@ -473,13 +564,22 @@ def _build_grid_and_anchors(parsed, rules):
                 ext_x = max(ext_x, u["pos"][0] + pad)
                 ext_y = max(ext_y, u["pos"][1] + pad)
 
+    def _ceil_dim(value):
+        if not isfinite(value):
+            if limits is not None:
+                raise ReplayError("map exceeds cell budget")
+            raise ValueError("map dimensions overflow")
+        return ceil(value)
+
     terrain = mcfg["terrain"]
     if terrain == "custom":
+        if limits is not None:
+            limits.grid(len(mcfg["rows"][0]), len(mcfg["rows"]))
         grid0 = Grid(mcfg["rows"])
     elif terrain == "shore":
         default_spacing = max(14, ceil(2 * max_r + 6))
         spacing = mcfg["spacing"] if mcfg["spacing"] is not None else default_spacing
-        default_w = max(2 * margin + ceil((n - 1) * spacing), ceil(ext_x))
+        default_w = max(2 * margin + _ceil_dim((n - 1) * spacing), _ceil_dim(ext_x))
         if default_w % 2:
             default_w += 1
         half_land = max(8, ceil(land_r) + 4)
@@ -490,7 +590,9 @@ def _build_grid_and_anchors(parsed, rules):
             water_y = mcfg["water_y"] if mcfg["water_y"] is not None else height // 2
         else:
             water_y = mcfg["water_y"] if mcfg["water_y"] is not None else half_land
-            height = max(water_y + half_water, ceil(ext_y))
+            height = max(water_y + half_water, _ceil_dim(ext_y))
+        if limits is not None:
+            limits.grid(width, height)
         if not 1 <= water_y < height:
             raise ValueError("shore terrain requires 1 <= water_y < height")
         grid0 = Grid.plain(width, height, water_y=water_y)
@@ -499,11 +601,11 @@ def _build_grid_and_anchors(parsed, rules):
         spacing = mcfg["spacing"] if mcfg["spacing"] is not None else default_spacing
         if n == 2:
             radius = spacing / 2
-            auto_w = max(2 * ceil(radius + margin), ceil(ext_x))
-            auto_h = max(2 * margin + 4, ceil(ext_y))
+            auto_w = max(2 * _ceil_dim(radius + margin), _ceil_dim(ext_x))
+            auto_h = max(2 * margin + 4, _ceil_dim(ext_y))
         else:
             radius = spacing / (2 * sin(tau / (2 * n)))
-            side = max(2 * (ceil(radius) + margin), ceil(ext_x), ceil(ext_y))
+            side = max(2 * (_ceil_dim(radius) + margin), _ceil_dim(ext_x), _ceil_dim(ext_y))
             auto_w = auto_h = side
         if auto_w % 2:
             auto_w += 1
@@ -511,7 +613,11 @@ def _build_grid_and_anchors(parsed, rules):
             auto_h += 1
         width = mcfg["width"] if mcfg["width"] is not None else auto_w
         height = mcfg["height"] if mcfg["height"] is not None else auto_h
+        if limits is not None:
+            limits.grid(width, height)
         grid0 = Grid.plain(width, height, water_y=0 if terrain == "water" else None)
+
+    queues = [_formation_queue(s, rules) for s in seats]
 
     W, H = grid0.width, grid0.height
     cx, cy = W / 2, H / 2
@@ -738,16 +844,28 @@ def _place_formation(grid0, seat_id, entries, anchor, facing0, rules, jitter, rn
 class _ArmyController:
     """Fog-of-war compliant tactical controller using only public terrain, public anchors, and View."""
 
-    def __init__(self, grid_rows, public_types, own_types, tactic, waypoints, facing):
+    def __init__(self, grid_rows, rules, tactic, waypoints, facing, formation=None):
         self.grid = Grid(grid_rows)
-        self.public_types = public_types
-        self.own_types = own_types
+        self.rules = rules
         self.tactic = tactic
         self.waypoints = {m: tuple(pts) for m, pts in waypoints.items()}
         self.facing = facing
+        self.formation = None if formation is None else dict(formation)
         self.cursor = {m: 0 for m in _MEDIA}
+        self._profile_key = None
+        self._own_types = None
+        self._formations = {m: None for m in _MEDIA}
+        self._march_target = {m: None for m in _MEDIA}
+        self._marching = {m: frozenset() for m in _MEDIA}
 
-    def _active_rally(self, medium, own_units, visible_enemies):
+    def _own_types_for(self, view):
+        key = (view.civ, view.techs)
+        if key != self._profile_key:
+            self._own_types = self.rules.profile(*key)[0]
+            self._profile_key = key
+        return self._own_types
+
+    def _active_rally(self, medium, own_units, visible_enemies, own_types, waiting=frozenset()):
         pts = self.waypoints.get(medium)
         if not pts:
             return None
@@ -755,11 +873,13 @@ class _ArmyController:
         target = pts[idx]
         if len(pts) > 1 and not visible_enemies:
             for u in own_units:
-                s = self.own_types[u.kind]
+                s = own_types[u.kind]
                 if s.medium != medium or not s.speed:
                     continue
                 d = hypot(u.pos[0] - target[0], u.pos[1] - target[1])
-                if d <= max(2.5, s.sight * 0.55) or (u.order.verb == "guard" and d <= max(4.0, s.sight)):
+                if d <= max(2.5, s.sight * 0.55) or (
+                    u.id not in waiting and u.order.verb == "guard" and d <= max(4.0, s.sight)
+                ):
                     idx = (idx + 1) % len(pts)
                     self.cursor[medium] = idx
                     target = pts[idx]
@@ -781,119 +901,270 @@ class _ArmyController:
                 return pt
         return None
 
+    def _cross_medium_engageable(self, target_pos, spec, target_footprint=0):
+        if spec.reach < 1 and not target_footprint:
+            return False
+        tx, ty = target_pos
+        span = spec.reach + (0.0 if spec.footprint else spec.radius) + (
+            target_footprint / 2 if target_footprint else 0.5
+        ) + 0.5
+        x0 = max(0, floor(tx - span) - 1)
+        x1 = min(self.grid.width - 1, ceil(tx + span))
+        y0 = max(0, floor(ty - span) - 1)
+        y1 = min(self.grid.height - 1, ceil(ty + span))
+        r2 = span * span
+        for gy in range(y0, y1 + 1):
+            for gx in range(x0, x1 + 1):
+                if self.grid.open(gx, gy, spec.medium):
+                    dx = (gx + 0.5) - tx
+                    dy = (gy + 0.5) - ty
+                    if dx * dx + dy * dy <= r2:
+                        return True
+        return False
+
+    def _stationary_action(self, u, s, pool):
+        public_types = self.rules.types
+        action = Order(u.id, "guard")
+        if not s.speed and self.tactic in ("focus", "kite") and pool and s.attack:
+            # Armed stationary structures may focus-fire an enemy already within weapon range.
+            in_range = []
+            for c in pool:
+                cs = public_types[c.kind]
+                d = separation(_Pt(*u.pos), _Pt(*c.pos), s, cs)
+                if s.minimum <= d <= s.reach + 1e-8:
+                    in_range.append((d, c))
+            if in_range:
+                _, best = min(
+                    in_range,
+                    key=lambda item: (
+                        0 if (public_types[item[1].kind].attack > 0 or not public_types[item[1].kind].footprint) else 1,
+                        item[1].hp,
+                        item[0],
+                        item[1].id,
+                    ),
+                )
+                action = Order(u.id, "attack", best.id)
+        return action
+
+    def _tactical_action(self, u, s, view, pool, mem, rally, *, reset_assault=False):
+        public_types = self.rules.types
+        if self.tactic != "charge" and pool and s.attack:
+            def dist_to(o):
+                return hypot(o.pos[0] - u.pos[0], o.pos[1] - u.pos[1])
+
+            def target_key(c):
+                cs = public_types[c.kind]
+                if s.group == "siege":
+                    priority = 0 if cs.footprint else 1
+                else:
+                    priority = 0 if (cs.attack > 0 or not cs.footprint) else 1
+                d = dist_to(c)
+                return (priority, max(0.0, d - s.reach - 1.0), c.hp, d, c.id)
+
+            target = min(pool, key=target_key)
+            action = Order(u.id, "attack", target.id)
+            if self.tactic == "kite" and s.reach > 1 and u.ready > view.tick:
+                nearest = min(pool, key=lambda c: (dist_to(c), c.id))
+                if 0.01 < dist_to(nearest) < s.reach:
+                    retreat = self._kite_point(u, nearest, s)
+                    if retreat is not None:
+                        action = Order(u.id, "move", point=retreat)
+            return action
+        if pool:
+            if u.order.verb == "assault" and not reset_assault:
+                return u.order
+            nearest = min(
+                pool,
+                key=lambda c: (hypot(c.pos[0] - u.pos[0], c.pos[1] - u.pos[1]), c.id),
+            )
+            dest = nearest.pos
+            if not self.grid.allows(dest, s.medium):
+                dest = _nearest_open(self.grid, dest, s.medium, facing=self.facing) or rally
+            return (
+                Order(u.id, "assault", point=_quantize_point(dest, self.grid.width, self.facing))
+                if dest is not None
+                else Order(u.id, "guard")
+            )
+        if mem:
+            best_mem = min(
+                mem,
+                key=lambda c: (-c.tick, hypot(c.pos[0] - u.pos[0], c.pos[1] - u.pos[1]), c.id),
+            )
+            dest = best_mem.pos
+            if not self.grid.allows(dest, s.medium):
+                dest = _nearest_open(self.grid, dest, s.medium, facing=self.facing) or rally
+            return (
+                Order(u.id, "assault", point=_quantize_point(dest, self.grid.width, self.facing))
+                if dest is not None
+                else Order(u.id, "guard")
+            )
+        if rally is not None:
+            return Order(u.id, "assault", point=rally)
+        return Order(u.id, "guard")
+
     def __call__(self, view):
+        public_types = self.rules.types
+        own_types = self._own_types_for(view)
         enemies = [c for c in view.visible if c.owner not in view.allies]
         remembered = [c for c in view.memory if c.owner not in view.allies]
-        rally_cache = {}
         pool_cache = {}
         mem_cache = {}
+
+        def target_pools(spec):
+            key = (spec.medium, spec.reach >= 1)
+            if key not in pool_cache:
+                pool_cache[key] = [
+                    c for c in enemies if can_target(spec, public_types[c.kind])
+                ]
+                mem_cache[key] = [
+                    c for c in remembered if can_target(spec, public_types[c.kind])
+                ]
+            return pool_cache[key], mem_cache[key]
+
+        if self.formation is None:
+            rally_cache = {}
+            for u in view.own:
+                if u.inside or not u.finished:
+                    continue
+                s = own_types[u.kind]
+                pool, mem = target_pools(s)
+
+                if self.tactic == "guard" or not s.speed:
+                    action = self._stationary_action(u, s, pool)
+                    if u.order != action:
+                        yield action
+                    continue
+
+                if s.medium not in rally_cache:
+                    rally_cache[s.medium] = self._active_rally(s.medium, view.own, pool, own_types)
+                rally = rally_cache[s.medium]
+                action = self._tactical_action(u, s, view, pool, mem, rally)
+                if u.order != action:
+                    yield action
+            return
+
+        # Formation-enabled mode: stationary/guard units keep tactical defense; mobile units
+        # march in per-medium Formations and hand off to real tactics on arrival or contact.
+        mobile_by_medium = {m: [] for m in _MEDIA}
+        unit_pool = {}
+        unit_mem = {}
+        cross_cache = {}
+
+        def engageable(contact, spec):
+            cs = public_types[contact.kind]
+            if cs.medium == spec.medium:
+                return True
+            ckey = (contact.pos, spec.medium, spec.reach, spec.radius, cs.footprint)
+            if ckey not in cross_cache:
+                cross_cache[ckey] = self._cross_medium_engageable(contact.pos, spec, cs.footprint)
+            return cross_cache[ckey]
 
         for u in view.own:
             if u.inside or not u.finished:
                 continue
-            s = self.own_types[u.kind]
-            key = (s.medium, s.reach >= 1)
-            if key not in pool_cache:
-                pool_cache[key] = [
-                    c for c in enemies if can_target(s, self.public_types[c.kind])
-                ]
-                mem_cache[key] = [
-                    c for c in remembered if can_target(s, self.public_types[c.kind])
-                ]
-            pool = pool_cache[key]
-            mem = mem_cache[key]
-
+            s = own_types[u.kind]
+            pool, mem = target_pools(s)
             if self.tactic == "guard" or not s.speed:
-                action = Order(u.id, "guard")
-                if not s.speed and self.tactic in ("focus", "kite") and pool and s.attack:
-                    # Armed stationary structures may focus-fire an enemy already within weapon range.
-                    in_range = []
-                    for c in pool:
-                        cs = self.public_types[c.kind]
-                        d = separation(
-                            type("_P", (), {"x": u.pos[0], "y": u.pos[1]})(),
-                            type("_P", (), {"x": c.pos[0], "y": c.pos[1]})(),
-                            s,
-                            cs,
-                        )
-                        if s.minimum <= d <= s.reach + 1e-8:
-                            in_range.append((d, c))
-                    if in_range:
-                        _, best = min(
-                            in_range,
-                            key=lambda item: (
-                                0 if (self.public_types[item[1].kind].attack > 0 or not self.public_types[item[1].kind].footprint) else 1,
-                                item[1].hp,
-                                item[0],
-                                item[1].id,
-                            ),
-                        )
-                        action = Order(u.id, "attack", best.id)
+                action = self._stationary_action(u, s, pool)
                 if u.order != action:
                     yield action
                 continue
+            mobile_by_medium[s.medium].append(u)
+            unit_pool[u.id] = [c for c in pool if engageable(c, s)]
+            unit_mem[u.id] = [c for c in mem if engageable(c, s)]
 
-            if s.medium not in rally_cache:
-                rally_cache[s.medium] = self._active_rally(s.medium, view.own, pool)
-            rally = rally_cache[s.medium]
+        if self.tactic == "guard":
+            return
 
-            if self.tactic != "charge" and pool and s.attack:
-                def dist_to(o):
-                    return hypot(o.pos[0] - u.pos[0], o.pos[1] - u.pos[1])
+        for medium in _MEDIA:
+            group = mobile_by_medium[medium]
+            if not group:
+                self._formations[medium] = None
+                self._march_target[medium] = None
+                self._marching[medium] = frozenset()
+                continue
 
-                def target_key(c):
-                    cs = self.public_types[c.kind]
-                    if s.group == "siege":
-                        priority = 0 if cs.footprint else 1
-                    else:
-                        priority = 0 if (cs.attack > 0 or not cs.footprint) else 1
-                    d = dist_to(c)
-                    return (priority, max(0.0, d - s.reach - 1.0), c.hp, d, c.id)
+            any_visible = any(bool(unit_pool[u.id]) for u in group)
+            prev_form = self._formations[medium]
+            prev_waiting = prev_form.waiting if prev_form is not None else frozenset()
+            rally = self._active_rally(medium, view.own, any_visible, own_types, waiting=prev_waiting)
 
-                target = min(pool, key=target_key)
-                action = Order(u.id, "attack", target.id)
-                if self.tactic == "kite" and s.reach > 1 and u.ready > view.tick:
-                    nearest = min(pool, key=lambda c: (dist_to(c), c.id))
-                    if 0.01 < dist_to(nearest) < s.reach:
-                        retreat = self._kite_point(u, nearest, s)
-                        if retreat is not None:
-                            action = Order(u.id, "move", point=retreat)
-            elif pool:
-                if u.order.verb == "assault":
-                    action = u.order
-                else:
-                    nearest = min(
-                        pool,
-                        key=lambda c: (hypot(c.pos[0] - u.pos[0], c.pos[1] - u.pos[1]), c.id),
-                    )
-                    dest = nearest.pos
-                    if not self.grid.allows(dest, s.medium):
-                        dest = _nearest_open(self.grid, dest, s.medium, facing=self.facing) or rally
-                    action = (
-                        Order(u.id, "assault", point=_quantize_point(dest, self.grid.width, self.facing))
-                        if dest is not None
-                        else Order(u.id, "guard")
-                    )
-            elif mem:
-                best_mem = min(
-                    mem,
-                    key=lambda c: (-c.tick, hypot(c.pos[0] - u.pos[0], c.pos[1] - u.pos[1]), c.id),
-                )
-                dest = best_mem.pos
-                if not self.grid.allows(dest, s.medium):
-                    dest = _nearest_open(self.grid, dest, s.medium, facing=self.facing) or rally
-                action = (
-                    Order(u.id, "assault", point=_quantize_point(dest, self.grid.width, self.facing))
-                    if dest is not None
-                    else Order(u.id, "guard")
-                )
-            elif rally is not None:
-                action = Order(u.id, "assault", point=rally)
+            if rally is None:
+                marching = []
+                tactical = list(group)
             else:
-                action = Order(u.id, "guard")
+                marching = [u for u in group if not unit_pool[u.id] and not unit_mem[u.id]]
+                tactical = [u for u in group if unit_pool[u.id] or unit_mem[u.id]]
 
-            if u.order != action:
-                yield action
+            prev_marching = self._marching[medium]
+            arrived_hold = []
+
+            if marching:
+                marching_ids = [u.id for u in marching]
+                form = self._formations[medium]
+                if (
+                    form is not None
+                    and self._march_target[medium] == rally
+                    and set(form.members) == set(marching_ids)
+                    and form.arrived(view)
+                ):
+                    pts = self.waypoints.get(medium, ())
+                    if len(pts) > 1:
+                        idx = (self.cursor[medium] + 1) % len(pts)
+                        self.cursor[medium] = idx
+                        rally = pts[idx]
+                        form.set_destination(rally)
+                        self._march_target[medium] = rally
+                    else:
+                        arrived_hold = marching
+                        marching = []
+                        self._formations[medium] = None
+                        self._march_target[medium] = None
+                        self._marching[medium] = frozenset()
+
+                if marching:
+                    if form is None:
+                        form = Formation(
+                            self.rules,
+                            self.grid.rows,
+                            marching_ids,
+                            rally,
+                            shape=self.formation["shape"],
+                            verb="assault",
+                            spacing=self.formation["spacing"],
+                            facing=self.facing,
+                        )
+                        self._formations[medium] = form
+                        self._march_target[medium] = rally
+                    elif self._march_target[medium] != rally:
+                        form.set_destination(rally)
+                        self._march_target[medium] = rally
+                    for cmd in form.update(view, actors=marching_ids):
+                        yield cmd
+                    self._marching[medium] = frozenset(marching_ids)
+            else:
+                self._formations[medium] = None
+                self._march_target[medium] = None
+                self._marching[medium] = frozenset()
+
+            for u in arrived_hold:
+                action = Order(u.id, "guard")
+                if u.order != action:
+                    yield action
+
+            for u in tactical:
+                s = own_types[u.kind]
+                action = self._tactical_action(
+                    u,
+                    s,
+                    view,
+                    unit_pool[u.id],
+                    unit_mem[u.id],
+                    rally,
+                    reset_assault=(u.id in prev_marching),
+                )
+                if u.order != action:
+                    yield action
 
 
 def _build_waypoints(grid0, anchors0, seats, slots_by_id, facing0_by_id, reverse):
@@ -956,13 +1227,15 @@ def _build_waypoints(grid0, anchors0, seats, slots_by_id, facing0_by_id, reverse
     return waypoints_by_seat
 
 
-def _setup_internal(config, *, seed=0, rules=None, reverse=False, trace=False, rotation=None):
+def _setup_internal(
+    config, *, seed=0, rules=None, reverse=False, trace=False, rotation=None, limits=None
+):
     if type(reverse) is not bool or type(trace) is not bool:
         raise ValueError("reverse and trace must be boolean")
     integer(seed)
     rules = rules or Rules.load()
-    parsed = _parse_config(config, rules, rotation_override=rotation)
-    grid0, anchors0, queues = _build_grid_and_anchors(parsed, rules)
+    parsed = _parse_config(config, rules, rotation_override=rotation, limits=limits)
+    grid0, anchors0, queues = _build_grid_and_anchors(parsed, rules, limits=limits)
     W = grid0.width
     cx = W / 2
     seats = parsed["seats"]
@@ -999,9 +1272,11 @@ def _setup_internal(config, *, seed=0, rules=None, reverse=False, trace=False, r
     for s in seats:
         sid = s["id"]
         f0 = facing0_by_id[sid]
-        p_types = w.players[sid].types
+        player = w.players[sid]
+        p_types = player.types
         for u in s["units"]:
-            spec = p_types[u["kind"]]
+            resolved_kind = player.aliases.get(u["kind"], u["kind"])
+            spec = p_types[resolved_kind]
             if not spec.footprint:
                 continue
             if u["pos"] is not None:
@@ -1024,9 +1299,11 @@ def _setup_internal(config, *, seed=0, rules=None, reverse=False, trace=False, r
     for s in seats:
         sid = s["id"]
         f0 = facing0_by_id[sid]
-        p_types = w.players[sid].types
+        player = w.players[sid]
+        p_types = player.types
         for u in s["units"]:
-            spec = p_types[u["kind"]]
+            resolved_kind = player.aliases.get(u["kind"], u["kind"])
+            spec = p_types[resolved_kind]
             if spec.footprint or (u["pos"] is None and u["offset"] is None):
                 continue
             if u["pos"] is not None:
@@ -1051,14 +1328,16 @@ def _setup_internal(config, *, seed=0, rules=None, reverse=False, trace=False, r
     for s, q in zip(seats, queues):
         sid = s["id"]
         f0 = facing0_by_id[sid]
-        p_types = w.players[sid].types
+        player = w.players[sid]
+        p_types = player.types
         rng = w.rng(f"formation:{sid}")
         for medium in _MEDIA:
             entries = q[medium]
             if not entries:
                 continue
             for kind, hp, _ in entries:
-                spec = p_types[kind]
+                resolved_kind = player.aliases.get(kind, kind)
+                spec = p_types[resolved_kind]
                 if hp is not None and not 0 < hp <= spec.hp:
                     raise ValueError(f"invalid hp {hp} for {kind!r} (max {spec.hp})")
             formed = _place_formation(
@@ -1082,8 +1361,9 @@ def _setup_internal(config, *, seed=0, rules=None, reverse=False, trace=False, r
     for sid, kind, cpos, hp, garrison, foundation in planned:
         pos = (W - cpos[0], cpos[1]) if reverse else cpos
         uid = w.spawn(sid, kind, pos, hp=hp, garrison=garrison, foundation=foundation)
-        initial_counts[sid][kind] += 1
-        initial_hp[sid][kind] += w.units[uid].hp
+        actual_kind = w.units[uid].kind
+        initial_counts[sid][actual_kind] += 1
+        initial_hp[sid][actual_kind] += w.units[uid].hp
 
     slots_by_id = {sl.id: sl for sl in slots}
     waypoints_by_seat = _build_waypoints(grid0, anchors0, seats, slots_by_id, facing0_by_id, reverse)
@@ -1096,11 +1376,11 @@ def _setup_internal(config, *, seed=0, rules=None, reverse=False, trace=False, r
         }
         controllers[sid] = _ArmyController(
             world_grid.rows,
-            rules.types,
-            w.players[sid].types,
+            rules,
             s["tactic"],
             waypoints_by_seat[sid],
             slots_by_id[sid].facing,
+            formation=s["formation"],
         )
 
     meta = dict(
@@ -1110,17 +1390,48 @@ def _setup_internal(config, *, seed=0, rules=None, reverse=False, trace=False, r
         initial_hp={sid: {k: round(v, 4) for k, v in c.items()} for sid, c in initial_hp.items()},
         spawns={sid: {m: list(pt) for m, pt in pts.items()} for sid, pts in spawns_public.items()},
         tactics={s["id"]: s["tactic"] for s in seats},
+        formations={s["id"]: s["formation"] for s in seats},
         effective_rotation=parsed["rotation"] % len(seats),
     )
     return w, controllers, meta
 
 
-def setup(config, *, seed=0, rules=None, reverse=False, trace=False, rotation=None):
+def setup(config, *, seed=0, rules=None, reverse=False, trace=False, rotation=None, limits=None):
     """Build a fresh World and fog-of-war-safe controllers from a JSON-serializable config dict."""
     w, controllers, _ = _setup_internal(
-        config, seed=seed, rules=rules, reverse=reverse, trace=trace, rotation=rotation
+        config,
+        seed=seed,
+        rules=rules,
+        reverse=reverse,
+        trace=trace,
+        rotation=rotation,
+        limits=limits,
     )
     return w, controllers
+
+
+def session_factory(limits=None):
+    """Return an explicitly registerable Session factory with pre-allocation budget checks."""
+    budget = Limits() if limits is None else limits
+    if not isinstance(budget, Limits):
+        raise TypeError("limits must be a sim.session.Limits instance")
+
+    def create(config, *, seed=0, rules=None, reverse=False):
+        if type(config) is not dict:
+            raise ReplayError("armies session factory requires an inline config dict")
+        if rules is not None and not isinstance(rules, Rules):
+            raise ReplayError("armies session factory requires an inline Rules instance")
+        w, controllers, _ = _setup_internal(
+            config,
+            seed=seed,
+            rules=rules,
+            reverse=reverse,
+            trace=True,
+            limits=budget,
+        )
+        return w, controllers
+
+    return create
 
 
 def _team_summary(w, result, meta):
@@ -1218,6 +1529,8 @@ def play(
     for sid, p in w.players.items():
         row = result["players"][str(sid)]
         row["tactic"] = tactics[sid]
+        if tactics[sid] != "external" and meta["formations"][sid] is not None:
+            row["formation"] = dict(meta["formations"][sid])
         row["facing"] = p.slot.facing
         row["spawn"] = meta["spawns"][sid]
         row["initial"] = meta["initial_counts"][sid]

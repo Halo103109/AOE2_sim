@@ -1,6 +1,6 @@
 # 多人自选编成竞技场（`sim.armies`）
 
-[入口](armies.py) · [测试](tests/test_armies.py) · [示例：2v1](examples/armies_2v1.json) · [示例：3人海陆混战](examples/armies_ffa3.json) · [示例：自定义阵地](examples/armies_fortress.json) · [模拟器说明](README.md)
+[入口](armies.py) · [测试](tests/test_armies.py) · [编队会话测试](tests/test_squad_session.py) · [示例：2v1](examples/armies_2v1.json) · [示例：2v1编队](examples/armies_squad_2v1.json) · [示例：3人海陆混战](examples/armies_ffa3.json) · [示例：3方混编编队](examples/armies_squad_ffa3.json) · [示例：自定义阵地](examples/armies_fortress.json) · [模拟器说明](README.md)
 
 `sim.armies` 是与双边 [arena.py](arena.py) 并行的独立入口，面向任意席位数、自由组队或混战、异构兵力、海陆混编、受损军队与自定义阵地，直接复用 `World`、`Grid`、`Order`、`Rules`、`run`，不另造战斗内核。
 
@@ -112,6 +112,7 @@ python3 -E -S -B -m sim.armies sim/examples/armies_fortress.json --seed 5 --outp
 - `age`：起始时代正整数（默认 `4`）。
 - `techs`：起始属性科技列表（禁止放升代科技，禁止重复）。
 - `tactic`：内置战术，可选 `"charge"`、`"focus"`、`"kite"`、`"guard"`（默认 `"charge"`）。
+- `formation`：可选行军编队配置。省略或 `null` 时完全沿用默认非编队行为；支持直接写阵型名（`"line"`、`"box"`、`"column"`、`"staggered"`、`"spread"`、`"flank"`）或对象 `{"shape": "line", "spacing": 1.3}`（`shape` 默认 `"line"`，`spacing` 默认 `1.0`，须为有限正数）。启用后该席内置 `_ArmyController` 会按陆/海介质分别调用 `sim.formations.Formation` 协同行军，在抵达、接敌或需要追击交战时自动切回真实战术动作；不会覆盖手动或外接控制器。
 - `pos`：可选起始锚点，支持 `[x, y]` 或 `{"land": [x, y], "water": [x, y]}`。
 - `roster`：自动排阵的机动兵种编成，支持 `"knight:4,archer:6"`、`{"knight": 4, "archer": 6}` 或 `[["knight", 4], ["archer", 6]]`。默认自动排布保证在合法地形且互不重叠。
 - `units`：显式单位/阵地列表，支持固定坐标受损军队和防御建筑：
@@ -153,6 +154,31 @@ custom_result = run(world, controllers, interval=cfg["interval"])
 ```
 
 `play(cfg, controllers={5: hold_line})` 也支持直接覆盖部分席位控制器，报告中对应席位的 `tactic` 会记为 `"external"`。
+
+## 显式注册到 `Session`（带上限预检）
+
+`sim.armies` 提供 `session_factory(limits=None)` 供主机显式注册到 `sim.session.Session`；不修改 `sim.session` 全局模式表，未显式提供 `factories` 时不会接受 `"armies"` 模式。工厂在展开编成或分配地图前即按输入核对 `Limits` 实体与格子预算，拒绝超大计数、超大地图或文件路径输入，不执行动态代码，并使用可安全 `deepcopy` 的真实 `_ArmyController`。
+
+```python
+from sim.armies import load, session_factory
+from sim.session import Limits, Session
+
+cfg = load("sim/examples/armies_squad_2v1.json")
+budget = Limits(entities=256, cells=16_384)
+factories = {"armies": session_factory(budget)}
+
+game = Session.create("armies", cfg, seed=7, factories=factories, limits=budget)
+game.step()
+game.control(manual=[5])          # 换手接管第 5 席
+game.step({5: []})
+branch = game.fork()              # 克隆分叉（含 _ArmyController 与 Formation 状态）
+blob = game.dumps()               # 序列化存档（仅内嵌配置与规则，不含路径）
+
+restored = Session.loads(blob, factories=factories, limits=budget)
+restored.control()                # 交回内置控制器继续推进
+while not restored.done:
+    restored.step()
+```
 
 ## 视野边界与报告说明
 
