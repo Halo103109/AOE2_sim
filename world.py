@@ -205,7 +205,7 @@ class World:
 
     def travel_grid(self, owner):
         """Physical passability for a step, including this seat's current gate grants."""
-        return self.passage.physical.get(owner, self.grid)
+        return self.passage.travel_grid(self.grid, owner)
 
     def spec(self, unit):
         return self.players[unit.owner].types[unit.kind]

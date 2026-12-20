@@ -9,6 +9,40 @@ from sim.session import Session
 
 
 class PassageTests(unittest.TestCase):
+    def test_same_tick_foundations_refresh_physics_without_refreshing_observation(self):
+        from sim.native import NativeAPI
+        api = NativeAPI("<mask-only>", None, dict.fromkeys(
+            ("aoes_visible", "aoes_straight", "aoes_route", "aoes_advance")))
+        for kind in ("house", "farm"):
+            with self.subTest(kind=kind):
+                w = World(Grid.plain(18, 8), [Slot(1, stock=(500,)*4), Slot(2)],
+                          systems={"relations": {"gates": ["wall"]}}, hz=2)
+                w.spawn(1, "wall", (2.5, 2.5))
+                w.spawn(1, "mill", (4, 5))
+                builder = w.spawn(1, "villager", (7.5, 3.5))
+                scout = w.spawn(1, "scout", (8.95, 3.5))
+                w.spawn(2, "scout", (15.5, 5.5))
+                w.observe(1)
+                old = w.travel_grid(1)
+                before = api._mask(old, "land")[0]
+                self.assertTrue(old.open(2, 2, "land"))
+                self.assertFalse(w.travel_grid(2).open(2, 2, "land"))
+                cell = 3*18+9
+                self.assertTrue(before[cell])
+                w.step({1: [Order(builder, "build", point=(10, 3), item=kind),
+                            Order(scout, "move", point=(12.5, 3.5))]})
+                self.assertEqual(w.counts["foundation"], 1)
+                fresh = w.travel_grid(1)
+                self.assertTrue(old.open(9, 3, "land"))
+                self.assertIs(api._mask(old, "land")[0], before)
+                self.assertIsNot(fresh, old)
+                self.assertEqual(fresh.revision, w.grid.revision)
+                self.assertEqual(fresh.open(9, 3, "land"), kind == "farm")
+                self.assertEqual(api._mask(fresh, "land")[0][cell], kind == "farm")
+                self.assertEqual(api._mask(fresh, "land")[0], fresh.navigation_mask("land"))
+                self.assertNotIn((9, 3), w.routes[2].solid)
+                self.assertEqual(w.units[scout].x > 9, kind == "farm")
+
     def test_tree_is_learned_and_forgotten_only_on_sight(self):
         w = World(Grid.plain(32, 6), [Slot(1), Slot(3), Slot(9)], hz=2)
         worker = w.spawn(1, "villager", (12.5, 3.5))

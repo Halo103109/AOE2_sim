@@ -16,7 +16,8 @@ class Passage:
         self.remaining = {}   # trees that can still block travel
         self.static = grid.forest
         self.elevated = any(any(row) for row in grid.heights)
-        self.physical = {}    # cached shallow maps, only for seats with gate rights
+        self.physical = {}    # revision-stable snapshots, only for seats with gate rights
+        self.grants = {}      # last visible permissions, distinct from remembered routes
 
     def validate(self, w, blocks, kind, pos, medium, farm):
         if type(blocks) is not bool:
@@ -77,16 +78,27 @@ class Passage:
             routes.revision += 1
 
         if not visible:
+            self.grants.pop(owner, None)
             self.physical.pop(owner, None)
-            return
-        # A stale planning map never confers permission. Use the actual terrain
-        # here, including fresh collisions and forests the seat cannot see.
+        elif self.grants.get(owner) != visible:
+            self.grants[owner] = visible
+            self.physical.pop(owner, None)
+
+    def travel_grid(self, grid, owner):
+        """See same-tick terrain changes without refreshing a seat's frozen sight."""
+        grants = self.grants.get(owner)
+        if not grants:
+            return grid
         layer = self.physical.get(owner)
-        allowed = w.grid.walkable | visible
-        if layer is None or layer.revision != w.grid.revision or layer.walkable != allowed:
-            layer = copy(w.grid)
-            layer.walkable = allowed
+        if layer is None or layer.revision != grid.revision:
+            # A build order can place a new foundation between sight and motion.
+            # A shared mutable solid dict would invalidate cached native masks
+            # while the old layer still advertised its previous revision.
+            layer = copy(grid)
+            layer.solid = grid.solid.copy()
+            layer.walkable = grid.walkable | grants
             self.physical[owner] = layer
+        return layer
 
     def state(self, w):
         extra = {}
