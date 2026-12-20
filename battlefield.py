@@ -86,6 +86,17 @@ def _names(value, name):
 
 
 @dataclass(frozen=True, slots=True)
+class FieldShot(Shot):
+    """Frozen projectile carrying launch-time weapon attributes for splash resolution."""
+
+    attacker: Spec
+
+    def __post_init__(self):
+        if not isinstance(self.attacker, Spec):
+            raise ValueError("attacker must be a frozen weapon Spec")
+
+
+@dataclass(frozen=True, slots=True)
 class SplashWeapon:
     radius: float
     inner_radius: float = 0.0
@@ -370,6 +381,8 @@ class Battlefield:
         only when ``combat.resolve`` would apply the direct hit to it; a target that dodged
         out of ``shot.radius`` or survived an accuracy miss remains an ordinary candidate.
         """
+        if attacker is None:
+            attacker = getattr(shot, "attacker", None)
         if attacker is not None and not isinstance(attacker, Spec):
             raise ValueError("attacker must be a frozen weapon Spec or None")
         weapon = self.weapons.get(shot.kind)
