@@ -1,0 +1,25 @@
+{
+  "schema": "sim.scenario.v1",
+  "map": {"width": 32, "height": 18},
+  "slots": [
+    {"id": 5, "age": 3, "stock": [0, 350, 0, 150]},
+    {"id": 12, "age": 3, "stock": [100, 100, 100, 0]}
+  ],
+  "seed": 205,
+  "hz": 4,
+  "limit_s": 180,
+  "systems": {"construction": {}},
+  "units": [
+    {"label": "home_house", "owner": 5, "kind": "house", "pos": [4.0, 9.0]},
+    {"label": "v1", "owner": 5, "kind": "villager", "pos": [12.6, 8.2]},
+    {"label": "v2", "owner": 5, "kind": "villager", "pos": [12.6, 9.0]},
+    {"label": "v3", "owner": 5, "kind": "villager", "pos": [12.6, 9.8]},
+    {"label": "v4", "owner": 5, "kind": "villager", "pos": [12.6, 10.6]},
+    {"label": "guard_n", "owner": 12, "kind": "militia", "pos": [18.5, 8.5]},
+    {"label": "guard_s", "owner": 12, "kind": "militia", "pos": [18.5, 9.5]},
+    {"label": "def_house", "owner": 12, "kind": "house", "pos": [26.0, 9.0]}
+  ],
+  "orders": [
+    {"owner": 5, "actor": "v1", "verb": "build", "point": [15.0, 9.0], "item": "town_center"}
+  ]
+}
