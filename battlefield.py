@@ -7,7 +7,7 @@ and existing ``sim`` modules.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import hypot, isfinite
+from math import floor, fsum, hypot, isfinite
 
 from . import combat
 from .model import Order, Shot
@@ -270,10 +270,37 @@ def _parse_healer(name, row):
 
 
 def _elevation_at(grid, point):
+    """Sample elevation at ``point``, averaging adjacent cells on interior integer boundaries.
+
+    Even-footprint buildings (e.g. 2x2, 4x4) sit at exact integer centers, where
+    single-cell ``floor`` sampling biases toward ``+x``/``+y`` and breaks horizontal
+    or vertical mirror symmetry on slopes. Averaging the adjacent symmetric cells on
+    exact interior integer boundaries preserves odd-footprint single-cell centers,
+    non-integer points, map edges, and legacy grids without elevation. This boundary
+    tie-breaking convention is uncalibrated against the real game.
+    """
     fn = getattr(grid, "elevation", None)
     if not callable(fn):
         return 0.0
-    return _finite(fn(point), "grid.elevation(point)")
+    base = _finite(fn(point), "grid.elevation(point)")
+    if not isinstance(point, (list, tuple)) or len(point) != 2:
+        return base
+    x, y = point
+    if type(x) not in (int, float) or type(y) not in (int, float):
+        return base
+    if not (isfinite(x) and isfinite(y)):
+        return base
+    cx, cy = floor(x), floor(y)
+    xs = (cx - 1, cx) if x == cx and cx > 0 else (cx,)
+    ys = (cy - 1, cy) if y == cy and cy > 0 else (cy,)
+    if len(xs) == 1 and len(ys) == 1:
+        return base
+    samples = [
+        _finite(fn((ix + 0.5, iy + 0.5)), "grid.elevation(point)")
+        for iy in ys
+        for ix in xs
+    ]
+    return fsum(samples) / len(samples)
 
 
 def _aim_distance(aim, unit, spec):
