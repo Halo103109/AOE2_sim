@@ -8,6 +8,8 @@
 
 [文明与科技](profiles.md) · [手动接管、保存和分叉](session/README.md) · [本地 PER 子集](per/README.md)
 
+[独立运行与换边验收](acceptance.md)可一次检查常规对局、指定战斗、多人控制、存读档与批处理。
+
 ## 选择入口
 
 | 使用方式 | 入口 |
