@@ -28,7 +28,7 @@ assert current() is None
 - `api.calls -> dict[str, int]`：返回 `{"visible", "straight", "route", "advance"}` 四个原生函数的实际调用次数浅拷贝；Python 侧参数校验失败不计入，已触发的 C ABI 调用计入。
 - `api.visible(watches, points, seats) -> bytearray`：`watches` 与 `points` 接受任意扁平有限数值可迭代对象（`array('d')` 走零拷贝路径），输出 `seats * (len(points) // 2)` 字节、席位优先。
 - `api.straight(grid, a, b, medium) -> bool`：返回严格布尔值；合法有限的越界坐标直接交由内核返回 `0`（`False`）。
-- `api.route(grid, start, end, medium, radius, facing=1) -> list[tuple[float, float]]`：返回与 `Grid.route` 一致的坐标点列表，无路径返回 `[]`；目标坐标允许位于地图外。
+- `api.route(grid, start, end, medium, radius, facing=1) -> list[tuple[float, float]]`：返回与 `Grid.route` 一致的坐标点列表，无路径返回 `[]`；目标坐标允许位于地图外。起点位于地图外（`[0, width) × [0, height)` 之外）时直接返回 `[]`，不调用原生函数、不生成掩码、不计入 `calls`；半径、朝向等参数错误仍先抛出异常。
 - `api.advance(grid, ids, bodies, hz, sidestep=True) -> array.array`：`ids` 与 `bodies` 接受扁平可迭代对象（`array('Q')` / `array('d')` 走零拷贝路径），返回长度为 `5 * n` 的扁平 `array('d')`；允许越界提案与移动由内核按直达判定处理。
 
 ## C ABI v1 映射与内存布局

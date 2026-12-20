@@ -417,6 +417,41 @@ class NativeABICallAndLayoutTests(unittest.TestCase):
 
                 self.assertEqual(api.calls["route"], 4)
 
+    def test_route_start_outside_map_returns_empty_without_native_call(self):
+        grid = Grid(["...", ".#."])
+        lib = _make_fake_lib()
+        with patch("ctypes.CDLL", return_value=lib):
+            with use_native(_fake_path()) as api:
+                # Each edge, including the exclusive upper bounds width and height.
+                for start in [(-0.001, 0.5), (0.5, -1e-9), (3.0, 0.5), (0.5, 2.0),
+                              (3.5, 2.5), (-5, -5), [1e300, 0.5]]:
+                    with self.subTest(start=start):
+                        path = api.route(grid, start, (1.5, 0.5), "land", 0.0)
+                        self.assertEqual(path, [])
+                        self.assertIs(type(path), list)
+                lib.aoes_route.assert_not_called()
+                self.assertEqual(api.calls["route"], 0)
+
+                # Start and target both outside the map: still [], and no mask was built.
+                self.assertEqual(api.route(grid, (9.5, 9.5), (10.5, 10.5), "land", 2.0, facing=-1), [])
+                lib.aoes_route.assert_not_called()
+                self.assertNotIn(grid, api._masks)
+
+                # Argument errors are still raised before the bounds check.
+                with self.assertRaises(ValueError):
+                    api.route(grid, (-1.0, 0.5), (1.5, 0.5), "land", -0.1)
+                with self.assertRaises(ValueError):
+                    api.route(grid, (-1.0, 0.5), (1.5, 0.5), "land", 0.0, facing=0)
+                with self.assertRaises(ValueError):
+                    api.route(grid, (float("nan"), 0.5), (1.5, 0.5), "land", 0.0)
+
+                # The closed lower and open upper edges stay inside and reach the library.
+                for start in [(0.0, 0.0), (2.999, 1.999)]:
+                    with self.subTest(start=start):
+                        self.assertNotEqual(api.route(grid, start, (1.5, 0.5), "land", 0.0), [])
+                self.assertEqual(lib.aoes_route.call_count, 2)
+                self.assertEqual(api.calls["route"], 2)
+
     def test_advance_layout_u64_oob_empty_and_return_type(self):
         captured = []
 

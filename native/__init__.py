@@ -291,6 +291,10 @@ class NativeAPI:
         no = max_points * 2
         if max_points > _I32_MAX or no > _SIZE_MAX:
             raise OverflowError(f"route buffer size {no} exceeds C ABI limits")
+        # The C ABI rejects a start outside the map with -1. Treat it as "no
+        # path" here, without building a mask or calling the native library.
+        if not (0.0 <= sx < width and 0.0 <= sy < height):
+            return []
         _buf, mask_ptr, nc, width, height = self._mask(grid, medium)
         out = _ZERO_DOUBLE * no
         out_ptr = _double_ptr(out)
