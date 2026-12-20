@@ -292,6 +292,8 @@ class World:
                     p.resources[n.id] = (n.id, n.kind, n.pos, n.amount, n.medium, self.tick)
             self.passage.update(self, owner, mapped, seen)
         self._dirty = False
+        if self.tick == 0 and self.systems is not None and self.systems.objectives is not None:
+            self.systems.objectives.sync(self)
 
     def contact_id(self, owner, actor):
         """Referee helper. Policies must take target handles from visible contacts."""
