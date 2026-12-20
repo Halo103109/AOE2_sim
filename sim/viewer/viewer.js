@@ -1,7 +1,9 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
-  const data = JSON.parse($('record').textContent), frames = data.frames;
+  const data = JSON.parse($('record').textContent);
+  $('record').remove();
+  let frames = data.frames, chapters = [], activeChapter = -2;
   const map = $('map'), W = data.terrain[0].length, H = data.terrain.length;
   const names = {
     villager:'村民', scout:'斥候', knight:'骑士', militia:'民兵', spearman:'长矛兵', pikeman:'长枪兵',
@@ -237,6 +239,58 @@
     $('stats').replaceChildren(...panels);
   }
 
+  function timeline(tick) {
+    const id=$('view').value, ref=id==='ref', rail=$('markers');
+    // Exact event frames belong to the referee. Do not reveal their timing in a seat.
+    frames=data.frames.filter(f=>Object.hasOwn(f.views,id));
+    cursor=0;
+    while (cursor+1<frames.length && frames[cursor+1].tick<=tick) cursor++;
+    chapters=[];
+    activeChapter=-2;
+    rail.replaceChildren();
+    rail.scrollLeft=0;
+    $('eventNote').textContent='';
+    if (ref && data.markers?.length) {
+      const indexes=new Map(frames.map((f,i)=>[f.tick,i]));
+      for (const mark of data.markers) {
+        const button=node('button'), index=indexes.get(mark.tick);
+        button.append(node('span',fmt(mark.tick)),mark.label);
+        button.onclick=()=>{ if ($('view').value==='ref') jump(index); };
+        rail.append(button);
+        chapters.push({index,button,note:mark.note||mark.label});
+      }
+    }
+    $('events').hidden=!chapters.length;
+    $('time').max=frames.length-1;
+    $('time').disabled=$('play').disabled=frames.length===1;
+    $('duration').textContent=fmt(frames[frames.length-1].tick);
+    const stride=data.interval*data.every;
+    const extra=ref && frames.some((f,i)=>i>0 && i<frames.length-1 &&
+      f.tick-frames[i-1].tick!==stride*data.hz);
+    $('source').textContent=data.hz+' Hz · '+stride+' s / 帧'+(extra?' + 关键帧':'')+' · '+data.rules.slice(0,10);
+  }
+
+  function syncChapters() {
+    let index=-1;
+    while (index+1<chapters.length && chapters[index+1].index<=cursor) index++;
+    $('older').disabled=index<0 || (index===0 && chapters[index].index===cursor);
+    $('newer').disabled=index+1>=chapters.length;
+    if (index===activeChapter) return;
+    if (activeChapter>=0) chapters[activeChapter].button.removeAttribute('aria-current');
+    activeChapter=index;
+    if (index<0) {
+      $('eventNote').textContent=chapters.length?'选择事件，暂停并跳到对应时刻。':'';
+      return;
+    }
+    const {button,note}=chapters[index], rail=$('markers');
+    button.setAttribute('aria-current','step');
+    $('eventNote').textContent=note;
+    const bounds=rail.getBoundingClientRect(), target=button.getBoundingClientRect();
+    if (target.left<bounds.left || target.right>bounds.right) {
+      rail.scrollLeft+=target.left-bounds.left-(bounds.width-target.width)/2;
+    }
+  }
+
   function update() {
     const frame=frames[cursor], view=frame.views[$('view').value];
     objects=[...view.units,...view.nodes];
@@ -266,7 +320,7 @@
     $('scope').textContent=ref?'全场 · 累计':'仅本席 · 累计';
     const owners=new Set(view.stats.map(x=>x.owner));
     for(const u of view.units) owners.add(u.owner);
-    const end=cursor===frames.length-1 ? ({timeout:'达到时限',win:'胜负已定',draw:'平局',sample:'采样结束'}[data.stop]||'已结束') : '';
+    const end=cursor===frames.length-1 ? ({timeout:'达到时限',win:'胜负已定',draw:'平局',sample:'采样结束'}[ref?data.stop:'sample']||'已结束') : '';
     const key=node('span',(end ? end+' · ' : '')+(ref?'全场信息':'仅当前可见'),'key');
     $('legend').replaceChildren(...[...owners].map(badge),key);
     $('hint').textContent=zoom===1?'点选单位或资源':'拖动平移 · 全图复位';
@@ -274,6 +328,7 @@
     draw(view);
     showDetails(unit);
     showStats(view);
+    syncChapters();
   }
 
   function pause() {
@@ -353,16 +408,29 @@
   $('fit').onclick=()=>setZoom(1);
   $('entity').onchange=e=>focus(e.target.value);
   $('view').onchange=()=>{
+    pause();
+    drag=null;
+    map.classList.remove('dragging');
     selected='';
     zoom=1;
     cx=W/2;cy=H/2;
     $('stats').scrollTop=0;
     $('legend').scrollLeft=0;
-    jump(cursor);
+    timeline(frames[cursor].tick);
+    update();
   };
   $('time').oninput=e=>jump(Number(e.target.value));
   $('prev').onclick=()=>jump(cursor-1);
   $('next').onclick=()=>jump(cursor+1);
+  $('older').onclick=()=>{
+    const last=chapters[activeChapter];
+    const target=last?.index===cursor ? chapters[activeChapter-1] : last;
+    if (target) jump(target.index);
+  };
+  $('newer').onclick=()=>{
+    const target=chapters[activeChapter+1];
+    if (target) jump(target.index);
+  };
   $('play').onclick=toggle;
   $('speed').onchange=schedule;
   $('grid').onchange=update;
@@ -382,11 +450,8 @@
   $('view').disabled=views.length===1;
   $('mode').textContent={match:'常规对局',scenario:'自定场景',arena:'竞技场'}[data.mode];
   $('terrain').textContent=W+' × '+H;
-  $('time').max=frames.length-1;
-  $('time').disabled=$('play').disabled=frames.length===1;
-  $('duration').textContent=fmt(frames[frames.length-1].tick);
   $('notice').textContent='离线模拟 · 未经实机校准 · '+(views.includes('ref')?'文件含裁判信息':'文件仅含指定席位视图');
-  $('source').textContent=data.hz+' Hz · '+data.interval*data.every+' s / 帧 · '+data.rules.slice(0,10);
   terrain();
+  timeline(frames[0].tick);
   update();
 })();
