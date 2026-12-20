@@ -123,6 +123,17 @@ def _assigned(w, worker, target):
                and v.order.target == target for v in w.units.values())
 
 
+def _assign_gather(u, order, *, reset=False):
+    if u.order != order:
+        u.assign(order)
+        if reset or u.mine != order.target:
+            u.work = 0
+            u.mine = order.target
+    elif reset:
+        u.work = 0
+        u.mine = order.target
+
+
 def _renew(w, p, u, order):
     field = w.units.get(order.target)
     if (not field or field.owner != u.owner or field.builders_needed or not field.resource_id
@@ -180,11 +191,7 @@ def command(w, u, order):
                 return "spent_site"
             if _assigned(w,u,order.target):
                 return "field_busy"
-        if u.order != order:
-            u.assign(order)
-            if u.mine != order.target:
-                u.work = 0
-                u.mine = order.target
+        _assign_gather(u, order)
         return ""
     if order.verb == "unload":
         return _unload(w, u, order.point)
@@ -275,12 +282,14 @@ def _unload(w, u, dest):
 def _collect(w, u, moves):
     n = w.nodes[u.order.target]
     s = w.spec(u)
+    harvest = _tracked(w, n)
+    capacity = s.capacity if harvest is None else harvest.capacity(u, n, s.capacity)
     exhausted = not w.players[u.owner].resources[n.id][3]
     if exhausted and not u.cargo:
         u.assign(Order(u.id, "idle"))
         w.event("depleted", u.id, target=n.id)
         return
-    if u.cargo and (u.returning or u.cargo >= s.capacity or n.kind != u.cargo_kind or exhausted):
+    if u.cargo and (u.returning or u.cargo >= capacity or n.kind != u.cargo_kind or exhausted):
         u.returning = True
         drops = [v for v in w.units.values() if v.owner == u.owner and not v.builders_needed
                  and w.spec(v).medium == s.medium and u.cargo_kind in w.spec(v).accepts]
@@ -313,9 +322,8 @@ def _collect(w, u, moves):
         w.event("depleted", u.id, target=n.id)
         return
     base = round(w.players[u.owner].rates[n.kind] * 1000000)
-    harvest = _tracked(w, n)
     u.work += base if harvest is None else harvest.work(w, u, n, base)
-    units = min(n.amount, s.capacity - u.cargo, u.work // (w.hz * 1000000))
+    units = min(n.amount, capacity - u.cargo, u.work // (w.hz * 1000000))
     if units:
         u.work -= units * w.hz * 1000000
         u.cargo_kind = n.kind
@@ -377,7 +385,11 @@ def plan(w, u, moves):
             harvest = _tracked(w, node)
             if harvest is not None:
                 harvest.on_renew(w, node, node.amount)
-            u.assign(Order(u.id,"gather",node.id))
+            for v in w.units.values():
+                if v.mine == node.id:
+                    v.work = 0
+                    v.mine = 0
+            _assign_gather(u, Order(u.id, "gather", node.id), reset=True)
         return
     host.hp = min(target.hp, host.hp + (target.hp - 1) / max(w.ticks(target.seconds), 1))
     if not host.builders_needed:
@@ -391,7 +403,7 @@ def plan(w, u, moves):
             kind, amount = w.players[host.owner].supplies[target.name]
             nid = w.resource(kind, host.pos, amount, medium=target.medium, farm=host.id)
             if kind in w.spec(u).gathers and w.spec(u).medium == target.medium:
-                u.assign(Order(u.id, "gather", nid))
+                _assign_gather(u, Order(u.id, "gather", nid), reset=True)
             else:
                 u.assign(Order(u.id, "idle"))
         else:
