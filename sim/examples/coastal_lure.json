@@ -1,0 +1,90 @@
+{
+  "schema": "sim.scenario.v1",
+  "map": {
+    "width": 52,
+    "height": 32,
+    "water_y": 16
+  },
+  "slots": [
+    {
+      "id": 2,
+      "team": 1,
+      "age": 2,
+      "facing": 1
+    },
+    {
+      "id": 7,
+      "team": 2,
+      "age": 3,
+      "facing": -1
+    }
+  ],
+  "seed": 41,
+  "hz": 4,
+  "victory": "sandbox",
+  "limit_s": 60.0,
+  "units": [
+    {
+      "label": "fort",
+      "owner": 7,
+      "kind": "castle",
+      "pos": [
+        32.0,
+        13.0
+      ]
+    },
+    {
+      "label": "lure_0",
+      "owner": 7,
+      "kind": "galley",
+      "pos": [
+        22.5,
+        17.5
+      ]
+    },
+    {
+      "label": "raider_0",
+      "owner": 2,
+      "kind": "galley",
+      "pos": [
+        16.5,
+        17.5
+      ]
+    },
+    {
+      "label": "raider_1",
+      "owner": 2,
+      "kind": "galley",
+      "pos": [
+        16.5,
+        19.5
+      ]
+    }
+  ],
+  "orders": [
+    {
+      "owner": 7,
+      "actor": "lure_0",
+      "verb": "move",
+      "point": [
+        33.5,
+        17.5
+      ]
+    },
+    {
+      "owner": 2,
+      "actor": "raider_0",
+      "verb": "attack",
+      "target": "lure_0"
+    },
+    {
+      "owner": 2,
+      "actor": "raider_1",
+      "verb": "assault",
+      "point": [
+        33.5,
+        17.5
+      ]
+    }
+  ]
+}
