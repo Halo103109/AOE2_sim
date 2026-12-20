@@ -165,6 +165,11 @@ class _IsolatedWorkerPool:
         return iter(outputs)
 
 
+def _init_worker_missing_native(sources, native_path):
+    with patch("sim.native.ctypes.CDLL", side_effect=FileNotFoundError(native_path)):
+        batch._init_worker(sources, native_path)
+
+
 def _exercise_all_native_ops(api):
     grid = Grid.plain(8, 8)
     api.visible([0.0, 1.0, 1.0, 4.0], [2.0, 1.0], 1)
@@ -173,7 +178,14 @@ def _exercise_all_native_ops(api):
     api.advance(grid, [1], [1.5, 1.5, 2.0, 1.5, 0.25, 1.0, 1.0, 1.0, 0.0], 4, True)
 
 
-class BatchNativeCompatibilityTests(unittest.TestCase):
+class _BatchNativeTestCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        for module in ("sim.map", "sim.combat", "sim.world"):
+            self.enterContext(patch(f"{module}.accelerator", return_value=None, create=True))
+
+
+class BatchNativeCompatibilityTests(_BatchNativeTestCase):
     def test_default_omitted_keeps_exact_format_and_ignores_env(self):
         jobs = [_arena_job(), _match_job()]
         env = {
@@ -223,7 +235,7 @@ class BatchNativeCompatibilityTests(unittest.TestCase):
         self.assertEqual(res["summary"]["counts"], {"unsupported": 3})
 
 
-class BatchNativeSingleProcessTests(unittest.TestCase):
+class BatchNativeSingleProcessTests(_BatchNativeTestCase):
     def test_workers_one_loads_once_restores_outer_context_and_counts_calls(self):
         outer_path = _fake_path("outer.so")
         inner_path = _fake_path("inner.so")
@@ -311,7 +323,7 @@ class BatchNativeSingleProcessTests(unittest.TestCase):
         )
 
 
-class BatchNativeMultiprocessTests(unittest.TestCase):
+class BatchNativeMultiprocessTests(_BatchNativeTestCase):
     def test_workers_gt_one_preflights_pickles_path_only_loads_once_per_worker_and_aggregates(self):
         outer_path = _fake_path("outer.so")
         inner_path = _fake_path("worker_lib.so")
@@ -394,8 +406,10 @@ class BatchNativeMultiprocessTests(unittest.TestCase):
         self.assertEqual(seen_by_job, {"j1": inner_path, 70: inner_path, 72: inner_path, 73: inner_path})
 
         # A failed native batch must not leave error state for a subsequent batch.
-        with self.assertRaises(ValueError):
-            run_batch([_arena_job()], workers=2, native_library="relative.so")
+        with patch("sim.native.ctypes.CDLL") as cdll:
+            with self.assertRaises(ValueError):
+                run_batch([_arena_job()], workers=2, native_library="relative.so")
+            cdll.assert_not_called()
         self.assertIsNone(current())
         clean = run_batch([_arena_job()], workers=1)
         self.assertEqual(clean["summary"]["counts"], {"ok": 1})
@@ -405,27 +419,36 @@ class BatchNativeMultiprocessTests(unittest.TestCase):
         jobs = [_arena_job()]
         for bad in ("", "libaoes.so", "./libaoes.so", "//server/share/lib.so", "\\\\server\\share\\lib.dll",
                     _fake_path("bad\x00.so")):
-            with patch("sim.batch.ProcessPoolExecutor") as pool_cls:
+            with patch("sim.native.ctypes.CDLL") as cdll, \
+                 patch("sim.batch.ProcessPoolExecutor") as pool_cls:
                 with self.assertRaises(ValueError):
                     run_batch(jobs, workers=2, native_library=bad)
+                cdll.assert_not_called()
                 pool_cls.assert_not_called()
 
         for bad_type in (b"/abs/libaoes.so", 123, False):
-            with patch("sim.batch.ProcessPoolExecutor") as pool_cls:
+            with patch("sim.native.ctypes.CDLL") as cdll, \
+                 patch("sim.batch.ProcessPoolExecutor") as pool_cls:
                 with self.assertRaises(TypeError):
                     run_batch(jobs, workers=2, native_library=bad_type)
+                cdll.assert_not_called()
                 pool_cls.assert_not_called()
 
-        # Missing file on disk fails in parent with OSError before spawning any worker.
-        with TemporaryDirectory() as folder:
-            missing = Path(folder) / "does_not_exist.so"
-            not_a_lib = Path(folder) / "not_a_library.txt"
-            not_a_lib.write_text("not a shared object", encoding="utf8")
-            for bad_file in (missing, not_a_lib):
-                with patch("sim.batch.ProcessPoolExecutor") as pool_cls:
-                    with self.assertRaises(OSError):
-                        run_batch(jobs, workers=2, native_library=bad_file)
-                    pool_cls.assert_not_called()
+        # Loader failures (missing file or bad image) fail in parent before spawning workers,
+        # without invoking the real OS library loader on invalid files.
+        for path_arg, error in (
+            (Path(_fake_path("does_not_exist.so")), FileNotFoundError("no such library")),
+            (_fake_path("bad_image.dll"), OSError("bad image")),
+        ):
+            expected_path = os.fspath(path_arg)
+            self.assertTrue(os.path.isabs(expected_path))
+            with patch("sim.native.ctypes.CDLL", side_effect=error) as cdll, \
+                 patch("sim.batch.ProcessPoolExecutor") as pool_cls:
+                with self.assertRaises(type(error)) as raised:
+                    run_batch(jobs, workers=2, native_library=path_arg)
+                self.assertIs(raised.exception, error)
+                cdll.assert_called_once_with(expected_path)
+                pool_cls.assert_not_called()
 
         # Wrong ABI version and missing symbol fail in parent before spawning workers.
         with patch("sim.native.ctypes.CDLL", return_value=_UnpickleableFakeLib(version=99)), \
@@ -454,21 +477,20 @@ class BatchNativeMultiprocessTests(unittest.TestCase):
         self.assertEqual(parallel["summary"]["counts"], {"ok": 2})
 
         # 2) Real spawn worker initializer failure aborts promptly via BrokenProcessPool,
-        # never looping or silently falling back to pure Python.
-        with TemporaryDirectory() as folder:
-            missing = str(Path(folder) / "vanished.so")
-            sources = batch._profiles(None, {})
-            with self.assertRaises(BrokenProcessPool):
-                with ProcessPoolExecutor(
-                    max_workers=2,
-                    mp_context=get_context("spawn"),
-                    initializer=batch._init_worker,
-                    initargs=(sources, missing),
-                ) as pool:
-                    list(pool.map(batch._worker, jobs, chunksize=1))
+        # never looping, invoking the real OS loader, or silently falling back to pure Python.
+        missing = _fake_path("vanished.so")
+        sources = batch._profiles(None, {})
+        with self.assertRaises(BrokenProcessPool):
+            with ProcessPoolExecutor(
+                max_workers=2,
+                mp_context=get_context("spawn"),
+                initializer=_init_worker_missing_native,
+                initargs=(sources, missing),
+            ) as pool:
+                list(pool.map(batch._worker, jobs, chunksize=1))
 
 
-class BatchNativeCliTests(unittest.TestCase):
+class BatchNativeCliTests(_BatchNativeTestCase):
     def test_cli_verify_keeps_python_reference_independent_and_omits_path_from_output(self):
         outer_path = _fake_path("outer_cli.so")
         candidate_path = _fake_path("candidate_cli.so")
@@ -515,10 +537,12 @@ class BatchNativeCliTests(unittest.TestCase):
 
             # Explicit --output refuses to overwrite an existing file.
             before_bytes = target.read_bytes()
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            with patch("sim.native.ctypes.CDLL") as cdll, \
+                 redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 with self.assertRaises(SystemExit) as exists:
                     main([str(suite), "--native-library", candidate_path, "--output", str(target)])
             self.assertEqual(exists.exception.code, 2)
+            cdll.assert_not_called()
             self.assertEqual(target.read_bytes(), before_bytes)
 
             # --verify with --workers 2 also keeps serial reference pure Python.
@@ -546,18 +570,22 @@ class BatchNativeCliTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             suite = Path(folder) / "suite.json"
             target = Path(folder) / "should_not_exist.json"
-            missing = str(Path(folder) / "missing.so")
+            missing = _fake_path("missing.so")
             suite.write_text(
                 json.dumps(dict(schema="sim.batch.v1", jobs=[_arena_job()])),
                 encoding="utf8",
             )
             stderr = StringIO()
-            with patch("sim.batch.run") as run_mock, \
+            with patch("sim.native.ctypes.CDLL", side_effect=FileNotFoundError(missing)) as cdll, \
+                 patch("sim.batch.ProcessPoolExecutor") as pool_cls, \
+                 patch("sim.batch.run") as run_mock, \
                  redirect_stdout(StringIO()), redirect_stderr(stderr):
                 with self.assertRaises(SystemExit) as exited:
                     main([str(suite), "--workers", "2", "--verify",
                           "--native-library", missing, "--output", str(target)])
             self.assertEqual(exited.exception.code, 2)
+            cdll.assert_called_once_with(missing)
+            pool_cls.assert_not_called()
             run_mock.assert_not_called()
             self.assertFalse(target.exists())
             self.assertTrue(stderr.getvalue().strip())
