@@ -21,6 +21,10 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::mem;
 
+// Deliberately the truncated literal used by `sim/map.py` (`1.41421356237`),
+// not `std::f64::consts::SQRT_2`: the exact cost decides A* ties, so changing
+// it would change which of several equal-length paths is returned.
+#[allow(clippy::approx_constant)]
 const DIAG_COST: f64 = 1.41421356237;
 const AROUND_MARGIN: f64 = 0.708;
 const STRAIGHT_TOL: f64 = 1e-12;
@@ -228,16 +232,8 @@ pub fn straight(cells: &[u8], width: usize, height: usize, a: [f64; 2], b: [f64;
     let sx: i64 = if dx >= 0.0 { 1 } else { -1 };
     let sy: i64 = if dy >= 0.0 { 1 } else { -1 };
 
-    let step_x = if ex_u >= sx_u {
-        ex_u - sx_u
-    } else {
-        sx_u - ex_u
-    };
-    let step_y = if ey_u >= sy_u {
-        ey_u - sy_u
-    } else {
-        sy_u - ey_u
-    };
+    let step_x = ex_u.abs_diff(sx_u);
+    let step_y = ey_u.abs_diff(sy_u);
     let max_steps = step_x.saturating_add(step_y);
 
     for _ in 0..max_steps {
@@ -416,7 +412,9 @@ pub fn route(
             let ny = ny_i as usize;
             let next_cost = score + step_cost;
             let n_idx = ny * width + nx;
-            if !(next_cost > score) || next_cost >= costs[n_idx] {
+            // `score` and `step_cost` are finite and non-negative, so this
+            // matches the NaN-aware `!(next_cost > score)` it replaces.
+            if next_cost <= score || next_cost >= costs[n_idx] {
                 continue;
             }
             costs[n_idx] = next_cost;
