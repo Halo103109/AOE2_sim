@@ -25,6 +25,7 @@ _TOP_KEYS = frozenset((
     "seed", "limit_s", "repeats", "combined",
     "match_rules", "openings", "counts", "cases", "session",
 ))
+_CUSTOM_TOP_KEYS = _TOP_KEYS | frozenset(("custom_profile",))
 _ROW_KEYS = frozenset(("case", "reverse", "settings", "ticks", "trace", "calls", "final", "summary"))
 _TIMING_KEYS = frozenset(("ticks", "final", "calls", "seconds", "median_speedup"))
 _SESSION_KEYS = frozenset(("ticks", "checkpoint", "calls"))
@@ -71,6 +72,16 @@ def _profile_digests(combined: bool) -> tuple[str, str]:
         cached = (rules, book)
         _PROFILE_CACHE[combined] = cached
     return cached
+
+
+def _custom_profile_digests(rules, openings, games: dict) -> tuple[str, str]:
+    configured = native_check.inputs(False, rules=rules, openings=openings)
+    plans = {configured["book"]["default"]}
+    for game in games.values():
+        if isinstance(game, match.Match):
+            plans.update(game.strategies)
+    native_check._validate_openings(configured["book"], configured["rules"], sorted(plans))
+    return configured["rules"].fingerprint, digest(configured["book"])
 
 
 def _require_dict(value, expected: frozenset[str], label: str) -> dict:
@@ -179,10 +190,13 @@ def _validate_row(row, games: dict, settings_json: dict[str, str],
     return (name, reverse), calls, deepcopy(row)
 
 
-def join_reports(reports, *, mirror: bool = True, labels=None) -> dict:
+def join_reports(reports, *, mirror: bool = True, labels=None, rules=None, openings=None) -> dict:
     """Validate and merge sharded sim.native-check.v1 reports in cases() order."""
     if type(mirror) is not bool:
         raise TypeError("mirror must be a boolean")
+    if (rules is None) != (openings is None):
+        raise ValueError("--rules and --openings must be provided together")
+    custom_mode = rules is not None
     items = list(reports)
     if not items:
         raise ValueError("at least one shard report is required")
@@ -190,13 +204,25 @@ def join_reports(reports, *, mirror: bool = True, labels=None) -> dict:
     if len(names) != len(items):
         raise ValueError("labels length must match reports length")
     games = native_check.cases()
+    expected_custom = _custom_profile_digests(rules, openings, games) if custom_mode else None
     settings_json = {k: json.dumps(asdict(g), allow_nan=False, sort_keys=True) for k, g in games.items()}
 
     header = None
     session = None
     by_key = {}
     for tag, report in zip(names, items):
-        _require_dict(report, _TOP_KEYS, tag)
+        if type(report) is not dict:
+            raise ValueError(f"{tag} must be an object")
+        if custom_mode:
+            if "custom_profile" not in report:
+                raise ValueError(f"{tag} is not a custom profile report (missing custom_profile)")
+            _require_dict(report, _CUSTOM_TOP_KEYS, tag)
+            if report["custom_profile"] is not True:
+                raise ValueError(f"{tag}.custom_profile must be true")
+        else:
+            if "custom_profile" in report:
+                raise ValueError(f"{tag} is a custom profile report; pass matching --rules and --openings")
+            _require_dict(report, _TOP_KEYS, tag)
         if type(report["schema"]) is not str or report["schema"] != SCHEMA:
             raise ValueError(f"{tag}.schema must be {SCHEMA!r}")
         if report["limit_s"] is not None:
@@ -204,12 +230,21 @@ def join_reports(reports, *, mirror: bool = True, labels=None) -> dict:
         combined = report["combined"]
         if type(combined) is not bool:
             raise ValueError(f"{tag}.combined must be a boolean")
-        expected_rules, expected_openings = _profile_digests(combined)
+        if custom_mode:
+            if combined:
+                raise ValueError(f"{tag}.combined must be false for custom profile reports")
+            expected_rules, expected_openings = expected_custom
+        else:
+            expected_rules, expected_openings = _profile_digests(combined)
         match_rules = _require_hex64(report["match_rules"], f"{tag}.match_rules")
-        openings = _require_hex64(report["openings"], f"{tag}.openings")
+        openings_digest = _require_hex64(report["openings"], f"{tag}.openings")
         if match_rules != expected_rules:
+            if custom_mode:
+                raise ValueError(f"{tag}.match_rules does not match supplied --rules")
             raise ValueError(f"{tag}.match_rules does not match bundled profile for combined={combined}")
-        if openings != expected_openings:
+        if openings_digest != expected_openings:
+            if custom_mode:
+                raise ValueError(f"{tag}.openings does not match supplied --openings")
             raise ValueError(f"{tag}.openings does not match bundled profile for combined={combined}")
         shard_header = dict(
             platform=_require_text(report["platform"], f"{tag}.platform"),
@@ -220,7 +255,7 @@ def join_reports(reports, *, mirror: bool = True, labels=None) -> dict:
             repeats=_require_int(report["repeats"], f"{tag}.repeats", minimum=0),
             combined=combined,
             match_rules=match_rules,
-            openings=openings,
+            openings=openings_digest,
         )
         shard_session = _validate_session(report["session"], f"{tag}.session")
         if header is None:
@@ -262,7 +297,7 @@ def join_reports(reports, *, mirror: bool = True, labels=None) -> dict:
     if uncovered:
         raise ValueError(f"merged suite must exercise all native kernels, zero counts for: {uncovered}")
 
-    return dict(
+    merged = dict(
         schema=SCHEMA,
         platform=header["platform"],
         machine=header["machine"],
@@ -278,15 +313,21 @@ def join_reports(reports, *, mirror: bool = True, labels=None) -> dict:
         cases=merged_rows,
         session=session,
     )
+    if custom_mode:
+        merged["custom_profile"] = True
+    return merged
 
 
-def join_files(paths, *, mirror: bool = True) -> dict:
+def join_files(paths, *, mirror: bool = True, rules=None, openings=None) -> dict:
     """Load, validate, and merge shard JSON files."""
+    if (rules is None) != (openings is None):
+        raise ValueError("--rules and --openings must be provided together")
     sources = [Path(p) for p in paths]
     if not sources:
         raise ValueError("at least one shard file is required")
     reports = [load_report(p) for p in sources]
-    return join_reports(reports, mirror=mirror, labels=[str(p) for p in sources])
+    return join_reports(reports, mirror=mirror, labels=[str(p) for p in sources],
+                        rules=rules, openings=openings)
 
 
 def main(argv=None):
@@ -294,12 +335,19 @@ def main(argv=None):
     parser.add_argument("shards", nargs="+", type=Path, help="shard JSON files from sim.native_check")
     parser.add_argument("--no-mirror", action="store_true",
                         help="expect reverse=False only instead of both orientations")
+    parser.add_argument("--rules", type=Path,
+                        help="external sim.rules.v1 JSON file for custom profile shards (requires --openings)")
+    parser.add_argument("--openings", type=Path,
+                        help="external sim.openings.v1 JSON file for custom profile shards (requires --rules)")
     parser.add_argument("--output", type=Path, help="write a new merged JSON report")
     args = parser.parse_args(argv)
-    if args.output and args.output.exists():
+    if (args.rules is None) != (args.openings is None):
+        parser.error("--rules and --openings must be provided together")
+    if args.output and (args.output.exists() or args.output.is_symlink()):
         parser.error("output already exists")
     try:
-        result = join_files(args.shards, mirror=not args.no_mirror)
+        result = join_files(args.shards, mirror=not args.no_mirror,
+                            rules=args.rules, openings=args.openings)
         data = json.dumps(result, allow_nan=False, indent=2, sort_keys=True)
         if args.output:
             with args.output.open("x", encoding="utf-8", newline="\n") as out:
