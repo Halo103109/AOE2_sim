@@ -1,8 +1,8 @@
 # 独立采集来源、腐败与可替换资源规则
 
-[模块](harvest.py) · [测试](tests/test_harvest.py) · [模拟器](README.md)
+[模块](harvest.py) · [系统分派](systems.md) · [测试](tests/test_harvest.py) · [整合测试](tests/test_integrated_economy.py) · [模拟器](README.md)
 
-`sim/harvest.py` 提供可插拔的采集来源规则与守恒核账模块，用于区分同资源（如多种 `food` 来源）的单位准入、初始准备工时、采集速率倍率及随开采启动的腐败损耗，同时不修改既有 `Node` 结构，未注册节点保持原有行为。核心仅依赖 Python 3.10+ 标准库与 `sim/` 既有模块。
+`sim/harvest.py` 提供可插拔的采集来源规则与守恒核账模块，用于区分同资源（如多种 `food` 来源）的单位准入、初始准备工时、采集速率倍率及随开采启动的腐败损耗。模块已通过 `World(..., systems={"harvest": ...})` 接入 `World`、`economy` 与 `Session`，同时不修改既有 `Node` 结构，未注册节点保持原有行为。核心仅依赖 Python 3.11+ 标准库与 `sim/` 既有模块。
 
 ## 快速复现
 
@@ -122,60 +122,42 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_harvest*.py' -v
 | `decay_start` | 腐败起点 | 默认 `"none"`，可选 `"none"`、`"on_register"`（注册即开始）、`"on_harvest"`（首次有人开工）、`"after_prep"`（准备工时完成） |
 | `decay_rate` | 腐败速率（单位/秒） | 默认 `0`，须 `>= 0`；`decay_start == "none"` 时必须为 `0`，非 `"none"` 时必须 `> 0` |
 
-## 公开接口与主控接入流程
+通过 `World(..., systems={"harvest": settings})` 挂接时由 `Harvest.from_settings(settings)` 解析。`settings` 须为内联 JSON 字典或 `null`（不接受文件路径字符串，不读文件），传入 `null`、`{}` 或只含 `farm_sources` 时自动采用 `default_config()`。可选键 `farm_sources` 为 `{供给建筑名: 来源名}` 映射，在 `World` 建立席位后由 `Harvest.bind(w)` 核对键名须属于 `w.rules.supplies` 且对应来源接受该建筑的资源与介质，非法时抛出 `ValueError`。
+
+## 公开接口与 World 接线
 
 ### 核心方法
 
-- `Harvest(config)` / `Harvest.load(path)`：校验并冻结配置，生成 `fingerprint`。外部修改原 `config` 字典不会影响实例。
-- `register(w, node, source)`：在 `nid = w.resource(...)` 之后以已创建的 `Node` 对象 `w.nodes[nid]` 调用，校验节点存在于 `w.nodes`、未重复注册且 `node.kind` 与 `node.medium` 兼容配置。不向 `Node` 添加字段，也不修改视野或玩家记忆。
-- `source(node_id) -> str | None`：裁判侧按内部 `node_id` 查询来源标识，未注册返回 `None`。
-- `allowed(w, u, node) -> bool`：判断单位 `u` 是否可采集 `node`。未注册节点等价于既有规则（非建筑、未装载、已完工、`node.kind in spec.gathers` 且 `node.medium == spec.medium`）。已注册节点按配置的 `kinds`、`medium` 与 `gatherers` 判定，且不检查场外动态余量 `node.amount`，避免下单阶段泄露隐藏信息。
-- `work(w, u, node, base) -> int`：返回本拍贡献的非负整数微单位，`base` 为原有 `round(rate * 1_000_000)` 整数。未注册节点返回 `base`（若 `node.amount <= 0` 或不可采返回 `0`）。已注册节点按精确有理数扣减准备工时（每名在场采集者每拍扣 `1/hz` 人·秒），在准备完成的同一拍只给完成那名采集者按剩余比例折算有效工作量，并按 `decay_start` 激活腐败。**本方法不扣减 `node.amount`，也不修改 `u.work` 或 `u.cargo`，由主控统一换算与记账，勿重复扣减。**
-- `finish(w) -> tuple[dict, ...]`：每拍末尾调用，按 `node_id` 升序结算已激活节点的腐败与枯竭事件（同拍幂等，不重复扣减）。腐败扣减以 `min(node.amount, whole)` 截断，绝不产生负数；余量变化时标记 `w._dirty = True`（仅视野内席位在下次 `observe` 时更新）。在 `w.event(...)` 中记录裁判事件：
-  - `harvest_decay(actor=node.id, source=..., resource=..., amount=..., remaining=...)`
-  - `harvest_depleted(actor=node.id, source=..., resource=..., cause="harvest"|"decay", collected=..., decayed=...)`
+- `Harvest(config)`、`Harvest.load(path)` 与 `Harvest.from_settings(settings)` 校验并冻结配置，生成 `fingerprint`，外部修改原 `config` 字典不会影响实例。配置不合法时抛出 `ValueError`。
+- `bind(w)` 与 `check(source, kind, medium)` 分别核对 `farm_sources` 与单个节点的来源、资源种类及介质兼容性，无副作用，非法时抛出 `ValueError`。
+- `register(w, node, source)` 在节点创建后将其与来源绑定，校验节点存在于 `w.nodes`、未重复注册且种类与介质兼容，非法时抛出 `ValueError`。不向 `Node` 添加字段，也不修改视野或玩家记忆。
+- `source(node_id) -> str | None` 供裁判侧按内部 `node_id` 查询来源标识，未注册返回 `None`。
+- `allowed(w, u, node) -> bool` 判断单位 `u` 是否可采集 `node`。未注册节点等价于既有规则（非建筑、未装载、已完工、`node.kind in spec.gathers` 且 `node.medium == spec.medium`）。已注册节点按配置的 `kinds`、`medium` 与 `gatherers` 判定，不检查场外动态余量 `node.amount`，避免下单阶段泄露隐藏信息。`economy.command` 中被本方法拒绝的 `gather` 命令返回 `"unknown_resource"`。
+- `work(w, u, node, base) -> int` 返回本拍贡献的非负整数微单位，`base` 为原有 `round(rate * 1_000_000)` 整数。未注册节点返回 `base`（若 `node.amount <= 0` 或不可采返回 `0`）。已注册节点按精确有理数扣减准备工时（每名在场采集者每拍扣 `1/hz` 人·秒），在准备完成的同一拍只给完成那名采集者按剩余比例折算有效工作量，并按 `decay_start` 激活腐败。**本方法不扣减 `node.amount`，也不修改 `u.work` 或 `u.cargo`，由 `economy._collect` 统一换算与记账。**
+- `finish(w) -> tuple[dict, ...]` 在每拍末尾由 `Systems.settle` 调用，按 `node_id` 升序结算已激活节点的腐败与枯竭事件（同拍幂等，不重复扣减，遇到负余量抛出 `AssertionError`）。腐败扣减以 `min(node.amount, whole)` 截断，绝不产生负数，余量变化时标记 `w._dirty = True`（仅视野内席位在下次 `observe` 时更新）。在 `w.event(...)` 中记录裁判事件 `harvest_decay`（负载含 `source`、`resource`、`amount`、`remaining`）与 `harvest_depleted`（负载含 `source`、`resource`、`cause`、`collected`、`decayed`）。
 
-### 核账回调与守恒检查（新增接口）
+### 核账回调、守恒与 World 接线
 
-为在不修改 `Node` 且由主控负责扣库存的前提下完成复式核账，模块提供以下可选回调与审计方法：
+`World(..., systems={"harvest": ...})` 已在 `sim/world.py`、`sim/systems.py` 与 `sim/economy.py` 中完整接入下列钩子（独立单测仍可直接调用）。
 
-- `on_collect(w, u, node, units)`：主控完成 `n.amount -= units` 与 `u.cargo += units` 后调用，登记 `collected` 及分席位 `collected_by_owner`。绝不重复扣减 `node.amount`。不调用时采集与腐败照常运行，但 `audit(w)` 会因缺少 `collected` 记录报守恒不符。
-- `on_renew(w, node, added)`：已注册农田等可补种节点在主控补满后调用，累计 `renewed` 并重置枯竭、准备工时与腐败状态。
-- `on_destroy(w, node, lost)`：已注册供应建筑被摧毁清零库存后调用，累计 `destroyed` 并标记枯竭。
-- `audit(w)`：核对全部世界节点 `node.amount >= 0`，并对全部已注册节点校验守恒等式：
-  `initial_amount + renewed == node.amount + collected + decayed + destroyed`
-  与 `sim.economy.audit(w)` 联合调用即可验证从地图资源点到腐败、携带、遗失与入库库存的全链路守恒。
+- `World.resource(..., source=None)` 与场景 `nodes` 的 `"source"` 字段在创建节点前先经 `Harvest.check` 校验，未启用采集系统或校验失败时抛出 `ValueError` 且不改动 `w.nodes` 与节点序号。农田未显式指定 `source` 时取 `farm_sources[建筑名]`。
+- `on_collect(w, u, node, units)` 在 `economy._collect` 扣减 `n.amount` 并增加 `u.cargo` 后调用，登记 `collected` 及分席位 `collected_by_owner`，绝不重复扣减 `node.amount`。
+- `on_renew(w, node, added)` 在 `economy.plan` 完成已注册农田续种后调用，累计 `renewed` 并重置枯竭、准备工时与腐败状态。
+- `on_destroy(w, node, lost)` 在 `economy.on_death` 清零已注册供给建筑库存处调用一次（不经 `on_removed`，避免与投降清除重复记账），累计 `destroyed` 并标记枯竭。
+- `audit(w)` 已接入 `economy.audit(w)`，核对全部世界节点 `node.amount >= 0` 并校验已注册节点守恒等式 `initial_amount + renewed == node.amount + collected + decayed + destroyed`，不符时抛出 `AssertionError`。
+- `World.observe(owner)` 在 `SystemsView.harvest_sources` 中暴露经 `observed_sources(w, owner)` 过滤的 `(本席资源句柄, 来源名)`，`World.checksum()` 包含 `Harvest.state()`。
 
 ### 快照、序列化与视野安全辅助
 
-- `state() -> dict`：返回全新、纯 JSON 原语的完整状态字典（schema `sim.harvest.state.v1`，含 `config_fingerprint`、精确有理数分子/分母对、每节点统计及拍内暂态）。修改返回值不影响内部状态。
-- `Harvest.from_state(config, state)` / `load_state(state)`：严格校验指纹、schema、每项字段及字段间一致性（剩余准备工时不超过配置、腐败余数小于 1、激活/枯竭标记与起始拍成对等）后原子恢复状态；失败不破坏现有状态。
-- `fork()` / `deepcopy((w, harvest))`：支持内存分支复制，互不污染。
-- `checksum() -> str`：返回 `sim.rules.digest(self.state())` 摘要。
-- `observed_sources(w, owner) -> dict[int, str]`：仅返回 `owner` 已在 `w.players[owner].resources` 见过的节点来源，键为本席本地负整数句柄（`-1, -2, ...`），绝不暴露内部 `node.id` 或雾中未见资源。
-
-### 主控接入示意
-
-```python
-# 1. 下单阶段：先通过席位本地句柄查 p.resources，再调用 harvest.allowed(w, u, node)
-# 2. 采集阶段（_collect 内）：
-base = round(w.players[u.owner].rates[n.kind] * 1_000_000)  # 与 economy._collect 一致的分席速率
-u.work += harvest.work(w, u, n, base)
-units = min(n.amount, s.capacity - u.cargo, u.work // (w.hz * 1_000_000))
-if units:
-    u.work -= units * w.hz * 1_000_000
-    u.cargo_kind = n.kind
-    u.cargo += units
-    n.amount -= units
-    w.players[u.owner].log_cost("collected", _bundle(n.kind, units))
-    harvest.on_collect(w, u, n, units)
-# 3. 拍末阶段：
-harvest.finish(w)
-```
+- `state() -> dict` 返回全新、纯 JSON 原语的完整状态字典（schema 为 `sim.harvest.state.v1`，含 `config_fingerprint`、精确有理数分子分母对、每节点统计及拍内暂态），修改返回值不影响内部状态。
+- `Harvest.from_state(config, state)` 与 `load_state(state)` 严格校验指纹、schema、每项字段及字段间一致性（剩余准备工时不超过配置、腐败余数小于 1、激活和枯竭标记与起始拍成对等）后原子恢复状态，失败时抛出 `ValueError` 且不破坏现有状态。
+- `fork()` 与 `deepcopy((w, harvest))` 支持内存分支复制，互不污染。
+- `checksum() -> str` 返回 `sim.rules.digest(self.state())` 摘要。
+- `observed_sources(w, owner) -> dict[int, str]` 仅返回 `owner` 已在 `w.players[owner].resources` 见过的节点来源，键为本席本地负整数句柄（`-1, -2, ...`），绝不暴露内部 `node.id` 或雾中未见资源。
 
 ## 边界与限制
 
-- 区域移动、寻路与下单路由仍由主控负责；本模块不修改 `sim/economy.py`、`sim/world.py`、`sim/model.py` 等公共文件。
+- 区域移动、寻路与下单路由仍由 `World`、`economy` 与 `combat` 负责，本模块不向 `Node` 增加字段。可采伐树木的动态通行与森林格同步（`Grid.set_forest`）尚未接入本模块或 `World`，由主控另行实现。
 - 准备工时与腐败累计均以精确有理数 `Fraction` 表示，配置数值按 `1e-6` 量化。在采集者于同一拍边界开工、经过相同时间时，各节点的剩余量、采集量、腐败量和余数跨 `hz` 一致（测试覆盖 1、2、4、5、8、10 Hz）。
 - 多人同拍完成准备时，节点总工作量精确，但完成那一拍的折算工作量按主控遍历单位的确定顺序归给跨过零点的那名采集者；`after_prep` 腐败按全员并行折算起点。若各人倍率不同，个人产出可能因 `hz` 有微单位级差异，节点守恒不受影响。
 - 腐败只在拍末 `finish(w)` 结算；同拍被采走与腐败竞争时以 `min(node.amount, whole)` 截断，不产生负数。

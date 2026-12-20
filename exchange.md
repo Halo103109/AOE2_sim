@@ -1,8 +1,8 @@
 # CORE-05 · 市场交换、进贡和陆海贸易
 
-[入口](exchange.py) · [测试](tests/test_exchange.py) · [模拟器](README.md)
+[入口](exchange.py) · [系统分派](systems.md) · [测试](tests/test_exchange.py) · [世界系统测试](tests/test_world_systems.py) · [模拟器](README.md)
 
-`sim.exchange` 是可选的离线研究抽象，只依赖标准库和 `sim/` 现有模块，不导入 `World`。主控实例化 `Exchange(config)` 挂到 `w.exchange`，并按下文顺序调用接口。未挂载时核心玩法不受影响。
+`sim.exchange` 是可选的离线研究抽象，只依赖标准库和 `sim/` 现有模块，不导入 `World`。已通过 `World(..., systems={"exchange": config})` 接入 `World`、`economy.audit` 与 `Session`，实例保存在 `w.systems.exchange`。未挂载时核心玩法不受影响，独立测试也可直接实例化 `Exchange(config)` 驱动。
 
 ```powershell
 python3 -E -S -B -m unittest discover -s sim/tests -p 'test_exchange*.py'
@@ -29,14 +29,14 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_exchange*.py'
 | `cart_percent` / `ship_percent` | 100 / 100 | 车和船的收益百分比 |
 | `own_routes` | `false` | 是否允许在本方两座站点之间往返，供单挑等无盟友对局使用 |
 
-类型名只需与所用规则文件一致。参考规则里没有贸易车和商船，测试用自定义规则补充，也测了 `bazaar`/`caravan`/`harbor`/`cog` 等改名配置。
+类型名只需与所用规则文件一致。`sim/reference.json` 中没有贸易车和商船，`sim/standard.json` 已提供 `trade_cart` 与 `trade_ship`，独立测试也覆盖了自定义规则与 `bazaar`、`caravan`、`harbor`、`cog` 等改名配置。
 
 ## 接口
 
 | 方法 | 说明 |
 |---|---|
 | `command(w, u, order)` | 处理 `buy`、`sell`、`tribute`、`trade`。返回 `''` 表示已生效，否则返回拒绝原因，拒绝时不改任何状态 |
-| `plan(w, u, moves)` | 主控在 `w.step` 中对 `u.order.verb == "trade"` 的单位逐拍调用，最多切换一个阶段并调用一次 `combat.travel` |
+| `plan(w, u, moves)` | 在 `World.step` 中由 `Systems.plan` 对 `u.order.verb == "trade"` 的单位逐拍调用，最多切换一个阶段并调用一次 `combat.travel` |
 | `cancel(w, u)` | 其他命令替换商路时调用。未入库的货物作废 |
 | `on_death(w, u)` | 任何单位从 `w.units` 移除后调用。清理商路，本方站点被毁时结束依赖它的商路 |
 | `state()` | 返回配置、价格、商路、细分指标和计数，全部可 JSON 序列化 |
@@ -44,7 +44,7 @@ python3 -E -S -B -m unittest discover -s sim/tests -p 'test_exchange*.py'
 | `bind(w)` | 用恢复出的状态核对 World。恢复后第一次调用任一接口时自动执行 |
 | `quotes()` | 当前公开报价，`Quote(item, lot, buy, sell)` 组成的元组，下一笔交易前保持不变 |
 | `route_value(distance, ship=False)` | 给定两站距离时单趟的金币收益 |
-| `check(w)` | 账目自检：各席 `trade_in`/`trade_out` 必须等于细分指标之和，进贡对四类资源分别守恒 |
+| `check(w)` | 账目自检，各席 `trade_in` 与 `trade_out` 须等于细分指标之和，进贡对四类资源分别守恒，不符或存在过期商路时抛出 `AssertionError` |
 
 Order 不扩字段：
 
@@ -52,7 +52,7 @@ Order 不扩字段：
 - `Order(market, "tribute", target=玩家编号, item=资源)`：可进贡四种资源。
 - `Order(cart_or_ship, "trade", target=句柄)`：句柄取自本席当前可见的通商伙伴市场或码头，由 `p.identities` 和 `p.visible` 解析。真实 ID 一律按未见处理。开启 `own_routes` 后才接受本方站点的真实 ID，因为本方 ID 在 `View.own` 中本就公开。`u.order` 只保存公开句柄。
 
-拒绝原因：`unknown`、`unavailable`、`not_market`、`not_tradable`、`resources`、`unknown_player`、`self_tribute`、`not_partner`、`defeated_player`、`unknown_item`、`not_trader`、`no_visible_station`、`not_station`、`no_home_station`、`too_close`。看不见的句柄、已从记忆中消失的句柄和敌方真实 ID 都返回 `no_visible_station`，不区分是否存在。
+拒绝原因包括 `unknown`、`unavailable`、`not_market`、`not_tradable`、`resources`、`unknown_player`、`self_tribute`、`not_partner`、`defeated_player`、`unknown_item`、`not_trader`、`no_visible_station`、`not_station`、`no_home_station` 与 `too_close`。看不见的句柄、已从记忆中消失的句柄和敌方真实 ID 都返回 `no_visible_station`，不区分是否存在。在 `Session` 启用本模块时，进入 `World` 前还会预检 `buy`、`sell`、`tribute` 须带非空 `item`，`tribute` 的 `target` 须为其他在场席位，`trade` 的 `target` 须为本席可见句柄或本方单位 ID，不合格直接抛出 `ValueError`。挂接系统后，`World.observe(owner)` 返回的 `SystemsView` 额外包含 `quotes` 与本席 `routes`。
 
 ## 通商许可
 
@@ -65,7 +65,7 @@ Order 不扩字段：
 
 ## 账目
 
-主控在 audit 中加 `trade_in`，减 `trade_out`，两者都是正数向量：
+`sim/economy.py` 的 `audit(w)` 已在库存守恒式中计入 `+ trade_in - trade_out`（均须非负），并在挂接交换模块时经 `Systems.audit` 调用 `Exchange.check(w)`。
 
 - 买入：`trade_out` 记金币，`trade_in` 记一手资源。
 - 卖出：`trade_out` 记一手资源，`trade_in` 记金币。
@@ -98,13 +98,13 @@ Order 不扩字段：
 
 ## 每拍顺序
 
-建议主控的 `w.step` 按以下顺序调用，测试中的 `Harness` 也按这个顺序逐拍驱动：
+`World` 与 `Systems` 已按以下顺序调用（独立测试中的 `Harness` 也按同一顺序逐拍驱动）。
 
 1. `_refresh()` 冻结视野。
-2. 处理意图。`buy`/`sell`/`tribute`/`trade` 交给 `command`，其他命令若替换了 `trade` 订单就调用 `cancel`。
-3. 按 `w.units` 顺序规划。`trade` 订单调用 `plan`，其余交给 economy 或 combat。
-4. `combat.move` 用真实碰撞统一提交位移，然后开火、结算伤害。每个被移除的单位都调用 `on_death`。
-5. 生产、胜负判定。
+2. `World.issue` 经 `Systems.command` 把 `buy`、`sell`、`tribute`、`trade` 交给 `command`，其他已接受命令若替换了 `trade` 订单则由 `Systems.replaced` 调用 `cancel`。
+3. `World.step` 按 `w.units` 顺序规划，`trade` 订单由 `Systems.plan` 调用 `plan`，其余交给 `economy`、`combat` 或其他已挂接模块。
+4. `combat.move` 用真实碰撞统一提交位移，随后开火、结算伤害。阵亡（`World.kill`）、终局清除与取消地基统一经 `World.on_removed` 调用 `on_death`。
+5. 生产与拍末结算（含 `Endgame.finish` 与 `Relations.finish`）。
 
 ## 计价
 
@@ -136,7 +136,7 @@ Order 不扩字段：
 ## 局限
 
 - 价格是全局公开的。其他席位能从报价变化推断有人交易，这是有意的设计。
-- 没有共享视野。下单时目的站必须在本席自己的视野中，通常要先侦察盟友基地。
+- `Exchange` 本身不共享视野。未启用 `relations` 或未开启 `shared_vision` 时，下单前目的站必须在本席自己的视野中，通常要先侦察伙伴基地。若同时挂接 `relations` 且设置 `shared_vision` 为 `true`，`World._refresh` 会合并直接伙伴的视野。
 - 收益按站点直线距离计算，不按实际路径。绕路、封路只增加耗时。
 - 贸易单位视野需大于站点半宽加接触距离，否则到站后看不到目的站，会停在原地等待。
 - 默认不允许本方站点互贸，单挑中商路没有收益，需要时开启 `own_routes`。
