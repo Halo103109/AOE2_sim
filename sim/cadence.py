@@ -12,13 +12,42 @@ from dataclasses import dataclass
 from math import ceil, hypot
 
 from .model import Order, View
+from .relations import DIPLOMACY, GATES
 from .rules import integer, number
+from .session.orders import prepare as prepare_orders
+from .systems import (
+    CONSTRUCTION_VERBS,
+    EXCHANGE_VERBS,
+    HEAL,
+    OBJECTIVE_VERBS,
+    RELATION_VERBS,
+    RESIGN,
+)
 
-PERSISTENT_VERBS = frozenset({
+BASE_PERSISTENT_VERBS = frozenset({
     "idle", "guard", "move", "assault", "attack", "gather", "finish", "board",
 })
-QUEUEABLE_VERBS = frozenset({"train", "research", "cancel"})
-ONE_SHOT_VERBS = frozenset({"train", "research", "cancel", "build", "renew", "unload"})
+BASE_ONE_SHOT_VERBS = frozenset({"train", "research", "cancel", "build", "renew", "unload"})
+BASE_VERBS = BASE_PERSISTENT_VERBS | BASE_ONE_SHOT_VERBS
+
+SYSTEM_MODULE_VERBS = {
+    "endgame": frozenset((RESIGN,)),
+    "exchange": frozenset(EXCHANGE_VERBS),
+    "relations": frozenset(RELATION_VERBS),
+    "construction": CONSTRUCTION_VERBS,
+    "objectives": OBJECTIVE_VERBS,
+    "battlefield": frozenset((HEAL,)),
+    "harvest": frozenset(),
+}
+SYSTEM_PERSISTENT_VERBS = frozenset({"repair", "trade", HEAL}) | OBJECTIVE_VERBS
+ATOMIC_SYSTEM_VERBS = frozenset({"buy", "sell", "tribute", "rally", "cancel_build", "cancel_job"})
+DEFERRED_SYSTEM_VERBS = frozenset((RESIGN,)) | frozenset(RELATION_VERBS)
+SYSTEM_ONE_SHOT_VERBS = ATOMIC_SYSTEM_VERBS | DEFERRED_SYSTEM_VERBS
+SYSTEM_VERBS = SYSTEM_PERSISTENT_VERBS | SYSTEM_ONE_SHOT_VERBS
+
+PERSISTENT_VERBS = BASE_PERSISTENT_VERBS | SYSTEM_PERSISTENT_VERBS
+QUEUEABLE_VERBS = frozenset({"train", "research", "cancel", "cancel_job", "buy", "sell", "tribute"})
+ONE_SHOT_VERBS = BASE_ONE_SHOT_VERBS | SYSTEM_ONE_SHOT_VERBS
 ALL_VERBS = PERSISTENT_VERBS | ONE_SHOT_VERBS
 
 UNITS = {
@@ -147,29 +176,75 @@ class _Track:
     prev_own_ids: frozenset[int] | None = None
     prev_target_hp: float | None = None
     prev_target_finished: bool | None = None
+    prev_route: tuple[int, str, int] | None = None
+    prev_carried: int = 0
+    prev_relation_end: int | None = None
     verdict: str = "pending"  # "pending", "accepted", "rejected"
     started: bool = False
 
 
-def _validate_in_view(order: Order, view: View, own_by_id: dict, visible_enemies: set,
-                      resources_by_id: dict, queued_techs: set) -> str:
+def _allowed_verbs(view: View) -> frozenset[str]:
+    modules = getattr(view, "modules", ())
+    if not modules:
+        return BASE_VERBS
+    allowed = set(BASE_VERBS)
+    for name in modules:
+        allowed.update(SYSTEM_MODULE_VERBS.get(name, ()))
+    return frozenset(allowed)
+
+
+def _known_relics(view: View) -> dict[int, object]:
+    objectives = getattr(view, "objectives", None)
+    if objectives is None:
+        return {}
+    known = {r.id: r for r in objectives.relic_memory}
+    for r in objectives.relics:
+        known[r.id] = r
+    return known
+
+
+def _prepare_reason(order: Order) -> str:
+    verb = order.verb
+    if verb in ("move", "assault", "build") and order.point is None:
+        return "missing_point"
+    if verb in ("train", "research", "build", "buy", "sell", "tribute") and not order.item:
+        return "missing_item"
+    if verb in ("attack", "trade", HEAL):
+        return "target_not_visible"
+    if verb == "gather":
+        return "resource_missing"
+    if verb in ("finish", "board", "renew", "repair", "store_relic"):
+        return "target_missing"
+    if verb == RESIGN:
+        return "invalid_resign"
+    if verb in ("tribute", *DIPLOMACY):
+        return "target_not_active"
+    if verb == "cancel_job":
+        return "invalid_queue_index"
+    if verb == "take_relic":
+        return "relic_missing"
+    return "invalid_order"
+
+
+def _validate_in_view(order: Order, view: View, own_by_id: dict,
+                      resources_by_id: dict, queued_techs: set,
+                      active_others: set, allowed_verbs: frozenset[str],
+                      known_relics: dict) -> str:
     """Validate an order strictly against the seat's public View. Empty string means legal."""
-    if order.verb not in ALL_VERBS:
+    if order.verb not in allowed_verbs:
         return "unknown_verb"
     actor = own_by_id.get(order.actor)
     if actor is None:
         return "actor_missing"
     if actor.inside:
         return "actor_inside"
+    try:
+        prepare_orders(view, (order,), 1)
+    except (TypeError, ValueError):
+        return _prepare_reason(order)
+
     verb = order.verb
-    if verb in ("move", "assault", "build") and order.point is None:
-        return "missing_point"
-    if verb in ("train", "research", "build") and not order.item:
-        return "missing_item"
-    if verb == "attack":
-        if order.target not in visible_enemies:
-            return "target_not_visible"
-    elif verb == "gather":
+    if verb == "gather":
         node = resources_by_id.get(order.target)
         if node is None:
             return "resource_missing"
@@ -203,10 +278,42 @@ def _validate_in_view(order: Order, view: View, own_by_id: dict, visible_enemies
     elif verb == "unload":
         if actor.capacity_used <= 0:
             return "empty_carrier"
+    elif verb == RESIGN:
+        if getattr(view, "resign_pending", False):
+            return "resign_pending"
+    elif verb in ("repair", "store_relic"):
+        target = own_by_id.get(order.target)
+        if target is None:
+            return "target_missing"
+        if target.inside:
+            return "target_inside"
+    elif verb == "cancel_build":
+        if actor.finished:
+            return "target_finished"
+    elif verb == "cancel_job":
+        if not actor.queue:
+            return "empty_queue"
+        if order.target >= len(actor.queue):
+            return "invalid_queue_index"
+    elif verb in ("gate_allow", "gate_revoke"):
+        if order.target not in active_others:
+            return "target_not_active"
+    elif verb == "take_relic":
+        if getattr(view, "objectives", None) is not None:
+            relic = known_relics.get(order.target)
+            if relic is None:
+                return "relic_missing"
+            if relic.state != "ground":
+                return "relic_unavailable"
+    elif verb == HEAL:
+        target = own_by_id.get(order.target)
+        if target is not None and target.inside:
+            return "target_inside"
     return ""
 
 
-def _order_started_in_view(track: _Track, view: View, own_by_id: dict) -> bool:
+def _order_started_in_view(track: _Track, view: View, own_by_id: dict,
+                           visible_by_id: dict) -> bool:
     """Check whether a dispatched order shows observable execution progress in View."""
     order = track.order
     verb = order.verb
@@ -280,8 +387,118 @@ def _order_started_in_view(track: _Track, view: View, own_by_id: dict) -> bool:
         return False
     if verb == "board":
         return moved or actor.inside == order.target
+    if verb == "repair":
+        if moved:
+            return True
+        target = own_by_id.get(order.target)
+        return (
+            target is not None
+            and track.prev_target_hp is not None
+            and target.hp > track.prev_target_hp + 1e-9
+        )
+    if verb == "trade":
+        if moved:
+            return True
+        route = next(
+            (r for r in getattr(view, "routes", ()) if r[0] == actor.id and r[1] == order.target),
+            None,
+        )
+        if route is None:
+            return False
+        _, _, phase, cargo = route
+        if phase == "back" or cargo > 0:
+            return True
+        return bool(track.prev_route and track.prev_route[1] == "back" and phase == "out")
+    if verb == HEAL:
+        if moved:
+            return True
+        target = own_by_id.get(order.target) or visible_by_id.get(order.target)
+        return (
+            target is not None
+            and track.prev_target_hp is not None
+            and target.hp > track.prev_target_hp + 1e-9
+        )
+    if verb == "take_relic":
+        if moved:
+            return True
+        objectives = getattr(view, "objectives", None)
+        return objectives is not None and (actor.id, order.target) in objectives.own_carried
+    if verb == "store_relic":
+        if moved:
+            return True
+        objectives = getattr(view, "objectives", None)
+        if objectives is not None and track.prev_carried:
+            stored = dict(objectives.own_stored).get(order.target, ())
+            return track.prev_carried in stored
+        return False
+    if verb == "drop_relic":
+        if moved:
+            return True
+        objectives = getattr(view, "objectives", None)
+        if objectives is not None and track.prev_carried:
+            return dict(objectives.own_carried).get(actor.id) != track.prev_carried
+        return False
     if verb in ("idle", "guard"):
         return actor.order == order and track.prev_order != order
+    return False
+
+
+def _deferred_system_started(track: _Track, view: View, own_by_id: dict) -> bool:
+    """Confirm whether an already-accepted deferred system order committed in View."""
+    order = track.order
+    verb = order.verb
+    if verb == RESIGN:
+        return bool(getattr(view, "resign_pending", False) or view.owner not in view.active_players)
+    rel = getattr(view, "relations", None)
+    if rel is None:
+        return False
+    if verb in GATES:
+        gate = next((row for row in rel.gates if row[0] == order.actor), None)
+        if gate is None:
+            return False
+        _, locked, allowed = gate
+        if verb == "gate_lock":
+            return locked
+        if verb == "gate_unlock":
+            return not locked
+        if verb == "gate_allow":
+            return order.target in allowed
+        return order.target not in allowed
+    actor = own_by_id.get(order.actor)
+    if actor is None:
+        return False
+    target = order.target
+    if verb == "offer_alliance":
+        return any(p == target and k == "alliance" for p, k, _ in rel.outgoing)
+    if verb == "offer_truce":
+        return any(p == target and k == "truce" for p, k, _ in rel.outgoing)
+    if verb == "accept_alliance":
+        return target in rel.alliances
+    if verb == "accept_truce":
+        return any(p == target for p, _ in rel.truces)
+    if verb == "break_alliance":
+        return target in view.active_players and target not in rel.alliances
+    if verb == "break_truce":
+        return (
+            target in view.active_players
+            and track.prev_relation_end is not None
+            and track.prev_relation_end > view.tick
+            and not any(p == target for p, _ in rel.truces)
+        )
+    if verb == "withdraw_offer":
+        return (
+            target in view.active_players
+            and track.prev_relation_end is not None
+            and track.prev_relation_end > view.tick
+            and not any(p == target for p, _, _ in rel.outgoing)
+        )
+    if verb == "decline_offer":
+        return (
+            target in view.active_players
+            and track.prev_relation_end is not None
+            and track.prev_relation_end > view.tick
+            and not any(p == target for p, _, _ in rel.incoming)
+        )
     return False
 
 
@@ -395,12 +612,16 @@ class CadencePolicy:
                     self._accepted_duplicates += 1
                 else:
                     self._accepted += 1
+                    if track.order.verb in ATOMIC_SYSTEM_VERBS and not track.started:
+                        track.started = True
+                        self._started += 1
             else:
                 track.verdict = "rejected"
                 self._rejected += 1
                 self._rejected_by_reason[receipt.reason or "rejected"] += 1
         self._in_flight = [
-            t for t in self._in_flight if not t.duplicate and t.verdict != "rejected"
+            t for t in self._in_flight
+            if not t.duplicate and t.verdict != "rejected" and not t.started
         ]
         self._last_batch_receipts_recorded = True
         if view is not None:
@@ -410,6 +631,7 @@ class CadencePolicy:
         if not self._in_flight:
             return
         own_by_id = {u.id: u for u in view.own}
+        visible_by_id = {c.id: c for c in view.visible}
         still_waiting: list[_Track] = []
         for track in self._in_flight:
             if track.duplicate or track.verdict == "rejected" or track.started:
@@ -419,7 +641,23 @@ class CadencePolicy:
                 self._rejected += 1
                 self._rejected_by_reason["conflict"] += 1
                 continue
-            if _order_started_in_view(track, view, own_by_id):
+            verb = track.order.verb
+            if verb in ATOMIC_SYSTEM_VERBS:
+                if track.verdict == "accepted":
+                    track.started = True
+                    self._started += 1
+                else:
+                    self._unresolved += 1
+                continue
+            if verb in DEFERRED_SYSTEM_VERBS:
+                if track.verdict == "accepted":
+                    if _deferred_system_started(track, view, own_by_id):
+                        track.started = True
+                        self._started += 1
+                else:
+                    self._unresolved += 1
+                continue
+            if _order_started_in_view(track, view, own_by_id, visible_by_id):
                 if track.verdict == "pending":
                     track.verdict = "accepted"
                     self._accepted += 1
@@ -428,7 +666,7 @@ class CadencePolicy:
                 continue
             actor = own_by_id.get(track.order.actor)
             if track.verdict == "pending":
-                if track.order.verb in ONE_SHOT_VERBS:
+                if verb in BASE_ONE_SHOT_VERBS:
                     track.verdict = "rejected"
                     self._rejected += 1
                     self._rejected_by_reason["unconfirmed"] += 1
@@ -438,6 +676,8 @@ class CadencePolicy:
                     track.verdict = "accepted"
                     self._accepted += 1
                     still_waiting.append(track)
+                elif verb in SYSTEM_PERSISTENT_VERBS:
+                    self._unresolved += 1
                 else:
                     track.verdict = "rejected"
                     self._rejected += 1
@@ -462,7 +702,41 @@ class CadencePolicy:
         prev_own_ids = (
             frozenset(own_by_id) if order.verb in ("build", "train") else None
         )
-        target = own_by_id.get(order.target) if order.verb in ("finish", "renew") else None
+        target = None
+        if order.verb in ("finish", "renew", "repair"):
+            target = own_by_id.get(order.target)
+        elif order.verb == HEAL:
+            target = own_by_id.get(order.target) or next(
+                (c for c in view.visible if c.id == order.target), None
+            )
+        prev_route = None
+        if order.verb == "trade":
+            row = next(
+                (r for r in getattr(view, "routes", ()) if r[0] == order.actor),
+                None,
+            )
+            if row is not None:
+                prev_route = (row[1], row[2], row[3])
+        prev_carried = 0
+        if order.verb in ("store_relic", "drop_relic"):
+            objectives = getattr(view, "objectives", None)
+            if objectives is not None:
+                prev_carried = dict(objectives.own_carried).get(order.actor, 0)
+        prev_relation_end = None
+        rel = getattr(view, "relations", None)
+        if rel is not None:
+            if order.verb == "break_truce":
+                prev_relation_end = next(
+                    (end for peer, end in rel.truces if peer == order.target), None
+                )
+            elif order.verb == "withdraw_offer":
+                prev_relation_end = next(
+                    (end for peer, _, end in rel.outgoing if peer == order.target), None
+                )
+            elif order.verb == "decline_offer":
+                prev_relation_end = next(
+                    (end for peer, _, end in rel.incoming if peer == order.target), None
+                )
         return _Track(
             order=order,
             enqueued_tick=enqueued_tick,
@@ -479,6 +753,9 @@ class CadencePolicy:
             prev_own_ids=prev_own_ids,
             prev_target_hp=target.hp if target is not None else None,
             prev_target_finished=target.finished if target is not None else None,
+            prev_route=prev_route,
+            prev_carried=prev_carried,
+            prev_relation_end=prev_relation_end,
         )
 
     def _window_ticks(self, hz: int) -> tuple[int, int | None]:
@@ -602,9 +879,11 @@ class CadencePolicy:
             self._last_batch_receipts_recorded = not batch_tracks
             return raw
 
-        visible_enemies = {c.id for c in view.visible if c.owner not in view.allies}
         resources_by_id = {row[0]: row for row in view.resources}
         queued_techs = {item for u in view.own for item in u.queue}
+        active_others = set(view.active_players) - {view.owner}
+        allowed_verbs = _allowed_verbs(view)
+        known_relics = _known_relics(view)
 
         # 1. Clean expired, illegal/vanished-target, or now-redundant queued orders.
         cleaned: list[PendingOrder] = []
@@ -614,7 +893,8 @@ class CadencePolicy:
                 self._dropped_by_reason["expired"] += 1
                 continue
             bad = _validate_in_view(
-                entry.order, view, own_by_id, visible_enemies, resources_by_id, queued_techs
+                entry.order, view, own_by_id, resources_by_id, queued_techs,
+                active_others, allowed_verbs, known_relics,
             )
             if bad:
                 self._dropped_invalid += 1
@@ -700,7 +980,8 @@ class CadencePolicy:
                     self._dropped_by_reason["conflict"] += 1
                     continue
                 bad = _validate_in_view(
-                    order, view, own_by_id, visible_enemies, resources_by_id, queued_techs
+                    order, view, own_by_id, resources_by_id, queued_techs,
+                    active_others, allowed_verbs, known_relics,
                 )
                 if bad:
                     self._dropped_invalid += 1
@@ -716,6 +997,13 @@ class CadencePolicy:
                         continue
                     self._queue.append(PendingOrder(order, view.tick, due_tick, expires_tick))
                     continue
+                if order.verb == RESIGN:
+                    if any(e.order.verb == RESIGN for e in self._queue) or any(
+                        o.verb == RESIGN for o in emitted
+                    ):
+                        self._duplicates += 1
+                        self._dropped_by_reason["duplicate"] += 1
+                        continue
                 if order.verb in QUEUEABLE_VERBS:
                     self._queue.append(PendingOrder(order, view.tick, due_tick, expires_tick))
                     continue
@@ -897,6 +1185,16 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
     foundation_at_tick: dict[int, list[int]] = {}
     reseeding_at_tick: dict[int, list[int]] = {}
     unloaded_at_tick: Counter[int] = Counter()
+    market_buy_at_tick: Counter[tuple[int, str]] = Counter()
+    market_sell_at_tick: Counter[tuple[int, str]] = Counter()
+    tribute_at_tick: Counter[tuple[int, int, str]] = Counter()
+    build_cancelled_at_tick: Counter[int] = Counter()
+    rally_at_tick: Counter[int] = Counter()
+
+    # Accepted deferred system orders awaiting commit events at tick T or T + 1.
+    pending_resign: dict[int, int] = {}                    # owner -> max_commit_tick
+    pending_diplomacy: dict[tuple[int, int], tuple[str, int]] = {}  # (owner, target) -> (verb, max_commit_tick)
+    pending_gate: dict[int, tuple[int, str, int, int]] = {}         # actor -> (owner, verb, target, max_commit_tick)
 
     def _mark_started(actor: int) -> None:
         info = pending_start.pop(actor, None)
@@ -912,6 +1210,16 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
             foundation_at_tick.clear()
             reseeding_at_tick.clear()
             unloaded_at_tick.clear()
+            market_buy_at_tick.clear()
+            market_sell_at_tick.clear()
+            tribute_at_tick.clear()
+            build_cancelled_at_tick.clear()
+            rally_at_tick.clear()
+            pending_resign = {k: due for k, due in pending_resign.items() if due >= tick}
+            pending_diplomacy = {
+                k: v for k, v in pending_diplomacy.items() if v[1] >= tick
+            }
+            pending_gate = {k: v for k, v in pending_gate.items() if v[3] >= tick}
 
         kind = ev.get("event")
         actor = ev.get("actor", 0)
@@ -937,6 +1245,26 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
         elif kind == "unloaded":
             carrier = ev.get("carrier", 0)
             unloaded_at_tick[carrier] += 1
+        elif kind == "market_buy":
+            market_buy_at_tick[(actor, ev.get("item", ""))] += 1
+        elif kind == "market_sell":
+            market_sell_at_tick[(actor, ev.get("item", ""))] += 1
+        elif kind == "tribute":
+            tribute_at_tick[(actor, ev.get("recipient", 0), ev.get("item", ""))] += 1
+        elif kind == "build_cancelled":
+            build_cancelled_at_tick[actor] += 1
+            if not ev.get("renewing"):
+                active_order.pop(actor, None)
+                pending_start.pop(actor, None)
+            for other, prev in list(active_order.items()):
+                if prev[1] == actor and prev[0] in ("finish", "repair"):
+                    active_order[other] = ("idle", 0, None, "")
+                    pending_start.pop(other, None)
+        elif kind == "rally":
+            rally_at_tick[actor] += 1
+        elif kind == "rallied":
+            pt = ev.get("point")
+            active_order[actor] = (ev.get("verb", "move"), 0, tuple(pt) if pt is not None else None, "")
         elif kind == "rejected":
             owner = ev["owner"]
             row = stats.setdefault(owner, _new_seat(owner))
@@ -969,7 +1297,7 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
                 if queued_at_tick[(actor, item)] > 0:
                     queued_at_tick[(actor, item)] -= 1
                     row["started"] += 1
-            elif verb == "cancel":
+            elif verb in ("cancel", "cancel_job"):
                 if cancelled_at_tick[actor] > 0:
                     cancelled_at_tick[actor] -= 1
                     row["started"] += 1
@@ -991,6 +1319,32 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
                 if unloaded_at_tick[actor] > 0:
                     unloaded_at_tick[actor] = 0
                     row["started"] += 1
+            elif verb == "buy":
+                if market_buy_at_tick[(actor, item)] > 0:
+                    market_buy_at_tick[(actor, item)] -= 1
+                    row["started"] += 1
+            elif verb == "sell":
+                if market_sell_at_tick[(actor, item)] > 0:
+                    market_sell_at_tick[(actor, item)] -= 1
+                    row["started"] += 1
+            elif verb == "tribute":
+                if tribute_at_tick[(actor, target, item)] > 0:
+                    tribute_at_tick[(actor, target, item)] -= 1
+                    row["started"] += 1
+            elif verb == "cancel_build":
+                if build_cancelled_at_tick[actor] > 0:
+                    build_cancelled_at_tick[actor] -= 1
+                    row["started"] += 1
+            elif verb == "rally":
+                if rally_at_tick[actor] > 0:
+                    rally_at_tick[actor] -= 1
+                    row["started"] += 1
+            elif verb == RESIGN:
+                pending_resign[owner] = tick + 1
+            elif verb in DIPLOMACY:
+                pending_diplomacy[(owner, target)] = (verb, tick + 1)
+            elif verb in GATES:
+                pending_gate[actor] = (owner, verb, target, tick + 1)
             elif verb in ("idle", "guard"):
                 active_order[actor] = key
                 pending_start.pop(actor, None)
@@ -998,6 +1352,50 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
             elif verb in PERSISTENT_VERBS:
                 active_order[actor] = key
                 pending_start[actor] = (owner, verb, target)
+        elif kind == "resigned":
+            owner = ev.get("owner")
+            if owner in pending_resign:
+                pending_resign.pop(owner, None)
+                stats[owner]["started"] += 1
+        elif kind == "offered":
+            owner, peer, pact = ev.get("owner"), ev.get("peer"), ev.get("pact", "")
+            entry = pending_diplomacy.get((owner, peer))
+            if entry is not None and entry[0] == f"offer_{pact}":
+                pending_diplomacy.pop((owner, peer), None)
+                stats[owner]["started"] += 1
+        elif kind == "pact_began":
+            a, b, pact = ev.get("owner"), ev.get("peer"), ev.get("pact", "")
+            for first, second in ((a, b), (b, a)):
+                entry = pending_diplomacy.get((first, second))
+                if entry is not None and entry[0] == f"accept_{pact}":
+                    pending_diplomacy.pop((first, second), None)
+                    stats[first]["started"] += 1
+        elif kind == "pact_ended":
+            if ev.get("reason") == "break":
+                a, b, pact = ev.get("owner"), ev.get("peer"), ev.get("pact", "")
+                for first, second in ((a, b), (b, a)):
+                    entry = pending_diplomacy.get((first, second))
+                    if entry is not None and entry[0] == f"break_{pact}":
+                        pending_diplomacy.pop((first, second), None)
+                        stats[first]["started"] += 1
+        elif kind == "offer_ended":
+            why = ev.get("reason")
+            a, b = ev.get("owner"), ev.get("peer")
+            if why == "withdraw":
+                entry = pending_diplomacy.get((a, b))
+                if entry is not None and entry[0] == "withdraw_offer":
+                    pending_diplomacy.pop((a, b), None)
+                    stats[a]["started"] += 1
+            elif why == "decline":
+                entry = pending_diplomacy.get((b, a))
+                if entry is not None and entry[0] == "decline_offer":
+                    pending_diplomacy.pop((b, a), None)
+                    stats[b]["started"] += 1
+        elif kind == "gate_control":
+            entry = pending_gate.get(actor)
+            if entry is not None and entry[:3] == (ev.get("owner"), ev.get("verb"), ev.get("peer")):
+                pending_gate.pop(actor, None)
+                stats[entry[0]]["started"] += 1
         elif kind == "start":
             _mark_started(actor)
         elif kind == "fire":
@@ -1040,11 +1438,56 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
             for builder, prev in list(active_order.items()):
                 if prev[0] == "finish" and prev[1] == actor:
                     active_order.pop(builder, None)
-        elif kind == "death":
+        elif kind == "repaired":
+            worker = ev.get("worker", 0)
+            info = pending_start.get(worker)
+            if info is not None and info[1] == "repair" and info[2] == actor:
+                _mark_started(worker)
+            if worker:
+                active_order[worker] = ("idle", 0, None, "")
+            for other, prev in list(active_order.items()):
+                if prev[0] == "repair" and prev[1] == actor:
+                    active_order[other] = ("idle", 0, None, "")
+                    pending_start.pop(other, None)
+        elif kind == "repair_halted":
+            pending_start.pop(actor, None)
+            active_order[actor] = ("idle", 0, None, "")
+        elif kind in ("trade_loaded", "trade_delivered"):
+            info = pending_start.get(actor)
+            if info is not None and info[1] == "trade":
+                _mark_started(actor)
+        elif kind == "trade_ended":
+            pending_start.pop(actor, None)
+            active_order[actor] = ("idle", 0, None, "")
+        elif kind == "heal":
+            info = pending_start.get(actor)
+            if info is not None and info[1] == HEAL:
+                _mark_started(actor)
+        elif kind == "relic_taken":
+            info = pending_start.get(actor)
+            if info is not None and info[1] == "take_relic":
+                _mark_started(actor)
+            active_order[actor] = ("idle", 0, None, "")
+        elif kind == "relic_stored":
+            info = pending_start.get(actor)
+            if info is not None and info[1] == "store_relic":
+                _mark_started(actor)
+            active_order[actor] = ("idle", 0, None, "")
+        elif kind == "relic_dropped":
+            if ev.get("reason") == "ordered":
+                info = pending_start.get(actor)
+                if info is not None and info[1] == "drop_relic":
+                    _mark_started(actor)
+                active_order[actor] = ("idle", 0, None, "")
+        elif kind == "relic_depository_full":
+            pending_start.pop(actor, None)
+            active_order[actor] = ("idle", 0, None, "")
+        elif kind in ("death", "removed"):
             active_order.pop(actor, None)
             pending_start.pop(actor, None)
+            pending_gate.pop(actor, None)
             for other, prev in list(active_order.items()):
-                if prev[1] == actor and prev[0] in ("finish", "board"):
+                if prev[1] == actor and prev[0] in ("finish", "board", "repair", "store_relic", HEAL):
                     active_order.pop(other, None)
                     pending_start.pop(other, None)
 
@@ -1098,12 +1541,21 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
 
 __all__ = [
     "ALL_VERBS",
+    "ATOMIC_SYSTEM_VERBS",
+    "BASE_ONE_SHOT_VERBS",
+    "BASE_PERSISTENT_VERBS",
+    "BASE_VERBS",
     "CadenceConfig",
     "CadencePolicy",
+    "DEFERRED_SYSTEM_VERBS",
     "ONE_SHOT_VERBS",
     "PERSISTENT_VERBS",
     "PendingOrder",
     "QUEUEABLE_VERBS",
+    "SYSTEM_MODULE_VERBS",
+    "SYSTEM_ONE_SHOT_VERBS",
+    "SYSTEM_PERSISTENT_VERBS",
+    "SYSTEM_VERBS",
     "UNLIMITED",
     "UNITS",
     "measure_trace",
