@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-__HASH__'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>战局观察室 · AOE2 Sim</title>
+<style>__STYLE__</style>
+</head>
+<body>
+<div class="shell">
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 44 44" aria-hidden="true">
+      <circle cx="22" cy="22" r="17" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <path d="M22 0v9M22 35v9M0 22h9M35 22h9" stroke="currentColor" stroke-width="2"/>
+      <path d="M29 9 24 24 10 34 19 19Z" fill="currentColor"/>
+      <circle cx="21.5" cy="21.5" r="2" fill="#17201f"/>
+    </svg>
+    <div><p class="eyebrow">AOE2 SIM</p><h1>战局观察室</h1></div>
+  </div>
+  <div class="mode"><span id="mode"></span><span id="terrain"></span></div>
+  <div class="observer">
+    <label for="view">观察视角</label>
+    <select id="view" aria-label="观察视角"></select>
+  </div>
+</header>
+<main>
+  <section class="board">
+    <div class="toolbar">
+      <div class="counts" id="counts"></div>
+      <label><input type="checkbox" id="grid" checked>网格</label>
+      <label title="所选己方对象的视野半径"><input type="checkbox" id="sight" checked>视野</label>
+      <div class="zoom">
+        <button id="out" title="缩小" aria-label="缩小">−</button>
+        <button id="fit" title="显示完整地图">全图</button>
+        <button id="in" title="放大" aria-label="放大">+</button>
+      </div>
+    </div>
+    <div class="stage">
+      <svg id="map" role="img" aria-label="战场地图，点选单位或资源，拖动可平移放大后的视图" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="land" x1="0" y1="0" x2=".7" y2="1">
+            <stop stop-color="#638160"/><stop offset="1" stop-color="#3e604d"/>
+          </linearGradient>
+          <linearGradient id="water" x1="0" y1="0" x2=".4" y2="1">
+            <stop stop-color="#347486"/><stop offset="1" stop-color="#254b66"/>
+          </linearGradient>
+          <pattern id="cells" width="1" height="1" patternUnits="userSpaceOnUse">
+            <path d="M1 0H0V1" fill="none" stroke="#152921" stroke-width=".03" opacity=".52"/>
+          </pattern>
+          <pattern id="waves" width="2.6" height="1.6" patternUnits="userSpaceOnUse">
+            <path d="M.4 .35q.25 .14 .5 0t.5 0M1.6 1.2q.25 .14 .5 0t.5 0" stroke="#d1f3f4" stroke-width=".045" fill="none" opacity=".19"/>
+          </pattern>
+          <pattern id="rock" width=".45" height=".45" patternUnits="userSpaceOnUse">
+            <rect width=".45" height=".45" fill="#343f3d"/>
+            <path d="M0 .45 .45 0" stroke="#9bada6" stroke-width=".09" opacity=".35"/>
+          </pattern>
+          <clipPath id="bounds"><rect id="area"/></clipPath>
+          <mask id="fogMask" maskUnits="userSpaceOnUse"><rect id="cover" fill="white"/><g id="windows"></g></mask>
+        </defs>
+        <g clip-path="url(#bounds)">
+          <g id="ground"></g>
+          <rect id="squares" fill="url(#cells)"/>
+          <rect id="veil" mask="url(#fogMask)" fill="#081719" opacity=".72"/>
+          <g id="sensors"></g>
+          <g id="pieces"></g>
+        </g>
+      </svg>
+      <div id="hint">点选单位查看详情</div>
+    </div>
+    <div class="legend" id="legend"></div>
+    <div class="transport">
+      <button id="play" title="播放或暂停" aria-label="播放">
+        <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+          <path id="playIcon" fill="currentColor" d="M5 3 17 10 5 17Z"/>
+        </svg>
+      </button>
+      <div class="skip">
+        <button id="prev" title="上个采样点" aria-label="上个采样点">‹</button>
+        <button id="next" title="下个采样点" aria-label="下个采样点">›</button>
+      </div>
+      <output id="clock" for="time"></output>
+      <input id="time" type="range" aria-label="时间轴" min="0" step="1" value="0">
+      <span id="duration"></span>
+      <select id="speed" aria-label="播放速度">
+        <option value="1">1×</option><option value="2">2×</option>
+        <option value="4" selected>4×</option><option value="8">8×</option><option value="16">16×</option>
+      </select>
+    </div>
+  </section>
+  <aside>
+    <section class="inspect">
+      <h2><label for="entity">对象详情</label><span id="index"></span></h2>
+      <select id="entity" aria-label="选择单位、建筑或资源"></select>
+      <div id="details"></div>
+    </section>
+    <section class="teams">
+      <h2>席位统计<span id="scope"></span></h2>
+      <div id="stats"></div>
+    </section>
+  </aside>
+</main>
+<footer><span id="notice"></span><span id="source"></span></footer>
+</div>
+<script type="application/json" id="record">__DATA__</script>
+<script>__SCRIPT__</script>
+</body>
+</html>

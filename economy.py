@@ -186,7 +186,7 @@ def _unload(w, u, dest):
     for passenger in w.units.values():
         if passenger.inside != u.id:
             continue
-        cells = w.grid.around(shore, 1.75+spec.footprint/2, w.spec(passenger).medium, taken)
+        cells = w.grid.around(shore, 1.75+spec.footprint/2, w.spec(passenger).medium, taken, w.players[u.owner].slot.facing or 1)
         if beach is not None:
             # Prefer the shoreline, then a short contiguous step inland. A
             # full wall, even one tile thick, cannot be vaulted by unloading.
@@ -331,7 +331,7 @@ def produce(w):
             item = p.types[name]
             if p.pop + item.pop > p.limit:
                 continue
-            cells = w.grid.around(u.pos, 2.5+w.spec(u).footprint/2, item.medium, _occupied(w))
+            cells = w.grid.around(u.pos, 2.5+w.spec(u).footprint/2, item.medium, _occupied(w), p.slot.facing or 1)
             if not cells:
                 continue
             uid = w.spawn(u.owner, name, cells[0])

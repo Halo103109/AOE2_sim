@@ -89,18 +89,19 @@ class Grid:
                 return False
         return True
 
-    def route(self, start, end, medium, radius):
+    def route(self, start, end, medium, radius, facing=1):
         """A* to any valid cell within reach, including the shore of a water tile."""
         sx, sy = floor(start[0]), floor(start[1])
         ex, ey = floor(end[0]), floor(end[1])
         if not self.open(ex, ey, medium):
             if not radius or not self.around(end, radius+.708, medium):
                 return []
-        frontier = [(0., 0., sx, sy)]
+        frontier = [(0., 0., sx*facing, sy)]
         via = {(sx, sy): None}
         costs = {(sx, sy): 0.}
         while frontier:
-            _, score, x, y = heapq.heappop(frontier)
+            _, score, oriented, y = heapq.heappop(frontier)
+            x = oriented*facing
             if costs[x, y] < score:
                 continue
             # A short melee reach can extend into a free tile without touching
@@ -135,10 +136,10 @@ class Grid:
                 costs[nx, ny] = next_cost
                 via[nx, ny] = (x, y)
                 h = max(0., hypot(end[0] - nx - .5, end[1] - ny - .5) - radius)
-                heapq.heappush(frontier, (next_cost + h, next_cost, nx, ny))
+                heapq.heappush(frontier, (next_cost + h, next_cost, nx*facing, ny))
         return []
 
-    def around(self, point, r, medium, avoid=frozenset()):
+    def around(self, point, r, medium, avoid=frozenset(), facing=1):
         """Free spawn cells, closest first."""
         x0, y0 = point
         cells = []
@@ -148,4 +149,4 @@ class Grid:
                     d = hypot(x+.5-x0, y+.5-y0)
                     if d <= r:
                         cells.append((d, x+.5, y+.5))
-        return [(x, y) for _, x, y in sorted(cells)]
+        return [(x,y) for _,x,y in sorted(cells, key=lambda c: (c[0],c[1]*facing,c[2]))]

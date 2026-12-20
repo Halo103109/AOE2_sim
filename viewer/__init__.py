@@ -1,0 +1,140 @@
+"""Collect view-specific, offline diagnostic frames without changing controller cadence."""
+from __future__ import annotations
+
+from base64 import b64encode
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from ..run import run
+
+HERE = Path(__file__).resolve().parent
+MAX_BYTES = 64 * 1024 * 1024
+
+
+def _point(pos):
+    return [round(x, 5) for x in pos]
+
+
+def _piece(unit, owner, key, spec):
+    return dict(id=key, owner=str(owner), kind=unit.kind, pos=_point(unit.pos),
+                hp=unit.hp, size=spec.footprint, group=spec.group, finished=unit.finished)
+
+
+def _owned(world, view):
+    """Private details never go into a contact, even if that unit is visible."""
+    result = []
+    for u in view.own:
+        if u.inside:
+            continue
+        spec = world.players[view.owner].types[u.kind]
+        obj = _piece(u, view.owner, f'u{u.id}', spec)
+        obj.update(maxHp=spec.hp, sight=spec.sight if u.finished else 2, order=u.order.verb,
+                   queue=list(u.queue), carrying=u.cargo, cargo=u.cargo_kind, crew=u.capacity_used)
+        result.append(obj)
+    return result
+
+
+def _stats(world, view):
+    # Production and losses are cumulative, including changes between sampled frames.
+    def totals(counts):
+        return {name: int(n) for (owner, name), n in counts.items() if owner == view.owner and n}
+    return dict(owner=str(view.owner), team=world.players[view.owner].slot.team,
+                stock=view.stock, age=view.age, pop=view.pop, cap=view.limit,
+                techs=view.techs, trained=totals(world.produced), lost=totals(world.losses),
+                pending=dict(Counter(item for u in view.own for item in u.queue)))
+
+
+def _resources(items):
+    # Internal resource IDs can encode creation order and farm owners. Use visible geometry only.
+    result = []
+    occurrences = Counter()
+    for kind, pos, amount in items:
+        if amount <= 0:
+            continue
+        x, y = _point(pos)
+        stem = f'n:{kind}:{x}:{y}'
+        occurrences[stem] += 1
+        result.append(dict(id=stem+':'+str(occurrences[stem]), kind=kind, pos=[x, y], amount=amount))
+    return result
+
+
+def frame(world, seat=None):
+    """All views for a local referee, or a single projection with no referee payload."""
+    perspectives = {}
+    if seat is None:
+        referee = dict(units=[], stats=[], nodes=_resources(
+            (n.kind, n.pos, n.amount) for n in world.nodes.values()))
+        perspectives['ref'] = referee
+    elif seat not in world.players:
+        raise ValueError('unknown observer')
+    for owner in (sorted(world.players) if seat is None else (seat,)):
+        view = world.observe(owner)
+        mine = _owned(world, view)
+        stats = _stats(world, view)
+        if seat is None:
+            referee['units'].extend(mine)
+            referee['stats'].append(stats)
+        # Contact.id is a per-view handle. Never index world.units using a contact ID.
+        contacts = [_piece(c, c.owner, f'c{c.id}', world.rules.types[c.kind]) for c in view.visible]
+        nodes = _resources((kind, pos, count) for _, kind, pos, count, _, tick in view.resources
+                           if tick == view.tick)
+        perspectives[str(owner)] = dict(units=mine+contacts, stats=[stats], nodes=nodes)
+    return dict(tick=world.tick, views=perspectives)
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+
+
+def capture(world, controllers=None, *, interval=1, until=None, every=1, seat=None, mode='scenario'):
+    """Advance the supplied world. 'every' is a sampling stride, never a policy period."""
+    if type(every) is not int or every < 1:
+        raise ValueError('sampling stride must be positive')
+    if seat is not None and (type(seat) is not int or seat not in world.players):
+        raise ValueError('unknown observer')
+    if mode not in ('scenario', 'arena', 'match'):
+        raise ValueError('unknown viewer mode')
+    frames = []
+    size = count = 0
+    stop = world.limit if until is None else world.ticks(until)
+
+    def sample(w):
+        nonlocal size, count
+        count += 1
+        if (count-1) % every and w.tick < stop and w.outcome is None:
+            return
+        row = frame(w, seat)
+        size += len(_json(row).encode())
+        if size > MAX_BYTES:
+            raise ValueError('diagnostic recording exceeds 64 MiB, increase --every or reduce duration')
+        frames.append(row)
+
+    run(world, controllers, interval=interval, until=until, sample=sample)
+    return dict(schema='sim.viewer.v1', mode=mode, hz=world.hz, interval=interval, every=every,
+                terrain=list(world.grid.rows), rules=world.rules.fingerprint,
+                frames=frames, stop=(world.outcome or {}).get('status', 'sample'))
+
+
+def render(record):
+    """Self-contained HTML. Script hashes are for the bundled UI, never supplied data."""
+    template = (HERE/'page.html').read_text(encoding='utf8')
+    css = (HERE/'viewer.css').read_text(encoding='utf8')
+    script = (HERE/'viewer.js').read_text(encoding='utf8')
+    checksum = b64encode(sha256(script.encode()).digest()).decode('ascii')
+    payload = (_json(record).replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
+               .replace('\u2028', r'\u2028').replace('\u2029', r'\u2029'))
+    return (template.replace('__STYLE__', css).replace('__HASH__', checksum)
+            .replace('__SCRIPT__', script).replace('__DATA__', payload))
+
+
+def save(record, output):
+    path = Path(output)
+    if path.suffix.lower() != '.html':
+        raise ValueError('choose a new .html output path')
+    text = render(record)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('x', encoding='utf8', newline='\n') as out:
+        out.write(text)
+    return path
