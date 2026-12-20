@@ -529,6 +529,7 @@ def on_death(w, u, source):
             _unload(w, u, None)
         for passenger in list(w.units.values()):
             if passenger.inside == u.id:
+                passenger.x, passenger.y = u.pos
                 w.kill(passenger, source, "carrier_lost")
 
 
