@@ -1,0 +1,40 @@
+{
+  "schema": "sim.scenario.v1",
+  "map": [
+    "######################",
+    "######################",
+    "#....................#",
+    "#....................#",
+    "#....................#",
+    "#....................#",
+    "#....................#",
+    "######################",
+    "######################"
+  ],
+  "slots": [
+    {"id": 3, "team": 1, "age": 3},
+    {"id": 8, "team": 1, "age": 3},
+    {"id": 14, "team": 2, "age": 3, "stock": [0, 0, 0, 20]}
+  ],
+  "seed": 103,
+  "hz": 4,
+  "limit_s": 90,
+  "systems": {"construction": {}},
+  "units": [
+    {"label": "ram", "owner": 3, "kind": "ram", "pos": [9.2, 4.9]},
+    {"label": "raider", "owner": 8, "kind": "knight", "pos": [6.5, 4.5]},
+    {"label": "wall_n2", "owner": 14, "kind": "wall", "pos": [10.5, 2.5]},
+    {"label": "wall_n1", "owner": 14, "kind": "wall", "pos": [10.5, 3.5]},
+    {"label": "wall_c", "owner": 14, "kind": "wall", "pos": [10.5, 4.5]},
+    {"label": "wall_s1", "owner": 14, "kind": "wall", "pos": [10.5, 5.5]},
+    {"label": "wall_s2", "owner": 14, "kind": "wall", "pos": [10.5, 6.5]},
+    {"label": "mason_1", "owner": 14, "kind": "villager", "pos": [11.6, 3.8]},
+    {"label": "mason_2", "owner": 14, "kind": "villager", "pos": [11.6, 4.5]},
+    {"label": "mason_3", "owner": 14, "kind": "villager", "pos": [11.6, 5.2]},
+    {"label": "keep_house", "owner": 14, "kind": "house", "pos": [18.0, 4.0]}
+  ],
+  "orders": [
+    {"owner": 3, "actor": "ram", "verb": "attack", "target": "wall_c"},
+    {"owner": 8, "actor": "raider", "verb": "move", "point": [16.5, 4.5]}
+  ]
+}
