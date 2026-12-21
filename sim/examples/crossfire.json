@@ -1,0 +1,60 @@
+{
+  "schema": "sim.scenario.v1",
+  "map": {"width": 20, "height": 14},
+  "slots": [{"id": 3, "team": 1, "age": 3}, {"id": 7, "team": 1, "age": 3}, {"id": 11, "team": 2, "age": 3}],
+  "seed": 157,
+  "hz": 10,
+  "limit_s": 16,
+  "systems": {
+    "timing": {},
+    "auras": {
+      "effects": [{
+        "name": "demo_allied_aura", "source": "scout",
+        "targets": ["archer", "crossbowman", "elite_skirmisher", "tower"],
+        "radius": 5.0, "relation": "allies", "reload": 0.87, "attack": 1, "regen": 2.0
+      }]
+    },
+    "volley": {"weapons": {"tower": {"base": 2, "every": 1, "max_extra": 2, "anonymous": 1}}},
+    "projectiles": {
+      "default": {"mode": "line", "radius": 0.12, "spread": 0.45, "incidental": 0.5},
+      "weapons": {
+        "tower": {"mode": "line", "radius": 0.12, "spread": 0.45, "incidental": 0.5},
+        "crossbowman": {"mode": "pierce", "radius": 0.14, "spread": 0.25, "incidental": 0.75, "extension": 3.0, "lead": true},
+        "elite_skirmisher": {"mode": "ground", "radius": 0.15, "spread": 0.35, "incidental": 0.5}
+      }
+    },
+    "battlefield": {
+      "weapons": {
+        "elite_skirmisher": {
+          "radius": 1.8, "inner_radius": 0.5, "falloff": "linear",
+          "scale": 0.75, "edge_scale": 0.25, "on_miss": "splash", "miss_scale": 0.5, "min_damage": 1.0
+        }
+      }
+    }
+  },
+  "units": [
+    {"label": "banner_scout", "owner": 3, "kind": "scout", "pos": [6.5, 6.5]},
+    {"label": "watchtower", "owner": 3, "kind": "tower", "pos": [5.0, 4.0], "garrison": 2},
+    {"label": "piercer", "owner": 7, "kind": "crossbowman", "pos": [7.0, 7.0]},
+    {"label": "lobber", "owner": 7, "kind": "elite_skirmisher", "pos": [7.2, 9.8]},
+    {"label": "screen_ram", "owner": 11, "kind": "ram", "pos": [9.8, 3.8]},
+    {"label": "north_archer", "owner": 11, "kind": "archer", "pos": [13.2, 4.0]},
+    {"label": "mid_knight", "owner": 11, "kind": "knight", "pos": [11.5, 7.0]},
+    {"label": "mid_pike", "owner": 11, "kind": "pikeman", "pos": [13.5, 7.0]},
+    {"label": "south_lead", "owner": 11, "kind": "militia", "pos": [11.8, 9.8]},
+    {"label": "south_wing_a", "owner": 11, "kind": "archer", "pos": [12.3, 8.9]},
+    {"label": "south_wing_b", "owner": 11, "kind": "archer", "pos": [12.3, 10.7]}
+  ],
+  "orders": [
+    {"owner": 3, "actor": "watchtower", "verb": "attack", "target": "north_archer"},
+    {"owner": 7, "actor": "piercer", "verb": "attack", "target": "mid_knight"},
+    {"owner": 7, "actor": "lobber", "verb": "attack", "target": "south_lead"},
+    {"owner": 11, "actor": "screen_ram", "verb": "move", "point": [9.8, 10.6]},
+    {"owner": 11, "actor": "north_archer", "verb": "guard"},
+    {"owner": 11, "actor": "mid_knight", "verb": "guard"},
+    {"owner": 11, "actor": "mid_pike", "verb": "guard"},
+    {"owner": 11, "actor": "south_lead", "verb": "guard"},
+    {"owner": 11, "actor": "south_wing_a", "verb": "attack", "target": "lobber"},
+    {"owner": 11, "actor": "south_wing_b", "verb": "attack", "target": "piercer"}
+  ]
+}
