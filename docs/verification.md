@@ -1,5 +1,29 @@
 # 独立模拟器发布检查
 
+## 0.6.10 可选精细战斗
+
+2026-12-22 在 Windows x86-64、Python 3.11.5、Rust 1.80.0 GNU 下复验。命令和数据解释见[精细战斗](../sim/combat.md)。[改进清单](improvements.md)保留尚待实机测量的项目。
+
+| 范围 | 核验结果 |
+|---|---|
+| 内核、控制器、场景和查看器 | 1,268 项中常规 1,266 项通过，两项需 Chrome 的测试单独用临时配置无头运行通过。另有 11 项打包和隔离运行检查通过 |
+| 旧输入 | 种子 17，时限 4,200 秒，严格换边。8 对共 61,780 拍。完整 JSON 85,096 字节，SHA-256 为 `3979d797f37d20ea489588d2a266d89dcc0e16cf66ea3d82805383f6311d7852`，与 0.6.9 相同 |
+| Rust 加速 | 50 项 Rust 测试通过。旧输入 150 秒上限、8 种场景双向共 4,350 拍和 114 拍交互会话检查通过。Rust 加速现有视野、寻路与移动，新增弹道和光环在 Python 中结算 |
+| 新系统联用 | 另比较开启与关闭加速的 4 组全程事件、终局校验和与汇总。混战示例 160 拍，八席 482 拍，本机自定义规则的指定战斗 330 拍、海岸二对一 6,000 拍，各项一致。海岸试跑城堡时代起步，1,500 秒时限，共发射 10,536 枚，检查账目无错 |
+| 回放 | 10 Hz 逐拍导出混战和弓兵对掷矛手。用临时测试页面逐帧检查裁判图层，切换到单席后不残留在途弹、落点和光环图层。对外分享仍应使用单席导出 |
+| 可移植性 | ZIP 校验 279 个源文件。离线 wheel 安装至空目录后，直射竞技场、海岸二对一 JSON 和 161 帧混战 HTML 与源码版逐字节一致 |
+
+在已装 setuptools 和 wheel 的环境中，也可用项目声明的构建后端直接构建，避免依赖用户的 pip 缓存。以下命令在根目录运行。对任一发行物都应保留源版本、输入文件以及实际运行的依赖版本。
+
+```sh
+python -I -B -c "from setuptools.build_meta import build_wheel; print(build_wheel('dist'))"
+python -I -B -m pip install --no-index --no-cache-dir --no-deps --target build/check-install --find-links dist aoe2-sim==0.6.10
+```
+
+这些测试核对模拟器内部行为及跨实现一致性。游戏内真实精准度、射线遮挡、光环倍率和多弹性能仍需另行标定。没有启动决定版做本轮校准。
+
+## 旧版本
+
 0.6.9 增加命令行保存选项与默认数据目录。以下拆分检查对应 [0.6.8](https://github.com/Halo103109/AOE2_sim/tree/afc48bef5a3fb1e8087c159e9d6ae9966ef60394)。
 
 ## 0.6.9 保存行为
@@ -48,7 +72,7 @@ python -E -S -B -m sim.native_check /absolute/path/to/library --seed 17 --second
 
 ```sh
 python -m pip wheel --no-index --no-deps --no-build-isolation --wheel-dir dist .
-python -m pip install --no-index --no-deps --find-links dist aoe2-sim==0.6.9
+python -m pip install --no-index --no-deps --find-links dist aoe2-sim==0.6.10
 aoe2-sim arena --left knight:2 --right pikeman:3 --seconds 30 --seed 1
 ```
 
