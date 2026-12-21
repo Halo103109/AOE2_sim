@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from math import floor, fsum, hypot, isfinite
 
 from . import combat
+from .blast_filter import DISTANCE_MODES, allows, center_or_edge, validate_groups
 from .model import Order, Shot
 from .rules import Spec
 
@@ -32,6 +33,8 @@ _WEAPON_KEYS = frozenset((
     "on_miss",
     "miss_scale",
     "min_damage",
+    "target_groups",
+    "distance",
 ))
 _ELEVATION_KEYS = frozenset((
     "high_multiplier",
@@ -109,6 +112,8 @@ class SplashWeapon:
     on_miss: str = "none"
     miss_scale: float = 0.0
     min_damage: float = 0.0
+    target_groups: tuple[str, ...] = ()
+    distance: str = 'edge'
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +216,8 @@ def _parse_weapon(name, row):
         on_miss=on_miss,
         miss_scale=miss_scale,
         min_damage=min_damage,
+        target_groups=validate_groups(row.get('target_groups')),
+        distance=_choice(row.get('distance', 'edge'), DISTANCE_MODES, f'{name}.distance'),
     )
 
 
@@ -399,7 +406,7 @@ class Battlefield:
         adjusted = round(damage * mult, 9)
         return max(self.elevation.min_damage, adjusted)
 
-    def splash(self, w, shot: Shot, *, attacker=None):
+    def splash(self, w, shot: Shot, *, attacker=None, position=None):
         """Return additional ``Shot`` hits around ``shot.aim`` at impact without mutating HP.
 
         ``attacker`` is an optional weapon ``Spec`` frozen by the host at launch, so research
@@ -407,6 +414,7 @@ class Battlefield:
         owner's current definition of ``shot.kind`` is used. The original target is skipped
         only when ``combat.resolve`` would apply the direct hit to it; a target that dodged
         out of ``shot.radius`` or survived an accuracy miss remains an ordinary candidate.
+        ``position(unit)`` optionally interpolates movement to the actual impact time.
         """
         if attacker is None:
             attacker = getattr(shot, "attacker", None)
@@ -450,7 +458,13 @@ class Battlefield:
             if not combat.can_target(attacker, vspec):
                 continue
 
-            distance = _aim_distance(shot.aim, victim, vspec)
+            if weapon.target_groups and not allows(vspec, weapon.target_groups):
+                continue
+            if position is None and weapon.distance == 'edge':
+                distance = _aim_distance(shot.aim, victim, vspec)
+            else:
+                pos = victim.pos if position is None else position(victim)
+                distance = center_or_edge(shot.aim, pos, vspec, mode=weapon.distance)
             factor = _falloff_factor(weapon, distance)
             if factor <= 0.0:
                 continue
