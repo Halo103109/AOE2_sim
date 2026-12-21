@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 
+from .. import output as cli_output
 from .. import Rules, arena, match, scenario
 from . import capture, highlights, save
 
@@ -67,7 +68,7 @@ def parser():
     custom = commands.add_parser('scenario', help='play a custom sim.scenario.v1 file')
     custom.add_argument('file', type=Path)
     for cmd in (duel, game, custom):
-        cmd.add_argument('--output', type=Path, required=True)
+        cli_output.options(cmd, viewer=True)
         cmd.add_argument('--rules', type=Path)
         cmd.add_argument('--stats', action='store_true', help='open at the final sample in the statistics panel')
         cmd.add_argument('--highlights', action='store_true', help='mark key samples in a referee export')
@@ -124,13 +125,15 @@ def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
     try:
-        if args.output.exists():
+        path = cli_output.destination(args, "viewer", ".html")
+        if path.exists():
             raise FileExistsError('output already exists, choose another name')
-        if args.output.suffix.lower() != '.html':
+        if path.suffix.lower() != '.html':
             raise ValueError('output must end in .html')
         record = generate(args)
-        save(record, args.output)
-        print(args.output.name, len(record['frames']), 'frames', record['stop'])
+        save(record, path)
+        cli_output.saved(args, path)
+        print(path.name, len(record['frames']), 'frames', record['stop'])
     except (ValueError, OSError, KeyError, TypeError) as exc:
         cli.error(str(exc))
 

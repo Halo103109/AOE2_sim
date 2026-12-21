@@ -2,13 +2,22 @@
 
 可离线运行的即时战略模拟器。适合研究常规对局、指定兵种对战和多人协同。Python 3.11 以上版本的标准库即可运行，Rust 加速可选。没有游戏安装、网络、训练框架或特定 AI 的依赖。
 
+## 对局保存
+
+默认保存到运行目录下的 `data/simulations/<类型>/`，按 UTC 时间和随机后缀生成新文件。未给 `--output` 时仍向标准输出写入结果，实际保存路径写到标准错误。不会覆盖同名文件。批量任务写一份包含各对局记录的 JSON。
+
+- 只改本次输出文件可用 `--output D:/matches/first.json`，导出回放时文件扩展名用 `.html`。
+- 只改本次数据根目录可用 `--data-dir D:/matches`。持久配置可将 [示例](.env.example) 复制为 `.env`，写入 `AOE2_DATA_DIR=D:/matches`。已有的同名系统环境变量优先。带空格的路径可用引号。相对路径从启动目录计算。
+- `--stdout-only` 让 JSON 命令只输出到终端。三种命令行选项互斥。只导入 Python 模块或调用纯模拟函数不会触发保存。
+- 自动保存适用于常规局、竞技场、场景、多方战斗、批处理、验收、矩阵运行、超时诊断及 2D 回放。交互存档和玩家视角导出仍需显式指定，避免把裁判数据混入公开视角。内置 `data/` 和本地 `.env` 已忽略。自选目录如位于版本库内，请自行确认其跟踪状态。
+
 ## 第一场对战
 
 在克隆后的仓库根目录运行。Windows 可将 `python` 换为 `py -3.11`。文件名已存在时请换一个名称。
 
 ```sh
-python -E -S -B -m sim arena --left knight:4,archer:2 --right pikeman:6 --seed 17 --seconds 45 --trace --output data/arena/first.json
-python -E -S -B -m sim match --terrain coast --teams 1,1,2 --strategies rush,balanced,boom --seconds 180 --seed 17 --output data/matches/coast.json
+python -E -S -B -m sim arena --left knight:4,archer:2 --right pikeman:6 --seed 17 --seconds 45 --trace
+python -E -S -B -m sim match --terrain coast --teams 1,1,2 --strategies rush,balanced,boom --seconds 180 --seed 17 --data-dir data
 python -E -S -B -m sim.viewer scenario sim/examples/shore.json --output data/viewer/shore.html
 ```
 
@@ -21,7 +30,7 @@ python -E -S -B -m sim.viewer scenario sim/examples/shore.json --output data/vie
 | 查看 2D 战局与数据 | [离线查看器](sim/viewer.md) · [资源与战损](sim/accounting.md) |
 | 批量复现同一组实验 | [批处理](sim/batch.md) · [换边验收](sim/acceptance.md) · [规则预检](sim/preflight.md) |
 | 构建可选 Rust 后端 | [编译与接口](sim/native/abi.md) · [Python 绑定](sim/native/binding.md) |
-| 回归测试和离线打包 | [发布检查与 Python 安装包](docs/verification.md) |
+| 回归测试和离线打包 | [发布检查与 Python 安装包](docs/verification.md) · [版本与子模块](docs/package.md) |
 
 ## 适用范围
 

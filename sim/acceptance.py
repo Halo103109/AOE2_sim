@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
+from . import output as cli_output
 from . import Order, Rules, accounting, arena, armies, batch, crossings, match
 from .economy import audit
 from .per import for_match, parse
@@ -243,7 +244,7 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--rules", type=Path, help="regular matches only, use with --openings")
     parser.add_argument("--openings", type=Path, help="a compatible combined match book")
-    parser.add_argument("--output", type=Path, help="create a new JSON file")
+    cli_output.options(parser)
     args = parser.parse_args(argv)
     if args.output and args.output.exists():
         parser.error("choose a new output path")
@@ -259,11 +260,10 @@ def main(argv=None):
     if args.summary:
         result = compact(result)
     data = json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2)
-    if args.output:
-        with args.output.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(data + "\n")
-    else:
-        print(data)
+    try:
+        cli_output.emit(args, "acceptance", data)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     return 0 if result["ok"] else 1
 
 

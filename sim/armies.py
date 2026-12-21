@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 from typing import NamedTuple
 
+from . import output as cli_output
 from .combat import can_target, separation
 from .formations import Formation, SHAPES
 from .map import Grid
@@ -1636,7 +1637,7 @@ def parser():
     cli.add_argument("--rotations", action="store_true", help="sweep all cyclic seat rotations 0..N-1")
     cli.add_argument("--rules", type=Path, help="custom sim.rules.v1 JSON profile")
     cli.add_argument("--trace", action="store_true", help="include full event trace for a single run")
-    cli.add_argument("--output", type=Path, help="write JSON report to a new file")
+    cli_output.options(cli)
     return cli
 
 
@@ -1680,12 +1681,7 @@ def main(argv=None):
             result["commands"]["invocation"]["argv"] = actual_argv
 
         out = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            with args.output.open("x", encoding="utf8", newline="\n") as handle:
-                handle.write(out + "\n")
-        else:
-            print(out)
+        cli_output.emit(args, "armies", out)
     except (ValueError, KeyError, TypeError, OSError) as exc:
         cli.error(str(exc))
 

@@ -1,4 +1,10 @@
-# 独立版 0.6.8 的发布检查
+# 独立模拟器发布检查
+
+0.6.9 增加命令行保存选项与默认数据目录。以下拆分检查对应 [0.6.8](https://github.com/Halo103109/AOE2_sim/tree/afc48bef5a3fb1e8087c159e9d6ae9966ef60394)。
+
+## 0.6.9 保存行为
+
+在 Windows 与 Python 3.11.5 下复跑 1,046 项，1,044 项通过，两个可选无头浏览器测试用临时配置单独复跑通过。用 0.6.8 代码和新版本分别运行竞技场、海岸二对一、独立海岸场景和批处理，四组输出一致。4,200 秒的严格换边验收与下文 SHA-256 完全一致。在空路径安装 0.6.9 的离线 wheel 后，竞技场 JSON 和海岸 HTML 与源码版逐字节一致。未开展实机校准。
 
 ## 拆分依据
 
@@ -42,7 +48,7 @@ python -E -S -B -m sim.native_check /absolute/path/to/library --seed 17 --second
 
 ```sh
 python -m pip wheel --no-index --no-deps --no-build-isolation --wheel-dir dist .
-python -m pip install --no-index --no-deps --find-links dist aoe2-sim==0.6.8
+python -m pip install --no-index --no-deps --find-links dist aoe2-sim==0.6.9
 aoe2-sim arena --left knight:2 --right pikeman:3 --seconds 30 --seed 1
 ```
 

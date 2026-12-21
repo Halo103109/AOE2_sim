@@ -16,6 +16,7 @@ import json
 from math import floor, isfinite
 from pathlib import Path
 
+from . import output as cli_output
 from .combat import armed, can_fire
 from .dropoff import adjacent_berths
 from .endgame import DEFAULTS as ENDGAME_DEFAULTS, Endgame, side_label
@@ -1914,7 +1915,7 @@ def _cli_parser() -> argparse.ArgumentParser:
                          help="recent combat lookback window in seconds (default: 60)")
         cmd.add_argument("--no-trace", action="store_true",
                          help="run with trace=False to inspect unknown-field reporting")
-        cmd.add_argument("--output", type=Path, help="write JSON report to a new file")
+        cli_output.options(cmd)
     return cli
 
 
@@ -1993,12 +1994,7 @@ def main(argv=None) -> int:
             raise FileExistsError(f"output path already exists: {args.output}")
         result = _run_cli(args)
         payload = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            with args.output.open("x", encoding="utf-8", newline="\n") as handle:
-                handle.write(payload + "\n")
-        else:
-            print(payload)
+        cli_output.emit(args, "timeout", payload)
         return 0
     except (ValueError, KeyError, TypeError, OSError) as exc:
         cli.error(str(exc))

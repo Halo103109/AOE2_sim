@@ -7,6 +7,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
+from . import output as cli_output
 from .arena import Arena, Army, TERRAINS as ARENA_TERRAINS
 from .batch import run_batch
 from .match import Match, TERRAINS as MATCH_TERRAINS, openings
@@ -957,7 +958,7 @@ def main(argv=None):
     p_run.add_argument("--rules", type=Path, help="default sim.rules.v1 JSON file")
     p_run.add_argument("--profile", action="append", help="named profile as NAME=PATH (repeatable)")
     p_run.add_argument("--openings", type=Path, help="optional sim.openings.v1 JSON file")
-    p_run.add_argument("--output", type=Path, help="new file for sim.matrix.report.v1 JSON")
+    cli_output.options(p_run)
 
     p_sum = sub.add_parser("summarize", help="aggregate sim.batch.results.v1 against a saved plan")
     p_sum.add_argument("plan", type=Path, help="sim.matrix.plan.v1 JSON file")
@@ -999,6 +1000,11 @@ def main(argv=None):
         else:
             report = summarize(_read_json(args.plan), _read_json(args.results))
 
+        if args.command == "run" and not args.output:
+            path = cli_output.destination(args, "matrix")
+            if path is not None:
+                _write_new_json(path, report)
+                cli_output.saved(args, path)
         if args.output:
             _write_new_json(args.output, report)
             preview = {k: v for k, v in report.items() if k != "groups"}

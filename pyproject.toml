@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aoe2-sim"
-version = "0.6.8"
+version = "0.6.9"
 description = "Standalone offline RTS simulator for arena battles and multi-seat matches"
 readme = "README.md"
 requires-python = ">=3.11"
