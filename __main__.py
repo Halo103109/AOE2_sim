@@ -4,6 +4,7 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 
+from . import output as cli_output
 from .arena import Arena, Army, TACTICS, TERRAINS, play, series
 from . import match
 from .rules import Rules
@@ -54,7 +55,7 @@ def parser():
     game.add_argument("--reverse", action="store_true", help="mirror initial map and armies")
     for cmd in (catalog, arena, scenario, game):
         cmd.add_argument("--rules", type=Path, help="custom sim.rules.v1 profile")
-        cmd.add_argument("--output", type=Path, help="write JSON to a new file")
+        cli_output.options(cmd)
     for cmd in (arena, scenario, game):
         cmd.add_argument("--trace", action="store_true", help="include event log for one run")
     return cli
@@ -142,12 +143,10 @@ def main(argv=None):
             raise FileExistsError(args.output)
         result = execute(args)
         out = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            with args.output.open("x", encoding="utf8", newline="\n") as handle:
-                handle.write(out + "\n")
-        else:
+        if args.command == "list" and not args.output and args.data_dir is None:
             print(out)
+        else:
+            cli_output.emit(args, args.command, out)
     except (ValueError, KeyError, TypeError, OSError) as error:
         cli.error(str(error))
 

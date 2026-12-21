@@ -14,6 +14,7 @@ from pathlib import Path
 import sys
 from time import perf_counter
 
+from . import output as cli_output
 from . import native
 from .arena import Arena, Army, setup as arena_setup
 from .rules import RESOURCES, Rules, digest, integer, number
@@ -376,7 +377,7 @@ def main(argv=None):
     cli.add_argument("--repeats", type=int, help="eight jobs per benchmark seed")
     cli.add_argument("--verify", action="store_true", help="also execute and compare a serial reference")
     cli.add_argument("--native-library", help="trusted local absolute path to C ABI v1 native library")
-    cli.add_argument("--output", type=Path, help="new file for per-game results and comparisons")
+    cli_output.options(cli)
     args = cli.parse_args(argv)
     try:
         if args.output and args.output.exists():
@@ -399,11 +400,14 @@ def main(argv=None):
         if serial:
             results["reference"] = serial["summary"]
             results["comparison"] = compare(serial, results)
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            with args.output.open("x", encoding="utf8", newline="\n") as file:
+        path = cli_output.destination(args, "batch")
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf8", newline="\n") as file:
                 json.dump(results, file, ensure_ascii=False, allow_nan=False)
                 file.write("\n")
+            cli_output.saved(args, path)
+        if args.output:
             results = {k: v for k, v in results.items() if k != "rows"}
             if serial:
                 results["comparison"].pop("rows")
