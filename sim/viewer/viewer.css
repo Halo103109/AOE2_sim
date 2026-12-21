@@ -49,6 +49,7 @@ section{border:1px solid var(--line);border-radius:15px;background:var(--panel);
 .swatch.forest{background:repeating-linear-gradient(-45deg,#1d442b 0 4px,#5da666 4px 6px);border-color:#8ad488aa}
 .swatch.flight{background:linear-gradient(135deg,transparent 38%,#ffd17d 38% 62%,transparent 62%);border-color:#ffd17d99}
 .swatch.impact{border-radius:50%;background:#fc968733;border-color:#fc9687cc}
+.swatch.aura{border-radius:50%;background:#cea4ff12;border:1px dashed #cea4ffaa}
 .fx{pointer-events:none}
 .flight{animation:fxIn .18s ease-out}
 .impact{animation:fxIn .26s ease-out}

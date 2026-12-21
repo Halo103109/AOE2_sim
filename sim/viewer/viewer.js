@@ -308,6 +308,41 @@
     return {flights, impacts};
   }
 
+  // Referee-only aura overlay: read solely from views.ref.auras while the referee view is active.
+  const AURA_MAX = 64, AURA_HITS = 256;
+  const auraName = v => typeof v==='string' ? v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,' ').trim().slice(0,32) : '';
+  function auras(frame, ref) {
+    const out = [], rv = ref && frame.views && frame.views.ref, raw = rv && Object.hasOwn(rv,'auras') ? rv.auras : null;
+    if (!Array.isArray(raw)) return out;
+    for (const x of raw) {
+      if (out.length >= AURA_MAX) break;
+      if (!x || typeof x!=='object' || !validPt(x.pos) || !num(x.radius) || x.radius<0) continue;
+      const hits = Array.isArray(x.affected) ? x.affected.filter(validPt).slice(0,AURA_HITS) : [];
+      out.push({name:auraName(x.name), owner:ownerKey(x.owner), pos:x.pos, radius:x.radius, affected:hits});
+    }
+    return out;
+  }
+
+  function drawAuras(list) {
+    let layer = $('auras');
+    if (!list.length) { if (layer) layer.replaceChildren(); return; }
+    if (!layer) layer = $('pieces').parentNode.insertBefore(svg('g',{id:'auras',class:'fx','pointer-events':'none'}), $('pieces'));
+    const s = clamp(Math.max(W,H)/(52*zoom), .28, 1.65), sw = k => fmtN(k*s);
+    layer.replaceChildren(...list.map(a => {
+      const [x,y] = a.pos, ink = ownerInk(a.owner);
+      const g = svg('g', {class:'aura', 'data-affected':a.affected.length, ...(a.owner?{'data-owner':a.owner}:{})});
+      const tip = svg('title');
+      tip.textContent = (a.name || '光环')+(a.owner?' · '+title(a.owner):'')+' · 半径 '+fmtN(a.radius)+' · 受影响 '+a.affected.length;
+      g.append(tip);
+      if (a.radius > 0) g.append(svg('circle',{class:'aura-radius',cx:fmtN(x),cy:fmtN(y),r:fmtN(a.radius),fill:ink,'fill-opacity':.04,
+        stroke:ink,'stroke-opacity':.5,'stroke-width':sw(.05),'stroke-dasharray':sw(.3)+' '+sw(.22)}));
+      g.append(svg('circle',{class:'aura-core',cx:fmtN(x),cy:fmtN(y),r:sw(.09),fill:ink,opacity:.6}),
+        ...a.affected.map(([px,py]) => svg('circle',{class:'aura-hit',cx:fmtN(px),cy:fmtN(py),r:sw(.6),fill:'none',
+          stroke:ink,'stroke-opacity':.7,'stroke-width':sw(.05),'stroke-dasharray':sw(.12)+' '+sw(.1)})));
+      return g;
+    }));
+  }
+
   function drawBallistics(flights, impacts) {
     let imp = $('impacts'), flt = $('flights');
     if (!flights.length && !impacts.length) { if (imp) imp.replaceChildren(); if (flt) flt.replaceChildren(); return; }
@@ -359,7 +394,7 @@
     }));
   }
 
-  function draw(view, forest, flights, impacts) {
+  function draw(view, forest, flights, impacts, auraList) {
     drawForest(forest);
     $('squares').setAttribute('opacity',$('grid').checked ? 1 : 0);
     $('veil').setAttribute('visibility',$('view').value==='ref' ? 'hidden':'visible');
@@ -379,6 +414,7 @@
       return rank(a)-rank(b);
     });
     $('pieces').replaceChildren(...sorted.map(token));
+    drawAuras(auraList);
     drawBallistics(flights, impacts);
   }
 
@@ -734,7 +770,7 @@
       $('counts').append(label);
     }
     const ref=$('view').value==='ref', forest=forestCells(view);
-    const {flights,impacts}=ballistics(frame,view,ref);
+    const {flights,impacts}=ballistics(frame,view,ref), auraList=auras(frame,ref);
     $('scope').textContent=ref?'全场 · 累计':'仅本席 · 累计';
     const owners=new Set(view.stats.map(x=>x.owner));
     for(const u of view.units) owners.add(u.owner);
@@ -757,14 +793,19 @@
     if (flights.length) mapLegend.push(swatch('flight','弹道 '+flights.length,'当前帧在途弹丸（直瞄 / 落点 / 贯穿）'));
     if (impacts.length) {
       const hits=impacts.filter(e=>e.result==='hit').length, ind=impacts.filter(e=>e.result==='indirect').length;
-      mapLegend.push(swatch('impact','落点 '+impacts.length,'当前帧落点：命中 '+hits+' · 溅射 '+ind+' · 未中 '+(impacts.length-hits-ind)));
+      mapLegend.push(swatch('impact','落点 '+impacts.length,'当前帧落点：命中 '+hits+' · 误击或波及 '+ind+' · 未中 '+(impacts.length-hits-ind)));
+    }
+    if (auraList.length) {
+      const hit=auraList.reduce((n,a)=>n+a.affected.length,0);
+      mapLegend.push(swatch('aura','光环 '+auraList.length+' · 受益 '+hit,
+        '仅裁判视角：虚线圈为光环作用半径，虚线小圈为当前帧实际受影响目标（共 '+hit+' 个）'));
     }
     const end=ending();
     const key=node('span',(end ? end+' · ' : '')+(ref?'全场信息':'仅当前可见'),'key');
     $('legend').replaceChildren(...[...owners].map(badge),...mapLegend,key);
     $('hint').textContent=zoom===1?'点选单位或资源':'拖动平移 · 全图复位';
     viewport();
-    draw(view,forest,flights,impacts);
+    draw(view,forest,flights,impacts,auraList);
     showDetails(unit);
     showStats(view);
     syncChapters();
