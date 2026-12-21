@@ -58,37 +58,71 @@ def specification(mode, config, seed, reverse, interval, rules, book, limits):
     return decode(encode(spec), limits)
 
 
+def _amplified(value, key, modifiers):
+    # A mod's JSON order need not match research order. Count all positive
+    # additions before multiplication and allow for per-effect integer rounding.
+    factors = []
+    for effect in modifiers:
+        factor = max(1, dict(effect.multiply).get(key, 1))
+        gain = max(0, dict(effect.add).get(key, 0))
+        value += ceil(gain)
+        if factor > 1:
+            if factor % 1:
+                value += 1
+            factors.append(factor)
+    for factor in factors:
+        value *= factor
+    return ceil(value)
+
+
 def _budget_rules(rules, limits):
     # Bound repeated sight-bin and projectile allocation before constructing any world.
     # Multiple civilizations are alternatives, never cumulative effects on one seat.
-    def amplified(value, key, modifiers):
-        # A mod's JSON order need not match research order. Count all positive
-        # additions before multiplication and allow for per-effect integer rounding.
-        factors = []
-        for effect in modifiers:
-            factor = max(1, dict(effect.multiply).get(key, 1))
-            gain = max(0, dict(effect.add).get(key, 0))
-            value += ceil(gain)
-            if factor > 1:
-                if factor % 1:
-                    value += 1
-                factors.append(factor)
-        for factor in factors:
-            value *= factor
-        return ceil(value)
-
     def upper(key):
         bound = max(getattr(u, key) for u in rules.types.values())
-        for_civ = (amplified(bound, key, v.effects) for v in rules.civilizations.values())
+        for_civ = (_amplified(bound, key, v.effects) for v in rules.civilizations.values())
         bound = max(for_civ, default=bound)
         bound += sum(v for tech in rules.techs.values() for k, v in tech.changes if k == key)
-        return amplified(bound, key, (e for t in rules.techs.values() for e in t.effects))
+        return _amplified(bound, key, (e for t in rules.techs.values() for e in t.effects))
 
+    shots = upper("shots")
     require(upper("sight") <= limits.radius, "rule sight exceeds budget")
-    require(upper("shots") + max(upper("garrison"), upper("transport")) // 2 <= limits.shots,
+    require(shots + max(upper("garrison"), upper("transport")) // 2 <= limits.shots,
             "shot count exceeds budget")
     for item in rules.types.values():
         require(item.footprint**2 <= limits.cells, "rule geometry exceeds budget")
+    return shots
+
+
+def _kind_shots(rules, kind, fallback):
+    spec = rules.types.get(kind)
+    if spec is None:
+        return fallback
+    tags = {kind, spec.group, f"group:{spec.group}"}
+    techs = tuple(e for t in rules.techs.values() for e in t.effects if tags.intersection(e.targets))
+    bound = spec.shots + sum(v for t in rules.techs.values()
+                             if kind in t.groups or spec.group in t.groups
+                             for k, v in t.changes if k == "shots")
+    for_civ = (_amplified(bound, "shots", (*(e for e in (*v.effects, *(x for _, xs in v.on_research for x in xs))
+                                             if tags.intersection(e.targets)), *techs))
+               for v in rules.civilizations.values())
+    return max(for_civ, default=_amplified(bound, "shots", techs))
+
+
+def _check_volley(volley, rules, fallback, limits):
+    for kind, (base, _, max_extra, _, _) in volley.weapons.items():
+        shots = (_kind_shots(rules, kind, fallback) if base is None else base) + max_extra
+        require(shots <= limits.shots, "volley shot count exceeds budget")
+
+
+def _budget_volley(systems, rules, fallback, limits):
+    if not isinstance(systems, dict) or "volley" not in systems:
+        return
+    raw = systems["volley"]
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError("systems['volley'] must be a JSON object or null")
+    from ..volley import Volleys
+    _check_volley(Volleys({} if raw is None else raw), rules, fallback, limits)
 
 
 def _budget_arena(cfg, limits):
@@ -157,20 +191,23 @@ def construct(spec, factories, limits):
     require(type(book) is dict if mode == "match" else book is None, "invalid embedded openings")
     require(type(spec["rules"]) is dict, "expected inline rules")
     rules = Rules.from_dict(deepcopy(spec["rules"]))
-    _budget_rules(rules, limits)
+    max_shots = _budget_rules(rules, limits)
     options = dict(seed=integer(spec["seed"]), rules=rules)
     reverse = spec["reverse"]
     if mode == "match":
         game = match.Match(**cfg)
         _budget_match(game, book, limits)
+        _budget_volley(book.get("systems"), rules, max_shots, limits)
         w, native = match.setup(game, **options, book=book, reverse=reverse, trace=True)
     elif mode == "arena":
         game = _arena(cfg)
         _budget_arena(game, limits)
+        _budget_volley(game.systems, rules, max_shots, limits)
         w, native = arena.setup(game, **options, reverse=reverse, trace=True)
     elif mode == "scenario":
         require(not reverse, "reflect hand-authored scenarios explicitly")
         _budget_scenario(cfg, limits)
+        _budget_volley(cfg.get("systems"), rules, max_shots, limits)
         w, native = scenario.reset(cfg, **options, trace=True), {}
     else:
         factory = (factories or {}).get(mode)
@@ -181,6 +218,8 @@ def construct(spec, factories, limits):
             "factory must return a fresh trace-enabled world")
     require(w.rules.fingerprint == rules.fingerprint and w.seed == options["seed"],
             "factory did not honor the embedded rules or seed")
+    if w.systems is not None and w.systems.volley is not None:
+        _check_volley(w.systems.volley, rules, max_shots, limits)
     limits.grid(w.grid.width, w.grid.height)
     require(len(w.units) + len(w.nodes) + len(w.players) <= limits.entities, "too many entities")
     seat_list(native, w.players)
