@@ -1,0 +1,49 @@
+# 独立版 0.6.8 的发布检查
+
+## 拆分依据
+
+源自 [AOE2_BOT 的模拟器目录](https://github.com/Halo103109/AOE2_BOT/tree/c6f2dacec339513c8d9e3f70888b15eb4763113a/sim)。使用 Git 按路径提取历史，保留 218 个相关提交以及作者和提交信息。目录前缀仍为 `sim/`。重新创建历史后提交号会改变，原版和新仓库中 `git rev-parse HEAD:sim` 的目录对象均为 `4308a6a0e7ea05bf6ea90742b78eade85f90ca5d`，共 234 份受控文件。新增的许可证、说明、打包入口和外层测试不改变内核目录。
+
+2026-12-21 在 Windows x86-64、Python 3.11.5、Rust 1.80.0 GNU 上从独立目录验证。无需游戏安装。使用默认参考输入与公开综合开局。合成规则的局限性见[适用范围](../README.md#适用范围)和[原有实测边界](https://github.com/Halo103109/AOE2_BOT/blob/c6f2dacec339513c8d9e3f70888b15eb4763113a/docs/sim-release-r8.md)。
+
+| 检查项 | 结果 |
+|---|---|
+| 模拟器自带测试 | 1,030 项中 1,028 项直接通过，两项可选无头浏览器集成测试用临时目录补跑通过，均覆盖桌面和移动视口 |
+| 打包和隔离 | 10 项打包测试和 1 项独立解压运行测试通过 |
+| 严格换边 | 四组指定战斗与四组常规对局，双向共 61,780 拍，8 对一致，16 份账目无错，8 组串并行一致 |
+| 完整对照 | 4,200 秒上限，海岸二对一及分岛到时未决。完整 JSON 85,096 字节，与拆分前逐字节一致，SHA-256 为 `3979d797f37d20ea489588d2a266d89dcc0e16cf66ea3d82805383f6311d7852` |
+| Rust | 50 项测试通过。另用 150 秒上限检查 8 种场景双向共 4,350 拍，Python 与 Rust 结果一致，另验 114 拍交互会话 |
+| Python 安装包 | 用本机已有的构建工具离线打包，在空目录安装后复跑竞技场和 61 帧海岸回放，分别与源码结果逐字节一致 |
+
+这些结果仅用于检查项目拆分的完整性。不能由此推断真人对局胜率。
+
+## 复现步骤
+
+在独立仓库根目录用 Python 3.11 以上版本。每次指定新的结果文件。纯 Python 的独立 ZIP 仅包含 `sim/` 和清单，Git 校验工具需在完整克隆中运行。发布给他人时附上根目录的 [MIT 许可证](../LICENSE)。
+
+```sh
+python -E -S -B -m unittest discover -s tests
+python -E -S -B -m sim.acceptance --seed 17 --seconds 4200 --strict-mirror --output data/acceptance.json
+python -E -S -B -m tools.sim_bundle --output build/sim.zip
+python -E -S -B -m tools.sim_bundle --check build/sim.zip
+```
+
+无头查看器测试需要把 `SIM_VIEWER_CHROME` 设为本机 Chrome 可执行文件的绝对路径。可选内核用下列命令检查。最后一行将库路径换为本机刚编译的动态库。
+
+```sh
+cargo test --offline --manifest-path sim/native/Cargo.toml
+cargo build --offline --release --manifest-path sim/native/Cargo.toml
+python -E -S -B -m sim.native_check /absolute/path/to/library --seed 17 --seconds 150 --repeats 0 --mirror --combined --output data/native.json
+```
+
+## 作为 Python 依赖
+
+直接在源码目录运行无需安装。需要在其他应用中导入时，可用已经具备 setuptools 和 wheel 的本地环境生成纯 Python 安装包。运行时没有第三方包依赖。可选动态库须另行编译且显式指定。
+
+```sh
+python -m pip wheel --no-index --no-deps --no-build-isolation --wheel-dir dist .
+python -m pip install --no-index --no-deps --find-links dist aoe2-sim==0.6.8
+aoe2-sim arena --left knight:2 --right pikeman:3 --seconds 30 --seed 1
+```
+
+对外调用时由应用选择输出目录，批量训练宜由调用方统一分组、归档。原始记录、训练输入、个人路径和动态库不进入本仓库。
