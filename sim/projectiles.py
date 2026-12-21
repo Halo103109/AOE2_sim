@@ -259,5 +259,9 @@ class Projectiles:
                 return
             if not struck:
                 self._impact(w, shot, cfg, shot.aim, part, None, due)
+        if cfg.mode == 'pierce':
+            # A hit is not the end of a piercing shot. Close even a sparse trace explicitly.
+            w.event('flight_end', shot.source, owner=shot.owner, missile=shot.key,
+                    contacts=len(struck))
         if shot.target not in struck:
             w.event('miss', shot.source, target=shot.target, missile=shot.key)

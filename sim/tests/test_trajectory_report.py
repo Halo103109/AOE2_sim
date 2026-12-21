@@ -65,6 +65,23 @@ class TrajectoryReportTests(unittest.TestCase):
         fork.issue({2: [Order(bs, "move", point=(14, 25))]}); _finish(fork); rf = report(fork.events)
         self.assertEqual((rf["global"]["outcomes"]["indirect_only"], rf["global"]["spillover"]["splash_hits"]), (1, 2))
 
+    def test_piercing_needs_its_own_end_even_with_later_events(self):
+        w, _, _ = _duel(cfg={"mode": "pierce", "extension": 3})
+        w.step()
+        _finish(w)
+        done = report(w.events)
+        self.assertTrue(done["complete"])
+        self.assertEqual(done["missiles"][0]["outcome"], "primary_hit")
+        partial = [e for e in w.events if e["event"] != "flight_end"]
+        partial.append({"tick": 10000, "event": "arrive"})
+        self.assertFalse(report(partial)["complete"])
+        end = next(e for e in w.events if e["event"] == "flight_end")
+        for change in ({"tick": 0}, {"owner": "1"}, {"contacts": 100}):
+            audit = report([*partial, end | change])
+            self.assertIn("invalid_end", audit["missiles"][0]["issues"])
+        self.assertFalse(report([end])["complete"])
+        self.assertFalse(report([*w.events, end])["complete"])
+
     def test_multi_owner_and_legacy_world(self):
         w, _, u11 = _duel(owners=(7, 11, 19)); u19 = w.spawn(19, "archer", (18, 12))
         w.issue({19: [Order(u19, "attack", w.contact_id(19, u11))]}); w.step(); _finish(w); out = report(w.events)

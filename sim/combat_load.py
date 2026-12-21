@@ -101,8 +101,8 @@ def run_load(seats: int = 4, seed: int = 0, units_per_seat: int = 12, ticks: int
     _validate(seats, seed, units_per_seat, ticks, hz, measure_memory)
     started_mem = measure_memory and not tracemalloc.is_tracing()
     peak_memory_bytes: int | None = None
-    if measure_memory:
-        tracemalloc.start() if started_mem else tracemalloc.reset_peak()
+    if started_mem:
+        tracemalloc.start()
     try:
         world = build_world(seats=seats, seed=seed, units_per_seat=units_per_seat, ticks=ticks, hz=hz)
         peak_units, peak_shots = len(world.units), len(world.shots)
@@ -122,7 +122,9 @@ def run_load(seats: int = 4, seed: int = 0, units_per_seat: int = 12, ticks: int
         "seats": seats, "seed": seed, "units_per_seat": units_per_seat, "ticks": ticks, "hz": hz,
         "ticks_run": ticks_run, "checksum": world.checksum(), "peak_shots": peak_shots,
         "peak_units": peak_units, "final_shots": len(world.shots), "final_units": len(world.units),
-        "shots_launched": int(world.counts["launch"]), "hits": int(world.counts["damage"]),
+        "shots_launched": int(world.counts["launch"]), "impact_events": int(world.counts["impact"]),
+        "damage_events": int(world.counts["damage"]),  # includes melee, area damage and volleys
+        "memory_scope": ("run" if started_mem else "process") if measure_memory else None,
         "elapsed_s": elapsed_s, "peak_memory_bytes": peak_memory_bytes,
         "ticks_per_s": (ticks_run / elapsed_s) if (ticks_run > 0 and elapsed_s > 0.0) else 0.0,
     }
