@@ -12,7 +12,7 @@ python -E -S -B -m sim match --terrain coast --teams 1,1,2 --strategies rush,bal
 python -E -S -B -m sim.viewer scenario sim/examples/shore.json --output data/viewer/shore.html
 ```
 
-打开生成的 `data/viewer/shore.html` 即可查看地图、时间轴和统计。示例中的二对一可改为单挑、多方混战或其他组队。队伍、文明、兵种和控制器由调用者指定。原始结果写在本地，不随 Git 提交。
+打开生成的 `data/viewer/shore.html` 即可查看地图、时间轴和统计。示例中的二对一可改为单挑、多方混战或其他组队。队伍、文明、兵种和控制器由调用者指定。[原始结果](data/README.md)写在本地，不随 Git 提交。
 
 | 想做什么 | 文档 |
 |---|---|
@@ -21,7 +21,7 @@ python -E -S -B -m sim.viewer scenario sim/examples/shore.json --output data/vie
 | 查看 2D 战局与数据 | [离线查看器](sim/viewer.md) · [资源与战损](sim/accounting.md) |
 | 批量复现同一组实验 | [批处理](sim/batch.md) · [换边验收](sim/acceptance.md) · [规则预检](sim/preflight.md) |
 | 构建可选 Rust 后端 | [编译与接口](sim/native/abi.md) · [Python 绑定](sim/native/binding.md) |
-| 回归测试和离线打包 | [发布检查](docs/verification.md) |
+| 回归测试和离线打包 | [发布检查与 Python 安装包](docs/verification.md) |
 
 ## 适用范围
 
