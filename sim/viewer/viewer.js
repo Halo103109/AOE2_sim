@@ -359,7 +359,58 @@
     }));
   }
 
-  function draw(view, forest, flights, impacts) {
+  const auraName = v => typeof v==='string' ? v.replace(/\s+/g,' ').trim().slice(0,48) : '';
+
+  function readAuras(view) {
+    const raw = Object.hasOwn(view, 'auras') ? view.auras : null;
+    if (!Array.isArray(raw) || !raw.length) return [];
+    const out = [];
+    for (const x of raw) {
+      if (!x || typeof x!=='object' || !validPt(x.pos) || !num(x.radius) || x.radius<0) continue;
+      const affected = [];
+      if (Array.isArray(x.affected)) for (const pt of x.affected) if (validPt(pt)) affected.push(pt);
+      if (x.radius===0 && !affected.length) continue;
+      out.push({name:auraName(x.name), owner:ownerKey(x.owner), pos:x.pos, radius:x.radius, affected});
+    }
+    return out;
+  }
+
+  let auraLayer = null;
+  function drawAuras(auras) {
+    if (!auras.length) { if (auraLayer) auraLayer.replaceChildren(); return; }
+    if (!auraLayer) {
+      const target = $('sensors') || $('pieces'), parent = target.parentNode, existing = $('auras');
+      if (existing && existing.parentNode === parent) auraLayer = existing;
+      else {
+        const g = svg('g', {id:'auras', class:'fx', 'pointer-events':'none'});
+        auraLayer = parent.insertBefore ? parent.insertBefore(g, target) : parent.appendChild(g);
+      }
+    }
+    const s = clamp(Math.max(W,H)/(52*zoom), .28, 1.65), uScale = clamp(Math.max(W,H)/(52*zoom), 1, 1.65);
+    const dash = (a,b) => fmtN(a*s)+' '+fmtN(b*s);
+    auraLayer.replaceChildren(...auras.map(a => {
+      const [x,y] = a.pos, ink = ownerInk(a.owner);
+      const g = svg('g', {class:'aura', 'data-affected':a.affected.length,
+        ...(a.owner ? {'data-owner':a.owner} : {}), ...(a.name ? {'data-aura':a.name} : {})});
+      const tip = svg('title');
+      tip.textContent = (a.owner ? title(a.owner)+' · ' : '')+(a.name || '光环')
+        +' · 半径 '+fmtN(a.radius)+' · 受影响 '+a.affected.length;
+      g.append(tip);
+      if (a.radius > 0) {
+        g.append(svg('circle', {class:'aura-range', cx:fmtN(x), cy:fmtN(y), r:fmtN(a.radius),
+          fill:ink, 'fill-opacity':.06, stroke:ink, 'stroke-opacity':.52,
+          'stroke-width':fmtN(.07*s), 'stroke-dasharray':dash(.34,.22)}));
+      }
+      for (const [tx,ty] of a.affected) {
+        g.append(svg('circle', {class:'aura-target', cx:fmtN(tx), cy:fmtN(ty), r:fmtN(.62*uScale),
+          fill:ink, 'fill-opacity':.12, stroke:ink, 'stroke-opacity':.86,
+          'stroke-width':fmtN(.075*s), 'stroke-dasharray':dash(.16,.1)}));
+      }
+      return g;
+    }));
+  }
+
+  function draw(view, forest, flights, impacts, auras) {
     drawForest(forest);
     $('squares').setAttribute('opacity',$('grid').checked ? 1 : 0);
     $('veil').setAttribute('visibility',$('view').value==='ref' ? 'hidden':'visible');
@@ -379,6 +430,7 @@
       return rank(a)-rank(b);
     });
     $('pieces').replaceChildren(...sorted.map(token));
+    drawAuras(auras);
     drawBallistics(flights, impacts);
   }
 
@@ -735,6 +787,7 @@
     }
     const ref=$('view').value==='ref', forest=forestCells(view);
     const {flights,impacts}=ballistics(frame,view,ref);
+    const auras=ref && !analytics ? readAuras(view) : [];
     $('scope').textContent=ref?'全场 · 累计':'仅本席 · 累计';
     const owners=new Set(view.stats.map(x=>x.owner));
     for(const u of view.units) owners.add(u.owner);
@@ -757,14 +810,21 @@
     if (flights.length) mapLegend.push(swatch('flight','弹道 '+flights.length,'当前帧在途弹丸（直瞄 / 落点 / 贯穿）'));
     if (impacts.length) {
       const hits=impacts.filter(e=>e.result==='hit').length, ind=impacts.filter(e=>e.result==='indirect').length;
-      mapLegend.push(swatch('impact','落点 '+impacts.length,'当前帧落点：命中 '+hits+' · 溅射 '+ind+' · 未中 '+(impacts.length-hits-ind)));
+      mapLegend.push(swatch('impact','落点 '+impacts.length,'当前帧落点：命中 '+hits+' · 误击或波及 '+ind+' · 未中 '+(impacts.length-hits-ind)));
+    }
+    if (auras.length) {
+      const affected=auras.reduce((n,a)=>n+a.affected.length,0);
+      const labels=[...new Set(auras.map(a=>a.name).filter(Boolean))];
+      const detail=labels.length?' · '+labels.slice(0,6).join('、')+(labels.length>6?'…':''):'';
+      mapLegend.push(swatch('aura','光环 '+auras.length+(affected?'（受影响 '+affected+'）':''),
+        '裁判光环：虚线圆为作用半径，外环为实际受影响对象'+detail));
     }
     const end=ending();
     const key=node('span',(end ? end+' · ' : '')+(ref?'全场信息':'仅当前可见'),'key');
     $('legend').replaceChildren(...[...owners].map(badge),...mapLegend,key);
     $('hint').textContent=zoom===1?'点选单位或资源':'拖动平移 · 全图复位';
     viewport();
-    draw(view,forest,flights,impacts);
+    draw(view,forest,flights,impacts,auras);
     showDetails(unit);
     showStats(view);
     syncChapters();
