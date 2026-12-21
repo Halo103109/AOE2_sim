@@ -98,10 +98,30 @@ def release(w, committed):
 
 
 def _launch(w, u, target, spec, them):
+    systems = getattr(w, "systems", None)
+    volley = systems.volley if systems else None
+    shots = volley.count(w, u, spec) if volley else spec.shots + u.capacity_used // 2
+    if not shots:
+        return
+    missiles = systems.projectiles if systems and spec.projectile else None
+    weapon = missiles.weapon(u.kind) if missiles else None
+    if weapon is not None:
+        if not missiles.launch(w, u, target, spec, them, shots, weapon):
+            return
+    else:
+        _standard_shots(w, u, target, spec, them, shots)
+    u.aiming = target.id
+    if systems and systems.timing:
+        systems.timing.fired(w, u, spec)
+    else:
+        u.ready = w.tick + w.ticks(spec.reload)
+        u.windup = w.tick + w.ticks(spec.windup)
+
+
+def _standard_shots(w, u, target, spec, them, shots):
     d = separation(u, target, spec, them)
     delay = max(1, w.ticks(d/spec.projectile)) if spec.projectile else 0
     reach = (them.footprint / 2 if them.footprint else them.radius) + .2
-    shots = spec.shots + u.capacity_used // 2
     bf = getattr(w, "battlefield", None)
     shot_cls = Shot
     if bf is not None:
@@ -130,9 +150,6 @@ def _launch(w, u, target, spec, them):
         else:
             w.shots.append(shot_cls(w.tick+delay, u.id, u.owner, u.kind, target.id,
                                     base, target.pos, reach if spec.projectile else -1, spec))
-    u.ready = w.tick + w.ticks(spec.reload)
-    u.aiming = target.id
-    u.windup = w.tick + w.ticks(spec.windup)
     w.event("fire", u.id, target=target.id, shots=shots, impact=w.tick+delay,
             aim=target.pos, flight_ticks=delay)
 
@@ -204,7 +221,11 @@ def plan(w, u, moves, committed):
     if w.tick >= max(u.ready, u.windup):
         committed.append((u, target, spec, them))
     elif spec.speed and order.verb != "guard" and previous is not None:
-        _pursue(w, u, target, spec, them, previous, d, moves)
+        systems = getattr(w, "systems", None)
+        # No sliding through the actual wind-up. Tracking during reload is allowed.
+        if not (systems and systems.timing and
+                max(u.ready, u.windup) - w.tick <= w.ticks(spec.windup)):
+            _pursue(w, u, target, spec, them, previous, d, moves)
 
 
 def travel(w, u, dest, stop, moves):
@@ -396,7 +417,14 @@ def resolve(w):
                 bf = None
     due = defaultdict(list)
     pending = []
+    systems = getattr(w, "systems", None)
+    missiles = systems.projectiles if systems else None
+    if missiles:
+        from .projectiles import Flight
     for shot in w.shots:
+        if missiles and isinstance(shot, Flight):
+            missiles.advance(w, shot, due, pending)
+            continue
         if shot.due > w.tick:
             pending.append(shot)
             continue

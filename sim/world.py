@@ -38,6 +38,8 @@ class World:
         self.harvest = modules.harvest if modules is not None else None
         self.objectives = modules.objectives if modules is not None else None
         self.battlefield = modules.battlefield if modules is not None else None
+        self._auras = modules.auras if modules else None
+        self._aura_specs = None
         # Sides that met an objective this tick (Slot.side); rewritten every tick by Systems.
         self.goal_sides = frozenset()
         if self.systems is not None:
@@ -154,6 +156,7 @@ class World:
         unit = Unit(uid, owner, kind, *pos, hp, Order(uid, "guard" if spec.footprint else "idle"),
                     capacity_used=garrison)
         self.units[uid] = unit
+        self._aura_specs = None
         self._dirty = True
         if foundation:
             unit.builders_needed = max(self.ticks(spec.seconds), 1)
@@ -211,6 +214,12 @@ class World:
         return self.passage.travel_grid(self.grid, owner)
 
     def spec(self, unit):
+        """Effective per-unit attributes. A single snapshot governs planning and firing."""
+        if self._auras:
+            if self._aura_specs is None:
+                self._aura_specs = self._auras.snapshot(self)
+            if unit.id in self._aura_specs:
+                return self._aura_specs[unit.id]
         return self.players[unit.owner].types[unit.kind]
 
     def allied(self, a, b):
@@ -423,6 +432,8 @@ class World:
             result.append((owner, o.actor, reason))
             self.event("rejected" if reason else "accepted", o.actor, owner=owner, verb=o.verb,
                        target=o.target, point=o.point, item=o.item, reason=reason)
+        if self._auras:
+            self._aura_specs = None
         return tuple(result)
 
     def kill(self, unit, source, reason="combat"):
@@ -444,6 +455,7 @@ class World:
         # Class-level dispatch: a subclass may override the hook; deaths never reach a
         # per-instance attribute that only endgame clearing looks up.
         type(self).on_removed(self, unit)
+        self._aura_specs = None
 
     def on_removed(self, unit):
         """One hook for every unit leaving the world: deaths (World.kill) and endgame
@@ -491,6 +503,13 @@ class World:
         if intents:
             self.issue(intents)
         self.tick += 1
+        if self._auras:
+            for uid, amount in self._auras.heal(self).items():
+                self.event("regen", uid, amount=amount, hp=self.units[uid].hp)
+            self._aura_specs = self._auras.snapshot(self)
+        missiles = self.systems.projectiles if self.systems else None
+        if missiles:
+            missiles.begin(self)
         for p in self.players.values():
             p.work_seen.clear()
         moves = {}
@@ -507,10 +526,13 @@ class World:
         combat.move(self, moves)
         combat.release(self, committed)
         combat.resolve(self)
+        if missiles:
+            missiles.clear()
         economy.produce(self)
         self._dirty = True
         self._finish()
         self.passage.harvested(self)
+        self._aura_specs = None
 
     def advance(self, intents=None, *, until):
         """Advance to an absolute time (seconds). The last tick can end sooner on victory."""

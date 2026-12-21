@@ -396,7 +396,13 @@ class Battlefield:
             return damage
         if source is None or target is None:
             return damage
-        delta = _elevation_at(w.grid, source.pos) - _elevation_at(w.grid, target.pos)
+        return self.adjust_at(w, source.pos, target.pos, damage)
+
+    def adjust_at(self, w, origin, point, damage):
+        """Point form also works when the original shooter no longer exists."""
+        if damage <= 0 or self.elevation is None or not self.elevation.active:
+            return damage
+        delta = _elevation_at(w.grid, origin) - _elevation_at(w.grid, point)
         if delta > self.elevation.threshold:
             mult = self.elevation.high_multiplier
         elif delta < -self.elevation.threshold:

@@ -12,7 +12,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from .attack_clock import AttackClock
+from .auras import Auras
 from .battlefield import Battlefield
+from .projectiles import Projectiles
+from .volley import Volleys
 from .construction import Construction
 from .endgame import Endgame
 from .exchange import Exchange, VERBS as EXCHANGE_VERBS
@@ -40,7 +44,11 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "construction": _json_dict("construction", Construction),
            "harvest": _json_dict("harvest", Harvest.from_settings),
            "objectives": _json_dict("objectives", Objectives),
-           "battlefield": _json_dict("battlefield", Battlefield)}
+           "battlefield": _json_dict("battlefield", Battlefield),
+           "timing": _json_dict("timing", AttackClock),
+           "auras": _json_dict("auras", Auras),
+           "projectiles": _json_dict("projectiles", Projectiles),
+           "volley": _json_dict("volley", Volleys)}
 
 
 def enabled(settings):
@@ -78,6 +86,10 @@ class Systems:
         self.harvest = self.modules.get("harvest")
         self.objectives = self.modules.get("objectives")
         self.battlefield = self.modules.get("battlefield")
+        self.timing = self.modules.get("timing")
+        self.auras = self.modules.get("auras")
+        self.projectiles = self.modules.get("projectiles")
+        self.volley = self.modules.get("volley")
         self.verbs = frozenset((RESIGN,) if self.endgame else ()) | frozenset(
             EXCHANGE_VERBS if self.exchange else ()) | frozenset(
             RELATION_VERBS if self.relations else ()) | frozenset(
@@ -96,6 +108,9 @@ class Systems:
             self.harvest.bind(w)
         if self.objectives:
             self.objectives.validate(w)
+        for module in (self.auras, self.projectiles, self.volley):
+            if module:
+                module.bind(w)
 
     @classmethod
     def create(cls, settings):
@@ -176,6 +191,8 @@ class Systems:
             self.construction.on_death(w, u)
         if self.objectives:
             self.objectives.on_death(w, u)
+        if self.timing:
+            self.timing.remove(u.id)
 
     def settle(self, w):
         """Before the outcome: harvest decay, then objective timers. Exactly once per tick."""
