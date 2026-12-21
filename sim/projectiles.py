@@ -83,6 +83,7 @@ class Projectiles:
         default = settings.get('default', {})
         self.default = None if default is None else Weapon.parse(default)
         self.clear()
+        self.impacts = []
 
     def weapon(self, kind):
         return self.weapons.get(kind, self.default)
@@ -110,6 +111,7 @@ class Projectiles:
         self._seen = self._index = None
 
     def begin(self, w):
+        self.impacts.clear()
         self.before = {key: u.pos for key, u in w.units.items() if not u.inside}
 
     def _aim(self, w, u, target, spec, cfg):
@@ -229,6 +231,8 @@ class Projectiles:
             for other in extras:
                 due[other.target].append(other)
         result = 'hit' if uid == shot.target else 'indirect' if uid or extras else 'miss'
+        self.impacts.append(dict(point=point, owner=shot.owner, result=result,
+                                 radius=weapon.radius if weapon else 0))
         w.event('impact', shot.source, missile=shot.key, owner=shot.owner, target=uid,
                 intended=shot.target, mode=cfg.mode, point=point, fraction=part, result=result,
                 radius=weapon.radius if weapon else 0, damage=amount,

@@ -122,6 +122,19 @@ def frame(world, seat=None):
         referee = dict(units=[], stats=[], nodes=_resources(
             (n.kind, n.pos, n.amount) for n in world.nodes.values()))
         perspectives['ref'] = referee
+        modules = getattr(world, 'systems', None)
+        if modules and getattr(modules, 'projectiles', None):
+            from ..projectiles import Flight
+            missiles = modules.projectiles
+            referee['flights'] = [
+                dict(id=s.key, pos=s.at(world.tick), aim=s.aim, owner=s.owner,
+                     mode=missiles.weapon(s.kind).mode)
+                for s in world.shots if isinstance(s, Flight)]
+            # Copy the tick buffer even with trace=False. Never put its refereeing
+            # information in a player's view or in a persistent combat checksum.
+            referee['impacts'] = [dict(e) for e in missiles.impacts]
+        if modules and getattr(modules, 'auras', None):
+            referee['auras'] = modules.auras.coverage(world)
     elif seat not in world.players:
         raise ValueError('unknown observer')
     for owner in (sorted(world.players) if seat is None else (seat,)):
