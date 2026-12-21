@@ -159,7 +159,17 @@ class CollisionTests(unittest.TestCase):
         self.assertEqual([x['target'] for x in finish(w)], [b, tail])
         self.assertEqual(finish(clone), events(w, 'impact'))
         self.assertEqual(w.checksum(), clone.checksum())
-        self.assertEqual(json.loads(json.dumps(w.events))[-1]['event'], 'damage')
+        # The tail is hit before the bolt reaches the end of its extension.
+        self.assertEqual(w.events, clone.events)
+        rows = json.loads(json.dumps(w.events))
+        damage = [e for e in rows if e['event'] == 'damage']
+        self.assertEqual([(e['target'], e['damage']) for e in damage], [(b, 10), (tail, 11)])
+        launch, = events(w, 'launch')
+        end, = events(w, 'flight_end')
+        self.assertEqual((end['missile'], end['tick'], end['contacts']),
+                         (launch['missile'], launch['impact'], 2))
+        self.assertGreater(end['tick'], damage[-1]['tick'])
+        self.assertEqual(rows[-1], end)
 
     def test_multi_shot_no_coupling_or_damage_at_launch(self):
         w, a, b = duel(accuracy=.5, shots=4, projectile=100)
