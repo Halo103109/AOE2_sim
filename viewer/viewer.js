@@ -283,7 +283,83 @@
     );
   }
 
-  function draw(view, forest) {
+  const MODES = new Set(['line','ground','pierce']), RESULTS = new Set(['hit','miss','indirect']);
+  const num = v => typeof v==='number' && Number.isFinite(v);
+  const validPt = p => Array.isArray(p) && p.length===2 && num(p[0]) && num(p[1]);
+  const ownerKey = v => typeof v==='number' && Number.isInteger(v) && v>=0 ? String(v)
+    : (typeof v==='string' && /^\d+$/.test(v) ? v : '');
+  const ownerInk = key => key ? color(key) : '#d9e5de';
+  const fmtN = v => Number(v.toFixed(3));
+  const frameRaw = (frame, view, ref, key) => Object.hasOwn(view, key) ? view[key] : (ref ? frame[key] : null);
+
+  function ballistics(frame, view, ref) {
+    const flights = [], impacts = [];
+    const rf = frameRaw(frame, view, ref, 'flights'), ri = frameRaw(frame, view, ref, 'impacts');
+    if (Array.isArray(rf)) for (const x of rf) {
+      if (!x || typeof x!=='object' || !validPt(x.pos) || !validPt(x.aim)) continue;
+      flights.push({id:typeof x.id==='string'?x.id:'', pos:x.pos, aim:x.aim,
+        owner:ownerKey(x.owner), mode:typeof x.mode==='string' && MODES.has(x.mode) ? x.mode : 'line'});
+    }
+    if (Array.isArray(ri)) for (const x of ri) {
+      const r = x && typeof x==='object' ? (x.radius===undefined ? 0 : x.radius) : -1;
+      if (!x || !validPt(x.point) || typeof x.result!=='string' || !RESULTS.has(x.result) || !num(r) || r<0) continue;
+      impacts.push({point:x.point, owner:ownerKey(x.owner), radius:r, result:x.result});
+    }
+    return {flights, impacts};
+  }
+
+  function drawBallistics(flights, impacts) {
+    let imp = $('impacts'), flt = $('flights');
+    if (!flights.length && !impacts.length) { if (imp) imp.replaceChildren(); if (flt) flt.replaceChildren(); return; }
+    if (!imp) imp = $('pieces').parentNode.appendChild(svg('g',{id:'impacts',class:'fx','pointer-events':'none'}));
+    if (!flt) flt = $('pieces').parentNode.appendChild(svg('g',{id:'flights',class:'fx','pointer-events':'none'}));
+    const s = clamp(Math.max(W,H)/(52*zoom), .28, 1.65), dash = (a,b) => fmtN(a*s)+' '+fmtN(b*s);
+    imp.replaceChildren(...impacts.map(e => {
+      const [x,y] = e.point, ink = ownerInk(e.owner), hit = e.result==='hit', ind = e.result==='indirect';
+      const g = svg('g', {class:'impact impact-'+e.result, 'data-result':e.result, ...(e.owner?{'data-owner':e.owner}:{})});
+      if (e.radius > 0) {
+        const ring = {cx:fmtN(x), cy:fmtN(y), r:fmtN(e.radius), stroke:ink, fill:hit||ind?ink:'none',
+          'fill-opacity':hit?.16:ind?.1:0, 'stroke-width':fmtN((hit?.08:ind?.07:.055)*s), 'stroke-opacity':hit?.9:ind?.78:.48};
+        if (!hit) ring['stroke-dasharray'] = ind ? dash(.26,.16) : dash(.12,.18);
+        g.append(svg('circle', ring));
+      }
+      if (hit) g.append(svg('circle',{cx:fmtN(x),cy:fmtN(y),r:fmtN(.23*s),fill:'none',stroke:ink,'stroke-width':fmtN(.07*s)}),
+                        svg('circle',{cx:fmtN(x),cy:fmtN(y),r:fmtN(.1*s),fill:'#fff9d6',stroke:ink,'stroke-width':fmtN(.04*s)}));
+      else if (ind) {
+        const m = .2*s;
+        g.append(svg('path',{d:'M'+fmtN(x)+' '+fmtN(y-m)+'L'+fmtN(x+m)+' '+fmtN(y)+'L'+fmtN(x)+' '+fmtN(y+m)+'L'+fmtN(x-m)+' '+fmtN(y)+'Z',
+          fill:ink,'fill-opacity':.28,stroke:ink,'stroke-width':fmtN(.065*s)}));
+      } else {
+        const c = .17*s;
+        g.append(svg('path',{d:'M'+fmtN(x-c)+' '+fmtN(y-c)+'L'+fmtN(x+c)+' '+fmtN(y+c)+'M'+fmtN(x+c)+' '+fmtN(y-c)+'L'+fmtN(x-c)+' '+fmtN(y+c),
+          fill:'none',stroke:ink,'stroke-width':fmtN(.065*s),'stroke-linecap':'round',opacity:.75}));
+      }
+      return g;
+    }));
+    flt.replaceChildren(...flights.map(f => {
+      const [px,py] = f.pos, [ax,ay] = f.aim, ink = ownerInk(f.owner), dx = ax-px, dy = ay-py, dist = Math.hypot(dx,dy);
+      const g = svg('g', {class:'flight flight-'+f.mode, 'data-mode':f.mode,
+        ...(f.owner?{'data-owner':f.owner}:{}), ...(f.id?{'data-flight':f.id}:{})});
+      if (dist > 1e-6) {
+        const seg = {x1:fmtN(px),y1:fmtN(py),x2:fmtN(ax),y2:fmtN(ay),stroke:ink,'stroke-linecap':'round',
+          'stroke-width':fmtN((f.mode==='pierce'?.08:f.mode==='ground'?.065:.06)*s),
+          opacity:f.mode==='pierce'?.82:f.mode==='ground'?.72:.65};
+        if (f.mode !== 'pierce') seg['stroke-dasharray'] = f.mode==='ground' ? dash(.14,.18) : dash(.28,.18);
+        g.append(svg('line', seg));
+      }
+      if (f.mode === 'ground') {
+        g.append(svg('circle',{cx:fmtN(ax),cy:fmtN(ay),r:fmtN(.16*s),fill:'none',stroke:ink,'stroke-width':fmtN(.055*s),opacity:.72}),
+                 svg('circle',{cx:fmtN(px),cy:fmtN(py),r:fmtN(.17*s),fill:ink,stroke:'#132023','stroke-width':fmtN(.055*s)}));
+      } else if (dist > 1e-6) {
+        const ux = dx/dist, uy = dy/dist, nx = -uy, ny = ux, len = (f.mode==='pierce'?.28:.22)*s, back = .12*s, w = (f.mode==='pierce'?.13:.11)*s;
+        g.append(svg('path',{d:'M'+fmtN(px+ux*len)+' '+fmtN(py+uy*len)+'L'+fmtN(px-ux*back+nx*w)+' '+fmtN(py-uy*back+ny*w)
+          +'L'+fmtN(px-ux*back-nx*w)+' '+fmtN(py-uy*back-ny*w)+'Z',fill:ink,stroke:'#132023','stroke-width':fmtN(.045*s),'stroke-linejoin':'round'}));
+      } else g.append(svg('circle',{cx:fmtN(px),cy:fmtN(py),r:fmtN(.14*s),fill:ink,stroke:'#132023','stroke-width':fmtN(.05*s)}));
+      return g;
+    }));
+  }
+
+  function draw(view, forest, flights, impacts) {
     drawForest(forest);
     $('squares').setAttribute('opacity',$('grid').checked ? 1 : 0);
     $('veil').setAttribute('visibility',$('view').value==='ref' ? 'hidden':'visible');
@@ -303,6 +379,7 @@
       return rank(a)-rank(b);
     });
     $('pieces').replaceChildren(...sorted.map(token));
+    drawBallistics(flights, impacts);
   }
 
   function showDetails(u) {
@@ -656,8 +733,8 @@
       label.append(node('b',n),key);
       $('counts').append(label);
     }
-    const ref=$('view').value==='ref';
-    const forest=forestCells(view);
+    const ref=$('view').value==='ref', forest=forestCells(view);
+    const {flights,impacts}=ballistics(frame,view,ref);
     $('scope').textContent=ref?'全场 · 累计':'仅本席 · 累计';
     const owners=new Set(view.stats.map(x=>x.owner));
     for(const u of view.units) owners.add(u.owner);
@@ -677,12 +754,17 @@
         ref ? '当前帧动态树木阻挡格（共 '+forest.length+' 格）'
             : '本席已知树木阻挡记忆格（共 '+forest.length+' 格，视野外为暗色）'));
     }
+    if (flights.length) mapLegend.push(swatch('flight','弹道 '+flights.length,'当前帧在途弹丸（直瞄 / 落点 / 贯穿）'));
+    if (impacts.length) {
+      const hits=impacts.filter(e=>e.result==='hit').length, ind=impacts.filter(e=>e.result==='indirect').length;
+      mapLegend.push(swatch('impact','落点 '+impacts.length,'当前帧落点：命中 '+hits+' · 溅射 '+ind+' · 未中 '+(impacts.length-hits-ind)));
+    }
     const end=ending();
     const key=node('span',(end ? end+' · ' : '')+(ref?'全场信息':'仅当前可见'),'key');
     $('legend').replaceChildren(...[...owners].map(badge),...mapLegend,key);
     $('hint').textContent=zoom===1?'点选单位或资源':'拖动平移 · 全图复位';
     viewport();
-    draw(view,forest);
+    draw(view,forest,flights,impacts);
     showDetails(unit);
     showStats(view);
     syncChapters();
