@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from . import output as cli_output
+from . import system_options
 from .arena import Arena, Army, TACTICS, TERRAINS, play, series
 from . import match
 from .rules import Rules
@@ -53,6 +54,8 @@ def parser():
     game.add_argument("--spacing", type=int, default=36)
     game.add_argument("--rotation", type=int, default=0, help="cyclically move seats along the map")
     game.add_argument("--reverse", action="store_true", help="mirror initial map and armies")
+    for cmd in (arena, game):
+        cmd.add_argument("--systems", type=Path, help="JSON mapping of optional sim.systems modules")
     for cmd in (catalog, arena, scenario, game):
         cmd.add_argument("--rules", type=Path, help="custom sim.rules.v1 profile")
         cli_output.options(cmd)
@@ -93,11 +96,14 @@ def execute(args):
             civs=tuple("" if t.strip() == "-" else t.strip() for t in args.civs.split(","))
             if args.civs else (),
         )
+        book = system_options.merge_openings(
+            args.openings, system_options.load(getattr(args, "systems", None))
+        )
         return match.play(
             config,
             seed=args.seed,
             rules=rules,
-            book=args.openings,
+            book=book,
             reverse=args.reverse,
             trace=args.trace,
         )
@@ -121,6 +127,7 @@ def execute(args):
             interval=args.interval,
             gap=args.gap,
             jitter=args.jitter,
+            systems=system_options.load(getattr(args, "systems", None)),
         )
         if args.pairs is not None:
             if args.trace:
