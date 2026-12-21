@@ -13,7 +13,8 @@ from sim import Grid, Slot, World
 from sim.combat_load import build_world, main, run_load
 
 _DET_KEYS = ("seats", "seed", "units_per_seat", "ticks", "hz", "ticks_run", "checksum",
-             "peak_shots", "peak_units", "final_shots", "final_units", "shots_launched", "hits")
+             "peak_shots", "peak_units", "final_shots", "final_units", "shots_launched",
+             "damage_events", "impact_events")
 
 
 class CombatLoadTests(unittest.TestCase):
@@ -26,7 +27,8 @@ class CombatLoadTests(unittest.TestCase):
         self.assertEqual((first["ticks_run"], first["peak_units"]), (24, 24))
         self.assertGreater(first["shots_launched"], 0)
         self.assertGreater(first["peak_shots"], 0)
-        self.assertGreater(first["hits"], 0)
+        self.assertGreater(first["impact_events"], 0)
+        self.assertGreater(first["damage_events"], 0)
         self.assertGreaterEqual(first["elapsed_s"], 0.0)
         self.assertGreaterEqual(first["ticks_per_s"], 0.0)
         self.assertIsNone(first["peak_memory_bytes"])
@@ -57,10 +59,22 @@ class CombatLoadTests(unittest.TestCase):
         self.assertIsInstance(measured["peak_memory_bytes"], int)
         self.assertGreaterEqual(measured["peak_memory_bytes"], 0)
 
+    def test_does_not_reset_callers_peak(self):
+        from unittest.mock import patch
+
+        if not tracemalloc.is_tracing():
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+        with patch.object(tracemalloc, 'reset_peak') as reset:
+            r = run_load(seats=2, ticks=0, measure_memory=True)
+        reset.assert_not_called()
+        self.assertTrue(tracemalloc.is_tracing())
+        self.assertEqual(r["memory_scope"], "process")
+
     def test_boundary_and_degenerate_cases(self):
         zero = run_load(seats=2, seed=0, units_per_seat=3, ticks=0)
         self.assertEqual((zero["ticks_run"], zero["peak_shots"], zero["shots_launched"],
-                          zero["hits"], zero["ticks_per_s"], zero["peak_units"]), (0, 0, 0, 0, 0.0, 6))
+                          zero["damage_events"], zero["ticks_per_s"], zero["peak_units"]), (0, 0, 0, 0, 0.0, 6))
         self.assertEqual(len(zero["checksum"]), 64)
         minimal = run_load(seats=2, seed=1, units_per_seat=1, ticks=20)
         self.assertEqual(minimal["peak_units"], 2)
