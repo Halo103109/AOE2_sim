@@ -2,7 +2,7 @@
 
 可离线运行的即时战略模拟器。适合研究常规对局、指定兵种对战和多人协同。Python 3.11 以上版本的标准库即可运行，Rust 加速可选。没有游戏安装、网络、训练框架或特定 AI 的依赖。
 
-[模拟器改进清单与验收条件](docs/improvements.md) · [复现与版本](docs/package.md)
+[精细战斗和弹道对照](sim/combat.md) · [模拟器改进清单与验收条件](docs/improvements.md) · [复现与版本](docs/package.md)
 
 ## 对局保存
 
@@ -12,6 +12,10 @@
 - 只改本次数据根目录可用 `--data-dir D:/matches`。持久配置可将 [示例](.env.example) 复制为 `.env`，写入 `AOE2_DATA_DIR=D:/matches`。已有的同名系统环境变量优先。带空格的路径可用引号。相对路径从启动目录计算。
 - `--stdout-only` 让 JSON 命令只输出到终端。三种命令行选项互斥。只导入 Python 模块或调用纯模拟函数不会触发保存。
 - 自动保存适用于常规局、竞技场、场景、多方战斗、批处理、验收、矩阵运行、超时诊断及 2D 回放。交互存档和玩家视角导出仍需显式指定，避免把裁判数据混入公开视角。内置 `data/` 和本地 `.env` 已忽略。自选目录如位于版本库内，请自行确认其跟踪状态。
+
+## 试用 0.6.10 的战斗机制
+
+先运行 `python -E -S -B -m sim.viewer scenario sim/examples/crossfire.json --interval 0.1 --output data/viewer/crossfire.html`，打开生成的 HTML。该例用合成武器演示在途弹、穿透、误击、范围伤害和光环。[如何切换参数、核对命中与扣血](sim/combat.md)。常规对局和指定兵种对战可用同一份 `--systems` 文件。未指定时沿用既有算法，旧实验输入和战局记录都可保留。
 
 ## 第一场对战
 

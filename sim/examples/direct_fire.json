@@ -1,0 +1,10 @@
+{
+  "timing": {},
+  "projectiles": {
+    "default": null,
+    "weapons": {
+      "archer": {"mode": "line", "spread": 0.75, "incidental": 0.5},
+      "skirmisher": {"mode": "line", "spread": 0.75, "incidental": 0.5}
+    }
+  }
+}
