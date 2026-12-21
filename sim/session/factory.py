@@ -98,15 +98,20 @@ def _kind_shots(rules, kind, fallback):
     spec = rules.types.get(kind)
     if spec is None:
         return fallback
-    tags = {kind, spec.group, f"group:{spec.group}"}
-    techs = tuple(e for t in rules.techs.values() for e in t.effects if tags.intersection(e.targets))
-    bound = spec.shots + sum(v for t in rules.techs.values()
-                             if kind in t.groups or spec.group in t.groups
-                             for k, v in t.changes if k == "shots")
-    for_civ = (_amplified(bound, "shots", (*(e for e in (*v.effects, *(x for _, xs in v.on_research for x in xs))
-                                             if tags.intersection(e.targets)), *techs))
-               for v in rules.civilizations.values())
-    return max(for_civ, default=_amplified(bound, "shots", techs))
+    # Named targets take precedence over group names, just as in civilizations.affected.
+    tags = {kind, f"group:{spec.group}"}
+    if spec.group not in rules.types and spec.group not in rules.techs:
+        tags.add(spec.group)
+    # Tech.changes does not admit shots. Only declarative effects can amplify it.
+    shared = [e for t in rules.techs.values() for e in t.effects if tags.intersection(e.targets)]
+    upper = _amplified(spec.shots, "shots", shared)
+    for civ in rules.civilizations.values():
+        effects = list(shared)
+        effects.extend(e for e in civ.effects if tags.intersection(e.targets))
+        for _, triggered in civ.on_research:
+            effects.extend(e for e in triggered if tags.intersection(e.targets))
+        upper = max(upper, _amplified(spec.shots, "shots", effects))
+    return upper
 
 
 def _check_volley(volley, rules, fallback, limits):
