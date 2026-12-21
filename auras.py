@@ -199,7 +199,13 @@ class Auras:
         return self
 
     # -- evaluation ----------------------------------------------------------------------
-    def counts(self, w):
+    def coverage(self, w):
+        """Active sources and recipients at the displayed instant, for the referee only."""
+        circles = []
+        self.counts(w, circles=circles)
+        return circles
+
+    def counts(self, w, *, circles=None):
         """{target id: (sources counted per effect, in configured order)} for this tick."""
         if not self.effects:
             return {}
@@ -219,11 +225,15 @@ class Auras:
             for kind in sorted(e.targets):
                 for t in by_kind.get(kind, ()):
                     grid.setdefault((floor(t.x / cell), floor(t.y / cell)), []).append(t)
-            if not grid:
+            if not grid and circles is None:
                 continue
             reach = e.radius * e.radius + _EDGE
             hits = {}
             for s in sources:
+                if circles is not None:
+                    affected = []
+                    circles.append(dict(name=e.name, owner=s.owner, pos=s.pos,
+                                        radius=e.radius, affected=affected))
                 x0, x1 = floor((s.x - e.radius) / cell), floor((s.x + e.radius) / cell)
                 y0, y1 = floor((s.y - e.radius) / cell), floor((s.y + e.radius) / cell)
                 for cx in range(x0, x1 + 1):
@@ -235,6 +245,8 @@ class Auras:
                             if dx * dx + dy * dy > reach:
                                 continue
                             if _related(w, e.relation, s.owner, t.owner):
+                                if circles is not None and hits.get(t.id, 0) < e.max_sources:
+                                    affected.append(t.pos)
                                 hits[t.id] = hits.get(t.id, 0) + 1
             for uid, n in hits.items():
                 row = found.setdefault(uid, [0] * len(self.effects))
