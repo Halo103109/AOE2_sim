@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 from .. import output as cli_output
-from .. import Rules, arena, match, scenario
+from .. import Rules, arena, match, scenario, system_options
 from . import capture, highlights, save
 
 
@@ -67,6 +67,8 @@ def parser():
     duel.add_argument('--jitter', type=float, default=0)
     custom = commands.add_parser('scenario', help='play a custom sim.scenario.v1 file')
     custom.add_argument('file', type=Path)
+    for cmd in (duel, game):
+        cmd.add_argument('--systems', type=Path, help='JSON mapping of optional sim.systems modules')
     for cmd in (duel, game, custom):
         cli_output.options(cmd, viewer=True)
         cmd.add_argument('--rules', type=Path)
@@ -101,8 +103,10 @@ def generate(args):
         config = match.Match(teams, names(args.strategies), terrain=args.terrain, spacing=args.spacing,
                              cap=args.cap, stock=stock, rotation=args.rotation, limit_s=args.seconds or 600,
                              hz=args.hz, interval=args.interval, civs=civs(args.civs), ages=ages(args.ages))
+        book = system_options.merge_openings(
+            args.openings, system_options.load(getattr(args, 'systems', None)))
         world, controllers = match.setup(config, seed=args.seed or 0, reverse=args.reverse,
-                                         book=args.openings, rules=rules, trace=False)
+                                         book=book, rules=rules, trace=False)
     else:
         def army(side):
             return arena.Army(getattr(args, side), getattr(args, side+'_ai'),
@@ -111,7 +115,8 @@ def generate(args):
 
         config = arena.Arena(army('left'), army('right'), distance=args.distance, terrain=args.terrain,
                              limit_s=args.seconds or 120, hz=args.hz, interval=args.interval,
-                             gap=args.gap, jitter=args.jitter)
+                             gap=args.gap, jitter=args.jitter,
+                             systems=system_options.load(getattr(args, 'systems', None)))
         world, controllers = arena.setup(config, seed=args.seed or 0, reverse=args.reverse,
                                          rules=rules, trace=False)
     result = capture(world, controllers, interval=args.interval, until=until, every=args.every,
