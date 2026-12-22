@@ -4,6 +4,8 @@
 
 [精细战斗和弹道对照](sim/combat.md) · [模拟器改进清单与验收条件](docs/improvements.md) · [复现与版本](docs/package.md)
 
+[原版 PER 与 XS 脚本的离线加载、扫描和兼容性边界](docs/script-host.md)
+
 ## 对局保存
 
 默认保存到运行目录下的 `data/simulations/<类型>/`，按 UTC 时间和随机后缀生成新文件。未给 `--output` 时仍向标准输出写入结果，实际保存路径写到标准错误。不会覆盖同名文件。批量任务写一份包含各对局记录的 JSON。

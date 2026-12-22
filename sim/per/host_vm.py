@@ -1,0 +1,332 @@
+"""One deterministic PER scan. World operations are supplied by a seat adapter."""
+from __future__ import annotations
+
+from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass, field
+from random import Random
+import re
+
+from .host_loader import Script
+from .host_trace import Trace
+from .language import ScriptError
+from .register_ops import compare, flag32, flag_test, math32, signed
+from .xs_host import XS
+from .xs_syntax import compile_xs
+
+_LITERAL = re.compile(r"[+-]?\d{1,11}")
+_CORE = {"yes": 1, "no": 0, "true": 1, "false": 0, "timer-disabled": 0,
+         "timer-triggered": 1, "timer-running": 2, "dark-age": 0, "feudal-age": 1,
+         "castle-age": 2, "imperial-age": 3, "post-imperial-age": 4,
+         "food": 0, "wood": 1, "stone": 2, "gold": 3,
+         "sn-target-player": 249, "sn-focus-player": 251, "sn-focus-player-number": 251}
+
+# Commands valid in both positions execute immediately, including in a later
+# failed condition. An exception aborts the entire scan, not one instruction.
+BOTH = frozenset(("up-modify-goal", "up-modify-sn", "xs-script-call", "up-get-fact"))
+FACTS = BOTH | {"true", "false", "goal", "strategic-number", "up-compare-goal",
+                "up-compare-flag", "up-compare-sn", "up-compare-const", "timer-triggered",
+                "up-timer-status", "game-time", "random-number", "player-number"}
+ACTIONS = BOTH | {"do-nothing", "disable-self", "set-goal", "set-strategic-number",
+                  "up-modify-flag", "up-get-indirect-goal", "up-set-indirect-goal",
+                  "up-get-rule-id", "up-jump-direct", "up-jump-rule", "up-set-timer",
+                  "up-get-timer", "enable-timer", "disable-timer", "up-get-precise-time",
+                  "generate-random-number", "up-log-data", "up-change-name"}
+
+
+_WIDTHS = {
+    0: "true false do-nothing disable-self",
+    1: "xs-script-call timer-triggered player-number up-get-rule-id up-jump-rule "
+       "disable-timer generate-random-number up-change-name",
+    2: "goal game-time random-number set-goal set-strategic-number up-jump-direct "
+       "enable-timer up-get-precise-time",
+    3: "up-compare-goal up-compare-flag up-compare-sn up-compare-const up-modify-goal "
+       "up-modify-sn up-modify-flag up-get-fact strategic-number up-timer-status "
+       "up-get-indirect-goal up-get-timer",
+    4: "up-set-timer up-set-indirect-goal up-log-data",
+}
+WIDTH = {op: size for size, names in _WIDTHS.items() for op in names.split()}
+
+
+def integer(token):
+    if isinstance(token, int):
+        return token
+    if _LITERAL.fullmatch(token):
+        v = int(token)
+        if -(2**31) <= v < 2**31:
+            return v
+    raise ScriptError(f"expected signed integer, got {token!r}")
+
+
+def address(n, low=1, high=16000):
+    if not low <= n <= high:
+        raise ScriptError(f"register {n} outside {low}..{high}")
+    return n
+
+
+@dataclass
+class State:
+    seat: int
+    xs: XS
+    random: Random
+    trace: Trace
+    goals: dict = field(default_factory=dict)
+    strategic: dict = field(default_factory=dict)
+    timers: dict = field(default_factory=dict)
+    disabled: set = field(default_factory=set)
+    counters: Counter = field(default_factory=Counter)
+    approximations: set = field(default_factory=set)
+    memory: dict = field(default_factory=dict)
+    roll: int = 0
+    ms: int = -1
+    passes: int = 0
+
+
+class Machine:
+    """Private state per seat. Mutable registers never belong to the shared Script."""
+
+    def __init__(self, script: Script, *, seat=1, seed=0, budget=100_000, trace=128):
+        if type(seat) is not int or seat < 1 or not 1 <= budget <= 2_000_000:
+            raise ValueError("invalid seat or execution budget")
+        self.script = script
+        self.budget = budget
+        self.state = State(seat, XS(compile_xs(script.includes), seat, seed),
+                           Random(seed), Trace(trace))
+        self.resolved = {name: script.resolve(name) for name in script.symbols}
+
+    def __deepcopy__(self, memo):
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        clone.script, clone.budget, clone.resolved = self.script, self.budget, self.resolved
+        clone.state = deepcopy(self.state, memo)
+        return clone
+
+    def scan(self, ms, service=None, *, pc=0, stop=None, detail=False):
+        """Commit only after the selected scan completes. [pc,stop) is a probe boundary."""
+        if type(ms) is not int or ms < 0 or ms < self.state.ms:
+            raise ScriptError("PER clock moved backwards")
+        rules = self.script.rules
+        stop = len(rules) if stop is None else stop
+        if not 0 <= pc < stop <= len(rules):
+            raise ScriptError("invalid probe boundary")
+        frame = Frame(self, ms, service)
+        left = self.budget
+        while pc != stop:
+            if not 0 <= pc < stop:
+                raise ScriptError(f"jump outside active rules to {pc}")
+            row = rules[pc]
+            left -= 1
+            if left < 0:
+                raise ScriptError(f"{row.location} #{pc}: PER scan budget exceeded")
+            frame.pc, frame.next = pc, pc + 1
+            if pc not in frame.state.disabled:
+                try:
+                    if all(frame.fact(test) for test in row.facts):
+                        frame.fired.append(pc)
+                        if detail:
+                            frame.event("fire")
+                        for command in row.actions:
+                            frame.dispatch(command, False)
+                            if frame.jumped:
+                                break
+                    if frame.jumped and not 0 <= frame.next < len(rules):
+                        raise ScriptError(f"invalid jump to {frame.next}")
+                    frame.jumped = False
+                except (ValueError, ArithmeticError, IndexError, KeyError, TypeError) as exc:
+                    raise ScriptError(f"{row.location} #{pc} {frame.op}: {exc}") from exc
+            pc = frame.next
+        frame.state.passes += 1
+        frame.steps = self.budget - left
+        self.state = frame.state
+        return frame
+
+
+class Frame:
+    def __init__(self, machine, ms, service):
+        self.script = machine.script
+        self.symbols = machine.resolved
+        self.state = deepcopy(machine.state)
+        self.state.ms = ms
+        self.seat = self.state.seat
+        self.goals = self.state.goals
+        self.sn = self.state.strategic
+        self.ms, self.seconds = ms, ms // 1000
+        self.service = service
+        self.pc = self.next = self.steps = 0
+        self.op = ""
+        self.fired = []
+        self.jumped = False
+        self.xs_calls = 0
+
+    def event(self, name, **fields):
+        self.state.trace.add(self.ms, self.seat, self.pc, name, **fields)
+
+    def approximate(self, reason):
+        if self.service is None or not self.service.allow_approximate:
+            raise ScriptError(f"approximate service required: {reason}")
+        self.state.approximations.add(reason)
+
+    def resolve(self, token):
+        return self.symbols.get(token, token)
+
+    def num(self, token):
+        token = self.resolve(token)
+        if token == "my-player-number":
+            return self.seat
+        if token in _CORE:
+            return _CORE[token]
+        if self.service is not None and token in self.service.constants:
+            return self.service.constants[token]
+        return integer(token)
+
+    def key(self, token):
+        return address(self.num(token))
+
+    def strategic_key(self, token):
+        key = self.resolve(token)
+        if key.startswith("sn-") and key not in _CORE and (
+                self.service is None or key not in self.service.constants):
+            return key
+        return address(self.num(key), 0, 511)
+
+    def get(self, goal):
+        return self.goals.get(address(goal), -1)
+
+    def put(self, goal, value):
+        self.goals[address(goal)] = signed(int(value))
+
+    def value(self, spec, token):
+        mode = spec.partition(":")[0] if ":" in spec else "c"
+        if mode == "c":
+            return self.num(token)
+        if mode == "g":
+            return self.get(self.key(token))
+        if mode == "s":
+            return self.sn.get(self.strategic_key(token), 0)
+        raise ScriptError(f"invalid operand prefix {spec}")
+
+    def test(self, n, spec, token):
+        return compare(n, spec.split(":")[-1], self.value(spec, token))
+
+    def timer(self, token):
+        return address(token, 0, 65535)
+
+    def status(self, number):
+        expiry = self.state.timers.get(self.timer(number))
+        return 0 if expiry is None else 2 if expiry > self.ms else 1
+
+    def fact(self, row):
+        op = row[0]
+        if op == "not":
+            return not self.fact(row[1])
+        if op in ("and", "nand"):
+            return (self.fact(row[1]) and self.fact(row[2])) == (op == "and")
+        if op in ("or", "nor"):
+            return (self.fact(row[1]) or self.fact(row[2])) == (op == "or")
+        if op in ("xor", "xnor"):
+            return (self.fact(row[1]) != self.fact(row[2])) == (op == "xor")
+        return bool(self.dispatch(row, True))
+
+    def dispatch(self, row, fact):
+        op, *a = row
+        self.op = op
+        self.state.counters[op] += 1
+        if op not in (FACTS if fact else ACTIONS):
+            if self.service is None:
+                raise ScriptError("unknown operation or unsupported position")
+            return self.service.invoke(self, row, fact)
+        if len(a) != WIDTH[op]:
+            raise ScriptError(f"expected {WIDTH[op]} operands, received {len(a)}")
+        if op in ("true", "false", "disable-self", "do-nothing"):
+            if op == "disable-self":
+                self.state.disabled.add(self.pc)
+            return op != "false"
+        if op in ("up-compare-goal", "up-compare-flag", "up-compare-sn", "up-compare-const",
+                  "strategic-number", "up-modify-goal", "up-modify-sn", "up-modify-flag"):
+            left, spec, target = a
+            rhs = self.value(spec, target)
+            sign = spec.split(":")[-1]
+            if op == "up-compare-const":
+                return compare(self.num(left), sign, rhs)
+            strategic = op.endswith("-sn") or op == "strategic-number"
+            bank = self.sn if strategic else self.goals
+            key = self.strategic_key(left) if strategic else self.key(left)
+            old = bank.get(key, 0 if strategic else -1)
+            if op.startswith("up-modify"):
+                bank[key] = (flag32 if op.endswith("-flag") else math32)(old, sign, rhs)
+            else:
+                return (flag_test if op.endswith("-flag") else compare)(old, sign, rhs)
+        elif op == "goal":
+            key, target = a
+            return self.get(self.key(key)) == self.num(target)
+        elif op == "set-goal":
+            key, target = a
+            self.put(self.key(key), self.num(target))
+        elif op == "set-strategic-number":
+            key, target = a
+            self.sn[self.strategic_key(key)] = self.num(target)
+        elif op == "up-get-indirect-goal":
+            spec, ref, dest = a
+            self.put(self.key(dest), self.get(self.value(spec, ref)))
+        elif op == "up-set-indirect-goal":
+            spec, ref, tag, target = a
+            self.put(self.value(spec, ref), self.value(tag, target))
+        elif op == "up-get-rule-id":
+            self.put(self.key(a[0]), self.pc)
+        elif op in ("up-jump-rule", "up-jump-direct"):
+            self.next = self.pc + 1 + self.num(a[0]) if op == "up-jump-rule" else self.value(*a)
+            self.jumped = True
+        elif op in ("enable-timer", "disable-timer", "up-set-timer"):
+            if op == "up-set-timer":
+                tag, key, spec, delay = a
+                t, period = self.timer(self.value(tag, key)), self.value(spec, delay)
+            else:
+                t = self.timer(self.num(a[0]))
+                period = -1 if op == "disable-timer" else self.num(a[1])
+            if period == -1:
+                self.state.timers.pop(t, None)
+            elif period >= 0:
+                self.state.timers[t] = self.ms + period * 1000
+            else:
+                raise ScriptError("negative timer")
+        elif op == "timer-triggered":
+            return self.status(self.num(a[0])) == 1
+        elif op == "up-timer-status":
+            return self.test(self.status(self.num(a[0])), *a[1:])
+        elif op == "up-get-timer":
+            tag, token, dest = a
+            end = self.state.timers.get(self.timer(self.value(tag, token)))
+            self.put(self.key(dest), -1 if end is None else max(0, (end - self.ms + 999)//1000))
+        elif op == "up-get-precise-time":
+            origin, dest = map(self.num, a)
+            self.put(dest, self.ms - (self.get(origin) if origin else 0))
+        elif op == "generate-random-number":
+            self.state.roll = self.state.random.randint(1, self.num(a[0]))
+        elif op in ("game-time", "random-number"):
+            return self.test(self.seconds if op == "game-time" else self.state.roll, *a)
+        elif op == "player-number":
+            return self.seat == self.num(a[0])
+        elif op == "up-get-fact":
+            key, _param, dest = a
+            if key in ("game-time", "0", "random-number"):
+                self.put(self.key(dest), self.state.roll if key == "random-number" else self.seconds)
+            elif self.service is not None:
+                return self.service.invoke(self, row, fact)
+            else:
+                raise ScriptError(f"unbound fact {key}")
+        elif op == "xs-script-call":
+            name = self.resolve(a[0]).strip('"')
+            self.xs_calls += 1
+            if self.xs_calls > 1024:
+                raise ScriptError("too many XS calls")
+            result = self.state.xs.call(name, self.goals, self.sn)
+            self.event("xs", function=name)
+            if fact:
+                if result is None:
+                    raise ScriptError("void XS function used as a fact")
+                return bool(result)
+        elif op == "up-log-data":
+            self.event(op, value=self.value(*a[2:]))
+        elif op == "up-change-name":
+            self.event(op)
+        return True
