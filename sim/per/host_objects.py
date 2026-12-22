@@ -105,7 +105,9 @@ class Objects:
         # Target workload is inbound. An object's own move or production
         # queue does not constitute another worker being assigned to it.
         self.assignments = Counter(
-            u.order.target for u in self.view.own if u.order.verb in ("gather", "finish", "repair"))
+            self.bank.fields[u.order.target].id
+            if u.order.verb == "gather" and u.order.target in fields else u.order.target
+            for u in self.view.own if u.order.verb in ("gather", "finish", "repair"))
         self.activity = {(player, key): (moved, count, percent)
                          for player, key, moved, count, percent in getattr(self.view, "activity", ())}
         self.handles = self.mem.setdefault("handles", {})
@@ -128,6 +130,8 @@ class Objects:
         if order.verb == "attack":
             return next((c for c in self.view.visible if c.id == order.target), None)
         if order.verb == "gather":
+            if order.target in self.bank.fields:
+                return self.bank.fields[order.target]
             return next((r for r in self.nodes if r.id == order.target), None)
         return self.own.get(order.target)
 

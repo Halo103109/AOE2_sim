@@ -170,6 +170,18 @@ class Orders:
                     return bool(resource in spec.gathers and b.send(u, "gather", target.id))
                 if own and not target.finished and spec.gathers:
                     return b.send(u, "finish", target.id)
+                if own and spec.gathers and (rid := target.resource_id):
+                    # PER targets the visible building. The world harvests its
+                    # private supply with a single worker, including this scan.
+                    node = b.known.get(rid)
+                    if (u.inside or not node or node[3] <= 0 or node[5] != self.view.tick
+                            or node[1] not in spec.gathers or spec.medium != node[4]):
+                        return False
+                    if rid in b.claims and not (u.order.verb == "gather" and u.order.target == rid):
+                        return False
+                    if any(o and o.verb == "gather" and o.target == rid for o in b.sent.values()):
+                        return False
+                    return b.send(u, "gather", rid)
                 if not own:
                     return self.scan.duc.attack(u, target)
             if action == 7:

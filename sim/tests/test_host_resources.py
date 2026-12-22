@@ -171,6 +171,75 @@ class ResourceTests(TestCase):
         self.assertIn("point:unchecked-search-center", ai.state.approximations)
         self.assertNotIn("unchecked_point", ai.state.memory)
 
+    def test_default_action_farms_the_building_and_reports_its_worker(self):
+        body = """
+        (defrule (true) =>
+          (up-full-reset-search)
+          (set-strategic-number sn-focus-player-number my-player-number)
+          (up-find-remote c: farm c: 10) (up-set-target-object 2 c: 0)
+          (up-get-object-data 0 20) (up-get-object-data 32 21)
+          (up-find-local c: villager c: 10) (up-set-target-object 1 c: 0)
+          (up-get-object-data 23 22) (up-get-object-data 7 23)
+          (up-get-object-target-data 1 24)
+          (up-remove-objects 2 32 c:> 0)
+          (up-get-search-state 40))
+        (defrule (goal 42 1) => (up-target-objects 0 action-default -1 -1))
+        """
+        w, ai, _, worker = self.fixture(body)
+        field = w.spawn(1, "farm", (9, 5))
+        other = w.spawn(1, "villager", (11.5, 7.5))
+        supply = next(u.resource_id for u in w.observe(1).own if u.id == field)
+        self.assertNotEqual(w.units[field].resource_id, supply)
+        first = ai(w.observe(1))
+        self.assertEqual(first, (Order(worker, "gather", supply),))
+        self.assertEqual((ai.goals[21], ai.goals[42]), (0, 1))
+        self.assertEqual(w.issue({1: first}), ((1, worker, ""),))
+        w.step()
+        self.assertFalse(ai(w.observe(1)))
+        self.assertEqual((ai.goals[21], ai.goals[42]), (1, 0))
+        self.assertEqual(ai.goals[20], ai.goals[22])
+        self.assertEqual((ai.goals[23], ai.goals[24]), (ai.catalog.classes[50], 50))
+        self.assertEqual(w.units[other].order.verb, "idle")
+        w.advance(until=90)
+        self.assertGreater(w.observe(1).stock[0], 0)
+        self.assertTrue(w.players[1].totals["delivered"][0])
+
+    def test_existing_field_claim_and_spent_site_block_reassignment(self):
+        body = """
+        (defrule (true) =>
+          (up-full-reset-search)
+          (set-strategic-number sn-focus-player-number my-player-number)
+          (up-find-local c: villager c: 1)
+          (up-find-remote c: farm c: 10)
+          (up-target-objects 0 action-default -1 -1))
+        """
+        w, ai, _, worker = self.fixture(body)
+        field = w.spawn(1, "farm", (9, 5))
+        supply = next(u.resource_id for u in w.observe(1).own if u.id == field)
+        other = w.spawn(1, "villager", (11.5, 7.5))
+        w.step({1: [Order(other, "gather", supply)]})
+        self.assertFalse(ai(w.observe(1)))
+        self.assertEqual(w.units[worker].order.verb, "idle")
+        w.step({1: [Order(other, "idle")]})
+        view = w.observe(1)
+        spent = replace(view, resources=tuple((i, k, p, 0, m, t) for i, k, p, _, m, t in view.resources))
+        self.assertFalse(ai(spent))
+        self.assertFalse(ai.state.approximations)
+        w.step()
+        self.assertEqual(ai(w.observe(1)), (Order(worker, "gather", supply),))
+
+    def test_default_action_keeps_hostile_fields_hostile(self):
+        w, ai, _, worker = self.fixture("""
+        (defrule (true) => (up-full-reset-search)
+          (set-strategic-number sn-focus-player-number 2)
+          (up-find-local c: villager c: 1)
+          (up-find-remote c: farm c: 10)
+          (up-target-objects 0 action-default -1 -1))
+        """)
+        w.spawn(2, "farm", (9, 5))
+        orders = ai(w.observe(1))
+        self.assertFalse(any(o.verb == "gather" for o in orders))
+
     def test_only_a_real_field_counts_as_a_farm(self):
         w, ai, _, worker = self.fixture("""
         (defrule (true) =>
