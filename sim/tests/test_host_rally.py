@@ -79,11 +79,12 @@ class RallyTests(TestCase):
         w.advance(until=14)
         self.assertEqual(w.units[tc].capacity_used, 2)
         orders = ai(w.observe(1))
-        self.assertEqual([o.verb for o in orders], ["unload", "rally"])
-        self.assertEqual(orders[1], Order(tc, "rally"))
+        self.assertEqual([o.verb for o in orders], ["unload", "move", "rally"])
+        self.assertEqual(orders[1], Order(orders[0].target, "move", point=(23, 11)))
+        self.assertEqual(orders[2], Order(tc, "rally"))
         self.assertIn(orders[0].target, people)
         self.assertFalse(ai.blocked)
-        self.assertEqual(w.issue({1: orders}), ((1, tc, ""), (1, tc, "")))
+        self.assertEqual(w.issue({1: orders}), ((1, tc, ""), (1, orders[0].target, ""), (1, tc, "")))
         self.assertEqual(w.units[tc].capacity_used, 1)
         self.assertFalse(w.units[orders[0].target].inside)
         self.assertNotIn(tc, w.systems.construction._rally)
@@ -114,6 +115,54 @@ class RallyTests(TestCase):
         w2, other, _ = self.scene("(do-nothing)", system=False)
         result = w2.issue({1: [Order(other, "rally"), Order(other, "train", item="villager")]})
         self.assertEqual([reason for _, _, reason in result], ["conflict"]*2)
+
+    def test_repeated_passenger_id_cannot_release_a_neighbor(self):
+        w, tc, ai = self.scene("""
+            (up-full-reset-search) (fe-filter-garrisoned c: 2)
+            (up-find-local c: villager c: 1)
+            (up-set-target-object 1 c: 0) (up-get-object-data 0 51)
+            (up-add-object-by-id 1 g: 51)
+            (up-target-point 0 action-ungarrison -1 -1)""", parallel=True)
+        people = [w.spawn(1, "villager", (8.5, y)) for y in (6.5, 8.5)]
+        w.step({1: [Order(i, "board", tc) for i in people]})
+        w.advance(until=14)
+        orders = ai(w.observe(1))
+        self.assertEqual(len(orders), 1)
+        self.assertIn(orders[0].target, people)
+        self.assertEqual(w.issue({1: orders}), ((1, tc, ""),))
+        self.assertEqual(w.units[tc].capacity_used, 1)
+
+    def test_temporary_wood_rally_works_only_after_a_successful_exit(self):
+        for block in (False, True):
+            w, tc, ai = self.scene("""
+                (up-find-resource c: wood c: 1)
+                (up-target-objects 0 action-gather -1 -1)
+                (up-full-reset-search) (fe-filter-garrisoned c: 2)
+                (up-find-local c: villager c: 1)
+                (up-target-point 0 action-ungarrison -1 -1)
+                (up-full-reset-search) (up-find-local c: town-center c: 1)
+                (set-goal 20 -1) (set-goal 21 -1)
+                (up-target-point 20 action-gather -1 -1)""", approx=True, parallel=True)
+            w.resource("wood", (10.5, 9.5), 140)
+            ids = [w.spawn(1, "villager", (8.5, y)) for y in (6.5, 8.5)]
+            w.step({1: [Order(i, "board", tc) for i in ids]})
+            w.advance(until=14)
+            orders = ai(w.observe(1))
+            self.assertEqual([o.verb for o in orders], ["unload", "gather", "rally"])
+            self.assertIn("order:passenger-rally-task", ai.state.approximations)
+            uid = orders[0].target
+            self.assertIn(uid, ids)
+            self.assertEqual(orders[1], Order(uid, "gather", -1))
+            self.assertFalse(ai.assisted)
+            self.assertEqual(orders[2], Order(tc, "rally"))
+            if block:
+                orders += (Order(tc, "idle"),)
+            why = [reason for _, _, reason in w.issue({1: orders})]
+            self.assertEqual(why, ["conflict", "unavailable", "", "conflict"] if block else [""]*3)
+            self.assertEqual(w.units[tc].capacity_used, 2 if block else 1)
+            w.advance(until=180)
+            self.assertEqual(bool(w.players[1].totals.get("delivered", [0, 0])[1]), not block)
+            self.assertNotIn(tc, w.systems.construction._rally)
 
     def test_split_setting_is_explicit_and_has_stable_default_state(self):
         from sim.construction import Construction

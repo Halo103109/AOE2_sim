@@ -104,6 +104,47 @@ class Orders:
             if self.bank.send(u, "drop"):
                 f.event("request-drop", actor=self.handle(u), amount=u.cargo)
 
+    def after_release(self, f, carrier, ids):
+        """Use only the active same-scan setting and the specific departing passengers.
+
+        The release is already first in the seat's command buffer. Each work
+        order has its own receipt. A blocked exit leaves its worker inside,
+        so World rejects the following instruction rather than teleporting.
+        """
+        rally = self.rally_updates.get(carrier.id)
+        if not rally or rally.point is None or not self.bank.types[carrier.kind].footprint:
+            return
+        target = self.rally_targets.get(carrier.id)
+        if target is carrier:
+            return
+        f.approximate("order:passenger-rally-task")
+        for uid in ids:
+            u = self.own[uid]
+            if uid in self.bank.sent or u.inside != carrier.id:
+                continue
+            if isinstance(target, Node):
+                # Ordinary right-click semantics include resource compatibility.
+                self.target(f, u, target, None, 0)
+            elif target is not None and getattr(target, "resource_id", 0) and target.finished:
+                if self.bank.types[u.kind].gathers:
+                    self.field_job(u, target.resource_id)
+            elif target is None and self.bank.types[u.kind].speed:
+                self.bank.send(u, "move", point=rally.point)
+
+    def field_job(self, u, rid):
+        # PER sees the building. The world harvests its single-worker supply.
+        b = self.bank
+        spec = b.types[u.kind]
+        node = b.known.get(rid)
+        if (not node or node[3] <= 0 or node[5] != self.view.tick
+                or node[1] not in spec.gathers or spec.medium != node[4]):
+            return False
+        if rid in b.claims and not (u.order.verb == "gather" and u.order.target == rid):
+            return False
+        if any(o and o.verb == "gather" and o.target == rid for o in b.sent.values()):
+            return False
+        return b.send(u, "gather", rid)
+
     def target(self, f, u, target, point, action):
         b = self.bank
         if isinstance(u, Node):
@@ -159,6 +200,7 @@ class Orders:
             # A producer can change its rally point and still train or
             # release an occupant. The last setting survives this scan.
             self.rally_updates[u.id] = Order(u.id, "rally", point=point)
+            self.rally_targets[u.id] = target
             return True
         if action == 13:
             if u.capacity_used and spec.footprint:
@@ -177,18 +219,8 @@ class Orders:
                     return bool(resource in spec.gathers and b.send(u, "gather", target.id))
                 if own and not target.finished and spec.gathers:
                     return b.send(u, "finish", target.id)
-                if own and spec.gathers and (rid := target.resource_id):
-                    # PER targets the visible building. The world harvests its
-                    # private supply with a single worker, including this scan.
-                    node = b.known.get(rid)
-                    if (u.inside or not node or node[3] <= 0 or node[5] != self.view.tick
-                            or node[1] not in spec.gathers or spec.medium != node[4]):
-                        return False
-                    if rid in b.claims and not (u.order.verb == "gather" and u.order.target == rid):
-                        return False
-                    if any(o and o.verb == "gather" and o.target == rid for o in b.sent.values()):
-                        return False
-                    return b.send(u, "gather", rid)
+                if own and spec.gathers and target.resource_id:
+                    return not u.inside and self.field_job(u, target.resource_id)
                 if not own:
                     return self.scan.duc.attack(u, target)
             if action == 7:
@@ -223,18 +255,18 @@ class Orders:
             if not selected:
                 self.bank.failures.append((op, str(action), "no_selected_passengers"))
             for actor, ids in selected.items():
+                # Search lists may repeat an ID. A duplicate selection must
+                # never turn into permission to empty the building.
+                ids = tuple(dict.fromkeys(ids))
                 carrier = self.own[actor]
                 passenger = 0 if len(ids) == carrier.capacity_used else ids[0]
                 if passenger and len(ids) > 1:
                     f.approximate("order:one-passenger-per-carrier")
                     self.bank.failures.append((op, str(action), "partial_unload_selection"))
-                if actor in self.rally_updates and self.rally_updates[actor].point is not None:
-                    # A temporary rally is not yet a worker's order at the
-                    # resource. Do not fabricate a gather task or teleport.
-                    f.approximate("order:passenger-rally-task")
                 if not self.bank.send(carrier, "unload", passenger):
                     self.bank.failures.append((op, str(action), "carrier_already_reserved"))
                 else:
+                    self.after_release(f, carrier, (passenger,) if passenger else ids)
                     f.event("ungarrison", actor=self.handle(carrier), count=1 if passenger else len(ids))
             return
         if action in (10, 21):
