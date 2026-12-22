@@ -41,6 +41,24 @@ class Points:
             return tile(self.mem["point"])
         return f.get(i), f.get(i+1)
 
+    def destination(self, f, k):
+        """SN 292 applies to up-target-point only, never to stored search centers."""
+        if not f.num(k):
+            return self.mem["point"]
+        x, y = self.point(f, k)
+        adjust = f.sn.get(292, 0)
+        if adjust == 6:
+            return x / 100, y / 100
+        if adjust == 5:
+            return x + .5, y + .5
+        if adjust == 0:
+            return x, y
+        if adjust not in (1, 2, 3, 4):
+            raise ScriptError(f"unknown target point adjustment {adjust}")
+        f.approximate("point:tile-edge")
+        dx, dy = ((0, .5), (.5, 0), (1, .5), (.5, 1))[adjust-1]
+        return x+dx, y+dy
+
     def write(self, f, k, xy):
         i = f.key(k)
         f.put(i, xy[0])

@@ -14,6 +14,12 @@ _GET = {"up-set-target-by-id": 2, "up-set-target-object": 3, "up-get-object-data
         "up-get-object-type-data": 4, "up-get-object-target-data": 2}
 _NODE = {"food": (59, 907), "wood": (349, 915), "stone": (102, 908), "gold": (66, 932),
          "fish": (53, 933)}
+# Explicit source names are opt-in. The controller cannot infer wildlife from
+# resource quantity or from a position that has not yet been seen.
+_SOURCE = {"berry": (59, 907), "herd": (594, 958), "sheep": (594, 958),
+           "deer": (65, 909), "boar": (48, 910), "farm": (50, 949),
+           "fish_trap": (199, 933)}
+_FOOD = {973: (958,), 974: (907,), 975: (949,), 976: (909, 910), 977: (933, 905)}
 _ACT = {"attack": 600, "finish": 602, "build": 602, "gather": 609, "move": 610,
         "repair": 618, "train": 619}
 
@@ -26,6 +32,31 @@ class Node:
     hp: int
     owner: int = 0
     finished: bool = True
+    source: str = ""
+    seen: int = 0
+
+    @property
+    def shape(self):
+        if self.kind == "food" and self.source == "hunt":
+            # The generic harvest source does not specify deer versus boar.
+            return -1, -1
+        if self.kind in ("food", "fish") and self.source in _SOURCE:
+            return _SOURCE[self.source]
+        return _NODE[self.kind]
+
+    def resource(self, code):
+        if code == -1:
+            return True
+        if code in range(4):
+            return self.kind == RES[code] or code == 0 and self.kind == "fish"
+        if code in range(4, 8):
+            return self.source in {4: ("deer", "boar", "hunt"), 5: ("boar",),
+                                   6: ("deer",), 7: ("boar",)}[code]
+        return code in self.shape or (code == 905 and self.kind == "fish")
+
+    def worker(self, code):
+        return self.shape[1] in _FOOD[code] or (code == 976 and self.source == "hunt")
+
 
 
 def owner(u, local):
@@ -33,7 +64,9 @@ def owner(u, local):
 
 
 def status(u):
-    return 3 if isinstance(u, Node) else 2 if u.finished else 0
+    if isinstance(u, Node):
+        return 2 if u.kind == "wood" or u.source in ("herd", "sheep", "hunt", "deer", "boar") else 3
+    return 2 if u.finished else 0
 
 
 class Objects:
@@ -44,8 +77,18 @@ class Objects:
     def prepare_objects(self, f):
         # In the same View an Own.id, a Contact handle and a resource ID can
         # occupy overlapping numeric ranges. Retain their namespace as well.
-        self.nodes = tuple(Node(r[0], "fish" if r[4] == "water" else r[1], r[2], r[3])
-                           for r in self.view.resources if r[3] and not r[-1])
+        sources = dict(getattr(self.view, "harvest_sources", ()))
+        # A field also has a supply handle. It is not an extra Gaia bush.
+        fields = {u.resource_id: u.kind for u in self.view.own if u.resource_id}
+        self.supply = {
+            i: Node(i, "fish" if medium == "water" else kind, pos, amount,
+                    source=fields.get(i, sources.get(i, "")), seen=seen)
+            for i, kind, pos, amount, medium, seen in self.view.resources
+        }
+        # The final resource field is a last-seen timestamp, not a boolean.
+        # Only a currently observed target may enter direct object lists.
+        self.nodes = tuple(n for n in self.supply.values() if n.id not in fields and n.hp > 0
+                           and n.seen == self.view.tick)
         self.handles = self.mem.setdefault("handles", {})
         self.objects = {}
         for u in (*self.view.own, *self.view.visible, *self.nodes):
@@ -70,7 +113,7 @@ class Objects:
 
     def object_type(self, u):
         if isinstance(u, Node):
-            return _NODE[u.kind]
+            return u.shape
         k = self.catalog.ids.get(u.kind, -1)
         return (621 if k == 109 and not u.finished else k), self.catalog.classes.get(k, -1)
 
@@ -123,7 +166,9 @@ class Objects:
                 return 15 if u.kind == "wood" else 10
             if field == 4:
                 return 1
-            if field in (15, 16):
+            if field == 15:
+                return RES.index("food" if u.kind == "fish" else u.kind)
+            if field == 16:
                 return u.hp
             if field in (5, 6, 17, 18, 28):
                 return -1 if field in (5, 6) else 0
@@ -201,11 +246,25 @@ class Objects:
                 return int(order.verb in ("idle", "guard") and not u.queue)
             if field == 16:
                 return getattr(u, "cargo", -1)
-            if field in (15, 71, 72):
-                target = self.current_target(u)
-                if isinstance(target, Node):
-                    r = RES.index("food" if target.kind == "fish" else target.kind)
-                    return r+978 if field == 72 else r
+            if field == 15:
+                if not public and u.resource_id in self.supply:
+                    site = self.supply[u.resource_id]
+                    return RES.index("food" if site.kind == "fish" else site.kind)
+                return -1
+            if field in (14, 71):
+                if public or order.verb != "gather":
+                    return -1
+                node = self.supply.get(order.target)
+                if node is None:
+                    return -1
+                resource = RES.index("food" if node.kind == "fish" else node.kind)
+                if field == 14:
+                    if u.kind == "fishing_ship":
+                        return self.catalog.ids["dock"]
+                    return self.catalog.ids[("mill", "lumber_camp", "mining_camp", "mining_camp")[resource]]
+                return resource
+            if field == 72:
+                f.approximate("object:unknown-language-id")
                 return -1
             if field in (21, 24, 25):
                 pose = self.poses.get(self.handle(u), (-1, 0, 0))

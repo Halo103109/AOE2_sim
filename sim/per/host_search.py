@@ -3,8 +3,7 @@ from __future__ import annotations
 
 from math import dist
 
-from .host_catalog import RES
-from .host_objects import status
+from .host_objects import Node, status
 from .language import ScriptError
 
 _FIND = {name: 4 for name in ("up-find-local", "up-find-remote", "up-find-resource",
@@ -65,12 +64,20 @@ class Search:
         else:
             self.filters[op[10:]] = (f.value(*a[:2]), f.value(*a[2:]))
 
-    def eligible(self, f, u, use_status):
+    def eligible(self, f, u, use_status, remote_id=False):
         filters = self.filters
         if use_status:
-            if not within(status(u), filters.get("status", (-1, -1))):
+            expected, which = filters.get("status", (2, 0))
+            if expected != -1 and status(u) != expected:
                 return False
-        elif not u.finished:
+            # ObjectList is not an upper bound on status. Active and inactive
+            # objects may have exactly the same status.
+            if which not in (-1, 0, 1):
+                raise ScriptError(f"unknown object list {which}")
+            inactive = isinstance(u, Node) and u.kind == "fish"
+            if which != -1 and bool(which) != inactive:
+                return False
+        elif not remote_id and status(u) != 2:
             return False
         inside = bool(getattr(u, "inside", False))
         mode = filters.get("inside", 0)
@@ -93,11 +100,8 @@ class Search:
         focus = self.view.owner if side == 1 else self.focus(f)
         if resources or (side == 2 and f.sn.get(251) == 0):
             focus = 0
-            def matches_node(u):
-                if resources and code in range(4):
-                    return (u.kind == RES[code] or code == 0 and u.kind == "fish")
-                return code == -1 or code in self.object_type(u)
-            candidates = [u for u in self.nodes if matches_node(u)]
+            candidates = [u for u in self.nodes if (u.resource(code) if resources else
+                           code == -1 or code in self.object_type(u))]
         else:
             candidates = [u for u in self.units(focus) if self.matches(f, u, code)]
         key = (focus, code, resources)
@@ -109,7 +113,8 @@ class Search:
         while offset < len(candidates) and len(entries)-start < limit and len(entries) < _CAP:
             obj = candidates[offset]
             offset += 1
-            if self.eligible(f, obj, "status" in op or resources):
+            direct_id = op == "up-find-remote" and code == self.object_type(obj)[0] and code > 0
+            if self.eligible(f, obj, "status" in op or resources, direct_id):
                 entries.append(self.handle(obj))
         self.last[side] = len(entries)-start
         self.cursors[side] = key, offset, offset < len(candidates)

@@ -382,15 +382,21 @@ class World:
     def _command(self, owner, p, u, order):
         kind = order.verb
         spec = self.spec(u)
-        if kind in ("train", "research", "cancel", "gather", "build", "renew", "finish", "board", "unload"):
+        if kind in ("train", "research", "cancel", "gather", "drop", "build", "renew", "finish", "board", "unload"):
             return economy.command(self, u, order)
+        if kind == "retire":
+            if order.target or order.item or order.point is not None:
+                return "invalid_retire"
+            if u.builders_needed:
+                return "use_cancel_build"
+            return ""
         if kind not in ("attack", "move", "assault", "guard", "idle"):
             return "unknown"
         if kind in ("move", "assault"):
             if not spec.speed or not self.grid.contains(order.point):
                 return "invalid_destination"
         if kind == "attack":
-            if not spec.attack or order.target not in p.visible or self.allied(
+            if not spec.attack or order.target not in p.visible or order.target not in self.units or self.allied(
                     owner, self.units[order.target].owner):
                 return "no_visible_enemy"
             if not combat.can_target(spec, self.spec(self.units[order.target])):
@@ -426,12 +432,18 @@ class World:
                     o = Order(o.actor, o.verb, target, o.point, o.item)
                 pending.append((owner, o))
         counts = Counter((owner, o.actor) for owner, o in pending)
-        result = []
+        result, retired = [], []
         for owner, o in sorted(pending, key=lambda pair: pair[0]):
             reason = "conflict" if counts[owner, o.actor] > 1 else self._install(owner, o)
             result.append((owner, o.actor, reason))
+            if o.verb == "retire" and not reason:
+                retired.append(o.actor)
             self.event("rejected" if reason else "accepted", o.actor, owner=owner, verb=o.verb,
                        target=o.target, point=o.point, item=o.item, reason=reason)
+        # Retire only after validating simultaneous commands against frozen sight.
+        for actor in retired:
+            if actor in self.units:
+                self.kill(self.units[actor], 0, reason="retired")
         if self._auras:
             self._aura_specs = None
         return tuple(result)
@@ -517,7 +529,7 @@ class World:
         for u in list(self.units.values()):
             if u.inside or u.builders_needed or self.players[u.owner].defeated:
                 continue
-            if u.order.verb in ("gather", "finish", "board"):
+            if u.order.verb in ("gather", "drop", "finish", "board"):
                 economy.plan(self, u, moves)
             elif self.systems is not None and u.order.verb in self.systems.planned:
                 self.systems.plan(self, u, moves)

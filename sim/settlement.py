@@ -666,7 +666,7 @@ class Decisions:
         held = Counter()
         candidates = []
         for u in workers:
-            if u.id in self.sent or u.inside or u.order.verb in ("finish", "board"):
+            if u.id in self.sent or u.inside or u.order.verb in ("finish", "board", "drop"):
                 continue
             target = u.order.target
             current = self.known.get(target) if u.order.verb == "gather" else None

@@ -51,9 +51,28 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
         self.assisted = frozenset()
         if self.auto_gather:
             self.sync(f)
-            prior = set(self.bank.sent)
+            sent = self.bank.sent
+            previous = self.mem.get("helper_orders", {})
+            retained, protected = {}, set()
+            for u in self.view.own:
+                if u.id in sent or not self.bank.types[u.kind].gathers:
+                    continue
+                if u.order == previous.get(u.id):
+                    retained[u.id] = u.order
+                elif u.order.verb != "idle":
+                    # A manual assignment outlives the scan that issued it.
+                    # Never cancel or redirect it to satisfy helper quotas.
+                    sent[u.id] = None
+                    protected.add(u.id)
+            prior = set(sent)
             self.bank.gather()
-            self.assisted = frozenset(self.bank.sent.keys() - prior)
+            self.assisted = frozenset(sent.keys() - prior)
+            for actor in protected:
+                del sent[actor]
+            for actor in self.assisted:
+                if sent[actor] is not None:
+                    retained[actor] = sent[actor]
+            self.mem["helper_orders"] = retained
 
     def unique(self, f, token):
         if self.scan.civ in ("briton", "britons"):

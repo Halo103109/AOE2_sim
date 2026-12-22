@@ -75,6 +75,7 @@ def main(args=None):
     p.add_argument("--faction", default="", help="actual sim rules faction for the active seat")
     p.add_argument("--rules", type=Path)
     p.add_argument("--catalog", type=Path)
+    p.add_argument("--book", type=Path, help="sim.openings.v1 scenario with optional world systems")
     p.add_argument("--reverse", action="store_true")
     p.add_argument("--allow-approximate", action="store_true")
     p.add_argument("--auto-gather", action="store_true")
@@ -108,7 +109,7 @@ def main(args=None):
             catalog = (Catalog.load(ns.rules, ns.catalog) if ns.catalog
                        else Catalog(Rules.load(ns.rules)))
             result.update(probe(program, config=cfg, catalog=catalog, seat=ns.seat, humans=humans,
-                                seed=ns.seed, seconds=ns.seconds, every=ns.every,
+                                seed=ns.seed, seconds=ns.seconds, every=ns.every, book=ns.book,
                                 reverse=ns.reverse, civ=ns.civ, auto_gather=ns.auto_gather,
                                 allow_approximate=ns.allow_approximate, batch_misses=not ns.no_batch))
             return emit(result)

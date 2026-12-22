@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from math import dist
 
+from .host_catalog import RES
 from .host_objects import Node, owner
 from .language import ScriptError
 from .targeting import tile
@@ -13,7 +14,9 @@ class Orders:
     actions = {
         "up-target-objects": 4, "up-target-point": 4, "up-reset-building": 3,
         "up-reset-unit": 2, "up-get-point-contains": 4, "up-gather-inside": 4,
-        "up-set-attack-stance": 3, "up-ungarrison": 2,
+        "up-set-attack-stance": 3, "up-ungarrison": 2, "up-drop-resources": 3,
+        "delete-building": 1, "delete-unit": 1, "up-delete-objects": 4,
+        "up-delete-distant-farms": 2, "resign": 0,
     }
 
     def contains(self, f, pos, code):
@@ -40,6 +43,65 @@ class Orders:
             return True
         return False
 
+    def remove(self, f, u):
+        if u.inside:
+            return False
+        if u.finished:
+            return self.bank.send(u, "retire")
+        if "construction" not in getattr(self.view, "modules", ()):
+            f.approximate("manager:foundation-cancel-unavailable")
+            return False
+        return self.bank.send(u, "cancel_build")
+
+    def remove_matching(self, f, op, a):
+        if op == "up-delete-distant-farms":
+            limit = f.value(*a)
+            depots = [d.pos for d in self.view.own if d.finished and
+                      "food" in self.bank.types[d.kind].accepts and
+                      self.bank.types[d.kind].medium == "land"]
+            f.approximate("farm:depot-distance")
+            for u in self.view.own:
+                if u.kind == "farm" and depots and min(dist(u.pos, d) for d in depots) > limit:
+                    self.remove(f, u)
+            return
+        many = op == "up-delete-objects"
+        code = f.value(*a[:2]) if many else f.num(a[0])
+        if not many and code not in self.catalog.objects:
+            f.approximate(f"delete:unsupported-type:{code}")
+            return
+        threshold = f.value(*a[2:]) if many else None
+        for u in self.view.own:
+            if not self.matches(f, u, code):
+                continue
+            if many:
+                if u.hp >= threshold:
+                    continue
+            elif bool(self.bank.types[u.kind].footprint) != (op == "delete-building"):
+                continue
+            if self.remove(f, u) and not many:
+                break
+
+    def request_drop(self, f, a):
+        resource, minimum = f.num(a[0]), f.value(*a[1:])
+        if resource not in (*range(4), 905, 907, 909, 910, 933, 949, 958):
+            raise ScriptError(f"unsupported drop resource {resource}")
+        for u in self.view.own:
+            if u.inside or not u.cargo or u.cargo < minimum or not self.bank.types[u.kind].gathers:
+                continue
+            if resource in range(4):
+                if u.cargo_kind != RES[resource]:
+                    continue
+            else:
+                if u.cargo_kind != "food":
+                    continue
+                site = self.supply.get(u.order.target) if u.order.verb == "gather" else None
+                if site is None or site.source in ("", "hunt"):
+                    f.approximate("cargo:uncertain-source")
+                if site is None or not site.resource(resource):
+                    continue
+            if self.bank.send(u, "drop"):
+                f.event("request-drop", actor=self.handle(u), amount=u.cargo)
+
     def target(self, f, u, target, point, action):
         b = self.bank
         spec = b.types[u.kind]
@@ -49,6 +111,8 @@ class Orders:
             if spec.footprint:
                 return self.cancel(f, u)
             return b.send(u, "idle")
+        if action == 8:
+            return self.remove(f, u)
         if action == 9:
             return bool(u.capacity_used and self.grid.contains(point) and b.send(u, "unload", point=point))
         if action == 13:
@@ -100,7 +164,7 @@ class Orders:
             self.bank.failures.append((op, str(action), "empty_selection"))
             return
         formation, stance = map(f.num, a[2:])
-        point = None if by_object else self.point(f, a[0])
+        point = None if by_object else self.destination(f, a[0])
         for i, u in enumerate(actors):
             h = self.handle(u)
             if formation >= 0 or stance >= 0 or action == 2:
@@ -123,6 +187,18 @@ class Orders:
     def execute(self, f, op, a):
         if op in ("up-target-point", "up-target-objects"):
             self.command(f, op, a)
+        elif op == "up-drop-resources":
+            self.request_drop(f, a)
+        elif op in ("delete-building", "delete-unit", "up-delete-objects", "up-delete-distant-farms"):
+            self.remove_matching(f, op, a)
+        elif op == "resign":
+            if "endgame" not in getattr(self.view, "modules", ()):
+                raise ScriptError("resignation requires the endgame system")
+            carrier = next((u for u in self.view.own if not u.inside and u.id not in self.bank.sent), None)
+            if carrier is None:
+                self.bank.failures.append((op, "", "no_available_actor"))
+            else:
+                self.bank.send(carrier, "resign")
         elif op == "up-ungarrison":
             code = f.value(*a)
             for u in self.view.own:

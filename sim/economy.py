@@ -202,6 +202,24 @@ def command(w, u, order):
         return _foundation(w, p, u, order)
     if order.verb == "renew":
         return _renew(w,p,u,order)
+    if order.verb == "drop":
+        if order.target or order.item or order.point is not None:
+            return "invalid_drop"
+        if not u.cargo or not w.spec(u).gathers:
+            return "empty_load"
+        if not any(v.owner == u.owner and not v.builders_needed and
+                   w.spec(v).medium == w.spec(u).medium and u.cargo_kind in w.spec(v).accepts
+                   for v in w.units.values()):
+            return "no_depot"
+        # Keep the current harvest assignment and accrued fractional work. A
+        # repeated request during the trip must not restart movement.
+        if u.order.verb not in ("gather", "drop"):
+            u.assign(order)
+        if not u.returning:
+            u.path.clear()
+            u.path_goal = ()
+            u.returning = True
+        return ""
     if order.verb == "gather":
         n = p.resources.get(order.target)
         harvest = _tracked(w, w.nodes[order.target]) if n else None
@@ -493,6 +511,20 @@ def _unload(w, u, dest):
     return "" if count else "no_landing"
 
 
+def _deliver(w, u, moves):
+    medium = w.spec(u).medium
+    drops = [v for v in w.units.values() if v.owner == u.owner and not v.builders_needed
+             and w.spec(v).medium == medium and u.cargo_kind in w.spec(v).accepts]
+    depot = select_dropoff(w, u, drops, moves) if drops else None
+    if depot is None:
+        return False
+    _credit(w.players[u.owner], _bundle(u.cargo_kind, u.cargo), "delivered")
+    w.event("delivery", u.id, target=depot.id, resource=u.cargo_kind, amount=u.cargo)
+    u.cargo, u.cargo_kind, u.returning = 0, "", False
+    u.path.clear()
+    return True
+
+
 def _collect(w, u, moves):
     n = w.nodes[u.order.target]
     s = w.spec(u)
@@ -505,20 +537,9 @@ def _collect(w, u, moves):
         return
     if u.cargo and (u.returning or u.cargo >= capacity or n.kind != u.cargo_kind or exhausted):
         u.returning = True
-        drops = [v for v in w.units.values() if v.owner == u.owner and not v.builders_needed
-                 and w.spec(v).medium == s.medium and u.cargo_kind in w.spec(v).accepts]
-        if not drops:
-            return
-        depot = select_dropoff(w, u, drops, moves)
-        if depot is None:
-            return
-        _credit(w.players[u.owner], _bundle(u.cargo_kind, u.cargo), "delivered")
-        w.event("delivery", u.id, target=depot.id, resource=u.cargo_kind, amount=u.cargo)
-        u.cargo, u.cargo_kind, u.returning = 0, "", False
-        if exhausted:
+        if _deliver(w, u, moves) and exhausted:
             u.assign(Order(u.id, "idle"))
             w.event("depleted", u.id, target=n.id)
-        u.path.clear()
         return
     radius = 1 + (w.spec(w.units[n.farm]).footprint/2 if n.farm in w.units else 0)
     if hypot(u.x-n.pos[0], u.y-n.pos[1]) > radius + 1e-8:
@@ -551,6 +572,10 @@ def _collect(w, u, moves):
 
 
 def plan(w, u, moves):
+    if u.order.verb == "drop":
+        if not u.cargo or _deliver(w, u, moves):
+            u.assign(Order(u.id, "idle"))
+        return
     if u.order.verb == "gather":
         _collect(w, u, moves)
         return

@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import asdict
 
 from ..economy import audit
-from ..match import Match, setup
+from ..match import Match, openings, setup
 from ..rules import digest
 from .host_catalog import Catalog
 from .host_controller import for_match
@@ -14,7 +14,7 @@ from .language import ScriptError
 
 def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, every=1,
           reverse=False, humans=(), civ="", allow_approximate=False, auto_gather=False, budget=3_000_000,
-          batch_misses=True):
+          batch_misses=True, book=None):
     """Execute a single active script. Only aggregate orders and completion events."""
     if type(seconds) is not int or not 0 <= seconds <= 300 or type(every) is not int or every < 1:
         raise ValueError("expected 0..300 seconds and a positive scan interval in ticks")
@@ -22,16 +22,18 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
     if seat not in range(1, len(cfg.teams)+1) or seconds >= cfg.limit_s:
         raise ValueError("seat or duration outside scenario")
     catalog = catalog or Catalog()
-    world, _ = setup(cfg, rules=catalog.rules, seed=seed, trace=True, reverse=reverse)
+    book = openings(book)
+    world, _ = setup(cfg, rules=catalog.rules, book=book, seed=seed, trace=True, reverse=reverse)
     humans = tuple(sorted(set(humans)))
     if seat in humans:
         raise ValueError("active script cannot occupy a human slot")
     ai = for_match(program, cfg, seat, catalog=catalog, seed=seed, reverse=reverse, civ=civ, humans=humans,
                    allow_approximate=allow_approximate, auto_gather=auto_gather, budget=budget,
-                   batch_misses=batch_misses)
-    result = dict(schema="sim.per.probe.v1", fixture="one-active-seat", training_eligible=False,
+                   batch_misses=batch_misses, book=book)
+    result = dict(schema="sim.per.probe.v2", fixture="one-active-seat", training_eligible=False,
                   digest=program.digest, defines=sorted(program.defines), rules=len(program.rules),
                   engine_rules=catalog.rules.fingerprint, catalog=catalog.digest,
+                  opening_digest=digest(book), services=getattr(world.observe(seat), "modules", ()),
                   scenario=asdict(cfg), script_civ=civ, seat=seat, seed=seed, reverse=reverse,
                   seconds=seconds, every=every, humans=humans, allow_approximate=allow_approximate,
                   auto_gather=auto_gather, budget=budget)
@@ -39,13 +41,17 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
     completed, requests = [], []
     initial = world.observe(seat)
     scans, steps = 0, 0
+    workforce = Counter()
     for tick in range(seconds * cfg.hz + 1):
         if world.outcome is not None:
             result["error"] = "world ended before probe deadline"
             break
         if tick % every == 0:
             try:
-                orders = ai(world.observe(seat))
+                visible = world.observe(seat)
+                orders = ai(visible)
+                workforce.update(u.order.verb for u in visible.own if u.finished and
+                                 catalog.rules.types[u.kind].gathers)
             except ScriptError as exc:
                 result.update(error=str(exc), failed_tick=tick)
                 break
@@ -79,6 +85,11 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
     result.update(ok="error" not in result, end_tick=world.tick, scans=scans, steps=steps,
                   accepted=dict(counts), rejected=dict(rejects), blocked=dict(blocked),
                   completed=completed, xs_calls=ai.state.counters["xs-script-call"],
+                  worker_observations=dict(workforce),
+                  resource_order=["food", "wood", "gold", "stone"],
+                  accounts={k: tuple(v) for k, v in world.players[seat].totals.items()},
+                  deliveries=sum(e["event"] == "delivery" and e["actor"] >> 32 == seat
+                                 for e in world.events),
                   xs_default_reads=ai.state.xs.default_reads, order_digest=digest(requests),
                   trace_digest=ai.state.trace.chain.hex(), approximations=flags,
                   initial_stock=initial.stock, final_stock=last.stock,

@@ -32,8 +32,6 @@ _GROUPS = {101: "ally", 102: "computer", 103: "computer-ally", 104: "computer-en
            105: "computer-neutral", 106: "enemy", 107: "human", 108: "human-ally",
            109: "human-enemy", 110: "human-neutral", 111: "neutral", 201: "ally",
            202: "computer", 203: "enemy", 204: "human", 205: "neutral"}
-_RESOURCE = {907: "food", 59: "food", 915: "wood", 932: "gold", 66: "gold",
-             908: "stone", 102: "stone", 905: "fish", 933: "fish"}
 
 
 class Facts:
@@ -142,12 +140,14 @@ class Facts:
                 return False
             if code in (982, 983):
                 return order.verb in (("build", "finish") if code == 982 else ("repair",))
-            key = next((r[1] for r in self.view.resources if r[0] == order.target), None)
+            node = self.supply.get(order.target) if order.verb == "gather" else None
+            if node is None:
+                return False
             if 978 <= code <= 981:
-                return key == RES[code-978] and order.verb == "gather"
-            f.approximate("labor:food-subtype")
-            return code == 975 and order.verb == "gather" and any(
-                r[0] == order.target and r[-1] for r in self.view.resources)
+                return node.resource(code-978)
+            if not node.source and node.kind == "food":
+                f.approximate("labor:food-subtype")
+            return node.worker(code)
         return True
 
     def count(self, f, code, owner, total=False, town=False):
@@ -255,11 +255,16 @@ class Facts:
             return ((130, 130, 169) if key == 10 else (70, 70, 91))[param]
         if key == 12:
             resource = RES[param] if 0 <= param < 4 else "food"
-            if not 0 <= param < 4:
+            if not 0 <= param < 8:
+                raise ScriptError(f"unknown dropsite resource {param}")
+            if param == 7 or param >= 4 and any(n.kind == "food" and n.source in ("", "hunt")
+                                               for n in self.supply.values()):
                 f.approximate("resource:food-source")
             ds = [u.pos for u in v.own if u.finished and resource in b.types[u.kind].accepts]
-            return min((rounded(dist(pos, node[2])) for node in v.resources
-                        if node[1] == resource and node[3] for pos in ds), default=-1)
+            return min((rounded(dist(pos, node.pos)) for node in self.supply.values()
+                        if node.hp and node.resource(param) and not (param == 0 and (
+                            node.source in ("boar", "farm", "fish_trap") or node.kind == "fish"))
+                        for pos in ds), default=255 if param >= 4 else -1)
         if key == 19:
             return v.age-1
         if key == 21:
@@ -280,7 +285,10 @@ class Facts:
                 u.kind == "villager" if key == 41 else bool(b.public_types[u.kind].footprint) == (key == 39))
                        for u in b.enemies)
         if key in (47, 48, 49):
-            return sum(resource_matches(r, param) for r in v.resources)
+            if key == 49:
+                f.approximate("count:gaia-known-only")
+            return sum(n.resource(param) and (n.hp > 0 or key == 48 and param in range(4))
+                       for n in self.supply.values() if n.source not in ("farm", "fish_trap"))
         if key == 50:
             return f.seconds - self.mem["age_since"]
         if key == 51:
@@ -378,8 +386,3 @@ class Facts:
             param = f.value(*a[:2]) if len(a) == 4 else f.num(a[0]) if len(a) == 3 else 0
             n = self.fact_value(f, self.view.owner, key, param)
         return f.test(n, *a[-2:]) if a else bool(n)
-
-
-def resource_matches(node, code):
-    key = "fish" if node[4] == "water" else node[1]
-    return bool(node[3]) and (code == -1 or _RESOURCE.get(code) == key)
