@@ -32,6 +32,22 @@ python -B -E -S -m sim.per.host probe PACKAGE drs/gamedata_x2/PromiDE.per2 --per
 - `--civ` 指定 PER 可见的文明标签。它不会改变生产成本。`--rules` 选择实际模拟器规则，`--faction` 选择规则内生效的文明，`--catalog` 可绑定与规则摘要一致的外部 `sim.catalog.index.v1`。参考规则下的英国标签不产生英国文明加成。阿拉伯标签不改变模拟器的开阔地形生成器。
 - Python 侧可用 `sim.per.host.read_package` 和 `sim.per.host_controller.for_match` 给每席提供独立控制器。直接传入 `world.observe(seat)`，再将各席指令一起交给 `world.issue`。不要把裁判对象传给脚本。`inspect --world` 只核对操作入口，报告中一个名字被识别仍可能遇到不支持的参数。
 
+### 按席位绑定特色单位和科技
+
+默认目录保留不列颠参考编号。切换文明时可以显式使用同一游戏构建的本地 `civilizations.json`、目录索引和已核验规则。传入本局涉及的去重文明名，使用索引里的拼写。下面只演示绑定方式。
+
+```python
+import json
+from sim.per.host_catalog import Catalog
+
+catalog = Catalog(rules, index, civilizations=json.loads(civ_file.read_bytes()),
+                  labels=("britons", "byzantines"))
+```
+
+- 以文明表记录核对索引编号、名称和基础时代，再解析特色单位、精锐单位、兵种线与升级编号。[官方脚本更新](https://www.ageofempires.com/news/age-of-empires-ii-definitive-edition-update-87863/)规定 `my-unique-research` 对应帝王时代，`my-second-unique-research` 对应城堡时代。两个原始槽位的顺序可能不同，按索引中的时代归类。
+- 选定集合中有缺项、编号冲突、科技归属或时代不明时，构造目录失败。不要猜测替代科技。未要求的其他文明不参与绑定。有效编号随目录摘要进入会话，原表和路径不会写入会话。
+- 这里解决常量取值。物体类型、科技效果、可用性和训练资格仍取决于使用的规则包。查到编号不产生可用兵种。使用脚本标签的合成测试只检查各席位的解释结果。
+
 ### 区分发令、在途和入库
 
 可用 `--book` 加载 `sim.openings.v1` 的开局和系统配置。它必须与选定规则兼容。两边共用同一份开局，控制器只收到允许公开的部分。Python 入口为 `probe(..., book=...)`。

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .host_catalog import LABOR
+from .host_scenario import civ_name
 from .host_points import Points
 from .host_economy import Economy
 from .host_facts import Facts
@@ -103,13 +104,9 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             self.mem["helper_orders"] = retained
 
     def unique(self, f, token):
-        if self.scan.civ in ("briton", "britons"):
-            by_civ = {"my-unique-unit": 8, "my-elite-unique-unit": 530,
-                      "my-unique-unit-line": -276, "my-unique-unit-upgrade": 360,
-                      "my-unique-research": 461, "my-unique-research-castle": 3,
-                      "my-second-unique-research": 3}
-            if token in by_civ:
-                return by_civ[token]
+        by_civ = self.catalog.unique.get(civ_name(self.scan.civ), {})
+        if token in by_civ:
+            return by_civ[token]
         raise ScriptError(f"unknown civilization constant {token}")
 
     def focus(self, f, which=251):

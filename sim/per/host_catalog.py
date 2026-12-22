@@ -221,18 +221,32 @@ class Catalog:
         other.__dict__ = deepcopy(self.__dict__, memo)
         return other
 
-    def __init__(self, rules=None, index=None):
+    def __init__(self, rules=None, index=None, *, civilizations=None, labels=()):
         self.rules = rules or Rules.load()
         self.objects, self.techs = dict(OBJECTS), dict(TECHS)
         self.lines, self.classes = dict(LINES), dict(CLASSES)
         self.ids = dict(ID)
         self.frame_delays, self.hero_flags = {}, {}
         self.constants = dict(CONSTANTS)
+        self.civilizations = dict(CIVS)
+        self.unique = {"briton": {"my-unique-unit": 8, "my-elite-unique-unit": 530,
+                                  "my-unique-unit-line": -276, "my-unique-unit-upgrade": 360,
+                                  "my-unique-research": 461, "my-unique-research-castle": 3,
+                                  "my-second-unique-research": 3}}
         self.digest = None
+        if civilizations is not None or labels:
+            from .host_civs import bind
+            values = bind(index, civilizations, labels, CIVS)
+            for label, (number, names) in values.items():
+                if label in self.constants and self.constants[label] != number:
+                    raise ScriptError(f"civilization name collision for {label}")
+                self.civilizations[label] = self.constants[label] = number
+                self.unique[label] = names
         if index is not None:
             if index.get("schema") != "sim.catalog.index.v1":
                 raise ScriptError("unknown simulation catalog")
-            self.digest = sha256(json.dumps(index, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            identity = index if civilizations is None else [index, values]
+            self.digest = sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             for name, data in index["types"].items():
                 if name not in self.rules.types or type(data["id"]) is not int:
                     raise ScriptError(f"unknown catalog object {name}")

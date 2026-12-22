@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from math import dist
 
-from .host_catalog import CIVS, RES, STOCK
+from .host_catalog import RES, STOCK
 from .host_points import rounded
 from .host_scenario import civ_name
 from .language import ScriptError
@@ -287,9 +287,9 @@ class Facts:
             return v.age-1
         if key == 21:
             label = civ_name(self.scan.civ)
-            if label not in CIVS:
+            if label not in self.catalog.civilizations:
                 f.approximate("civilization:unknown")
-            return CIVS.get(label, -1)
+            return self.catalog.civilizations.get(label, -1)
         if key == 33:
             return f.state.roll
         if key in (34, 38):
