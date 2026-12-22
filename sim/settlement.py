@@ -374,7 +374,7 @@ class Decisions:
         """Leave at least a one-tile aisle between buildings when possible."""
         grid, spec = self.gov.grid, self.types[name]
         width = spec.footprint
-        occupied = set()
+        occupied = set(getattr(self, "wall_clearance", ()))
         margin = set()
         for u in (*self.view.own, *self.view.visible):
             block = self.types[u.kind].footprint

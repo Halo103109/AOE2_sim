@@ -93,6 +93,7 @@ CONSTANTS = {
     "elite-longbowman": 530, "longbowman-line": -276, "class-wall": 927,
     "class-warship": 922, "class-fishing-boat": 921, "class-relic": 942,
     "camel-line": -288, "turtle-ship-line": -282, "demolition-raft-line": -294, "caravel-line": -257,
+    "sn-gate-type-for-wall": 304,
     "gate": 487, "gate-ascending": 487, "gate-descending": 490, "palisade-gate": 792,
     "demolition-ship": 527, "fire-ship": 529, "galleon": 442,
     "grp-none": -2, "search-order-none": 0, "search-order-ascending": 1,
@@ -242,6 +243,12 @@ class Catalog:
                             and self.objects.get(x["id"]) == x["key"])
                 if ids:
                     self.lines[int(key)] = ids
+        for code, name in ((72, "palisade"), (155, "fortified_wall"), (487, "gate"), (792, "palisade_gate")):
+            if name in self.rules.types and name not in self.ids and code not in self.objects:
+                self.ids[name], self.objects[code] = code, name
+                self.classes[code] = 939 if code in (487, 792) else 927
+        if "wall" in self.rules.types and self.ids.get("wall") == 117:
+            self.lines.setdefault(-399, (117, 155) if self.ids.get("fortified_wall") == 155 else (117,))
         self.base = {u: ids[0] for ids in self.lines.values() for u in ids}
         for k, name in self.objects.items():
             if name not in self.rules.types:

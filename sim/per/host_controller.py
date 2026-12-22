@@ -20,7 +20,7 @@ class HostController:
 
     def __init__(self, script, seat, *, rules=None, book=None, seed=0, budget=3_000_000,
                  trace=128, auto_gather=False, allow_approximate=False, detail=False,
-                 constants=None, catalog=None, batch_misses=True):
+                 constants=None, catalog=None, batch_misses=True, taunts=()):
         if not isinstance(script, Script) or not isinstance(seat, Seat):
             raise TypeError("expected an expanded Script and a public Seat")
         if not all(type(v) is bool for v in (auto_gather, allow_approximate, detail, batch_misses)):
@@ -29,6 +29,18 @@ class HostController:
         self.seed, self.budget, self.trace = seed, budget, trace
         self.auto_gather, self.allow_approximate, self.detail = auto_gather, allow_approximate, detail
         self.batch_misses = batch_misses
+        # Immutable input schedule for this recipient. Source IDs are seats,
+        # independent of any custom lobby-number mapping.
+        inbound = []
+        for value in taunts:
+            if (not isinstance(value, (tuple, list)) or len(value) != 3
+                    or any(type(i) is not int for i in value)):
+                raise ValueError("expected (tick, sender seat, taunt id)")
+            tick, sender, code = value
+            if tick < 0 or sender == seat.owner or sender not in seat.ids or not 1 <= code <= 255:
+                raise ValueError("invalid taunt time, sender or id")
+            inbound.append((tick, sender, code))
+        self.taunts = tuple(sorted(inbound))
         self.constants = dict(constants or {})
         if any(not isinstance(k, str) or k.lower() != k or type(v) is not int
                or not -(2**31) <= v < 2**31 for k, v in self.constants.items()):

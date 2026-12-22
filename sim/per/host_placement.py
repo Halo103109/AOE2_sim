@@ -203,6 +203,7 @@ class Placement:
                 if escrow:
                     self.escrow[:] = [min(v, e) for v, e in zip(b.budget, self.escrow)]
                 self.approaches.add(uid)
+                self.scheduled_cells.update(self.grid.footprint(site, spec.dimensions))
                 f.event("arrived-at-site", actor=self.handle(worker), item=name)
             elif worker.order.verb == "move":
                 self.hold_site(worker, spec, site, goal, expires, escrow)
@@ -220,11 +221,12 @@ class Placement:
         self.approaches.add(worker.id)
         self.mem.setdefault("approaches", {})[worker.id] = (spec.name, site, goal, expires, escrow)
         self.occupied.update(self.grid.footprint(site, spec.dimensions))
+        self.scheduled_cells.update(self.grid.footprint(site, spec.dimensions))
         b.items[spec.name] += 1
         b.pay(spec)
         self.held_cost = [v+c for v, c in zip(self.held_cost, spec.cost)]
 
-    def approach_site(self, f, spec, point, escrow):
+    def approach_site(self, f, spec, point, escrow, *, check=False):
         b, grid = self.bank, self.bank.gov.grid
         site = self.buildable_tile(spec, point)
         if site is None or spec.medium != "land":
@@ -244,6 +246,8 @@ class Placement:
                 path = grid.route(u.pos, goal, unit.medium, 0, self.seat.facing)
                 if not path:
                     continue
+                if check:
+                    return u
                 length = sum(map(dist, [u.pos, *path[:-1]], path))
                 expires = f.ms + ceil(1000*(10 + 2*length/unit.speed))
                 f.approximate("manager:approach-building")

@@ -29,6 +29,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.scan, self.view, self.seat = scan, scan.view, scan.seat
         self.bank, self.grid = scan.frame, scan.seat.grid
         self.catalog = controller.catalog
+        self.taunts = controller.taunts
         self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
         self.allow_approximate = controller.allow_approximate
         self.auto_gather = controller.auto_gather

@@ -130,7 +130,7 @@ class ScriptMatch:
 
     def __init__(self, config: Match, packages: Mapping[int, Package], *,
                  humans=(), idle=(), numbers=None, catalog=None, book=None,
-                 seed=0, reverse=False, schedule=Schedule(), schedules=None, limits=Limits()):
+                 seed=0, reverse=False, schedule=Schedule(), schedules=None, limits=Limits(), taunts=None):
         if not isinstance(config, Match) or not isinstance(packages, Mapping) or not packages:
             raise ValueError("expected a match with at least one script package")
         if type(reverse) is not bool or not isinstance(schedule, Schedule):
@@ -146,6 +146,10 @@ class ScriptMatch:
         if not isinstance(schedules, Mapping):
             raise TypeError("schedules must map script seats to Schedule instances")
         seat_list(schedules, scripts)
+        taunts = {} if taunts is None else taunts
+        if not isinstance(taunts, Mapping):
+            raise TypeError("taunts must map recipients to inbound events")
+        seat_list(taunts, scripts)
         book = openings(book)
         catalog = catalog or Catalog()
         policies = {owner: _hold for owner in idle}
@@ -160,13 +164,16 @@ class ScriptMatch:
                                          xs_root=pkg.xs_root, defines=pkg.defines, **scenario)
                 ai = for_match(program, config, owner, book=book, catalog=catalog, seed=seed,
                                reverse=reverse, budget=spec.budget, allow_approximate=spec.allow_approximate,
-                               auto_gather=spec.auto_gather, batch_misses=spec.batch_misses, **scenario)
+                               auto_gather=spec.auto_gather, batch_misses=spec.batch_misses,
+                               taunts=taunts.get(owner, ()), **scenario)
             except ScriptError as exc:
                 raise ScriptError(f"seat {owner} before first scan: {exc}") from exc
             policies[owner] = _Policy(ai, spec)
             identities[str(owner)] = dict(script=program.digest, files=len(program.files),
                                           defines=sorted(program.defines), rules=len(program.rules),
                                           schedule=asdict(spec), player=ai.seat.ids[owner], civ=ai.seat.civ)
+            if ai.taunts:
+                identities[str(owner)]["taunts"] = ai.taunts
         self._game = Session.match(config, seed=seed, reverse=reverse, interval=1,
                                    manual=humans, policies=policies, rules=catalog.rules, book=book,
                                    limits=limits)

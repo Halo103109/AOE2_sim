@@ -41,6 +41,7 @@ SYSTEM_MODULE_VERBS = {
     "livestock": frozenset(),
     "arrival": frozenset(),
     "incoming": frozenset(),
+    "fortifications": frozenset(),
     "shelter": frozenset(("hold_inside", "return_work")),
     "aid": frozenset(),
     "timing": frozenset(),

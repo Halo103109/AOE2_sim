@@ -124,9 +124,12 @@ def _foundation(w, p, u, order):
         cells = set(w.grid.footprint(order.point, item.dimensions))
     except ValueError:
         return "bad_alignment"
-    # buildable: open, not shallows or forest, and no structure at all (even a walkable field).
-    if (not cells.isdisjoint(w.grid.solid) or not all(w.grid.buildable(x, y, item.medium) for x, y in cells)
-            or any(not other.inside and (floor(other.x), floor(other.y)) in cells for other in w.units.values())
+    fort = _system(w, "fortifications")
+    segments = fort.replacement(w, u.owner, item, cells) if fort else ()
+    # Existing, paid wall cells have already passed the terrain test.
+    if (not segments and not all(w.grid.buildable(x, y, item.medium) for x, y in cells)
+            or any(not other.inside and (floor(other.x), floor(other.y)) in cells
+                   and other not in segments for other in w.units.values())
             or any(n.amount and (floor(n.pos[0]), floor(n.pos[1])) in cells for n in w.nodes.values())):
         return "occupied"
     if item.medium == "water" and not _water_supply(w, item) and not any(
@@ -134,7 +137,11 @@ def _foundation(w, p, u, order):
         return "no_shore"
     if not _pay(p, item.cost):
         return "resources"
+    if segments:
+        fort.replace(w, segments)
     uid = w.spawn(u.owner, order.item, order.point, hp=1, foundation=True)
+    if fort:
+        fort.record(w.units[uid])
     construction = _system(w, "construction")
     if construction is not None:
         construction.register(w, w.units[uid], item.cost)

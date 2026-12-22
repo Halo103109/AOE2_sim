@@ -7,12 +7,14 @@ from ..rules import prerequisites, producers
 from .budget import queue_limit
 from .host_catalog import RESEARCH, RES, STOCK
 from .host_placement import Placement
+from .host_walls import Walls, GATES, SEGMENTS
 from .language import ScriptError
 from .register_ops import math32
 
 
-class Economy(Placement):
+class Economy(Placement, Walls):
     facts = {
+        "can-build-wall": 2, "can-build-gate": 1,
         **{name: 1 for verb in ("train", "build", "research") for name in
            (f"can-{verb}", f"can-{verb}-with-escrow")},
         **{f"up-can-{verb}": 3 for verb in ("train", "build", "research")},
@@ -23,7 +25,7 @@ class Economy(Placement):
         "escrow-amount": 3, "up-can-build-line": 4,
     }
     actions = {
-        "build-forward": 1,
+        "build-forward": 1, "build-wall": 2, "build-gate": 1,
         "up-setup-cost-data": 2, "up-reset-cost-data": 1, "up-add-object-cost": 4,
         "up-add-research-cost": 4, "up-modify-escrow": 3, "up-release-escrow": 0,
         "release-escrow": 1, "set-escrow-percentage": 2, "train": 1, "build": 1,
@@ -35,6 +37,7 @@ class Economy(Placement):
     def prepare_economy(self, f):
         self.escrow = self.mem.setdefault("escrow", [0]*4)
         self.rates = self.mem.setdefault("escrow_rates", [0]*4)
+        self.prepare_walls()
         self.occupied = set()
         for u in (*self.view.own, *self.view.visible):
             if getattr(u, "inside", False):
@@ -148,9 +151,17 @@ class Economy(Placement):
         if not spec.footprint or not b.affordable(spec):
             return None
         point = tuple(floor(v) + .5*(n%2) for v, n in zip(point, spec.dimensions))
+        cells = b.gov.grid.footprint(point, spec.dimensions)
+        if self.walled:
+            code = self.catalog.ids.get(spec.name)
+            if not self.scheduled_cells.isdisjoint(cells):
+                return None
+            if code in GATES and len(cells) == 4 and self.gate_slots.issuperset(cells):
+                return point
+            if code not in SEGMENTS and code not in GATES and not b.wall_clearance.isdisjoint(cells):
+                return None
         if any((x, y) in self.occupied or (x, y) in b.gov.grid.solid
-               or not b.gov.grid.buildable(x, y, spec.medium)
-               for x, y in b.gov.grid.footprint(point, spec.dimensions)):
+               or not b.gov.grid.buildable(x, y, spec.medium) for x, y in cells):
             return None
         return point
 
@@ -287,6 +298,8 @@ class Economy(Placement):
         return True
 
     def execute(self, f, op, a):
+        if op in ("can-build-wall", "can-build-gate", "build-wall", "build-gate"):
+            return self.wall_order(f, op, a)
         if op.endswith("-commodity"):
             return self.market(f, op, a)
         if "cost" in op:

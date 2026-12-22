@@ -24,6 +24,7 @@ from .aid import Aid
 from .exchange import Exchange, VERBS as EXCHANGE_VERBS
 from .harvest import Harvest
 from .livestock import Livestock
+from .fortifications import Fortifications
 from .incoming import Incoming
 from .shelter import Shelter, VERBS as SHELTER_VERBS
 from .objectives import OBJECTIVE_VERBS, Objectives
@@ -51,6 +52,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "livestock": _json_dict("livestock", Livestock),
            "arrival": _json_dict("arrival", Arrival),
            "incoming": _json_dict("incoming", Incoming),
+           "fortifications": _json_dict("fortifications", Fortifications),
            "shelter": _json_dict("shelter", Shelter),
            "aid": _json_dict("aid", Aid),
            "objectives": _json_dict("objectives", Objectives),
@@ -100,6 +102,7 @@ class Systems:
         self.livestock = self.modules.get("livestock")
         self.arrival = self.modules.get("arrival")
         self.incoming = self.modules.get("incoming")
+        self.fortifications = self.modules.get("fortifications")
         self.shelter = self.modules.get("shelter")
         self.objectives = self.modules.get("objectives")
         self.battlefield = self.modules.get("battlefield")
@@ -128,7 +131,7 @@ class Systems:
             self.livestock.bind(w)
         if self.objectives:
             self.objectives.validate(w)
-        for module in (self.auras, self.projectiles, self.volley, self.shelter):
+        for module in (self.auras, self.projectiles, self.volley, self.shelter, self.fortifications):
             if module:
                 module.bind(w)
 
@@ -213,6 +216,8 @@ class Systems:
             self.incoming.remove(w, u)
         if self.shelter:
             self.shelter.remove(w, u)
+        if self.fortifications:
+            self.fortifications.paid.discard(u.id)
         if self.construction:
             self.construction.on_death(w, u)
         if self.objectives:

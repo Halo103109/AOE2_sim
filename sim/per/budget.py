@@ -47,6 +47,7 @@ class Budget(Decisions):
         self.cap = view.pop_cap or gov.cap
         self.military = sum(self.types[u.kind].pop for u in view.own if not self.types[u.kind].gathers)
         self.ranked_sites = {}
+        self.wall_clearance = set()
         self.renewing = set()
         self.failures = []
 

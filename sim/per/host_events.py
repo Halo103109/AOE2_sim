@@ -59,6 +59,14 @@ class Events:
         return "death-match" in defines
 
     def prepare_events(self, f):
+        if self.taunts:
+            i = self.mem.get("taunt_cursor", 0)
+            while i < len(self.taunts) and self.taunts[i][0] <= self.view.tick:
+                _, sender, code = self.taunts[i]
+                self.mem.setdefault("taunts", set()).add((sender, code))
+                f.event("receive-taunt", sender=sender, number=code)
+                i += 1
+            self.mem["taunt_cursor"] = i
         # Observe target changes only at the script's own scan cadence.
         previous = self.mem.get("attack_since", {})
         visible = {u.id for u in self.view.visible}
@@ -120,9 +128,7 @@ class Events:
             distance = self.fact_value(f, self.view.owner, 12, 0)
             return not 0 <= distance <= 8
         if op == "wall-completed-percentage":
-            f.approximate("walls:known-foundations-only")
-            built, total = self.bank.ready["wall"], self.bank.items["wall"]
-            return f.test(100*built//total if total else 0, *a[1:])
+            return f.test(self.progress_layer(f, f.num(a[0])), *a[1:])
         if op == "up-compare-text":
             needle = f.resolve(a[1])
             if a[0] != "c:" or not (needle.startswith('"') and needle.endswith('"')):
@@ -146,9 +152,16 @@ class Events:
             self.mem["text"] = ("player-"+str(f.num(a[0])) if op == "up-store-player-name"
                                 else self.catalog.objects.get(f.value(*a), ""))
             return True
-        if op == "taunt-detected":
-            # This offline host has an explicitly empty inbound chat stream.
-            return False
+        if op in ("taunt-detected", "acknowledge-taunt"):
+            pending = self.mem.get("taunts")
+            if not pending:
+                return op != "taunt-detected"
+            code, number = map(f.num, a)
+            if op == "taunt-detected":
+                return self.owners(f, code, lambda sender: (sender, number) in pending)
+            for sender in self.players(f, code):
+                pending.discard((sender, number))
+            return True
         if op == "up-find-player-flare":
             self.write(f, a[1], (-1, -1))
         elif op in ("up-get-threat-data", "town-under-attack"):
@@ -191,8 +204,10 @@ class Events:
             self.mem["flare_attr"] = value
         elif op == "up-assign-builders":
             self.set_builders(f, a)
+        elif op == "enable-wall-placement":
+            self.enable_layer(f, f.num(a[0]))
         elif op in ("up-set-defense-priority", "up-set-offense-priority",
-                    "set-difficulty-parameter", "enable-wall-placement"):
+                    "set-difficulty-parameter"):
             f.approximate("manager:"+op)
             key = tuple(f.resolve(t) for t in a[:-1])
             self.mem.setdefault("settings", {})[op, key] = (f.value(*a[-2:]) if len(a) == 4
