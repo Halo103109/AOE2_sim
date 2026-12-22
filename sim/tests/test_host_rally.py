@@ -3,6 +3,7 @@ from unittest import TestCase
 
 from sim import Grid, Order, Slot, World
 from sim.economy import audit
+from sim.match import openings
 from sim.per import Seat
 from sim.per.host_controller import HostController
 from sim.per.language import ScriptError
@@ -10,17 +11,19 @@ from sim.tests.test_host_vm import script
 
 
 class RallyTests(TestCase):
-    def scene(self, body, *, approx=False, system=True):
+    def scene(self, body, *, approx=False, system=True, parallel=False):
         grid = Grid.plain(36, 27)
+        systems = {"construction": {"independent_rally": True} if parallel else {}} if system else {}
         w = World(grid, [Slot(1, stock=(250, 150, 0, 0)), Slot(2)], hz=2,
-                  systems={"construction": {}} if system else None)
+                  systems=systems or None)
         seat = Seat(1, grid.rows, {1: (5, 7), 2: (30, 20)})
         tc = w.spawn(1, "town_center", (5, 7))
         w.spawn(2, "town_center", (30, 20))
         self.addCleanup(audit, w)
         p = script("(defrule (true) => (up-full-reset-search)"
                    " (up-find-local c: town-center c: 1) " + body + " (disable-self))")
-        return w, tc, HostController(p, seat, rules=w.rules, allow_approximate=approx)
+        return w, tc, HostController(p, seat, rules=w.rules, allow_approximate=approx,
+                                     book=dict(openings(), systems=systems))
 
     def test_new_villager_moves_only_when_rally_still_active(self):
         for reset in (False, True):
@@ -59,6 +62,72 @@ class RallyTests(TestCase):
         self.assertEqual(w.units[tc].capacity_used, 1)
         self.assertEqual(w.issue({1: orders}), ((1, tc, "passenger_unavailable"),))
         self.assertEqual(sum(w.units[i].inside == tc for i in actors), 1)
+
+    def test_rally_and_one_selected_exit_both_survive_a_later_reset(self):
+        w, tc, ai = self.scene("""
+            (up-set-target-object 1 c: 0) (up-get-object-data 0 12)
+            (set-goal 20 23) (set-goal 21 11)
+            (up-target-point 20 action-gather -1 -1)
+            (up-full-reset-search) (fe-filter-garrisoned c: 2)
+            (up-find-local c: villager c: 1)
+            (up-target-point 0 action-ungarrison -1 -1)
+            (up-full-reset-search) (up-add-object-by-id 1 g: 12)
+            (set-goal 20 -1) (set-goal 21 -1)
+            (up-target-point 20 action-gather -1 -1)""", approx=True, parallel=True)
+        people = [w.spawn(1, "villager", (8.5, y)) for y in (6.5, 8.5)]
+        w.step({1: [Order(i, "board", tc) for i in people]})
+        w.advance(until=14)
+        self.assertEqual(w.units[tc].capacity_used, 2)
+        orders = ai(w.observe(1))
+        self.assertEqual([o.verb for o in orders], ["unload", "rally"])
+        self.assertEqual(orders[1], Order(tc, "rally"))
+        self.assertIn(orders[0].target, people)
+        self.assertFalse(ai.blocked)
+        self.assertEqual(w.issue({1: orders}), ((1, tc, ""), (1, tc, "")))
+        self.assertEqual(w.units[tc].capacity_used, 1)
+        self.assertFalse(w.units[orders[0].target].inside)
+        self.assertNotIn(tc, w.systems.construction._rally)
+
+    def test_rally_does_not_block_training_and_duplicate_settings_still_conflict(self):
+        w, tc, ai = self.scene("""
+            (set-goal 11 23) (set-goal 12 11)
+            (up-target-point 11 action-gather -1 -1)
+            (up-target-point 0 action-train c: villager)""", parallel=True)
+        orders = ai(w.observe(1))
+        self.assertEqual(orders, (Order(tc, "train", item="villager"),
+                                  Order(tc, "rally", point=(23, 11))))
+        self.assertEqual(w.issue({1: orders}), ((1, tc, ""), (1, tc, "")))
+        w.step()
+        duplicates = w.issue({1: [Order(tc, "rally"), Order(tc, "rally"), Order(tc, "idle"),
+                                  Order(tc, "train", item="villager")]})
+        self.assertEqual([reason for _, _, reason in duplicates], ["conflict"]*4)
+        w.advance(until=27*w.hz)
+        v = next(u for u in w.observe(1).own if u.kind == "villager")
+        self.assertEqual(v.order.point, (23., 11.))
+
+    def test_rejected_rally_does_not_block_an_independent_building_order(self):
+        w, tc, _ = self.scene("(do-nothing)", parallel=True)
+        result = w.issue({1: [Order(tc, "rally", point=(88, 88)), Order(tc, "train", item="villager")]})
+        self.assertEqual(result, ((1, tc, "invalid_destination"), (1, tc, "")))
+        self.assertEqual(len(w.units[tc].queue), 1)
+        self.assertNotIn(tc, w.systems.construction._rally)
+        w2, other, _ = self.scene("(do-nothing)", system=False)
+        result = w2.issue({1: [Order(other, "rally"), Order(other, "train", item="villager")]})
+        self.assertEqual([reason for _, _, reason in result], ["conflict"]*2)
+
+    def test_split_setting_is_explicit_and_has_stable_default_state(self):
+        from sim.construction import Construction
+
+        with self.assertRaisesRegex(ValueError, "independent_rally"):
+            Construction({"independent_rally": 1})
+        self.assertEqual(Construction({}).state(), Construction({"independent_rally": False}).state())
+        self.assertNotEqual(Construction({}).state(), Construction({"independent_rally": True}).state())
+        w, tc, ai = self.scene("""
+            (set-goal 11 23) (set-goal 12 11)
+            (up-target-point 11 action-gather -1 -1)
+            (up-target-point 0 action-train c: villager)""")
+        self.assertEqual(ai(w.observe(1)), (Order(tc, "rally", point=(23, 11)),))
+        self.assertTrue(ai.blocked)
 
     def test_filter_modes_distinguish_inside_outside_and_both_lists(self):
         w, tc, _ = self.scene("(do-nothing)")

@@ -39,6 +39,8 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.town_targets = None
         self.transfers = []
         self.hold_updates = {}
+        self.independent_rally = controller.independent_rally
+        self.rally_updates = {}
         self._names = {}
 
     @classmethod

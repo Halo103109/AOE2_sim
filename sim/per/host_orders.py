@@ -152,7 +152,14 @@ class Orders:
                 point = target.pos
             if point == (-1, -1) and not f.sn.get(292, 0):
                 point = None
-            return (point is None or self.grid.contains(point)) and b.send(u, "rally", point=point)
+            if point is not None and not self.grid.contains(point):
+                return False
+            if not self.independent_rally:
+                return b.send(u, "rally", point=point)
+            # A producer can change its rally point and still train or
+            # release an occupant. The last setting survives this scan.
+            self.rally_updates[u.id] = Order(u.id, "rally", point=point)
+            return True
         if action == 13:
             if u.capacity_used and spec.footprint:
                 if "shelter" in getattr(self.view, "modules", ()):
@@ -221,6 +228,10 @@ class Orders:
                 if passenger and len(ids) > 1:
                     f.approximate("order:one-passenger-per-carrier")
                     self.bank.failures.append((op, str(action), "partial_unload_selection"))
+                if actor in self.rally_updates and self.rally_updates[actor].point is not None:
+                    # A temporary rally is not yet a worker's order at the
+                    # resource. Do not fabricate a gather task or teleport.
+                    f.approximate("order:passenger-rally-task")
                 if not self.bank.send(carrier, "unload", passenger):
                     self.bank.failures.append((op, str(action), "carrier_already_reserved"))
                 else:

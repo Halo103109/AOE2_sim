@@ -30,6 +30,7 @@ DEFAULT_CONFIG = {
     "repairable_groups": ["building", "ship", "siege"],
     "repair_water_units": True,
     "rally_verb": "move",
+    "independent_rally": False,
 }
 
 
@@ -158,6 +159,9 @@ class Construction:
         if rally_verb not in ("move", "assault"):
             raise ValueError("rally_verb must be 'move' or 'assault'")
         self._rally_verb = rally_verb
+        if type(merged["independent_rally"]) is not bool:
+            raise ValueError("independent_rally must be a boolean")
+        self.independent_rally = merged["independent_rally"]
 
         self._sites: dict[int, _Site] = {}
         self._progress: dict[int, _BuildProgress] = {}
@@ -601,6 +605,7 @@ class Construction:
                 "repairable_groups": sorted(self._repairable_groups),
                 "repair_water_units": self._repair_water_units,
                 "rally_verb": self._rally_verb,
+                **({"independent_rally": True} if self.independent_rally else {}),
             },
             "sites": {
                 str(uid): {

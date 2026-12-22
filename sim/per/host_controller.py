@@ -50,6 +50,8 @@ class HostController:
             raise ValueError("controller and catalog must use the same rules")
         self.rules = self.catalog.rules
         config = deepcopy(openings(book))
+        construction = (config.get("systems") or {}).get("construction") or {}
+        self.independent_rally = construction.get("independent_rally") is True
         config.setdefault("economy", {})["siege_reserve"] = False
         # Shared helper supplies worker allocation and legal site searches only.
         self.support = Governor(seat.grid.rows, self.rules, config, config["default"],
@@ -156,7 +158,8 @@ class HostController:
         self.builder_orders = frozenset(service.builder_orders)
         self.site_orders = frozenset(service.approaches)
         self.orders = (tuple(o for o in scan.frame.sent.values() if o is not None)
-                       + tuple(service.transfers) + tuple(service.hold_updates.values()))
+                       + tuple(service.transfers) + tuple(service.hold_updates.values())
+                       + tuple(service.rally_updates.values()))
         return self.orders
 
 

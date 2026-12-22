@@ -479,9 +479,13 @@ class World:
         # A typed transfer uses an already built market as proof of access.
         # It debits immediately and installs no persistent unit task. Multiple
         # resources can be sent through that same market in one PER scan.
-        # A building's retention setting is independent of its production order.
+        # Building settings are independent of a production or release order.
+        # Two writes to the same setting still conflict at this boundary.
         def channel(owner, order):
-            return owner, order.actor, bool(self.systems and self.systems.shelter and order.verb == "hold_inside")
+            setting = self.systems and (
+                self.systems.shelter and order.verb == "hold_inside"
+                or self.construction and self.construction.independent_rally and order.verb == "rally")
+            return owner, order.actor, order.verb if setting else ""
 
         counts = Counter(channel(owner, o) for owner, o in pending if not isinstance(o, Tribute))
         result, retired = [], []
