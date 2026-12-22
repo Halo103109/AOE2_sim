@@ -203,6 +203,8 @@ class Systems:
             self.exchange.on_death(w, u)
         if self.relations:
             self.relations.on_death(w, u)
+        if self.incoming:
+            self.incoming.remove(w, u)
         if self.construction:
             self.construction.on_death(w, u)
         if self.objectives:

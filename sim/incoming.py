@@ -11,6 +11,56 @@ class Incoming:
         if config:
             raise ValueError("incoming takes no options")
         self.history = {}
+        self.moves = {}
+        self.runs = {}
+
+    def focus(self, source, target):
+        # A command to stop does not erase the last target's count. A new
+        # target resets the owning seat's run even before the first blow.
+        key = (source.owner, source.id)
+        if key in self.runs and self.runs[key][0] != target.id:
+            del self.runs[key]
+
+    def strike(self, w, source, target):
+        """One committed attack per volley, independent of projectile or splash count."""
+        for seat, player in w.players.items():
+            if seat != source.owner and (source.id not in player.visible
+                    or target.owner != seat and target.id not in player.visible):
+                continue
+            key = (seat, source.id)
+            previous, n = self.runs.get(key, (None, 0))
+            self.runs[key] = (target.id, n + 1 if previous == target.id else 1)
+
+    def moved(self, w, unit):
+        for seat, player in w.players.items():
+            if seat == unit.owner or unit.id in player.visible:
+                self.moves[seat, unit.id] = w.tick
+
+    def remove(self, w, unit):
+        for seat in w.players:
+            self.runs.pop((seat, unit.id), None)
+            self.moves.pop((seat, unit.id), None)
+
+    def activity(self, w, seat):
+        """Sparse movement, visible attempts and own production. No target IDs."""
+        player = w.players[seat]
+        entries = []
+        for unit in w.units.values():
+            if unit.owner != seat and unit.id not in player.visible:
+                continue
+            moved = self.moves.get((seat, unit.id), 0)
+            count = self.runs.get((seat, unit.id), (None, 0))[1]
+            percent = 0
+            if unit.owner == seat and unit.queue:
+                first = unit.queue[0]
+                item = player.definitions.get(first.item) or player.types[first.item]
+                length = max(1, w.ticks(item.seconds))
+                percent = max(0, min(100, (length-first.ticks)*100 // length))
+            if moved or count or percent:
+                handle = unit.id if unit.owner == seat else player.handles[unit.id]
+                entries.append((unit.owner, handle, moved, count, percent))
+        # Do not reveal referee insertion order via the order of observations.
+        return tuple(sorted(entries))
 
     def launch(self, w, source, victim):
         owner = victim.owner
@@ -26,4 +76,6 @@ class Incoming:
         return tuple(self.history.get(owner, {}).values())
 
     def state(self):
-        return {"launches": [[owner, list(self.public(owner))] for owner in sorted(self.history)]}
+        return {"launches": [[owner, list(self.public(owner))] for owner in sorted(self.history)],
+                "moves": [[*key, tick] for key, tick in sorted(self.moves.items())],
+                "runs": [[*key, *row] for key, row in sorted(self.runs.items())]}

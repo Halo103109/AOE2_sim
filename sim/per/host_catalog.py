@@ -180,7 +180,10 @@ CONSTANTS = {
     "projectile-fortification": 6, "projectile-any": 7,
     "object-data-ballistics": 70, "object-data-action": 5, "object-data-order": 6, "object-data-target": 7,
     "object-data-target-id": 23, "object-data-tasks-count": 32,
-    "object-data-target-time": 63,
+    "object-data-target-time": 63, "object-data-action-time": 22, "object-data-locked": 29,
+    "object-data-attack-count": 79, "object-data-frame-delay": 78, "object-data-attack-delay": 90,
+    "object-data-hero-flags": 74, "object-data-hero": 75, "object-data-auto-heal": 76,
+    "object-data-no-convert": 77,
     "object-data-heresy": 64, "object-data-faith": 65, "object-data-redemption": 66,
     "object-data-atonement": 67, "object-data-theocracy": 68, "object-data-spies": 69,
     "object-data-group-flag": 73, "object-data-idling": 49,
@@ -206,6 +209,7 @@ class Catalog:
         self.objects, self.techs = dict(OBJECTS), dict(TECHS)
         self.lines, self.classes = dict(LINES), dict(CLASSES)
         self.ids = dict(ID)
+        self.frame_delays, self.hero_flags = {}, {}
         self.constants = dict(CONSTANTS)
         self.digest = None
         if index is not None:
@@ -220,6 +224,11 @@ class Catalog:
                     if type(raw) is not int or not 0 <= raw < 70:
                         raise ScriptError(f"invalid catalog class for {name}")
                     self.classes[data["id"]] = 900+raw
+                for key, target in (("frame_delay", self.frame_delays), ("hero_flags", self.hero_flags)):
+                    if key in data:
+                        if type(data[key]) is not int or not 0 <= data[key] < 2**31:
+                            raise ScriptError(f"invalid catalog {key} for {name}")
+                        target[data["id"]] = data[key]
                 self.objects[data["id"]] = name
                 self.ids[name] = data["id"]
                 self.constants.setdefault(name.replace("_", "-"), data["id"])

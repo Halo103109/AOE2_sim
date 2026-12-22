@@ -106,6 +106,8 @@ class Objects:
         # queue does not constitute another worker being assigned to it.
         self.assignments = Counter(
             u.order.target for u in self.view.own if u.order.verb in ("gather", "finish", "repair"))
+        self.activity = {(player, key): (moved, count, percent)
+                         for player, key, moved, count, percent in getattr(self.view, "activity", ())}
         self.handles = self.mem.setdefault("handles", {})
         self.objects = {}
         for u in (*self.view.own, *self.view.visible, *self.nodes):
@@ -176,8 +178,8 @@ class Objects:
             return code
         if field == 2:
             return cls
-        if field == 70 and isinstance(u, Node):
-            return 0
+        if isinstance(u, Node) and field in (22, 29, 70, 74, 75, 76, 77, 78, 79):
+            return -2 if field == 29 else 0
         if field == 81:
             return self.catalog.base.get(code, code)
         if field == 82:
@@ -240,6 +242,18 @@ class Objects:
             if spec.footprint:
                 return 10 if spec.attack or spec.producer else 2
             return 3 if spec.gathers else 4
+        if field in (74, 75, 76, 77):
+            if code not in self.catalog.hero_flags:
+                f.approximate("object:hero-flags-unavailable")
+            flags = self.catalog.hero_flags.get(code, 0)
+            if field == 74:
+                return flags
+            return int(bool(flags & {75: 1, 76: 5, 77: 3}[field]))
+        if field == 78:
+            if code not in self.catalog.frame_delays:
+                f.approximate("object:frame-count-unavailable")
+                return -1
+            return self.catalog.frame_delays[code]
         if field == 70:
             if not spec.projectile:
                 return 0
@@ -252,14 +266,13 @@ class Objects:
             if "projectiles" not in getattr(self.view, "modules", ()):
                 f.approximate("object:no-projectile-model")
             return int(getattr(u, "projectile_lead", False))
-        if field in (11, 12, 13, 26, 27, 28, 54, 57, 62, 78, 89, 90):
+        if field in (11, 12, 13, 26, 27, 28, 54, 57, 62, 90):
             if public:
                 f.approximate("contact:base-stats")
             return rounded({11: spec.hp, 12: spec.reach, 13: spec.speed*100,
                             26: spec.armor, 27: spec.shield, 28: spec.attack,
                             54: spec.reload*1000, 57: spec.seconds, 62: spec.minimum,
-                            78: spec.windup*1000, 89: spec.windup*1000,
-                            90: spec.reload*1000}[field])
+                            90: spec.windup*1000}[field])
         if field in (58, 59):
             if hasattr(self.view, "partners"):
                 f.approximate("object:base-blast")
@@ -281,6 +294,23 @@ class Objects:
                                  or node.kind == "wood" and field == 5):
                         action = 613
                 return action+100 if field == 6 and action >= 0 else action
+            if field in (22, 79):
+                if not hasattr(self.view, "activity"):
+                    f.approximate("object:activity-unavailable")
+                elif public:
+                    f.approximate("contact:visible-activity-only")
+                moved, attempts, _ = self.activity.get((owner(u, self.view.owner), u.id), (0, 0, 0))
+                return moved*1000 // self.view.hz if field == 22 else attempts
+            if field == 29:
+                relations = getattr(self.view, "relations", None)
+                if relations and not public:
+                    for actor, locked, _ in relations.gates:
+                        if actor == u.id:
+                            return int(locked)
+                if cls == 939 or u.kind in ("gate", "palisade_gate"):
+                    f.approximate("object:gate-lock-unknown")
+                    return -1
+                return -2
             if field in (32, 33, 34, 36):
                 f.approximate("contact:tasks-or-attacker-unknown")
                 if field == 33:
@@ -291,10 +321,12 @@ class Objects:
                     return f.seconds-t if handle == self.handle(u) else -1
                 return -1
             if field == 61:
-                if public or not u.finished or u.queue:
+                if public or not u.finished or (u.queue and not hasattr(self.view, "activity")):
                     f.approximate("object:progress-unavailable")
                     return -1
-                return 0
+                if not u.queue:
+                    return 0 if spec.footprint else -2
+                return self.activity.get((self.view.owner, u.id), (0, 0, 0))[2]
             if field == 60:
                 if public:
                     f.approximate("contact:unknown-activity")

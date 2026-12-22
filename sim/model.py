@@ -214,17 +214,20 @@ class LivestockView(SystemsView):
 
 
 # Keep the existing observation schemas unchanged when this module is off.
+Activity = tuple[int, int, int, int, int]  # owner, local handle, last move, attempts, queue %
 Launch = tuple[int, int, str, str]  # release tick, shooter seat, shooter type, own target type
 
 
 @dataclass(frozen=True, slots=True)
 class IncomingView(SystemsView):
     incoming: tuple[Launch, ...] = ()
+    activity: tuple[Activity, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class LivestockIncomingView(LivestockView):
     incoming: tuple[Launch, ...] = ()
+    activity: tuple[Activity, ...] = ()
 
 
 @dataclass(slots=True)

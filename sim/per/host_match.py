@@ -262,6 +262,15 @@ class ScriptMatch:
                     xs_targets=len(data["xs_calls"]), gaps=gaps,
                     denied_resource_actions=data["operations"].get("action:up-cc-add-resource", 0))
 
+    def object_fields(self, seat):
+        """Inspect only the code actually loaded for this seat."""
+        from .host import object_fields
+
+        if type(seat) is not int or seat not in self._scripts:
+            raise ValueError("expected a script-controlled seat")
+        ai = self._policy(seat).ai
+        return object_fields(ai.script, ai.catalog.constants | ai.constants)
+
     def operation_counts(self, seat):
         """Aggregate counters for a referee, never projected onto another seat's view."""
         if type(seat) is not int or seat not in self._scripts:

@@ -12,6 +12,32 @@ from .language import ScriptError
 from .sources import Archive, Directory
 
 
+def object_fields(program, constants):
+    """Count literal ObjectData references in a program after conditional expansion."""
+    from collections import Counter
+    counts = {"object": Counter(), "type": Counter()}
+    unknown = Counter()
+    fields = {"up-get-object-data": 1, "up-object-data": 1,
+              "up-get-object-target-data": 1, "up-object-target-data": 1,
+              "up-get-object-type-data": 3, "up-object-type-data": 3,
+              "up-remove-objects": 2, "up-clean-search": 2}
+    for _, _, row in program.operations():
+        op = row[0]
+        index = fields.get(op)
+        if not index:
+            continue
+        word = program.resolve(row[index]) if index < len(row) else ""
+        code = constants.get(word)
+        if code is None:
+            try:
+                code = int(word)
+            except ValueError:
+                unknown[op] += 1
+                continue
+        counts["type" if index == 3 else "object"][code] += 1
+    return {k: dict(sorted(v.items())) for k, v in counts.items()} | {"unresolved": dict(unknown)}
+
+
 def inspect(program, *, service=None):
     """Static gaps. Matching names alone cannot establish semantic coverage."""
     state = Machine(program).state

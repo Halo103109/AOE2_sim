@@ -388,6 +388,7 @@ class World:
         extra = self.systems.view(self, owner)
         if self.systems.incoming:
             launches = self.systems.incoming.public(owner)
+            extra["activity"] = self.systems.incoming.activity(self, owner)
             if self.livestock:
                 return LivestockIncomingView(**base, **extra, incoming=launches,
                                               livestock=self.livestock.public(self, owner))

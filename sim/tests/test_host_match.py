@@ -68,6 +68,22 @@ class MatchTests(TestCase):
             with self.assertRaises(ValueError):
                 m.preflight(seat)
 
+    def test_field_inventory_follows_the_expanded_program_and_preserves_unknowns(self):
+        ai = local("""
+(defconst attempts 79)
+(defrule (true) => (up-get-object-data attempts 20)
+ (up-remove-objects 1 79 > 9) (up-clean-search 2 object-data-ballistics 1)
+ (up-get-object-type-data c: 4 11 21)
+ (up-get-object-data unknown-field 42))
+""")
+        m = ScriptMatch(Match(), {1: ai, 2: simple()})
+        self.assertEqual(m.object_fields(1), {"object": {70: 1, 79: 2}, "type": {11: 1},
+                                               "unresolved": {"up-get-object-data": 1}})
+        self.assertEqual(m.object_fields(2)["object"], {})
+        self.assertEqual(m.operation_counts(1), {})
+        with self.assertRaises(ValueError):
+            m.object_fields(True)
+
     def test_operation_counters_are_detached_per_seat_referee_readings(self):
         m = ScriptMatch(Match(), {1: branching(), 2: simple()}, seed=12)
         self.assertEqual(m.operation_counts(1), {})

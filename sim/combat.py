@@ -110,8 +110,10 @@ def _launch(w, u, target, spec, them):
             return
     else:
         _standard_shots(w, u, target, spec, them, shots)
-    if systems and systems.incoming and spec.projectile:
-        systems.incoming.launch(w, u, target)
+    if systems and systems.incoming:
+        systems.incoming.strike(w, u, target)
+        if spec.projectile:
+            systems.incoming.launch(w, u, target)
     u.aiming = target.id
     if systems and systems.timing:
         systems.timing.fired(w, u, spec)
@@ -196,6 +198,8 @@ def plan(w, u, moves, committed):
                 u.assign(Order(u.id, "idle"))
         return
     previous = u.last_target if u.focus == target.id else None
+    if u.focus != target.id and getattr(w, "systems", None) and w.systems.incoming:
+        w.systems.incoming.focus(u, target)
     u.focus = target.id
     u.last_target = target.pos
     them = w.spec(target)
@@ -320,9 +324,12 @@ def move(w, moves, *, sidestep=True):
         changes = steering(api, w, moves, sidestep)
     carried = {}
     for u, x, y in changes:
-        if not u.started and hypot(x-u.x, y-u.y) > 1e-7:
-            w.event("start", u.id, pos=u.pos, verb=u.order.verb)
-            u.started = True
+        if hypot(x-u.x, y-u.y) > 1e-7:
+            if getattr(w, "systems", None) and w.systems.incoming:
+                w.systems.incoming.moved(w, u)
+            if not u.started:
+                w.event("start", u.id, pos=u.pos, verb=u.order.verb)
+                u.started = True
         u.x, u.y, u.blocked = x, y, 0
         if u.capacity_used:
             carried[u.id] = (x, y)
