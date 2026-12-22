@@ -13,7 +13,7 @@ from random import Random
 
 from . import combat, economy
 from .map import Grid, accelerator
-from .model import Contact, Node, Order, Own, Player, SystemsView, Unit, View
+from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
 from .passage import Passage
@@ -36,6 +36,7 @@ class World:
         modules = self.systems
         self.construction = modules.construction if modules is not None else None
         self.harvest = modules.harvest if modules is not None else None
+        self.livestock = modules.livestock if modules is not None else None
         self.objectives = modules.objectives if modules is not None else None
         self.battlefield = modules.battlefield if modules is not None else None
         self._auras = modules.auras if modules else None
@@ -193,6 +194,9 @@ class World:
             if harvest is None:
                 raise ValueError("a resource source needs the harvest system")
             harvest.check(source, kind, medium)
+        animal = self.livestock and source == self.livestock.source
+        if animal:
+            self.livestock.check(kind, medium, farm, blocks)
         node = self.nodes[uid] = Node(uid, kind, tuple(pos), amount, medium, farm)
         if source is not None:
             try:
@@ -200,6 +204,8 @@ class World:
             except Exception:
                 del self.nodes[uid]
                 raise
+        if animal:
+            self.livestock.register(uid)
         if not farm:
             self._next_node += 1
         else:
@@ -300,8 +306,15 @@ class World:
             for n in self.nodes.values():
                 if n.farm and n.farm >> 32 != owner:
                     continue
-                if seen(owner, n.pos):
+                animal = self.livestock and self.livestock.animals.get(n.id)
+                if (animal and animal.keeper == owner) or seen(owner, n.pos):
                     p.resources[n.id] = (n.id, n.kind, n.pos, n.amount, n.medium, self.tick)
+                elif animal and n.id in p.resources:
+                    # A mobile target can leave the old location. Do not let a remembered
+                    # gather order track it under fog, or recycle its seat-local handle.
+                    old = p.resources[n.id]
+                    if old[3] and seen(owner, old[2]):
+                        p.resources[n.id] = (*old[:3], 0, *old[4:])
             self.passage.update(self, owner, mapped, seen)
         self._dirty = False
         if self.tick == 0 and self.systems is not None and self.systems.objectives is not None:
@@ -361,10 +374,15 @@ class World:
         if self.systems is None:
             return view
         base = {f.name: getattr(view, f.name) for f in fields(View)}
-        return SystemsView(**base, **self.systems.view(self, owner))
+        extra = self.systems.view(self, owner)
+        if self.livestock:
+            return LivestockView(**base, **extra, livestock=self.livestock.public(self, owner))
+        return SystemsView(**base, **extra)
 
     def _install(self, owner, order):
         p = self.players[owner]
+        if self.livestock and type(order.actor) is int and order.actor < 0:
+            return self.livestock.command(self, p, order)
         u = self.units.get(order.actor)
         if not u or u.owner != owner or u.inside or p.defeated:
             return "unavailable"

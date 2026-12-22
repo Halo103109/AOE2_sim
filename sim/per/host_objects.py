@@ -1,9 +1,11 @@
 """Seat-local object identities and the public subset of object-data queries."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from math import dist, floor
 
+from ..model import Order
 from ..rules import producers
 from .host_catalog import RES
 from .host_points import rounded
@@ -34,6 +36,12 @@ class Node:
     finished: bool = True
     source: str = ""
     seen: int = 0
+    live: bool | None = None
+    destination: tuple | None = None
+
+    @property
+    def order(self):
+        return Order(self.id, "idle" if self.destination is None else "move", point=self.destination)
 
     @property
     def shape(self):
@@ -65,6 +73,8 @@ def owner(u, local):
 
 def status(u):
     if isinstance(u, Node):
+        if u.live is not None:
+            return 2 if u.live else 5
         return 2 if u.kind == "wood" or u.source in ("herd", "sheep", "hunt", "deer", "boar") else 3
     return 2 if u.finished else 0
 
@@ -80,26 +90,34 @@ class Objects:
         sources = dict(getattr(self.view, "harvest_sources", ()))
         # A field also has a supply handle. It is not an extra Gaia bush.
         fields = {u.resource_id: u.kind for u in self.view.own if u.resource_id}
-        self.supply = {
-            i: Node(i, "fish" if medium == "water" else kind, pos, amount,
-                    source=fields.get(i, sources.get(i, "")), seen=seen)
-            for i, kind, pos, amount, medium, seen in self.view.resources
-        }
+        self.has_livestock = hasattr(self.view, "livestock")
+        livestock = {i: (who, alive, point) for i, who, alive, point in getattr(self.view, "livestock", ())}
+        self.supply = {}
+        for i, kind, pos, amount, medium, seen in self.view.resources:
+            who, live, point = livestock.get(i, (0, None, None))
+            source = "herd" if i in livestock else fields.get(i, sources.get(i, ""))
+            self.supply[i] = Node(i, "fish" if medium == "water" else kind, pos, amount, owner=who,
+                                  source=source, seen=seen, live=live, destination=point)
         # The final resource field is a last-seen timestamp, not a boolean.
         # Only a currently observed target may enter direct object lists.
         self.nodes = tuple(n for n in self.supply.values() if n.id not in fields and n.hp > 0
                            and n.seen == self.view.tick)
+        # Target workload is inbound. An object's own move or production
+        # queue does not constitute another worker being assigned to it.
+        self.assignments = Counter(
+            u.order.target for u in self.view.own if u.order.verb in ("gather", "finish", "repair"))
         self.handles = self.mem.setdefault("handles", {})
         self.objects = {}
         for u in (*self.view.own, *self.view.visible, *self.nodes):
-            key = owner(u, self.view.owner), u.id
+            # A captured animal keeps its resource handle across changes of ownership.
+            key = (0 if isinstance(u, Node) else owner(u, self.view.owner)), u.id
             self.objects[self.handles.setdefault(key, len(self.handles)+1)] = u
         self.flags = self.mem.setdefault("flags", {})
         self.groups = self.mem.setdefault("groups", {})
         self.poses = self.mem.setdefault("poses", {})
 
     def handle(self, u):
-        return self.handles[owner(u, self.view.owner), u.id]
+        return self.handles[0 if isinstance(u, Node) else owner(u, self.view.owner), u.id]
 
     def current_target(self, u):
         if not hasattr(u, "order"):
@@ -154,6 +172,8 @@ class Objects:
                 return status(u)
             if field == 20:
                 return self.seat.ids.get(owner(u, self.view.owner), 0)
+            if field == 32 and (isinstance(u, Node) or owner(u, self.view.owner) == self.view.owner):
+                return self.assignments[u.id]
             if field == 73:
                 return self.flags.get(self.handle(u), -2)
             if field in (7, 23):
@@ -162,6 +182,8 @@ class Objects:
                     return -1
                 return self.object_type(target)[1] if field == 7 else self.handle(target)
         if isinstance(u, Node):
+            if u.live is not None and field in (5, 6):
+                return (610 if field == 5 else 710) if u.destination is not None else -1
             if field == 3:
                 return 15 if u.kind == "wood" else 10
             if field == 4:
@@ -207,10 +229,13 @@ class Objects:
                     return 602 if field == 5 else 702
                 verb = order.verb if order else ""
                 action = _ACT.get(verb, -1)
+                if verb == "gather":
+                    node = self.supply.get(order.target)
+                    if node and (node.source in ("herd", "sheep", "hunt", "deer", "boar")
+                                 or node.kind == "wood" and field == 5):
+                        action = 613
                 return action+100 if field == 6 and action >= 0 else action
             if field in (32, 33, 34, 36):
-                if field == 32 and not public:
-                    return len(u.queue) + int(u.order.verb not in ("idle", "guard"))
                 f.approximate("contact:tasks-or-attacker-unknown")
                 if field == 33:
                     return sum(o.order.verb == "attack" and o.order.target == u.id

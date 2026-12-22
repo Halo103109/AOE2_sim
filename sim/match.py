@@ -232,6 +232,9 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         control[k] = policy(grid.rows, rules, seat_book, plan, homes[k], rivals, cfg.cap, orient)
     for kind, pos, amount, medium, blocks in sites:
         w.resource(kind, pos, amount, medium=medium, blocks=blocks, source=extra.get(kind))
+    if w.livestock:
+        # Resolve initial possession after all slots have spawned.
+        w.livestock.capture(w)
     return w, control
 
 

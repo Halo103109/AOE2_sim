@@ -118,7 +118,10 @@ class Points:
         if tile(obj.pos) == point:
             return 0
         f.approximate("point:public-path")
-        medium = self.bank.types[obj.kind].medium
+        if obj.id < 0:
+            medium = "water" if obj.kind == "fish" else "land"
+        else:
+            medium = self.bank.public_types[obj.kind].medium
         path = self.bank.gov.grid.route(obj.pos, point, medium, 0 if option else 2, self.seat.facing)
         if not path:
             return 65535

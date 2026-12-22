@@ -542,8 +542,10 @@ def _collect(w, u, moves):
             w.event("depleted", u.id, target=n.id)
         return
     radius = 1 + (w.spec(w.units[n.farm]).footprint/2 if n.farm in w.units else 0)
-    if hypot(u.x-n.pos[0], u.y-n.pos[1]) > radius + 1e-8:
-        travel(w, u, n.pos, radius, moves)
+    livestock = w.livestock
+    goal = w.players[u.owner].resources[n.id][2] if livestock and n.id in livestock.animals else n.pos
+    if hypot(u.x-goal[0], u.y-goal[1]) > radius + 1e-8:
+        travel(w, u, goal, radius, moves)
         return
     if not n.amount:
         if u.cargo:
@@ -553,6 +555,9 @@ def _collect(w, u, moves):
             return
         u.assign(Order(u.id, "idle"))
         w.event("depleted", u.id, target=n.id)
+        return
+    if livestock and n.id in livestock.animals and (goal != n.pos or not livestock.work(w, u, n.id)):
+        u.assign(Order(u.id, "idle"))
         return
     base = round(w.players[u.owner].rates[n.kind] * s.work_multiplier * 1000000)
     u.work += base if harvest is None else harvest.work(w, u, n, base, space=capacity - u.cargo)

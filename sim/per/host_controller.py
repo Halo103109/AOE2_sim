@@ -9,7 +9,7 @@ from ..settlement import Governor
 from .bindings import Seat
 from .controller import Scan, public_seat
 from .host_loader import Script
-from .host_catalog import Catalog
+from .host_catalog import Catalog, LABOR
 from .host_services import Services
 from .host_scenario import symbols
 from .host_vm import Machine
@@ -73,6 +73,37 @@ class HostController:
     @property
     def disabled(self):
         return self.state.disabled
+
+    def allocate_idle(self, view: View):
+        """Optional labor pass between scans. No PER execution or strategic decisions.
+
+        Require an explicit positive resource share from the last committed scan.
+        Never cancel work, steer moving workers or turn a zero-share plan into one.
+        Only the helper's assignment history changes, not the script registers.
+        """
+        if not isinstance(view, View):
+            raise TypeError("only a seat View is accepted")
+        self.seat.check(view)
+        if not self.auto_gather or self.last_view is None:
+            return ()
+        if view.hz != self.last_view.hz or view.tick <= self.last_view.tick:
+            raise ValueError("expected an observation strictly after the last rule scan")
+        weights = {LABOR[i]: self.strategic[i] for i in range(117, 121) if i in self.strategic}
+        if not any(value > 0 for value in weights.values()):
+            return ()
+        idle = {u.id for u in view.own if u.finished and not u.inside and not u.cargo
+                and u.order.verb == "idle" and self.rules.types[u.kind].gathers
+                and (self.rules.types[u.kind].medium == "land" or self.strategic.get(117, 0) > 0)}
+        if not idle:
+            return ()
+        bank = Scan(self, view).frame
+        bank.sn.update(weights)
+        bank.sent.update({u.id: None for u in view.own if u.id not in idle})
+        bank.gather()
+        orders = tuple(o for o in bank.sent.values() if o and o.actor in idle and o.verb == "gather")
+        if orders:
+            self.state.memory.setdefault("helper_orders", {}).update({o.actor: o for o in orders})
+        return orders
 
     def __call__(self, view: View):
         if not isinstance(view, View):

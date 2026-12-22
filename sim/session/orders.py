@@ -47,7 +47,7 @@ def seat_list(seats, allowed):
     return tuple(sorted(ids))
 
 
-def parse_order(raw):
+def parse_order(raw, *, livestock=()):
     if isinstance(raw, dict):
         try:
             raw = Order(**raw)
@@ -55,7 +55,8 @@ def parse_order(raw):
             raise ValueError("unknown or missing command field") from exc
     if type(raw) is not Order:
         raise TypeError("expected an Order or an order object")
-    integer(raw.actor, 1)
+    if type(raw.actor) is not int or raw.actor not in livestock:
+        integer(raw.actor, 1)
     if type(raw.target) is not int or type(raw.item) is not str or type(raw.verb) is not str:
         raise ValueError("invalid command field type")
     point = raw.point
@@ -76,13 +77,17 @@ def prepare(view, batch, maximum):
     seen = {u.id for u in view.visible}
     others = set(view.active_players) - {view.owner}
     resources = {row[0] for row in view.resources}
+    livestock = {key for key, owner, live, _ in getattr(view, "livestock", ())
+                 if live and owner == view.owner}
     modules = set(getattr(view, "modules", ()))
     output = []
     for raw in batch:
         if len(output) >= maximum:
             raise ValueError("command budget exceeded")
-        o = parse_order(raw)
-        if o.actor not in own:
+        o = parse_order(raw, livestock=livestock)
+        if o.actor in livestock and o.verb not in ("move", "idle"):
+            raise ValueError("livestock can only move or stop")
+        if o.actor not in own and o.actor not in livestock:
             raise ValueError("actor is not in this seat's view")
         if o.verb == "attack" and o.target not in visible:
             raise ValueError("attack requires a currently visible enemy handle")

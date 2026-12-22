@@ -100,10 +100,11 @@ class Search:
         focus = self.view.owner if side == 1 else self.focus(f)
         if resources or (side == 2 and f.sn.get(251) == 0):
             focus = 0
-            candidates = [u for u in self.nodes if (u.resource(code) if resources else
-                           code == -1 or code in self.object_type(u))]
+            candidates = [u for u in self.nodes if (
+                u.resource(code) and u.owner in (0, self.view.owner) if resources else
+                u.owner == 0 and (code == -1 or code in self.object_type(u)))]
         else:
-            candidates = [u for u in self.units(focus) if self.matches(f, u, code)]
+            candidates = self.search_objects(f, code, focus)
         key = (focus, code, resources)
         previous, offset, _ = self.cursors.get(side, (None, 0, True))
         if previous != key:

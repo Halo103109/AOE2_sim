@@ -150,7 +150,17 @@ class Facts:
             return node.worker(code)
         return True
 
+    def search_objects(self, f, code, player):
+        """Living herds can move, but never contribute to the army or population."""
+        if not self.has_livestock or code not in (-1, 594, 958):
+            return [u for u in self.units(player) if self.matches(f, u, code)]
+        actors = list(self.units(player)) if code == -1 else []
+        actors.extend(n for n in self.nodes if n.live and n.owner == player)
+        return actors
+
     def count(self, f, code, owner, total=False, town=False):
+        if self.has_livestock and code in (594, 958):
+            return sum(not town or self.in_town(f, u) for u in self.search_objects(f, code, owner))
         b = self.bank
         if owner == self.view.owner and not town and code != 621 and not 973 <= code <= 984:
             return sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
@@ -288,7 +298,7 @@ class Facts:
             if key == 49:
                 f.approximate("count:gaia-known-only")
             return sum(n.resource(param) and (n.hp > 0 or key == 48 and param in range(4))
-                       for n in self.supply.values() if n.source not in ("farm", "fish_trap"))
+                       for n in self.supply.values() if not n.owner and n.source not in ("farm", "fish_trap"))
         if key == 50:
             return f.seconds - self.mem["age_since"]
         if key == 51:

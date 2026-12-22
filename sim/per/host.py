@@ -79,6 +79,8 @@ def main(args=None):
     p.add_argument("--reverse", action="store_true")
     p.add_argument("--allow-approximate", action="store_true")
     p.add_argument("--auto-gather", action="store_true")
+    p.add_argument("--between-scans", action="store_true",
+                   help="also assign idle workers by explicit labor shares between scans")
     p.add_argument("--no-batch", action="store_true", help="run all object ID misses individually")
     ns = p.parse_args(args)
     result = {"mode": ns.mode, "ok": False}
@@ -110,6 +112,7 @@ def main(args=None):
                        else Catalog(Rules.load(ns.rules)))
             result.update(probe(program, config=cfg, catalog=catalog, seat=ns.seat, humans=humans,
                                 seed=ns.seed, seconds=ns.seconds, every=ns.every, book=ns.book,
+                                between_scans=ns.between_scans,
                                 reverse=ns.reverse, civ=ns.civ, auto_gather=ns.auto_gather,
                                 allow_approximate=ns.allow_approximate, batch_misses=not ns.no_batch))
             return emit(result)

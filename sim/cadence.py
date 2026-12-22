@@ -38,6 +38,7 @@ SYSTEM_MODULE_VERBS = {
     "objectives": OBJECTIVE_VERBS,
     "battlefield": frozenset((HEAL,)),
     "harvest": frozenset(),
+    "livestock": frozenset(),
     "timing": frozenset(),
     "auras": frozenset(),
     "projectiles": frozenset(),

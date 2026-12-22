@@ -104,6 +104,18 @@ class Orders:
 
     def target(self, f, u, target, point, action):
         b = self.bank
+        if isinstance(u, Node):
+            if not u.live or u.owner != self.view.owner:
+                return False
+            if action == 5:
+                return b.send(u, "idle")
+            if target is not None:
+                point = target.pos
+            if action in (0, 1, 3, 4) and self.grid.contains(point):
+                if action in (3, 4):
+                    f.approximate("order:follow-last-visible-position")
+                return b.send(u, "move", point=point)
+            return False
         spec = b.types[u.kind]
         if action == 18:
             return True
@@ -124,6 +136,8 @@ class Orders:
             own = owner(target, self.view.owner) == self.view.owner
             if action == 0:
                 if isinstance(target, Node):
+                    if target.live and not own:
+                        return False
                     resource = "food" if target.kind == "fish" else target.kind
                     return bool(resource in spec.gathers and b.send(u, "gather", target.id))
                 if own and not target.finished and spec.gathers:
@@ -131,7 +145,7 @@ class Orders:
                 if not own:
                     return self.scan.duc.attack(u, target)
             if action == 7:
-                if not own or u.id == target.id:
+                if isinstance(target, Node) or not own or u.id == target.id:
                     return False
                 room = b.types[target.kind].garrison or b.types[target.kind].transport
                 return bool(room > target.capacity_used and b.send(u, "board", target.id))

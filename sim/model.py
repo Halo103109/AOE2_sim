@@ -190,6 +190,12 @@ class SystemsView(View):
     harvest_sources: tuple[tuple[int, str], ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class LivestockView(SystemsView):
+    """Current resource handles, controlling seats, live flags and own destinations."""
+    livestock: tuple[tuple[int, int, bool, Point | None], ...] = ()
+
+
 @dataclass(slots=True)
 class Player:
     slot: Slot

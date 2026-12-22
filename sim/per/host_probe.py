@@ -14,10 +14,12 @@ from .language import ScriptError
 
 def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, every=1,
           reverse=False, humans=(), civ="", allow_approximate=False, auto_gather=False, budget=3_000_000,
-          batch_misses=True, book=None):
+          batch_misses=True, book=None, between_scans=False):
     """Execute a single active script. Only aggregate orders and completion events."""
     if type(seconds) is not int or not 0 <= seconds <= 300 or type(every) is not int or every < 1:
         raise ValueError("expected 0..300 seconds and a positive scan interval in ticks")
+    if type(between_scans) is not bool or between_scans and (not auto_gather or every < 2):
+        raise ValueError("between_scans requires auto_gather and a gap between rule scans")
     cfg = config or Match(limit_s=max(60, seconds+1))
     if seat not in range(1, len(cfg.teams)+1) or seconds >= cfg.limit_s:
         raise ValueError("seat or duration outside scenario")
@@ -37,27 +39,32 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
                   scenario=asdict(cfg), script_civ=civ, seat=seat, seed=seed, reverse=reverse,
                   seconds=seconds, every=every, humans=humans, allow_approximate=allow_approximate,
                   auto_gather=auto_gather, budget=budget)
+    if between_scans:
+        result["between_scans"] = True
     counts, rejects, blocked = Counter(), Counter(), Counter()
     completed, requests = [], []
     initial = world.observe(seat)
     scans, steps = 0, 0
-    workforce = Counter()
+    workforce, animal_orders = Counter(), Counter()
     for tick in range(seconds * cfg.hz + 1):
         if world.outcome is not None:
             result["error"] = "world ended before probe deadline"
             break
-        if tick % every == 0:
+        scan = tick % every == 0
+        if scan or between_scans:
             try:
                 visible = world.observe(seat)
-                orders = ai(visible)
-                workforce.update(u.order.verb for u in visible.own if u.finished and
-                                 catalog.rules.types[u.kind].gathers)
+                orders = ai(visible) if scan else ai.allocate_idle(visible)
+                if scan:
+                    workforce.update(u.order.verb for u in visible.own if u.finished and
+                                     catalog.rules.types[u.kind].gathers)
             except ScriptError as exc:
                 result.update(error=str(exc), failed_tick=tick)
                 break
-            scans += 1
-            steps += ai.steps
-            blocked.update(reason for _, _, reason in ai.blocked)
+            if scan:
+                scans += 1
+                steps += ai.steps
+                blocked.update(reason for _, _, reason in ai.blocked)
             receipts = {actor: reason for _, actor, reason in world.issue({seat: orders})}
             if len(receipts) != len(orders):
                 raise AssertionError("expected one receipt for each distinct actor")
@@ -65,14 +72,20 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
                 reason = receipts[order.actor]
                 command = order.verb + ("/"+order.item if order.item else "")
                 # Host helper orders remain separate from script-authored orders.
-                if order.actor in ai.assisted:
+                if not scan:
+                    command = "manager/"+command
+                elif order.actor in ai.assisted:
                     command = "helper/"+command
                 if reason:
                     rejects[command+"/"+reason] += 1
                 else:
                     counts[command] += 1
-                requests.append((tick, command, ai.state.memory["handles"][seat, order.actor],
-                                 order.target, order.point, reason))
+                    if order.actor < 0:
+                        animal_orders[command] += 1
+                actor_key = (0 if order.actor < 0 else seat, order.actor)
+                # A newly born worker may not have a PER handle until the next scan.
+                actor = ai.state.memory["handles"][actor_key] if scan else actor_key
+                requests.append((tick, command, actor, order.target, order.point, reason))
         if tick < seconds*cfg.hz:
             world.step()
     audit(world)
@@ -80,6 +93,18 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
         if event["event"] in ("constructed", "trained", "researched") and event.get("owner") == seat:
             completed.append(dict(tick=event["tick"], event=event["event"],
                                   item=event.get("kind_name", event.get("item"))))
+    if world.harvest:
+        taken = Counter()
+        for row in world.harvest.state()["nodes"].values():
+            amount = row["collected_by_owner"].get(str(seat), 0)
+            if amount:
+                taken[row["source"]] += amount
+        # Site units before any yield conversion, not delivered inventory.
+        result["harvest_drawn_by_source"] = dict(taken)
+    if world.livestock:
+        result["livestock_orders"] = dict(animal_orders)
+        result["livestock_prepared"] = sum(e["event"] == "livestock_preparation"
+                                          and e["owner"] == seat for e in world.events)
     last = world.observe(seat)
     flags = sorted(ai.state.approximations)
     result.update(ok="error" not in result, end_tick=world.tick, scans=scans, steps=steps,

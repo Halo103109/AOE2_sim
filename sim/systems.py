@@ -21,6 +21,7 @@ from .construction import Construction
 from .endgame import Endgame
 from .exchange import Exchange, VERBS as EXCHANGE_VERBS
 from .harvest import Harvest
+from .livestock import Livestock
 from .objectives import OBJECTIVE_VERBS, Objectives
 from .relations import Relations, VERBS as RELATION_VERBS
 
@@ -43,6 +44,7 @@ def _json_dict(name, factory):
 SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "construction": _json_dict("construction", Construction),
            "harvest": _json_dict("harvest", Harvest.from_settings),
+           "livestock": _json_dict("livestock", Livestock),
            "objectives": _json_dict("objectives", Objectives),
            "battlefield": _json_dict("battlefield", Battlefield),
            "timing": _json_dict("timing", AttackClock),
@@ -84,6 +86,7 @@ class Systems:
         self.relations = self.modules.get("relations")
         self.construction = self.modules.get("construction")
         self.harvest = self.modules.get("harvest")
+        self.livestock = self.modules.get("livestock")
         self.objectives = self.modules.get("objectives")
         self.battlefield = self.modules.get("battlefield")
         self.timing = self.modules.get("timing")
@@ -106,6 +109,8 @@ class Systems:
         """Rule- and map-dependent checks once the World has its seats. Raises ValueError."""
         if self.harvest:
             self.harvest.bind(w)
+        if self.livestock:
+            self.livestock.bind(w)
         if self.objectives:
             self.objectives.validate(w)
         for module in (self.auras, self.projectiles, self.volley):
@@ -198,6 +203,8 @@ class Systems:
         """Before the outcome: harvest decay, then objective timers. Exactly once per tick."""
         if self.harvest:
             self.harvest.finish(w)
+        if self.livestock:
+            self.livestock.finish(w)
         if self.objectives:
             w.goal_sides = frozenset(self.objectives.finish(w))
 
@@ -237,6 +244,8 @@ class Systems:
             self.exchange.check(w)
         if self.harvest:
             self.harvest.audit(w)
+        if self.livestock:
+            self.livestock.audit(w)
 
     def state(self):
         """Configuration and complete module state, all JSON. Part of World.checksum."""

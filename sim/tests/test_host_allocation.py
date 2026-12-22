@@ -1,0 +1,81 @@
+"""Idle labor scheduling is opt-in, distinct from both script and scan helper."""
+from copy import deepcopy
+from unittest import TestCase
+
+from sim import Grid, Order, Slot, World
+from sim.match import Match
+from sim.per import Seat
+from sim.per.host_controller import HostController
+from sim.per.host_probe import probe
+from sim.tests.test_host_vm import script
+
+
+def stop_once(food=100):
+    return script(f"""
+        (defrule (true) =>
+          (set-strategic-number sn-food-gatherer-percentage {food})
+          (up-full-reset-search)
+          (up-find-local c: villager c: 10)
+          (up-target-point 0 action-stop -1 -1)
+          (disable-self))""")
+
+
+class AllocationTests(TestCase):
+    def test_interval_receipt_and_explicit_opt_in(self):
+        p = stop_once()
+        args = dict(seconds=1, every=4, config=Match(teams=(1, 1, 2)), seat=3)
+        for rest in ({"auto_gather": False}, {"every": 1, "auto_gather": True}):
+            with self.assertRaises(ValueError):
+                probe(p, **(args | rest), between_scans=True)
+        ref = probe(p, **args, auto_gather=True)
+        self.assertFalse(ref["accepted"])
+        between = probe(p, **args, auto_gather=True, between_scans=True)
+        self.assertTrue(between["between_scans"])
+        self.assertFalse(between["training_eligible"])
+        self.assertEqual(between["accepted"], {"manager/gather": 3})
+        self.assertEqual((between["scans"], between["steps"]), (1, ref["steps"]))
+        self.assertEqual(between["worker_observations"], ref["worker_observations"])
+        self.assertEqual(between["trace_digest"], ref["trace_digest"])
+        self.assertNotEqual(between["order_digest"], ref["order_digest"])
+        for plan in (stop_once(0), script("""
+            (defrule (true) =>
+              (up-full-reset-search) (up-find-local c: villager c: 10)
+              (up-target-point 0 action-stop -1 -1))""")):
+            self.assertFalse(probe(plan, **args, auto_gather=True, between_scans=True)["accepted"])
+
+    def test_only_empty_idle_workers_and_no_register_updates(self):
+        grid = Grid.plain(32, 32)
+        w = World(grid, [Slot(1), Slot(2)], hz=2)
+        seat = Seat(1, grid.rows, {1: (5, 5), 2: (26, 26)})
+        w.spawn(1, "town_center", (5, 5))
+        actors = [w.spawn(1, "villager", (8.5+i, 5.5)) for i in range(3)]
+        w.resource("food", (8.5, 6.5), 200)
+        ai = HostController(stop_once(), seat, rules=w.rules, auto_gather=True)
+        self.assertEqual(ai.allocate_idle(w.observe(1)), ())
+        ai(w.observe(1))
+        with self.assertRaises(ValueError):
+            ai.allocate_idle(w.observe(1))
+        w.step({1: [Order(actors[0], "gather", -1), Order(actors[1], "move", point=(18, 8))]})
+        before = deepcopy((ai.goals, ai.strategic, ai.timers, ai.last_view, ai.orders))
+        issued = ai.allocate_idle(w.observe(1))
+        self.assertEqual(issued, (Order(actors[2], "gather", -1),))
+        self.assertEqual(before, (ai.goals, ai.strategic, ai.timers, ai.last_view, ai.orders))
+        self.assertEqual(issued, ai.allocate_idle(w.observe(1)))
+        self.assertEqual(w.issue({1: issued}), ((1, actors[2], ""),))
+        self.assertEqual(ai.allocate_idle(w.observe(1)), ())
+        with self.assertRaises(ValueError):
+            ai.allocate_idle(w.observe(2))
+        with self.assertRaises(TypeError):
+            ai.allocate_idle(w)
+
+    def test_new_worker_after_scan_has_no_prior_script_handle(self):
+        report = probe(script("""
+          (defrule (true) =>
+            (set-strategic-number sn-food-gatherer-percentage 100)
+            (train villager) (disable-self))"""),
+            every=80, seconds=30, between_scans=True, auto_gather=True)
+        self.assertEqual(report["scans"], 1)
+        self.assertEqual(report["accepted"]["manager/gather"], 1)
+        self.assertEqual(report["accepted"]["helper/gather"], 3)
+        self.assertEqual(report["accepted"]["train/villager"], 1)
+        self.assertFalse(report["rejected"])

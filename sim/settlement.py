@@ -208,8 +208,12 @@ class Decisions:
                 (self.land if spec.medium == "land" else self.ships).append(u)
         sources = getattr(gov, "harvest_sources", {})
         observed_sources = dict(getattr(view, "harvest_sources", ()) or ()) if sources else {}
+        other_herds = {key for key, owner, live, _ in getattr(view, "livestock", ())
+                       if live and owner != view.owner}
         for node in view.resources:
             target, kind, _, amount, medium, _ = node
+            if target in other_herds:
+                continue
             if not amount or (target in self.fields and not self.fields[target].finished):
                 continue
             if medium == "land" and gov.avoid_harvest_fire and self.exposed(node[2]):
