@@ -72,6 +72,23 @@ class BatchTests(TestCase):
         changed = code.replace("(up-jump-rule", "(up-modify-goal 13 c:+ 1) (up-jump-rule")
         self.assertEqual(self.run_both(changed)[0], 0)
 
+    def test_probe_returns_to_earlier_rule_and_discards_partial_scan(self):
+        from sim.per.host_vm import Machine
+        m = Machine(script("""
+          (defrule (true) => (set-goal 11 3))
+          (defrule (true) => (set-goal 10 5))
+          (defrule (goal 20 1) => (up-jump-direct c: 0))"""))
+        with self.assertRaisesRegex(ScriptError, "missing return"):
+            m.scan(0, pc=1, until=0)
+        self.assertEqual(m.state.goals, {})
+        m.state.goals[20] = 1
+        result = m.scan(0, pc=1, until=0)
+        self.assertEqual(result.fired, [1, 2])
+        self.assertEqual(m.state.goals, {10: 5, 20: 1})
+        for dest in (1, 3, False, -1):
+            with self.assertRaisesRegex(ScriptError, "invalid probe"):
+                m.scan(1, pc=1, until=dest)
+
     def test_moving_guard_and_detailed_trace(self):
         text = """
           (defrule (true) => (set-goal 10 1000) (set-goal 11 1400))

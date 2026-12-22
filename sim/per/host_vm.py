@@ -102,21 +102,27 @@ class Machine:
         clone.state = deepcopy(self.state, memo)
         return clone
 
-    def scan(self, ms, service=None, *, pc=0, stop=None, detail=False):
-        """Commit only after the selected scan completes. [pc,stop) is a probe boundary."""
+    def scan(self, ms, service=None, *, pc=0, stop=None, until=None, detail=False):
+        """Scan to stop or a required return PC, committing only on arrival.
+
+        until allows probing a subroutine with backward jumps in an unmodified
+        expanded script. The destination rule itself does not run.
+        """
         if type(ms) is not int or ms < 0 or ms < self.state.ms:
             raise ScriptError("PER clock moved backwards")
         rules = self.script.rules
         stop = len(rules) if stop is None else stop
         if not 0 <= pc < stop <= len(rules):
             raise ScriptError("invalid probe boundary")
+        if until is not None and (type(until) is not int or not 0 <= until < stop or until == pc):
+            raise ScriptError("invalid probe return rule")
         frame = Frame(self, ms, service)
         if service is not None:
             service.begin(frame)
         left = self.budget
-        fast = bool(not detail and getattr(service, "batch_misses", False))
+        fast = bool(until is None and not detail and getattr(service, "batch_misses", False))
         loops = Counter()
-        while pc != stop:
+        while pc != stop and pc != until:
             if not 0 <= pc < stop:
                 raise ScriptError(f"jump outside active rules to {pc}")
             row = rules[pc]
@@ -146,6 +152,8 @@ class Machine:
                     left -= skipped
                     frame.batched += skipped
             pc = frame.next
+        if until is not None and pc != until:
+            raise ScriptError(f"missing return to rule {until}")
         if service is not None:
             service.finish(frame)
         frame.state.passes += 1
