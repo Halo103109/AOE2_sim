@@ -1,6 +1,7 @@
 """Scenario metadata, bounded diagnostics and explicit native-manager gaps."""
 from __future__ import annotations
 
+from .host_map import test_map
 from .language import ScriptError
 
 
@@ -33,12 +34,7 @@ class Events:
     def scenario(self, f, op, a):
         defines = f.script.defines
         if op in ("map-type", "map-size"):
-            f.approximate("map:scenario-tag")
-            tags = {key[:-4] for key in defines if key.endswith("-map")}
-            token = f.resolve(a[0])
-            if token.lstrip("-").isdigit():
-                return any(self.constants.get(t) == int(token) for t in tags)
-            return token in tags
+            return test_map(f, op, a[0])
         if op == "difficulty":
             n = next((self.constants[k[11:]] for k in defines
                       if k.startswith("difficulty-") and k[11:] in self.constants), None)
@@ -52,7 +48,9 @@ class Events:
                 raise ScriptError("missing starting resource define")
             return f.test(resource, *a)
         if op == "victory-condition":
-            f.approximate("victory:simulation")
+            flags = defines.intersection(("standard-victory", "conquest"))
+            if len(flags) != 1:
+                f.approximate("victory:simulation")
             return f.num(a[0]) == int("standard-victory" not in defines)
         if op == "game-type":
             return f.test(2 if "death-match" in defines else 0, *a)

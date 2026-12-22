@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..rules import Rules
 from .bindings import BUILDINGS, TECHS as TECH_NAMES, UNITS
+from .host_map import SIZE_NAMES, TYPES as MAP_TYPES
 from .language import ScriptError
 
 
@@ -74,7 +75,7 @@ CONSTANTS = {
     "turkey": 833, "sheep": 594, "forage-bush": 59, "gold-mine": 66, "stone-mine": 102,
     "stone-wall-line": -399, "mangonel-line": -290, "galley-line": -292,
     "fire-galley-line": -293, "camel-rider-line": -288, "cavalry-archer-line": -298,
-    "random-map": 0, "death-match": 2, "standard": 0, "conquest": 1, "tiny": 0,
+    "random-map": 0, "death-match": 2, "standard": 0, "conquest": 1,
     "extreme": -1, "hardest": 0, "hard": 1, "moderate": 2, "standard-difficulty": 3,
     "easiest": 4, "low-resources": 0, "medium-resources": 1, "high-resources": 2,
     "ultra-high-resources": 3,
@@ -137,7 +138,7 @@ CONSTANTS = {
     "white-feather-guard-line": -209,
     "long-swordsman": 77, "two-handed-swordsman": 473, "dromon": 1795,
     "heavy-demolition-ship": 528, "elite-longboat": 533, "turtle-ship": 831,
-    "elite-turtle-ship": 832, "samurai": 291, "small": 1,
+    "elite-turtle-ship": 832, "samurai": 291,
     "champion": 567, "elite-teutonic-knight": 554, "elite-eagle-warrior": 752,
     "elite-cataphract": 553, "elite-tarkan": 757, "elite-war-elephant": 558,
     "elite-berserk": 694, "siege-onager": 588, "onager": 550, "heavy-scorpion": 542,
@@ -184,6 +185,7 @@ CONSTANTS = {
     "projectile-town-center": 0, "projectile-castle": 1, "projectile-watch-tower": 2,
     "projectile-bombard-tower": 3, "projectile-ship": 4, "projectile-siege": 5,
     "projectile-fortification": 6, "projectile-any": 7,
+    "position-target": 10, "position-focus": 11, "position-point": 13,
     "object-data-attack-stance": 21, "object-data-formation-id": 24, "object-data-patrolling": 25,
     "object-data-ballistics": 70, "object-data-action": 5, "object-data-order": 6, "object-data-target": 7,
     "object-data-target-id": 23, "object-data-tasks-count": 32,
@@ -197,6 +199,7 @@ CONSTANTS = {
     "actionid-hunt": 613, "actionid-gather": 609, "orderid-hunt": 713, "orderid-gather": 709,
     "object-data-dropsite": 14, "object-data-resource": 15, "object-data-carry": 16,
     "object-data-gather-type": 71, "object-data-language-id": 72,
+    **MAP_TYPES, **SIZE_NAMES,
     "explored-unexplored": 0, "position-object": 12, "action-attack-move": 19,
     "action-default": 0, "action-move": 1, "action-patrol": 2, "action-stop": 5,
     "object-data-garrison-id": 30, "action-gather": 11, "action-work": 13,

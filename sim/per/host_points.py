@@ -21,6 +21,11 @@ class Points:
     def prepare_points(self, f):
         self.center = self.grid.width // 2, self.grid.height // 2
         self.extent = self.grid.width, self.grid.height
+        tc = min((u for u in self.view.own if u.kind == "town_center" and u.finished),
+                 key=lambda u: u.id, default=None)
+        self.has_center = tc is not None
+        if tc is not None:
+            self.mem["last_town_center"] = tile(tc.pos)
         self.seen = self.mem.setdefault("seen", set())
         # Track observations at scan cadence, never use a hidden visibility bitmap.
         for c in self.view.visible:
@@ -71,6 +76,19 @@ class Points:
         return tuple(max(lo, min(x, edge-lo)) for x, edge in zip(xy, limits)
                      for lo in (min(margin, edge//2),))
 
+    def building_point(self, player, home):
+        """Only currently or previously observed buildings of the requested player."""
+        if player is None or player == self.view.owner:
+            return None
+        buildings = (u for u in (*self.view.visible, *self.view.memory)
+                     if u.owner == player and self.bank.public_types[u.kind].footprint
+                     and self.catalog.classes.get(self.catalog.ids.get(u.kind)) not in (927, 939))
+        unit = min(buildings, key=lambda u: (dist(home, u.pos), u.id), default=None)
+        return tile(unit.pos) if unit else None
+
+    def reflected(self, pos):
+        return tuple(n-1-v for n, v in zip(self.extent, pos))
+
     def origin(self, f, option):
         if option == 0:
             return self.center
@@ -79,36 +97,41 @@ class Points:
         if option == 8:
             return self.extent
         if option == 9:
-            return tile(self.seat.home)
+            return self.mem.get("last_town_center", (-1, -1))
         if option == 12:
             return tile(self.selected.pos) if self.selected else (-1, -1)
         if option == 13:
             return tile(self.mem["point"])
+        home = self.mem.get("last_town_center", tile(self.seat.home))
         if option in (10, 11):
             owner = self.focus(f, 249 if option == 10 else 251)
-            if owner == self.view.owner:
-                return tile(self.seat.home)
-            base = next((u for u in (*self.view.visible, *self.view.memory)
-                         if u.owner == owner and u.kind == "town_center"), None)
-            return tile(base.pos) if base else (-1, -1)
-        if option in (1, 2, 3, 4, 5, 6):
-            f.approximate("point:map-estimate")
-            home = tile(self.seat.home)
+            return self.building_point(owner, home) or (-1, -1)
+        if option == 3:
+            owner = self.focus(f, 249)
+            point = self.building_point(owner, home)
+            if point is not None:
+                f.approximate("point:enemy-offset")
+                return self.bound(tuple(v+f.state.random.randint(-8, 8) for v in point))
+            option = 1
+        if option in (1, 2, 4, 5, 6):
+            if not self.has_center:
+                return -1, -1
             if option == 2:
-                return tuple(0 if v < n//2 else n-1 for v, n in zip(home, self.extent))
-            if option == 3:
-                known = next((u for u in (*self.view.visible, *self.view.memory)
-                              if u.owner not in self.view.allies and u.kind == "town_center"), None)
-                if known:
-                    return tile(known.pos)
+                return tuple(0 if v <= (n-1)//2 else n-1 for v, n in zip(home, self.extent))
             if option == 4:
                 x, y = home
                 return min(((0, y), (x, 0), (self.grid.width-1, y), (x, self.grid.height-1)),
                            key=lambda p: dist(p, home))
-            if option == 6:
-                return self.bound((self.center[0] + home[1] - self.center[1],
-                                   self.center[1] - home[0] + self.center[0]))
-            return tuple(n - 1 - v for n, v in zip(self.extent, home))
+            if option == 5:
+                # The dividing line between opposing teams is not observable.
+                f.approximate("point:team-mirror")
+            if option == 6 and any(k != self.view.owner for k in self.view.allies):
+                # Never resolve an ally or enemy's hidden start from the referee.
+                f.approximate("point:observed-flank")
+                allies = [self.reflected(tile(u.pos)) for u in (*self.view.visible, *self.view.memory)
+                          if u.owner in self.view.allies and u.kind == "town_center" and u.finished]
+                return min([self.reflected(home), *allies], key=lambda p: (dist(p, home), p))
+            return self.reflected(home)
         raise ScriptError(f"unimplemented position {option}")
 
     def path(self, f, point, option):

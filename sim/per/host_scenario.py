@@ -5,6 +5,7 @@ from collections import Counter
 import re
 
 from .host_loader import load
+from .host_map import declared
 from .language import ScriptError
 
 _AGERS = ("dark", "feudal", "castle", "imperial")
@@ -21,8 +22,7 @@ _MANAGED = re.compile(
     r"human-in-game|(?:human|computer)-(?:ally|enemy)|[a-z0-9-]+-civ-(?:ally|enemy))|"
     r"population-cap-(?:\d+|extended)|"
     r"(?:dark|feudal|castle|imperial|post-imperial)-age-start")
-_MONO = (r"difficulty-.+", r".+-resources-start", r"(?:standard-victory|conquest)",
-         r"(?:tiny|small|medium|normal|large|giant|ludikris)-map")
+_MONO = (r"difficulty-.+", r".+-resources-start", r"(?:standard-victory|conquest)")
 
 
 def civ_name(name):
@@ -91,7 +91,9 @@ def symbols(config, owner, *, humans=(), numbers=None, civ="", defines=()):
         result.add(name)
     if any(sum(bool(re.fullmatch(pattern, s)) for s in result) > 1 for pattern in _MONO):
         raise ScriptError("conflicting scenario defines")
-    return frozenset(result)
+    frozen = frozenset(result)
+    declared(frozen)
+    return frozen
 
 
 def load_for_match(source, entry, config, owner, *, per_root="", xs_root="", **options):
