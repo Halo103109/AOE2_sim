@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from ..match import Match, openings
@@ -278,6 +278,61 @@ class ScriptMatch:
         ai = self._policy(seat).ai
         return object_fields(ai.script, ai.catalog.constants | ai.constants)
 
+    def preview_scan(self, seat, *, extra_contacts=(), goals=(), strategic=(), rules=()):
+        """Read one upcoming PER scan without issuing orders or changing history.
+
+        The referee may append *synthetic* public contacts for an isolated
+        sensitivity check. This cannot replace a real contact or promote stale
+        memory to sight. A returned intent has no receipt or completion claim.
+        """
+        return self.scan_probe(seat)(extra_contacts=extra_contacts, goals=goals,
+                                     strategic=strategic, rules=rules)
+
+    def scan_probe(self, seat):
+        """Pin a pre-scan input and defer any computation until the caller needs it.
+
+        Session.step commits new policy objects and frozen views. Keep the old
+        pair locally, not a reference to the world or to the next seat state.
+        The probe is for a referee, never a policy or a replay checkpoint.
+        """
+        if (type(seat) is not int or seat not in self._scripts
+                or self.done or seat not in self._game.active):
+            raise ValueError("expected an active script-controlled seat")
+        controller = self._policy(seat)
+        if self.turn.tick % controller.schedule.every:
+            raise ValueError("not a scheduled PER scan")
+        view = self.observe(seat)
+
+        def read(*, extra_contacts=(), goals=(), strategic=(), rules=()):
+            return ScriptMatch._preview(controller, view, extra_contacts, goals, strategic, rules)
+        return read
+
+    @staticmethod
+    def _preview(controller, view, extra_contacts, goals, strategic, rules):
+        from ..model import Contact
+        from ..rules import number
+
+        ai = controller.ai
+        ids = {u.id for u in (*view.visible, *view.memory)}
+        seen, remembered = [], []
+        for u in extra_contacts:
+            if (type(u) is not Contact or integer(u.id, 1) in ids
+                    or type(u.owner) is not int or u.owner not in view.active_players
+                    or u.owner == view.owner or not isinstance(u.kind, str) or u.kind not in ai.rules.types
+                    or integer(u.tick) > view.tick or type(u.finished) is not bool
+                    or number(u.hp) <= 0 or not ai.seat.grid.contains(u.pos)):
+                raise ValueError("invalid or duplicate extra contact")
+            ids.add(u.id)
+            dest = seen if u.tick == view.tick else remembered
+            dest.append(replace(u, pos=tuple(u.pos)))
+        if seen or remembered:
+            view = replace(view, visible=(*view.visible, *seen), memory=(*view.memory, *remembered))
+        probe = deepcopy(controller)
+        orders = tuple(probe(view))
+        return dict(isolated=True, committed=False, extra_visible=len(seen),
+                    extra_memory=len(remembered), orders=orders,
+                    scan=ScriptMatch._summary(probe.ai, goals, strategic, rules))
+
     def scan_summary(self, seat, *, goals=(), strategic=(), rules=()):
         """Detached readings from the last committed scan of a scripted seat.
 
@@ -288,7 +343,10 @@ class ScriptMatch:
         """
         if type(seat) is not int or seat not in self._scripts:
             raise ValueError("expected a script-controlled seat")
-        ai = self._policy(seat).ai
+        return self._summary(self._policy(seat).ai, goals, strategic, rules)
+
+    @staticmethod
+    def _summary(ai, goals, strategic, rules):
         registers = {}
         for key, indices, bank, lo, hi, default in (
                 ("goals", goals, ai.goals, 1, 16000, -1),
