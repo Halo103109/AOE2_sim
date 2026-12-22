@@ -36,6 +36,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.own = {u.id: u for u in self.view.own}
         self.town_targets = None
         self.transfers = []
+        self.hold_updates = {}
         self._names = {}
 
     @classmethod

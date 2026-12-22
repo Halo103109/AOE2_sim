@@ -141,7 +141,8 @@ class HostController:
         self.retreat_orders = frozenset(service.retreat_orders)
         self.builder_orders = frozenset(service.builder_orders)
         self.site_orders = frozenset(service.approaches)
-        self.orders = tuple(o for o in scan.frame.sent.values() if o is not None) + tuple(service.transfers)
+        self.orders = (tuple(o for o in scan.frame.sent.values() if o is not None)
+                       + tuple(service.transfers) + tuple(service.hold_updates.values()))
         return self.orders
 
 

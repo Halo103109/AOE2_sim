@@ -247,6 +247,9 @@ def command(w, u, order):
         if (other.builders_needed or not _can_board(w.spec(u), host)
                 or other.capacity_used >= (host.transport or host.garrison)):
             return "cannot_board"
+        shelter = _system(w, "shelter")
+        if shelter:
+            shelter.remember(w, u, other)
     elif not other.builders_needed or not _can_build(w, u, w.spec(other), other):
         return "not_building"
     u.assign(order)
@@ -466,7 +469,8 @@ def _board_transport(w, u, host, moves):
 
 def _unload(w, u, dest, *, passenger_id=0):
     spec = w.spec(u)
-    if not spec.transport and not spec.garrison:
+    shelter = _system(w, "shelter")
+    if not spec.transport and not spec.garrison and not (shelter and shelter.capacity(spec)):
         return "not_a_carrier"
     if passenger_id:
         chosen = w.units.get(passenger_id)
@@ -509,6 +513,8 @@ def _unload(w, u, dest, *, passenger_id=0):
             passenger.inside = 0
             taken.add((floor(passenger.x), floor(passenger.y)))
             u.capacity_used -= 1
+            if shelter:
+                shelter.left(w, u, passenger)
             count += 1
             w.event("unloaded", passenger.id, carrier=u.id, pos=passenger.pos)
     w._dirty = True
@@ -720,17 +726,23 @@ def produce(w):
             if p.pop + item.pop > p.limit:
                 continue
             host_spec = w.spec(u)
-            cells = w.grid.around(u.pos, 2.5+host_spec.footprint/2, item.medium, _occupied(w), p.slot.facing or 1)
-            if host_spec.medium == "water" and host_spec.footprint and item.medium == "water":
-                berths = adjacent_berths(w.grid, u, host_spec, item.medium)
-                cells = [pt for pt in cells if (floor(pt[0]), floor(pt[1])) in berths]
-            if not cells:
-                continue
-            uid = w.spawn(u.owner, name, cells[0])
+            shelter = _system(w, "shelter")
+            if shelter and shelter.modes.get(u.id) == 1:
+                if not shelter.admits(w, u, p, item):
+                    continue  # Keep paid job and population reservation while full.
+                uid = w.spawn(u.owner, name, u.pos, _producer=u)
+            else:
+                cells = w.grid.around(u.pos, 2.5+host_spec.footprint/2, item.medium, _occupied(w), p.slot.facing or 1)
+                if host_spec.medium == "water" and host_spec.footprint and item.medium == "water":
+                    berths = adjacent_berths(w.grid, u, host_spec, item.medium)
+                    cells = [pt for pt in cells if (floor(pt[0]), floor(pt[1])) in berths]
+                if not cells:
+                    continue
+                uid = w.spawn(u.owner, name, cells[0])
             w.produced[u.owner, name] += 1
             w.event("trained", u.id, owner=u.owner, kind_name=name, target=uid)
             construction = _system(w, "construction")
-            if construction is not None:
+            if construction is not None and not w.units[uid].inside:
                 construction.trained(w, u, w.units[uid])
         p.reserved -= job.pop
         u.queue.pop(0)

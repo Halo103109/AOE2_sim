@@ -25,6 +25,7 @@ from .exchange import Exchange, VERBS as EXCHANGE_VERBS
 from .harvest import Harvest
 from .livestock import Livestock
 from .incoming import Incoming
+from .shelter import Shelter, VERBS as SHELTER_VERBS
 from .objectives import OBJECTIVE_VERBS, Objectives
 from .relations import Relations, VERBS as RELATION_VERBS
 
@@ -50,6 +51,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "livestock": _json_dict("livestock", Livestock),
            "arrival": _json_dict("arrival", Arrival),
            "incoming": _json_dict("incoming", Incoming),
+           "shelter": _json_dict("shelter", Shelter),
            "aid": _json_dict("aid", Aid),
            "objectives": _json_dict("objectives", Objectives),
            "battlefield": _json_dict("battlefield", Battlefield),
@@ -98,6 +100,7 @@ class Systems:
         self.livestock = self.modules.get("livestock")
         self.arrival = self.modules.get("arrival")
         self.incoming = self.modules.get("incoming")
+        self.shelter = self.modules.get("shelter")
         self.objectives = self.modules.get("objectives")
         self.battlefield = self.modules.get("battlefield")
         self.timing = self.modules.get("timing")
@@ -105,6 +108,7 @@ class Systems:
         self.projectiles = self.modules.get("projectiles")
         self.volley = self.modules.get("volley")
         self.verbs = frozenset((RESIGN,) if self.endgame else ()) | frozenset(
+            SHELTER_VERBS if self.shelter else ()) | frozenset(
             EXCHANGE_VERBS if self.exchange else ()) | frozenset(
             RELATION_VERBS if self.relations else ()) | frozenset(
             CONSTRUCTION_VERBS if self.construction else ()) | frozenset(
@@ -124,7 +128,7 @@ class Systems:
             self.livestock.bind(w)
         if self.objectives:
             self.objectives.validate(w)
-        for module in (self.auras, self.projectiles, self.volley):
+        for module in (self.auras, self.projectiles, self.volley, self.shelter):
             if module:
                 module.bind(w)
 
@@ -162,6 +166,8 @@ class Systems:
             if order.target not in (0, u.owner) or order.point is not None or order.item:
                 return "not_own_seat"
             return self.endgame.resign(w, u.owner)
+        if self.shelter and order.verb in SHELTER_VERBS:
+            return self.shelter.command(w, u, order)
         if self.exchange and order.verb in EXCHANGE_VERBS:
             return self.exchange.command(w, u, order)
         if self.construction and order.verb in CONSTRUCTION_VERBS:
@@ -205,6 +211,8 @@ class Systems:
             self.relations.on_death(w, u)
         if self.incoming:
             self.incoming.remove(w, u)
+        if self.shelter:
+            self.shelter.remove(w, u)
         if self.construction:
             self.construction.on_death(w, u)
         if self.objectives:
@@ -213,7 +221,9 @@ class Systems:
             self.timing.remove(u.id)
 
     def settle(self, w):
-        """Before the outcome: harvest decay, then objective timers. Exactly once per tick."""
+        """Before the outcome: release, harvest decay, objective timers. Once per tick."""
+        if self.shelter:
+            self.shelter.settle(w)
         if self.harvest:
             self.harvest.finish(w)
         if self.livestock:
@@ -261,6 +271,8 @@ class Systems:
             self.aid.audit(w, self.exchange)
         if self.harvest:
             self.harvest.audit(w)
+        if self.shelter:
+            self.shelter.audit(w)
         if self.livestock:
             self.livestock.audit(w)
 

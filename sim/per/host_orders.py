@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from math import dist
 
+from ..model import Order
 from ..rules import producers
 from .host_catalog import RES
 from .host_objects import Node, owner
@@ -154,6 +155,8 @@ class Orders:
             return (point is None or self.grid.contains(point)) and b.send(u, "rally", point=point)
         if action == 13:
             if u.capacity_used and spec.footprint:
+                if "shelter" in getattr(self.view, "modules", ()):
+                    return b.send(u, "return_work")
                 f.approximate("order:return-to-work")
                 return b.send(u, "unload", point=u.pos)
             return False
@@ -276,9 +279,15 @@ class Orders:
                     self.bank.send(u, "unload", point=u.pos)
         elif op == "up-gather-inside":
             code, option = f.value(*a[:2]), f.value(*a[2:])
-            if option:
-                f.approximate("order:garrison-policy")
             self.mem.setdefault("inside", {})[code] = option
+            if "shelter" in getattr(self.view, "modules", ()) and option in (-1, 0, 1):
+                # Only existing, completed, own buildings. Last setting wins
+                # within a single PER scan, independently of production.
+                for u in self.view.own:
+                    if u.finished and self.bank.types[u.kind].footprint and self.matches(f, u, code):
+                        self.hold_updates[u.id] = Order(u.id, "hold_inside", option)
+            elif option:
+                f.approximate("order:garrison-policy")
         elif op == "up-set-attack-stance":
             f.approximate("order:posture-unmodeled")
             for h in self.entries[1]:

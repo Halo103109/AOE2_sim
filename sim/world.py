@@ -128,7 +128,7 @@ class World:
         if self.trace:
             self.events.append(dict(tick=self.tick, event=kind, actor=actor, **payload))
 
-    def spawn(self, owner, kind, pos, *, hp=None, garrison=0, foundation=False):
+    def spawn(self, owner, kind, pos, *, hp=None, garrison=0, foundation=False, _producer=None):
         p = self.players[owner]
         kind = p.aliases.get(kind, kind)
         if kind in p.disabled:
@@ -141,6 +141,11 @@ class World:
             raise ValueError("invalid health or crew")
         if foundation and not spec.footprint:
             raise ValueError("only structures can be foundations")
+        if _producer is not None:
+            shelter = self.systems and self.systems.shelter
+            if (not shelter or self.units.get(_producer.id) is not _producer or pos != _producer.pos
+                    or not shelter.admits(self, _producer, p, spec)):
+                raise ValueError("invalid held production")
         # Per-player sequence: hidden enemy production cannot change our next id.
         uid = (owner << 32) + p.next_id
         if spec.footprint:
@@ -152,12 +157,16 @@ class World:
             self.grid.place(pos, spec, uid)
             if kind in self.rules.supplies:
                 self.grid.walkable.add(uid)
-        elif not self.grid.allows(pos, spec.medium):
+        elif _producer is None and not self.grid.allows(pos, spec.medium):
             raise ValueError(f"cannot place {kind} at {pos}")
         p.next_id += 1
         unit = Unit(uid, owner, kind, *pos, hp, Order(uid, "guard" if spec.footprint else "idle"),
                     capacity_used=garrison)
         self.units[uid] = unit
+        if _producer is not None:
+            unit.inside = _producer.id
+            _producer.capacity_used += 1
+            shelter.recruits.add(uid)
         self._aura_specs = None
         self._dirty = True
         if foundation:
@@ -470,10 +479,14 @@ class World:
         # A typed transfer uses an already built market as proof of access.
         # It debits immediately and installs no persistent unit task. Multiple
         # resources can be sent through that same market in one PER scan.
-        counts = Counter((owner, o.actor) for owner, o in pending if not isinstance(o, Tribute))
+        # A building's retention setting is independent of its production order.
+        def channel(owner, order):
+            return owner, order.actor, bool(self.systems and self.systems.shelter and order.verb == "hold_inside")
+
+        counts = Counter(channel(owner, o) for owner, o in pending if not isinstance(o, Tribute))
         result, retired = [], []
         for owner, o in sorted(pending, key=lambda pair: pair[0]):
-            conflict = not isinstance(o, Tribute) and counts[owner, o.actor] > 1
+            conflict = not isinstance(o, Tribute) and counts[channel(owner, o)] > 1
             reason = "conflict" if conflict else self._install(owner, o)
             result.append((owner, o.actor, reason))
             if o.verb == "retire" and not reason:
