@@ -42,6 +42,7 @@ SYSTEM_MODULE_VERBS = {
     "arrival": frozenset(),
     "incoming": frozenset(),
     "fortifications": frozenset(),
+    "posture": frozenset(("stance", "patrol")),
     "shelter": frozenset(("hold_inside", "return_work")),
     "aid": frozenset(),
     "timing": frozenset(),
@@ -49,8 +50,8 @@ SYSTEM_MODULE_VERBS = {
     "projectiles": frozenset(),
     "volley": frozenset(),
 }
-SYSTEM_PERSISTENT_VERBS = frozenset({"repair", "trade", HEAL}) | OBJECTIVE_VERBS
-ATOMIC_SYSTEM_VERBS = frozenset({"buy", "sell", "tribute", "rally", "cancel_build", "cancel_job"})
+SYSTEM_PERSISTENT_VERBS = frozenset({"repair", "trade", "patrol", HEAL}) | OBJECTIVE_VERBS
+ATOMIC_SYSTEM_VERBS = frozenset({"buy", "sell", "tribute", "rally", "stance", "cancel_build", "cancel_job"})
 DEFERRED_SYSTEM_VERBS = frozenset((RESIGN,)) | frozenset(RELATION_VERBS)
 SYSTEM_ONE_SHOT_VERBS = ATOMIC_SYSTEM_VERBS | DEFERRED_SYSTEM_VERBS
 SYSTEM_VERBS = SYSTEM_PERSISTENT_VERBS | SYSTEM_ONE_SHOT_VERBS
@@ -215,9 +216,13 @@ def _known_relics(view: View) -> dict[int, object]:
     return known
 
 
+def _channel(order: Order) -> tuple[int, bool]:
+    return order.actor, order.verb == "stance"
+
+
 def _prepare_reason(order: Order) -> str:
     verb = order.verb
-    if verb in ("move", "assault", "build") and order.point is None:
+    if verb in ("move", "assault", "patrol", "build") and order.point is None:
         return "missing_point"
     if verb in ("train", "research", "build", "buy", "sell", "tribute") and not order.item:
         return "missing_item"
@@ -385,7 +390,7 @@ def _order_started_in_view(track: _Track, view: View, own_by_id: dict,
             and order.point is not None
             and hypot(actor.pos[0] - order.point[0], actor.pos[1] - order.point[1]) <= 1e-4
         )
-    if verb == "attack":
+    if verb in ("attack", "patrol"):
         return moved or fired
     if verb == "gather":
         return moved or actor.cargo != track.prev_cargo or actor.cargo_kind != track.prev_cargo_kind
@@ -859,12 +864,12 @@ class CadencePolicy:
                     parsed.append(_normalize_order(item))
                 except (TypeError, ValueError):
                     parsed.append(None)
-            actor_counts = Counter(o.actor for o in parsed if o is not None)
+            actor_counts = Counter(_channel(o) for o in parsed if o is not None)
             batch_tracks: list[_Track] = []
             for o in parsed:
                 if o is None:
                     continue
-                is_conflict = actor_counts[o.actor] > 1
+                is_conflict = actor_counts[_channel(o)] > 1
                 actor = own_by_id.get(o.actor)
                 is_dup = (
                     not is_conflict
@@ -923,7 +928,7 @@ class CadencePolicy:
 
         emitted: list[Order] = []
         emitted_tracks: list[_Track] = []
-        emitted_actors: set[int] = set()
+        emitted_actors: set[tuple[int, bool]] = set()
 
         def dispatch_due() -> None:
             remaining: list[PendingOrder] = []
@@ -931,8 +936,8 @@ class CadencePolicy:
                 if entry.due_tick > view.tick:
                     remaining.append(entry)
                     continue
-                if entry.order.actor in emitted_actors:
-                    # Never emit two orders for the same actor on the same tick.
+                if _channel(entry.order) in emitted_actors:
+                    # A stance can accompany a path or target change.
                     remaining.append(entry)
                     continue
                 reason = self._rate_limit_reason(view.tick, minute_ticks, burst_ticks)
@@ -945,7 +950,7 @@ class CadencePolicy:
                     continue
                 order = entry.order
                 emitted.append(order)
-                emitted_actors.add(order.actor)
+                emitted_actors.add(_channel(order))
                 self._dispatched += 1
                 self._effective += 1
                 self._record_effective_dispatch(
@@ -955,7 +960,7 @@ class CadencePolicy:
                     order, entry.enqueued_tick, view.tick, False, view, own_by_id
                 )
                 emitted_tracks.append(track)
-                self._in_flight = [t for t in self._in_flight if t.order.actor != order.actor]
+                self._in_flight = [t for t in self._in_flight if _channel(t.order) != _channel(order)]
                 self._in_flight.append(track)
             self._queue = remaining
 
@@ -976,7 +981,7 @@ class CadencePolicy:
             raw = tuple(self._policy(view))
             self._submitted += len(raw)
             parsed = [_normalize_order(item) for item in raw]
-            actor_counts = Counter(o.actor for o in parsed)
+            actor_counts = Counter(_channel(o) for o in parsed)
             delay_ticks = _ticks(self._config.reaction_delay_s, view.hz)
             ttl_ticks = (
                 _ticks(self._config.order_ttl_s, view.hz)
@@ -989,7 +994,7 @@ class CadencePolicy:
             )
 
             for order in parsed:
-                if actor_counts[order.actor] > 1:
+                if actor_counts[_channel(order)] > 1:
                     self._conflicts += 1
                     self._dropped_by_reason["conflict"] += 1
                     continue
@@ -1029,7 +1034,7 @@ class CadencePolicy:
                     continue
                 existing = [
                     e for e in self._queue
-                    if e.order.actor == order.actor and e.order.verb not in QUEUEABLE_VERBS
+                    if _channel(e.order) == _channel(order) and e.order.verb not in QUEUEABLE_VERBS
                 ]
                 if any(e.order == order for e in existing):
                     self._duplicates += 1
@@ -1038,7 +1043,7 @@ class CadencePolicy:
                 if existing:
                     self._queue = [
                         e for e in self._queue
-                        if not (e.order.actor == order.actor and e.order.verb not in QUEUEABLE_VERBS)
+                        if not (_channel(e.order) == _channel(order) and e.order.verb not in QUEUEABLE_VERBS)
                     ]
                     self._cancelled += len(existing)
                     self._dropped_by_reason["superseded"] += len(existing)
@@ -1349,6 +1354,8 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
                 if build_cancelled_at_tick[actor] > 0:
                     build_cancelled_at_tick[actor] -= 1
                     row["started"] += 1
+            elif verb == "stance":
+                row["started"] += 1
             elif verb == "rally":
                 if rally_at_tick[actor] > 0:
                     rally_at_tick[actor] -= 1
@@ -1414,7 +1421,7 @@ def measure_trace(events, *, hz: int, duration_ticks: int | None = None,
             _mark_started(actor)
         elif kind == "fire":
             info = pending_start.get(actor)
-            if info is not None and info[1] in ("attack", "assault"):
+            if info is not None and info[1] in ("attack", "assault", "patrol"):
                 _mark_started(actor)
         elif kind == "arrive":
             info = pending_start.get(actor)

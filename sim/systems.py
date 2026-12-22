@@ -26,6 +26,7 @@ from .harvest import Harvest
 from .livestock import Livestock
 from .fortifications import Fortifications
 from .incoming import Incoming
+from .posture import Posture, VERBS as POSTURE_VERBS
 from .shelter import Shelter, VERBS as SHELTER_VERBS
 from .objectives import OBJECTIVE_VERBS, Objectives
 from .relations import Relations, VERBS as RELATION_VERBS
@@ -53,6 +54,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "arrival": _json_dict("arrival", Arrival),
            "incoming": _json_dict("incoming", Incoming),
            "fortifications": _json_dict("fortifications", Fortifications),
+           "posture": _json_dict("posture", Posture),
            "shelter": _json_dict("shelter", Shelter),
            "aid": _json_dict("aid", Aid),
            "objectives": _json_dict("objectives", Objectives),
@@ -103,6 +105,7 @@ class Systems:
         self.arrival = self.modules.get("arrival")
         self.incoming = self.modules.get("incoming")
         self.fortifications = self.modules.get("fortifications")
+        self.posture = self.modules.get("posture")
         self.shelter = self.modules.get("shelter")
         self.objectives = self.modules.get("objectives")
         self.battlefield = self.modules.get("battlefield")
@@ -111,6 +114,7 @@ class Systems:
         self.projectiles = self.modules.get("projectiles")
         self.volley = self.modules.get("volley")
         self.verbs = frozenset((RESIGN,) if self.endgame else ()) | frozenset(
+            POSTURE_VERBS if self.posture else ()) | frozenset(
             SHELTER_VERBS if self.shelter else ()) | frozenset(
             EXCHANGE_VERBS if self.exchange else ()) | frozenset(
             RELATION_VERBS if self.relations else ()) | frozenset(
@@ -169,6 +173,8 @@ class Systems:
             if order.target not in (0, u.owner) or order.point is not None or order.item:
                 return "not_own_seat"
             return self.endgame.resign(w, u.owner)
+        if self.posture and order.verb in POSTURE_VERBS:
+            return self.posture.command(w, u, order)
         if self.shelter and order.verb in SHELTER_VERBS:
             return self.shelter.command(w, u, order)
         if self.exchange and order.verb in EXCHANGE_VERBS:
@@ -187,7 +193,9 @@ class Systems:
         return self.relations.command(w, u, order)
 
     def replaced(self, w, u, before):
-        """Another accepted command took over a trader: forfeit its route."""
+        """Forget superseded autonomous orders and obsolete trade routes."""
+        if self.posture:
+            self.posture.replaced(u, before)
         if (self.exchange and before.verb == "trade" and u.order != before
                 and u.order.verb != "trade" and u.id in self.exchange.routes):
             self.exchange.cancel(w, u)
@@ -222,11 +230,15 @@ class Systems:
             self.construction.on_death(w, u)
         if self.objectives:
             self.objectives.on_death(w, u)
+        if self.posture:
+            self.posture.remove(u.id)
         if self.timing:
             self.timing.remove(u.id)
 
     def settle(self, w):
         """Before the outcome: release, harvest decay, objective timers. Once per tick."""
+        if self.posture:
+            self.posture.settle(w)
         if self.shelter:
             self.shelter.settle(w)
         if self.harvest:

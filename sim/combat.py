@@ -5,6 +5,7 @@ from collections import defaultdict
 from math import cos, floor, hypot, sin, ulp
 
 from .map import accelerator
+from .posture import PASSIVE, STAND
 from .model import Order, Shot
 
 _Q = 1 << 28
@@ -67,16 +68,24 @@ def can_fire(a, b, sa, sb):
             and sa.minimum - 1e-8 <= separation(a, b, sa, sb) <= sa.reach + 1e-8)
 
 
-def _target(w, u, spec):
+def _target(w, u, spec, reactions=None):
     p = w.players[u.owner]
     if u.order.verb == "attack":
         return w.units.get(u.order.target) if u.order.target in p.visible else None
-    if not armed(u, spec):
+    if not armed(u, spec) or reactions and reactions.stance(u) == PASSIVE:
         return None
+    fixed = u.order.verb == "guard" or reactions and reactions.stance(u) == STAND
     if u.focus in p.visible:
         target = w.units.get(u.focus)
-        if target and (u.order.verb == "assault" or can_fire(u, target, spec, w.spec(target))):
-            return target
+        if target and not reactions:
+            if u.order.verb == "assault" or can_fire(u, target, spec, w.spec(target)):
+                return target
+        elif target and not target.inside and not w.allied(u.owner, target.owner):
+            them = w.spec(target)
+            shooting = can_fire(u, target, spec, them)
+            if ((shooting or not fixed and can_target(spec, them))
+                    and reactions.within(u, target, shooting)):
+                return target
     best = None
     score = None
     for key in p.visible:
@@ -85,7 +94,9 @@ def _target(w, u, spec):
             continue
         them = w.spec(other)
         dist = separation(u, other, spec, them)
-        if u.order.verb == "guard":
+        if reactions and not reactions.within(u, other, spec.minimum <= dist <= spec.reach):
+            continue
+        if fixed:
             if not spec.minimum - 1e-8 <= dist <= spec.reach + 1e-8:
                 continue
         elif dist > max(spec.sight, spec.reach):
@@ -198,10 +209,16 @@ def plan(w, u, moves, committed):
     if order.verb == "move":
         travel(w, u, order.point, 0., moves)
         return
-    target = _target(w, u, spec)
+    systems = getattr(w, "systems", None)
+    reactions = systems.posture if systems and order.verb != "attack" else None
+    target = _target(w, u, spec, reactions)
     if not target:
         u.windup = u.aiming = u.focus = 0
-        if order.verb == "assault":
+        if reactions and u.id in reactions.anchors:
+            travel(w, u, reactions.anchors[u.id], 0., moves, post=True)
+        elif order.verb == "patrol":
+            travel(w, u, reactions.destination(u), 0., moves, post=True)
+        elif order.verb == "assault":
             travel(w, u, order.point, 0., moves)
         elif order.verb == "attack":
             # A vanished object gives no remote position or death information.
@@ -219,10 +236,14 @@ def plan(w, u, moves, committed):
     if not armed(u, spec):
         u.aiming = u.windup = 0
         return
+    mobile = spec.speed and order.verb != "guard" and not (
+        reactions and reactions.stance(u) == STAND)
     d = separation(u, target, spec, them)
     if d < spec.minimum - 1e-8 or d > spec.reach + 1e-8:
         u.aiming = u.windup = 0
-        if spec.speed and order.verb != "guard":
+        if mobile:
+            if reactions:
+                reactions.pursuing(u)
             if d < spec.minimum - 1e-8:
                 dx, dy = u.x-target.x, u.y-target.y
                 length = hypot(dx, dy)
@@ -239,15 +260,16 @@ def plan(w, u, moves, committed):
         u.windup = w.tick + w.ticks(spec.windup)
     if w.tick >= max(u.ready, u.windup):
         committed.append((u, target, spec, them))
-    elif spec.speed and order.verb != "guard" and previous is not None:
-        systems = getattr(w, "systems", None)
+    elif mobile and previous is not None:
         # No sliding through the actual wind-up. Tracking during reload is allowed.
         if not (systems and systems.timing and
                 max(u.ready, u.windup) - w.tick <= w.ticks(spec.windup)):
+            if reactions and previous != target.pos:
+                reactions.pursuing(u)
             _pursue(w, u, target, spec, them, previous, d, moves)
 
 
-def travel(w, u, dest, stop, moves):
+def travel(w, u, dest, stop, moves, *, post=False):
     """Plan movement, applying no state change to other units until the barrier."""
     spec = w.spec(u)
     routes = w.routes[u.owner]
@@ -257,7 +279,7 @@ def travel(w, u, dest, stop, moves):
     # frames, even before A* considers candidate paths.
     if not stop and axis and dest[0] == int(dest[0]) and dest[0] > 0:
         dest = (dest[0] + axis / (1 << 28), dest[1])
-    if u.order.verb == "assault" and not stop and not routes.allows(dest, spec.medium):
+    if (post or u.order.verb == "assault") and not stop and not routes.allows(dest, spec.medium):
         # An attack-move denotes an area. Buildings may have appeared at the
         # ordered point since it was last scouted. Pure moves stay exact.
         nearby = routes.around(dest, 5, spec.medium, facing=facing)
@@ -271,7 +293,9 @@ def travel(w, u, dest, stop, moves):
     if distance <= stop + 1e-8 or (arrival and arrival.reached(w, u, spec, dest, routes, distance)):
         if arrival and original != dest:
             arrival.perimeter += 1
-        if u.order.verb in ("move", "assault", "attack"):
+        if post:
+            w.systems.posture.arrived(w, u)
+        elif u.order.verb in ("move", "assault", "attack"):
             w.event("arrive", u.id, pos=u.pos)
             u.assign(Order(u.id, "guard" if u.order.verb == "assault" else "idle"))
         return

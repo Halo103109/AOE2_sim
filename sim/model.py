@@ -169,6 +169,16 @@ class ProjectileOwn(Own):
 
 
 @dataclass(frozen=True, slots=True)
+class StanceOwn(Own):
+    stance: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class StanceProjectileOwn(ProjectileOwn):
+    stance: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class View:
     tick: int
     hz: int

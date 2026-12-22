@@ -99,11 +99,13 @@ def prepare(view, batch, maximum):
             raise ValueError("gather requires a known resource handle")
         if o.verb in ("finish", "board", "renew") and o.target not in own:
             raise ValueError("expected an own target")
-        if o.verb in ("move", "assault", "build") and o.point is None:
+        if o.verb in ("move", "assault", "patrol", "build") and o.point is None:
             raise ValueError(f"{o.verb} requires a point")
         if o.verb in ("train", "research", "build") and not o.item:
             raise ValueError(f"{o.verb} requires an item")
         # Module verbs address seats by public seat number and stations by local handle.
+        if o.verb == "stance" and (o.target not in range(4) or o.point is not None or o.item):
+            raise ValueError("stance requires a setting from 0 to 3")
         if o.verb == "resign" and (o.target not in (0, view.owner) or o.point is not None
                                    or o.item):
             raise ValueError("resign may only name this seat")

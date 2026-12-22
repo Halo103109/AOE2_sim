@@ -11,9 +11,9 @@ from dataclasses import asdict, fields
 from math import ceil, floor
 from random import Random
 
-from . import combat, economy
+from . import combat, economy, posture
 from .map import Grid, accelerator
-from .model import IncomingView, LivestockIncomingView, ProjectileOwn
+from .model import IncomingView, LivestockIncomingView, ProjectileOwn, StanceOwn, StanceProjectileOwn
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
@@ -371,6 +371,8 @@ class World:
 
         weapons = self.systems.projectiles if self.systems else None
 
+        reactions = self.systems.posture if self.systems else None
+
         def own_unit(u):
             info = (u.id, u.kind, self._carried_pos(u), u.hp, public_order(u), u.ready, u.inside,
                     u.capacity_used, not u.builders_needed, tuple(j.item for j in u.queue),
@@ -378,7 +380,11 @@ class World:
             if weapons and self.spec(u).projectile:
                 weapon = weapons.weapon(u.kind)
                 if weapon:
+                    if reactions:
+                        return StanceProjectileOwn(*info, weapon.leads(p.techs), reactions.stance(u))
                     return ProjectileOwn(*info, projectile_lead=weapon.leads(p.techs))
+            if reactions:
+                return StanceOwn(*info, reactions.stance(u))
             return Own(*info)
 
         own = tuple(own_unit(u) for u in self.units.values() if u.owner == owner)
@@ -479,11 +485,12 @@ class World:
         # A typed transfer uses an already built market as proof of access.
         # It debits immediately and installs no persistent unit task. Multiple
         # resources can be sent through that same market in one PER scan.
-        # Building settings are independent of a production or release order.
+        # Unit and building settings are independent of the primary order.
         # Two writes to the same setting still conflict at this boundary.
         def channel(owner, order):
             setting = self.systems and (
-                self.systems.shelter and order.verb == "hold_inside"
+                self.systems.posture and order.verb == "stance"
+                or self.systems.shelter and order.verb == "hold_inside"
                 or self.construction and self.construction.independent_rally and order.verb == "rally")
             return owner, order.actor, order.verb if setting else ""
 
@@ -590,7 +597,8 @@ class World:
                 economy.plan(self, u, moves)
             elif self.systems is not None and u.order.verb in self.systems.planned:
                 self.systems.plan(self, u, moves)
-            elif u.order.verb != "idle":
+            elif (u.order.verb != "idle"
+                  or self.systems and self.systems.posture and posture.eligible(self.spec(u))):
                 combat.plan(self, u, moves, committed)
         combat.move(self, moves)
         combat.release(self, committed)

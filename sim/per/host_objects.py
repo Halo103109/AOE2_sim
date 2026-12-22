@@ -406,6 +406,15 @@ class Objects:
                 f.approximate("object:unknown-language-id")
                 return -1
             if field in (21, 24, 25):
+                if self.posture and field != 24:
+                    if public:
+                        f.approximate("contact:unknown-posture")
+                        return 0
+                    if field == 21:
+                        pending = self.stance_updates.get(u.id)
+                        return pending.target if pending else getattr(u, "stance", 0)
+                    current = self.bank.sent.get(u.id) or order
+                    return int(current is not None and current.verb == "patrol")
                 pose = self.poses.get(self.handle(u), (-1, 0, 0))
                 return pose[{21: 1, 24: 0, 25: 2}[field]]
             if field == 55:

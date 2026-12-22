@@ -184,6 +184,7 @@ CONSTANTS = {
     "projectile-town-center": 0, "projectile-castle": 1, "projectile-watch-tower": 2,
     "projectile-bombard-tower": 3, "projectile-ship": 4, "projectile-siege": 5,
     "projectile-fortification": 6, "projectile-any": 7,
+    "object-data-attack-stance": 21, "object-data-formation-id": 24, "object-data-patrolling": 25,
     "object-data-ballistics": 70, "object-data-action": 5, "object-data-order": 6, "object-data-target": 7,
     "object-data-target-id": 23, "object-data-tasks-count": 32,
     "object-data-target-time": 63, "object-data-action-time": 22, "object-data-locked": 29,

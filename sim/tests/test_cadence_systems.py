@@ -99,11 +99,12 @@ def _all_systems_scenario(*, victory="conquest", locked_teams=False, resign_allo
 
 
 class CadenceSystemsCoverageTests(unittest.TestCase):
-    def test_verb_registry_matches_all_seven_systems(self):
+    def test_verb_registry_matches_all_systems(self):
         self.assertEqual(set(SYSTEM_MODULE_VERBS), set(SYSTEMS))
         self.assertTrue(BASE_VERBS.isdisjoint(SYSTEM_VERBS))
         self.assertEqual(ALL_VERBS, BASE_VERBS | SYSTEM_VERBS)
-        self.assertEqual(len(SYSTEM_VERBS), 25)
+        self.assertEqual(SYSTEM_MODULE_VERBS["posture"], {"patrol", "stance"})
+        self.assertEqual(len(SYSTEM_VERBS), 27)
 
     def test_unlimited_mode_is_transparent_on_systems_session(self):
         cfg = _all_systems_scenario()

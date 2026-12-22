@@ -4,6 +4,7 @@ from __future__ import annotations
 from math import dist
 
 from ..model import Order
+from ..posture import eligible
 from ..rules import producers
 from .host_catalog import RES
 from .host_objects import Node, owner
@@ -235,9 +236,23 @@ class Orders:
             if not self.grid.contains(point) or not spec.speed:
                 return False
             if action == 2:
+                if self.posture:
+                    if not eligible(spec):
+                        return False
+                    return (b.sent.get(u.id) == Order(u.id, "patrol", point=point)
+                            or b.send(u, "patrol", point=point))
                 f.approximate("order:patrol-outbound")
-            return b.send(u, "assault" if action in (2, 19) else "move", point=point)
+            verb = "assault" if action in (2, 19) else "move"
+            return (self.posture and b.sent.get(u.id) == Order(u.id, verb, point=point)
+                    or b.send(u, verb, point=point))
         raise ScriptError(f"unsupported direct action {action}")
+
+    def set_stance(self, u, stance):
+        if stance not in range(4):
+            raise ScriptError(f"unsupported attack stance {stance}")
+        if (not isinstance(u, Node) and u.id in self.own and u.finished and not u.inside
+                and eligible(self.bank.types[u.kind])):
+            self.stance_updates[u.id] = Order(u.id, "stance", stance)
 
     def command(self, f, op, a):
         by_object = op == "up-target-objects"
@@ -277,6 +292,9 @@ class Orders:
             for u in actors:
                 self.request(f, "research" if tech else "train", code, actor=u.id)
             return
+        if self.posture and action == 18:
+            # Stance/formation only. No destination or remote is needed.
+            by_object = False
         if by_object and f.num(a[0]) == 1:
             # Option one uses the current target, even if the remote list
             # contains other objects. A stale selection never falls back.
@@ -295,7 +313,13 @@ class Orders:
                 point = self.destination(f, a[0])
         for i, u in enumerate(actors):
             h = self.handle(u)
-            if formation >= 0 or stance >= 0 or action == 2:
+            if self.posture:
+                if stance != -1:
+                    self.set_stance(u, stance)
+                if formation >= 0:
+                    f.approximate("order:formation-unmodeled")
+                    self.poses[h] = (formation, 0, 0)
+            elif formation >= 0 or stance >= 0 or action == 2:
                 f.approximate("order:posture-unmodeled")
                 previous = self.poses.get(h, (-1, 0, 0))
                 self.poses[h] = (previous[0] if formation < 0 else formation,
@@ -344,10 +368,17 @@ class Orders:
             elif option:
                 f.approximate("order:garrison-policy")
         elif op == "up-set-attack-stance":
-            f.approximate("order:posture-unmodeled")
-            for h in self.entries[1]:
-                old = self.poses.get(h, (-1, 0, 0))
-                self.poses[h] = old[0], f.value(*a[-2:]), old[2]
+            stance = f.value(*a[-2:])
+            if self.posture:
+                code = f.num(a[0])
+                for u in self.view.own:
+                    if self.matches(f, u, code):
+                        self.set_stance(u, stance)
+            else:
+                f.approximate("order:posture-unmodeled")
+                for h in self.entries[1]:
+                    old = self.poses.get(h, (-1, 0, 0))
+                    self.poses[h] = old[0], stance, old[2]
         elif op in ("up-reset-building", "up-reset-unit"):
             code = f.value(*a[-2:])
             for u in self.view.own:
