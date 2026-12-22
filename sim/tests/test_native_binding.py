@@ -138,6 +138,9 @@ class NativeContextTests(unittest.TestCase):
         self.assertIsNone(mod.current())
 
     def test_path_validation_rejects_relative_bare_unc_and_invalid(self):
+        # Join verbatim: os.path.abspath truncates at NUL on some Windows Pythons (e.g. 3.11.2).
+        nul_path = os.path.join(os.getcwd(), "bad\x00lib.so")
+        self.assertIn("\x00", nul_path)
         bad_values = [
             "",
             "libaoes.so",
@@ -147,7 +150,7 @@ class NativeContextTests(unittest.TestCase):
             "~/libaoes.so",
             "//server/share/libaoes.so",
             "\\\\server\\share\\aoes.dll",
-            _fake_path("bad\x00lib.so"),
+            nul_path,
         ]
         with patch("ctypes.CDLL") as cdll:
             for bad in bad_values:

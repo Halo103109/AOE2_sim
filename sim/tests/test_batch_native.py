@@ -417,8 +417,11 @@ class BatchNativeMultiprocessTests(_BatchNativeTestCase):
 
     def test_invalid_library_fails_early_in_parent_without_spawning_workers(self):
         jobs = [_arena_job()]
+        # Join verbatim: os.path.abspath truncates at NUL on some Windows Pythons (e.g. 3.11.2).
+        nul_path = os.path.join(os.getcwd(), "bad\x00.so")
+        self.assertIn("\x00", nul_path)
         for bad in ("", "libaoes.so", "./libaoes.so", "//server/share/lib.so", "\\\\server\\share\\lib.dll",
-                    _fake_path("bad\x00.so")):
+                    nul_path):
             with patch("sim.native.ctypes.CDLL") as cdll, \
                  patch("sim.batch.ProcessPoolExecutor") as pool_cls:
                 with self.assertRaises(ValueError):
