@@ -1,7 +1,7 @@
 """Bind expanded scripts to the public view of one seat in a simulation."""
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
 
 from ..match import openings
 from ..model import View
@@ -45,6 +45,16 @@ class HostController:
         self.name = "host-" + script.digest[:12]
         self.names, self.civilizations = {}, {}
         self.reset()
+
+    def __deepcopy__(self, memo):
+        # Types and technologies in a derived profile are frozen Specs. Copy
+        # the six containers, keeping mutable state (including the VM) private.
+        other = object.__new__(type(self))
+        memo[id(self)] = other
+        if self._profile is not None:
+            memo[id(self._profile)] = tuple(copy(part) for part in self._profile)
+        other.__dict__ = deepcopy(self.__dict__, memo)
+        return other
 
     def reset(self):
         self.machine = Machine(self.script, seat=self.seat.ids[self.seat.owner], seed=self.seed,

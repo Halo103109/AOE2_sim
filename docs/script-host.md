@@ -53,6 +53,36 @@ python -B -E -S -m sim.per.host probe PACKAGE drs/gamedata_x2/PromiDE.per2 --per
 - `manager/gather` 是扫描间的分配，`helper/gather` 是扫描末的分配，`gather` 才是脚本直接请求。三者各自计数。报告中的 `livestock_orders` 是已接单命令的子集，`livestock_prepared` 是本席实际开始准备的目标数量。`harvest_drawn_by_source` 统计按来源从资源点取走的原料，特殊产率转换和在途货物会使它与入库量不同。
 - 开启上述模块不会把近似服务升级为实机等价。核对原包时固定脚本、种子和初始库存，分别测试两个开关，检查脚本发令、采集和实际入库。默认均关闭。
 
+### 多席同局及可复现恢复
+
+`sim.per.host_match.ScriptMatch` 直接使用现有 `sim.session.Session`，按席位在加载前生成条件。每席有独立的 PER 寄存器、定时器、XS 全局变量和随机状态。必须明确指定所有脚本、人工输入和留空席位，不会自动切换到内置策略。所有活跃席位基于同一时刻的各自视图提交命令。如某席解析、扫描、参数校验或引擎结算失败，整步保持原样。使用者提供自己有权使用的输入，模拟器不包含教师脚本。
+
+以下例子在两个真人席位组队对一个脚本的场景下提交两组空命令，模拟人工输入的接口。换成实际输入时只用各自 `observe` 得到的对象编号。将 `cfg` 换成四席队伍表、提供对应的四份 `Package` 并去掉 `humans`，即可用 `run(until_tick)` 推进无人值守的检查。
+
+```python
+from sim.match import Match
+from sim.per import host_restart
+from sim.per.host_match import Package, Schedule, ScriptMatch
+from sim.per.sources import MappingSource
+
+source = MappingSource({"demo.per": b"(defrule (true) => (train villager) (disable-self))"})
+cfg = Match(teams=(1, 1, 2), limit_s=90)
+root = ScriptMatch(cfg, {3: Package(source, "demo.per")}, humans=(1, 2),
+                   seed=11, schedule=Schedule(every=2))
+game = root.fork()
+while game.turn.tick < 54:
+    game.step({k: [] for k in game.required})
+assert game.report()["scripts"]["3"]["completed"]["trained/villager"] == 1
+copy = host_restart.loads(root, host_restart.dumps(game))
+assert copy.report() == game.report()
+```
+
+- `Package` 接受本机的 `Directory`、固定摘要的 `Archive` 或内存输入。每席可单独提供 `defines`、`per_root`、`xs_root` 和文明。地图与难度条件须与目标场景匹配，条件标签不会替换地形生成器。`numbers` 映射脚本玩家号到模拟器席位。用 `idle` 显式保留无策略的对照席。
+- 调度以 tick 计。使用 `schedules={2: Schedule(every=3)}` 可给第 2 席单独设置频率。`step` 推进到最近的扫描或派工时刻，允许指定更短的步长。每步区间左闭右开，2 Hz 下从 0 走到第 120 tick、每 2 tick 扫描一次时共扫描 60 次。单席 `probe` 还会在终点扫描一次。两者不可直接比较订单数。
+- `frame(k)` 是本席的最新观察、命令和回执，`report()` 仅供裁判检查。报告把脚本、辅助派工与牲畜移动分开统计。只要开启已命名的近似服务，就要同时检查 `approximation_tags`、`blocked` 与 `rejected`。超时只记录为未决。
+- `fork()` 在内存中分叉，继续运行时不重做前缀。`host_restart.save(game, path)` 创建一个本地文件并返回摘要，已有同名文件会拒绝写入。传给 `host_restart.load(root, path, expected=摘要)` 的 `root` 必须是使用相同可信输入构造的全新会话。恢复包只包含输入摘要、外部人工席的命令、步长与校验信息，不会自行打开脚本路径。恢复要从开局重新执行并对照世界、各席内部状态和命令摘要，耗时随前缀增长。它不能代替生产用的低延迟进程快照。人工席的操作属于私有数据，默认不落盘。
+- 目前对手科技受益标志缺失时，严格模式停止，诊断模式记录标签并给出保守的 0。本席显式攻击同一可见目标的时长按采样时刻近似，目标变更和失去视野后清空。不能从这些值判断真实引擎的自动攻击时序。
+
 ### 用席位表生成编译条件
 
 建议传入 `--roster`，按场景生成与全局人数、队伍人数、盟友、敌人、真人席位、玩家编号、时代、人口上限和文明有关的条件。推导规则参考 [AIREF 编译条件表](https://airef.github.io/tables/load-if.html)。当前没有穷举地图、资源和胜利条件。用 `--define` 补充已知值。示例使用 1v1 的第 1 席，生成 16 项显式及自动条件。

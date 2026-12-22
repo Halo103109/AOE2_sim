@@ -12,8 +12,15 @@ from .host_orders import Orders
 from .language import ScriptError
 
 
+_MODULES = (Points, Economy, Facts, Events, Objects, Search, Orders)
+# Preserve first matching module, including commands valid in both positions.
+_DISPATCH = {(fact, op): (module, width)
+             for module in reversed(_MODULES) for fact in (False, True)
+             for op, width in (module.facts if fact else module.actions).items()}
+
+
 class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
-    modules = (Points, Economy, Facts, Events, Objects, Search, Orders)
+    modules = _MODULES
 
     def __init__(self, scan, controller):
         self.scan, self.view, self.seat = scan, scan.view, scan.seat
@@ -93,10 +100,10 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
 
     def invoke(self, f, row, fact):
         op, *a = row
-        for module in self.modules:
-            widths = module.facts if fact else module.actions
-            if op in widths:
-                if len(a) != widths[op]:
-                    raise ScriptError(f"expected {widths[op]} operands, received {len(a)}")
-                return module.execute(self, f, op, a)
-        raise ScriptError("unknown operation or unsupported position")
+        handler = _DISPATCH.get((fact, op))
+        if handler is None:
+            raise ScriptError("unknown operation or unsupported position")
+        module, width = handler
+        if len(a) != width:
+            raise ScriptError(f"expected {width} operands, received {len(a)}")
+        return module.execute(self, f, op, a)

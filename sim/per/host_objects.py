@@ -288,6 +288,27 @@ class Objects:
                         return self.catalog.ids["dock"]
                     return self.catalog.ids[("mill", "lumber_camp", "mining_camp", "mining_camp")[resource]]
                 return resource
+            if field == 63:
+                if public:
+                    f.approximate("contact:unknown-target-time")
+                    return -2
+                since = self.mem["attack_since"].get((u.id, order.target))
+                if since is None:
+                    return -2
+                f.approximate("object:sampled-target-time")
+                return f.ms-since
+            if 64 <= field <= 69:
+                # These fields are booleans. Do not substitute an out-of-domain
+                # sentinel into scripts performing arithmetic on the indicator.
+                tech = ("heresy", "faith", "redemption", "atonement", "theocracy", "spies")[field-64]
+                if public:
+                    f.approximate("contact:unknown-tech:"+tech)
+                    return 0
+                if tech not in self.bank.techs:
+                    f.approximate("object:unmodeled-tech:"+tech)
+                    return 0
+                f.approximate("object:tech-beneficiary:"+tech)
+                return int(tech in self.view.techs)
             if field == 72:
                 f.approximate("object:unknown-language-id")
                 return -1

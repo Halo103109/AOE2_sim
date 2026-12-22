@@ -1,0 +1,251 @@
+"""Atomic PER/XS seats over sim.session. An engineering harness, never a trainer.
+
+Packages are supplied by the caller. No seat can select a native policy by
+mistake. A match step is a half-open time interval [tick, tick + ticks).
+"""
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Mapping
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from ..match import Match, openings
+from ..rules import digest, integer
+from ..session import Limits, Session
+from ..session.orders import seat_list
+from .host_catalog import Catalog
+from .host_controller import for_match
+from .host_restart import machine_digest
+from .host_scenario import load_for_match
+from .language import ScriptError
+
+
+@dataclass(frozen=True, slots=True)
+class Package:
+    """A local source and its entry, before per-seat conditional expansion."""
+    source: Any
+    entry: str
+    per_root: str = ""
+    xs_root: str = ""
+    defines: tuple[str, ...] = ()
+    civ: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Schedule:
+    every: int = 2
+    budget: int = 3_000_000
+    allow_approximate: bool = False
+    auto_gather: bool = False
+    between_scans: bool = False
+    batch_misses: bool = True
+
+    def __post_init__(self):
+        integer(self.every, 1)
+        if integer(self.budget, 1) > 4_000_000:
+            raise ValueError("invalid PER instruction budget")
+        if any(type(x) is not bool for x in (self.allow_approximate, self.auto_gather,
+                                               self.between_scans, self.batch_misses)):
+            raise ValueError("expected boolean scheduling options")
+        if self.between_scans and (not self.auto_gather or self.every < 2):
+            raise ValueError("worker pass requires auto_gather and a gap between scans")
+
+
+def _hold(view):
+    return ()
+
+
+class _Policy:
+    """Session deep-copies this callable before each simultaneous step."""
+    def __init__(self, controller, schedule):
+        self.ai = controller
+        self.schedule = schedule
+        self.scans = self.steps = self.calls = self.manager_passes = 0
+        self.accepted, self.rejected, self.blocked = Counter(), Counter(), Counter()
+        self.maximum_steps = 0
+        self.assisted = {}
+        self.workers = Counter()
+        self.first_blocked = None
+
+    def __call__(self, view):
+        self.assisted = {}
+        try:
+            if view.tick % self.schedule.every:
+                if not self.schedule.between_scans:
+                    return ()
+                orders = self.ai.allocate_idle(view)
+                self.manager_passes += 1
+                self.assisted = {o.actor: "manager/" for o in orders}
+                return orders
+            orders = self.ai(view)
+        except ScriptError as exc:
+            raise ScriptError(f"seat {view.owner}, tick {view.tick}: {exc}") from exc
+        self.scans += 1
+        self.steps += self.ai.steps
+        self.maximum_steps = max(self.maximum_steps, self.ai.steps)
+        self.calls += self.ai.xs_calls
+        self.workers.update(u.order.verb for u in view.own
+                            if u.finished and self.ai.rules.types[u.kind].gathers)
+        self.blocked.update(reason for _, _, reason in self.ai.blocked)
+        if self.first_blocked is None and self.ai.blocked:
+            self.first_blocked = [view.tick, *self.ai.blocked[0]]
+        self.assisted = {actor: "helper/" for actor in self.ai.assisted}
+        return orders
+
+    def record(self, frame):
+        for order, receipt in zip(frame.orders, frame.receipts, strict=True):
+            name = self.assisted.get(order.actor, "") + order.verb
+            if order.item:
+                name += "/" + order.item
+            if order.actor < 0:
+                name = "livestock/" + name
+            if receipt.accepted:
+                self.accepted[name] += 1
+            else:
+                self.rejected[name+"/"+receipt.reason] += 1
+
+    def report(self):
+        state = self.ai.state
+        return dict(scans=self.scans, manager_passes=self.manager_passes, steps=self.steps,
+                    maximum_steps=self.maximum_steps, xs_calls=self.calls,
+                    xs_default_reads=state.xs.default_reads, accepted=dict(self.accepted),
+                    rejected=dict(self.rejected), blocked=dict(self.blocked),
+                    first_blocked=deepcopy(self.first_blocked), worker_observations=dict(self.workers),
+                    approximation_tags=dict(Counter(x.split(":")[0] for x in state.approximations)),
+                    trace_digest=state.trace.chain.hex(), machine_digest=machine_digest(self.ai))
+
+
+class ScriptMatch:
+    """A trusted referee. Only a frozen View is given to a script callback."""
+
+    def __init__(self, config: Match, packages: Mapping[int, Package], *,
+                 humans=(), idle=(), numbers=None, catalog=None, book=None,
+                 seed=0, reverse=False, schedule=Schedule(), schedules=None, limits=Limits()):
+        if not isinstance(config, Match) or not isinstance(packages, Mapping) or not packages:
+            raise ValueError("expected a match with at least one script package")
+        if type(reverse) is not bool or not isinstance(schedule, Schedule):
+            raise ValueError("invalid match options")
+        integer(seed)
+        players = set(range(1, len(config.teams)+1))
+        scripts = seat_list(packages, players)
+        humans = seat_list(humans, players - set(scripts))
+        idle = seat_list(idle, players - set(scripts) - set(humans))
+        if set(scripts) | set(humans) | set(idle) != players:
+            raise ValueError("every seat must be explicitly scripted, human, or idle")
+        schedules = {} if schedules is None else schedules
+        if not isinstance(schedules, Mapping):
+            raise TypeError("schedules must map script seats to Schedule instances")
+        seat_list(schedules, scripts)
+        book = openings(book)
+        catalog = catalog or Catalog()
+        policies = {owner: _hold for owner in idle}
+        identities = {}
+        for owner in scripts:
+            pkg, spec = packages[owner], schedules.get(owner, schedule)
+            if not isinstance(pkg, Package) or not isinstance(spec, Schedule):
+                raise TypeError("expected Package and Schedule")
+            scenario = dict(humans=humans, numbers=numbers, civ=pkg.civ)
+            try:
+                program = load_for_match(pkg.source, pkg.entry, config, owner, per_root=pkg.per_root,
+                                         xs_root=pkg.xs_root, defines=pkg.defines, **scenario)
+                ai = for_match(program, config, owner, book=book, catalog=catalog, seed=seed,
+                               reverse=reverse, budget=spec.budget, allow_approximate=spec.allow_approximate,
+                               auto_gather=spec.auto_gather, batch_misses=spec.batch_misses, **scenario)
+            except ScriptError as exc:
+                raise ScriptError(f"seat {owner} before first scan: {exc}") from exc
+            policies[owner] = _Policy(ai, spec)
+            identities[str(owner)] = dict(script=program.digest, files=len(program.files),
+                                          defines=sorted(program.defines), rules=len(program.rules),
+                                          schedule=asdict(spec), player=ai.seat.ids[owner], civ=ai.seat.civ)
+        self._game = Session.match(config, seed=seed, reverse=reverse, interval=1,
+                                   manual=humans, policies=policies, rules=catalog.rules, book=book,
+                                   limits=limits)
+        self._scripts = scripts
+        self._limits = limits
+        self._identity = dict(scenario=asdict(config), seed=seed, reverse=reverse, humans=humans, idle=idle,
+                              numbering=sorted((numbers if numbers is not None else
+                                                {p: p for p in players}).items()),
+                              engine_rules=catalog.rules.fingerprint, catalog=catalog.digest,
+                              opening=digest(book), scripts=identities, initial=self._game.checksum)
+        self._input_digest = digest(self._identity)
+
+    @property
+    def turn(self):
+        return self._game.turn
+
+    @property
+    def done(self):
+        return self._game.done
+
+    @property
+    def required(self):
+        """Active seats for which step() requires explicit external batches."""
+        return self._game.required
+
+    def observe(self, seat):
+        return self._game.observe(seat)
+
+    def frame(self, seat):
+        return self._game.frame(seat)
+
+    def fork(self):
+        """Independent simulation, RNG streams, PER registers, XS arrays and history."""
+        return deepcopy(self)
+
+    def _policy(self, seat):
+        return self._game._policies[seat]
+
+    @property
+    def interval(self):
+        """Advance only as far as the next required script or worker pass."""
+        gaps = []
+        for seat in self._scripts:
+            if seat not in self._game.active:
+                continue
+            cfg = self._policy(seat).schedule
+            gaps.append(1 if cfg.between_scans else cfg.every-self.turn.tick % cfg.every)
+        return min(gaps, default=1)
+
+    def step(self, orders=None, *, ticks=None):
+        gap = self.interval
+        ticks = gap if ticks is None else integer(ticks, 1)
+        if ticks > gap:
+            raise ValueError("step would skip a scheduled scan")
+        active = self._game.active
+        turn = self._game.step(orders, ticks=ticks)
+        for owner in self._scripts:
+            if owner in active:
+                self._policy(owner).record(self.frame(owner))
+        return turn
+
+    def run(self, until_tick):
+        """Run an unattended interval up to a tick boundary or a natural terminal."""
+        integer(until_tick, self.turn.tick)
+        if until_tick > self._limits.ticks:
+            raise ValueError("tick budget exceeded")
+        if self.required and until_tick > self.turn.tick:
+            raise ValueError("supply external orders with step()")
+        while not self.done and self.turn.tick < until_tick:
+            self.step(ticks=min(self.interval, until_tick-self.turn.tick))
+        return self.turn
+
+    def report(self):
+        """Aggregate, referee-only diagnostics. Never feed this to a seat."""
+        game = self._game
+        completed = {k: Counter() for k in self._scripts}
+        for event in game._world.events:
+            k, kind = event.get("owner"), event["event"]
+            if k in completed and kind in ("trained", "constructed", "researched"):
+                completed[k][kind+"/"+event.get("kind_name", event.get("item", ""))] += 1
+        rows = {}
+        for k in self._scripts:
+            row = self._policy(k).report()
+            view = game.observe(k)
+            row.update(stock=view.stock, age=view.age, population=view.pop, completed=dict(completed[k]),
+                       accounts={name: tuple(v) for name, v in game._world.players[k].totals.items()})
+            rows[str(k)] = row
+        return dict(schema="sim.per.match.v1", training_eligible=False, turn=asdict(game.turn),
+                    inputs=deepcopy(self._identity), input_digest=self._input_digest,
+                    session_digest=game.checksum, scripts=rows)

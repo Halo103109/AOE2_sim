@@ -166,6 +166,7 @@ class Frame:
     def __init__(self, machine, ms, service):
         self.script = machine.script
         self.symbols = machine.resolved
+        self._literals = {}
         self.state = deepcopy(machine.state)
         self.state.ms = ms
         self.seat = self.state.seat
@@ -192,7 +193,11 @@ class Frame:
         return self.symbols.get(token, token)
 
     def num(self, token):
-        token = self.resolve(token)
+        cached = self._literals.get(token)
+        if cached is not None:
+            return cached
+        raw = token
+        token = self.resolve(raw)
         if token == "my-player-number":
             return self.seat
         if token in _CORE:
@@ -206,7 +211,11 @@ class Frame:
         if self.service is not None and re.fullmatch(r"[0-9]{1,9}-[a-z][a-z0-9-]*", token):
             self.approximate("number:numeric-prefix")
             return integer(token.split("-", 1)[0])
-        return integer(token)
+        value = integer(token)
+        # Cache only plain literals during this scan. Player tokens, dynamic
+        # constants and diagnostic coercions still take their original path.
+        self._literals[raw] = value
+        return value
 
     def key(self, token):
         return address(self.num(token))

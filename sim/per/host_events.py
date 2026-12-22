@@ -58,6 +58,13 @@ class Events:
         return "death-match" in defines
 
     def prepare_events(self, f):
+        # Observe target changes only at the script's own scan cadence.
+        previous = self.mem.get("attack_since", {})
+        visible = {u.id for u in self.view.visible}
+        self.mem["attack_since"] = {
+            (u.id, u.order.target): previous.get((u.id, u.order.target), f.ms)
+            for u in self.view.own if u.order.verb == "attack" and u.order.target in visible
+        }
         hp = self.mem.get("hp", {})
         hurt = [u for u in self.view.own if u.hp < hp.get(u.id, u.hp)]
         self.mem["hp"] = {u.id: u.hp for u in self.view.own}

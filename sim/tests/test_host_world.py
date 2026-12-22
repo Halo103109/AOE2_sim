@@ -88,6 +88,50 @@ class WorldTests(TestCase):
         w.spawn(5, "villager", (6.5, 10.5))
         self.assertFalse(ai(w.observe(5)))
 
+    def test_time_on_target_is_per_actor_and_clears_on_contact_loss(self):
+        ai, w, _ = self.make("""
+          (defrule (true) =>
+            (up-full-reset-search) (up-find-local c: archer c: 1)
+            (up-set-target-object 1 c: 0)
+            (up-get-object-data object-data-target-time 81))""", "", n=2, allow_approximate=True)
+        uid = w.spawn(5, "archer", (15.5, 11.5))
+        v = w.observe(5)
+        ai(v)
+        self.assertEqual(ai.goals[81], -2)
+        self.assertNotIn("object:sampled-target-time", ai.state.approximations)
+        def snapshot(tick, target):
+            actors = tuple(replace(u, order=Order(uid, "attack", target=target)) if u.id == uid else u
+                           for u in v.own)
+            return replace(v, tick=tick, own=actors)
+        first, second = (c.id for c in v.visible if c.kind == "skirmisher")
+        ai(snapshot(1, first))
+        self.assertEqual(ai.goals[81], 0)
+        ai(snapshot(1+v.hz, first))
+        self.assertEqual(ai.goals[81], 1000)
+        ai(snapshot(2+v.hz, second))
+        self.assertEqual(ai.goals[81], 0)
+        ai(replace(snapshot(3+v.hz, second), visible=(), memory=v.visible))
+        self.assertEqual(ai.goals[81], -2)
+        self.assertIn("object:sampled-target-time", ai.state.approximations)
+
+    def test_public_contacts_do_not_grant_access_to_private_techs(self):
+        body = """
+          (defrule (true) =>
+            (up-full-reset-search) (set-strategic-number sn-focus-player-number 2)
+            (up-find-remote c: skirmisher-line c: 3))
+          (defrule (up-set-target-object 2 c: 0) =>
+            (up-get-object-data object-data-heresy 81)
+            (up-get-object-data object-data-faith 82))"""
+        ai, w, _ = self.make(body, "")
+        with self.assertRaisesRegex(ScriptError, "contact:unknown-tech:heresy"):
+            ai(w.observe(5))
+        self.assertFalse(ai.goals)
+        ai, w, _ = self.make(body, "", allow_approximate=True)
+        ai(w.observe(5))
+        self.assertEqual((ai.goals[81], ai.goals[82]), (0, 0))
+        self.assertIn("contact:unknown-tech:heresy", ai.state.approximations)
+        self.assertIn("contact:unknown-tech:faith", ai.state.approximations)
+
     def test_hidden_contact_and_stale_selection_cannot_issue_attack(self):
         ai, w, _ = self.make("""
           (defrule (true) =>
