@@ -170,8 +170,15 @@ def _budget_match(cfg, book, limits):
     elif cfg.terrain == "open":
         size = 2 * (ceil(cfg.spacing / (2 * sin(pi / n))) + 16)
         limits.grid(size, size)
-    require(integer(book.get("economy", {}).get("siege_site_extra", 0)) <= limits.radius,
+    economy = book.get("economy", {})
+    require(isinstance(economy, dict), "expected economy settings")
+    require(integer(economy.get("siege_site_extra", 0)) <= limits.radius,
             "search radius exceeds budget")
+    if "site_fallback" in economy:
+        fallback = economy["site_fallback"]
+        require(isinstance(fallback, dict), "invalid site fallback")
+        require(integer(fallback.get("extra"), 1) <= limits.radius,
+                "search radius exceeds budget")
 
 
 def _budget_scenario(cfg, limits):

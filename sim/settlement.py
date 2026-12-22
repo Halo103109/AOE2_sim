@@ -38,6 +38,27 @@ def _harvest_config(book):
     return dict(harvest.sources), dict(harvest.farm_sources)
 
 
+def _site_fallback(economy, rules):
+    """Optional wider placement search: ``(extra, min_age, types)``, or ``None`` if unset."""
+    if "site_fallback" not in economy:
+        return None
+    raw = economy["site_fallback"]
+    if type(raw) is not dict or set(raw) != {"extra", "min_age", "types"}:
+        raise ValueError("site_fallback expects exactly extra, min_age and types")
+    extra, min_age = integer(raw["extra"], 1), integer(raw["min_age"], 1)
+    if min_age > 4:
+        raise ValueError("site_fallback min_age must be within 1..4")
+    names = raw["types"]
+    if type(names) is not list or not names or any(type(n) is not str for n in names):
+        raise ValueError("site_fallback types must be a non-empty list of names")
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate site_fallback types")
+    # Names a civilization replaces or disables stay valid: one book may serve several seats.
+    if bad := [n for n in names if n not in rules.types or not rules.types[n].footprint]:
+        raise ValueError(f"site_fallback types are not buildings: {bad}")
+    return extra, min_age, tuple(names)
+
+
 def _gather_capacity(spec, unit_spec, role, kind, medium, *, civ="", techs=()):
     """Estimate carry capacity for ``role`` on a node, or ``None`` if disallowed."""
     if kind not in unit_spec.gathers:
@@ -73,6 +94,7 @@ class Governor:
         if type(self.siege_reserve) is not bool:
             raise ValueError("expected boolean siege_reserve")
         self.siege_site_extra = integer(economy.get("siege_site_extra", 0))
+        self.site_fallback = _site_fallback(economy, rules)
         terrain_kind = book.get("terrain_kind")
         if terrain_kind is not None and (
             type(terrain_kind) is not str or terrain_kind not in ("open", "coast", "islands")
@@ -403,6 +425,16 @@ class Decisions:
             return None, set()
         return min(candidates, key=lambda pair: pair[0])[1], occupied
 
+    def site_extra(self, name):
+        """Extra radius for one retry after the normal search found no point."""
+        siege = self.siege and name == self.siege.producer
+        extra = self.gov.siege_site_extra if siege else 0
+        if self.gov.site_fallback:
+            wider, min_age, names = self.gov.site_fallback
+            if self.view.age >= min_age and name in {self.aliases.get(n, n) for n in names}:
+                extra = max(extra, wider)
+        return extra
+
     def survey(self, point, width):
         """Tile centers that no finished, unembarked observer can check right now."""
         observers = [(u.pos, self.types[u.kind].sight) for u in self.view.own
@@ -589,10 +621,11 @@ class Decisions:
             if self.gov.avoid_fire and name in self.book["depots"].values() and self.exposed(desired):
                 continue
             p, occupied = self.site(name, desired)
-            if not p and self.siege and name == self.siege.producer:
-                if self.gov.siege_site_extra:
-                    p, occupied = self.site(name, desired, self.gov.siege_site_extra)
-                self.site_failed = not p
+            if not p:
+                if extra := self.site_extra(name):
+                    p, occupied = self.site(name, desired, extra)
+                if self.siege and name == self.siege.producer:
+                    self.site_failed = not p
             if not p:
                 continue
             if (
