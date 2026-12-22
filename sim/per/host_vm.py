@@ -228,7 +228,9 @@ class Frame:
             return self.seat
         if token in _CORE:
             return _CORE[token]
-        if self.service is not None and token in self.service.constants:
+        # Catalog keys cannot reinterpret rule addresses, registers or literals.
+        if (self.service is not None and token in self.service.constants
+                and not token.lstrip("+-").isdecimal()):
             return self.service.constants[token]
         if self.service is not None and token.startswith('my-'):
             return self.service.unique(self, token)

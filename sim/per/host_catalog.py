@@ -45,7 +45,11 @@ LABOR = {117: "sn-food-gatherer-percentage", 118: "sn-gold-gatherer-percentage",
          119: "sn-stone-gatherer-percentage", 120: "sn-wood-gatherer-percentage",
          264: "sn-enable-training-queue", 306: "sn-enable-research-queue"}
 NAMES = {s: ID[kind] for kind, names in (UNITS | BUILDINGS).items()
-         for s in (kind, kind.replace("_", "-"), *names.split()[1:])}
+         for s in (kind, kind.replace("_", "-"), *names.split()[1:])
+         if not s.lstrip("+-").isdecimal()}
+# The smaller object binder accepts class 904 when looking up a villager.
+# A class is not an alias for object 83 in the general PER operand space.
+NAMES["villager-class"] = 904
 RESEARCH = {s: TECH_ID[kind] for kind, names in TECH_NAMES.items() if kind in TECH_ID
             for s in (kind, kind.replace("_", "-"), *names.split())}
 RESEARCH.update({"ri-feudal-age": 101, "ri-castle-age": 102, "ri-imperial-age": 103,

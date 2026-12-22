@@ -222,7 +222,7 @@ class _Loader:
         op = row[0]
         if op == "defconst" and len(row) == 3 and all(isinstance(x, str) for x in row):
             name, value = row[1:]
-            if name.startswith('"') or name in {"=>", "#else", "#end-if"}:
+            if name.startswith('"') or name in {"=>", "#else", "#end-if"} or re.fullmatch(r"[+-]?\d+", name):
                 raise ScriptError(f"{loc}: invalid constant")
             if name in self.symbols:
                 self.replaced.append(name)

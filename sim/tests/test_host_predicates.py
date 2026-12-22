@@ -49,6 +49,35 @@ class PredicateTests(TestCase):
         self.assertEqual(agents[1].state.counters["up-modify-goal"], 3)
         self.assertFalse(agents[1].state.approximations)
 
+    def test_object_aliases_never_rewrite_numeric_operands_or_jumps(self):
+        from sim.per.host_catalog import CONSTANTS
+
+        self.assertFalse([k for k in CONSTANTS if k.lstrip("+-").isdecimal()])
+        code = """
+            (defconst destination 904)
+            (defrule (true) => (set-goal 83 0) (set-goal 904 904)
+               (set-goal 100 villager-class) (set-goal 101 villager)
+               (up-jump-direct c: destination))
+        """ + "(defrule (true) => (set-goal 83 999))\n"*903 + """
+            (defrule (goal 904 904) (goal 100 904) (goal 101 83)
+              (up-compare-goal 83 c:== 0) =>
+              (up-get-rule-id 88) (up-full-reset-search)
+              (up-find-local c: 904 c: 20) (up-get-search-state 110))
+        """
+        for injected in ({}, {"904": 83, "83": 70}):
+            with self.subTest(injected=injected):
+                w, agents = self.paired(code, constants=injected)
+                self.check(w, agents)
+                self.assertEqual(agents[1].fired, (0, 904))
+                self.assertEqual(agents[1].goals[88], 904)
+                self.assertEqual(agents[1].goals[110], 3)
+                self.assertEqual(agents[1].goals[83], 0)
+
+    def test_numeric_constant_names_do_not_shadow_rule_addresses(self):
+        for token in ("904", "+904", "-904"):
+            with self.subTest(token=token), self.assertRaisesRegex(ScriptError, "invalid constant"):
+                script(f"(defconst {token} 83) (defrule (true) => (do-nothing))")
+
     def test_binding_changes_and_transaction_copies(self):
         w, agents = self.paired("""
             (defrule (true) => (set-goal 2 8))

@@ -20,7 +20,7 @@ def decode(frame, rule, literal):
             return frame.seat
         if name in literal:
             return literal[name]
-        if name in frame.service.constants:
+        if name in frame.service.constants and not name.lstrip("+-").isdecimal():
             return frame.service.constants[name]
         if not name or len(name) > 11 or not name.lstrip("+-").isdecimal():
             raise _Dynamic
