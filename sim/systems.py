@@ -23,6 +23,7 @@ from .endgame import Endgame
 from .exchange import Exchange, VERBS as EXCHANGE_VERBS
 from .harvest import Harvest
 from .livestock import Livestock
+from .incoming import Incoming
 from .objectives import OBJECTIVE_VERBS, Objectives
 from .relations import Relations, VERBS as RELATION_VERBS
 
@@ -47,6 +48,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "harvest": _json_dict("harvest", Harvest.from_settings),
            "livestock": _json_dict("livestock", Livestock),
            "arrival": _json_dict("arrival", Arrival),
+           "incoming": _json_dict("incoming", Incoming),
            "objectives": _json_dict("objectives", Objectives),
            "battlefield": _json_dict("battlefield", Battlefield),
            "timing": _json_dict("timing", AttackClock),
@@ -90,6 +92,7 @@ class Systems:
         self.harvest = self.modules.get("harvest")
         self.livestock = self.modules.get("livestock")
         self.arrival = self.modules.get("arrival")
+        self.incoming = self.modules.get("incoming")
         self.objectives = self.modules.get("objectives")
         self.battlefield = self.modules.get("battlefield")
         self.timing = self.modules.get("timing")

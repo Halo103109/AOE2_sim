@@ -110,6 +110,8 @@ def _launch(w, u, target, spec, them):
             return
     else:
         _standard_shots(w, u, target, spec, them, shots)
+    if systems and systems.incoming and spec.projectile:
+        systems.incoming.launch(w, u, target)
     u.aiming = target.id
     if systems and systems.timing:
         systems.timing.fired(w, u, spec)

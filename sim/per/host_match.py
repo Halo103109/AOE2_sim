@@ -97,6 +97,7 @@ class _Policy:
         self.assisted = {actor: "helper/" for actor in self.ai.assisted}
         self.assisted.update({actor: "scout/" for actor in self.ai.scout_orders})
         self.assisted.update({actor: "retreat/" for actor in self.ai.retreat_orders})
+        self.assisted.update({actor: "builder/" for actor in self.ai.builder_orders})
         self.assisted.update({actor: "approach/" for actor in self.ai.site_orders})
         return orders
 
@@ -237,6 +238,12 @@ class ScriptMatch:
         while not self.done and self.turn.tick < until_tick:
             self.step(ticks=min(self.interval, until_tick-self.turn.tick))
         return self.turn
+
+    def operation_counts(self, seat):
+        """Aggregate counters for a referee, never projected onto another seat's view."""
+        if type(seat) is not int or seat not in self._scripts:
+            raise ValueError("expected a script-controlled seat")
+        return dict(self._policy(seat).ai.state.counters)
 
     def report(self):
         """Aggregate, referee-only diagnostics. Never feed this to a seat."""

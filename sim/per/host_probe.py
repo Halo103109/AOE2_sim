@@ -74,6 +74,8 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
                 # Host helper orders remain separate from script-authored orders.
                 if not scan:
                     command = "manager/"+command
+                elif order.actor in ai.builder_orders:
+                    command = "builder/"+command
                 elif order.actor in ai.site_orders:
                     command = "approach/"+command
                 elif order.actor in ai.retreat_orders:

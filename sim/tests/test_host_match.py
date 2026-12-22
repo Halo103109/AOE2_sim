@@ -46,6 +46,19 @@ void Count() {
 
 
 class MatchTests(TestCase):
+    def test_operation_counters_are_detached_per_seat_referee_readings(self):
+        m = ScriptMatch(Match(), {1: branching(), 2: simple()}, seed=12)
+        self.assertEqual(m.operation_counts(1), {})
+        m.step()
+        counts = m.operation_counts(1)
+        self.assertEqual(counts["xs-script-call"], 1)
+        self.assertNotIn("xs-script-call", m.operation_counts(2))
+        counts["xs-script-call"] = -1
+        self.assertEqual(m.operation_counts(1)["xs-script-call"], 1)
+        for seat in (0, 3, True):
+            with self.assertRaises(ValueError):
+                m.operation_counts(seat)
+
     def test_slot_compilation_independent_xs_and_fork(self):
         pkg = branching()
         cfg = Match()

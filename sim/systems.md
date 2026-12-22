@@ -12,6 +12,8 @@
 | `construction` | `sim.construction.Construction` | [construction.md](construction.md) 中的 JSON | `w.construction` |
 | `harvest` | `sim.harvest.Harvest.from_settings` | `sim.harvest.v1` 配置，另可加独立的 `farm_sources` | `w.harvest` |
 | `arrival` | `sim.arrival.Arrival` | `crowding_radii` 取 0 到 4，`building_edge` 为布尔值，详见[开局核验](../docs/script-host.md#较长开局的核验方法) | `w.systems.arrival` |
+| `livestock` | `sim.livestock.Livestock` | 配合采集来源，见[羊群对象](../docs/script-host.md#一群牲畜与多个可选对象) | `w.livestock` |
+| `incoming` | `sim.incoming.Incoming` | 空字典。记录本席可见发射者向本席发射的弹道，见[来袭观测](../docs/script-host.md#来袭观测) | `w.systems.incoming` |
 | `objectives` | `sim.objectives.Objectives` | [objectives.md](objectives.md) 中的 JSON | `w.objectives` |
 | `battlefield` | `sim.battlefield.Battlefield` | [battlefield.md](battlefield.md) 中的 JSON | `w.battlefield` |
 | `timing` | `sim.attack_clock.AttackClock` | 空对象，累计装填小数拍 | `w.systems.timing` |

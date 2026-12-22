@@ -34,6 +34,128 @@ class PlacementTests(TestCase):
         self.addCleanup(audit, w)
         return w, ai, uid
 
+    def test_control_and_point_are_different_references(self):
+        for mode in ("place-control", "place-point"):
+            w, ai, uid = self.start("""
+              (defrule (true) =>
+                (set-strategic-number sn-placement-zone-size 0)
+                (set-goal 42 12) (set-goal 43 12) (up-set-target-point 42)
+                (set-goal 14 5)
+                (up-set-placement-data my-player-number -1 g: 14)
+                (set-goal 14 0)
+                (up-build """+mode+""" 0 c: house) (disable-self))
+            """, approximate=True)
+            orders = ai(w.observe(1))
+            self.assertEqual(len(orders), 1)
+            point = (10, 11) if mode == "place-control" else (12, 12)
+            self.assertEqual(orders[0], Order(uid, "build", point=point, item="house"))
+            self.assertEqual(w.issue({1: orders}), ((1, uid, ""),))
+            self.assertEqual(w.observe(1).stock[1], 75)
+
+    def test_control_uses_focus_building_or_town_fallback(self):
+        for camp in (False, True):
+            w, ai, uid = self.start("""
+              (defrule (true) =>
+                (set-strategic-number sn-placement-zone-size 7)
+                (up-set-placement-data my-player-number 562 c: 2)
+                (up-build place-control 0 c: house) (disable-self))
+            """, approximate=True)
+            if camp:
+                w.spawn(1, "lumber_camp", (13, 12))
+            orders = ai(w.observe(1))
+            self.assertEqual(len(orders), 1)
+            self.assertEqual(orders[0].actor, uid)
+            if camp:
+                self.assertEqual(orders[0].verb, "move")
+                self.assertEqual(w.issue({1: orders}), ((1, uid, ""),))
+                w.advance(until=w.hz)
+                self.assertEqual(w.observe(1).stock[1], 100)
+                orders = ai(w.observe(1))
+            self.assertEqual(orders[0].verb, "build")
+            self.assertLess(dist(orders[0].point, (13, 12) if camp else (6, 9)), 5)
+            self.assertEqual(w.issue({1: orders}), ((1, uid, ""),))
+
+    def test_forward_does_not_know_an_unseen_base_or_reference_an_enemy_as_ally(self):
+        for setup, mode in (("", "place-forward"),
+                            ("(up-set-placement-data 2 -1 c: -6)", "place-control")):
+            w, ai, _ = self.start("(defrule (true) => "+setup+" (up-build "+mode+
+                                  " 0 c: house))", approximate=True)
+            self.assertFalse(w.observe(1).visible)
+            self.assertEqual(ai(w.observe(1)), ())
+            self.assertEqual(ai.blocked, (("build", "house", "no_managed_site"),))
+            self.assertEqual(ai.state.memory["remaining"], w.observe(1).stock)
+
+    def test_clear_failed_requests_without_releasing_existing_orders(self):
+        w, ai, _ = self.start("""
+          (defrule (true) =>
+            (set-strategic-number sn-placement-zone-size 0)
+            (set-goal 42 6) (set-goal 43 9) (up-set-target-point 42)
+            (up-build place-point 0 c: house) (disable-self))
+          (defrule (game-time >= 1) =>
+            (set-goal 31 70)
+            (up-reset-placement g: 31) (disable-self))
+        """, approximate=True)
+        self.assertEqual(ai(w.observe(1)), ())
+        self.assertIn("house", ai.state.memory["zone_failures"])
+        w.advance(until=w.hz)
+        self.assertEqual(ai(w.observe(1)), ())
+        self.assertNotIn("house", ai.state.memory["zone_failures"])
+
+    def test_builder_quota_is_shared_and_survives_a_scan(self):
+        w, ai, uid = self.start("""
+            (defrule (true) =>
+              (set-goal 1 2) (up-assign-builders c: house g: 1) (disable-self))
+        """, approximate=True)
+        first = w.spawn(1, "house", (11, 14), foundation=True)
+        second = w.spawn(1, "house", (7, 14), foundation=True)
+        w.spawn(1, "villager", (10.5, 12.5))
+        w.spawn(1, "villager", (9.5, 12.5))
+        w.spawn(1, "villager", (8.5, 12.5))
+        start = w.observe(1).stock
+        orders = ai(w.observe(1))
+        helpers = [o for o in orders if o.verb == "finish"]
+        self.assertEqual(len(helpers), 2)
+        self.assertEqual({o.actor for o in helpers}, ai.builder_orders)
+        self.assertEqual({o.target for o in helpers}, {first, second})
+        self.assertFalse(any(r for _, _, r in w.issue({1: orders})))
+        w.advance(until=w.hz)
+        self.assertFalse(any(o.verb == "finish" for o in ai(w.observe(1))))
+        w.issue({1: [Order(helpers[0].actor, "idle")]})
+        w.advance(until=2*w.hz)
+        self.assertEqual(len([o for o in ai(w.observe(1)) if o.verb == "finish"]), 1)
+        self.assertEqual(w.observe(1).stock, start)
+
+    def test_builder_disable_and_town_center_special_id(self):
+        for code, quota, count in ((621, 1, 1), (109, 1, 0), (621, -1, 0), (621, 0, 1)):
+            w, ai, uid = self.start(
+                f"(defrule (true) => (up-assign-builders c: {code} c: {quota}))",
+                approximate=True)
+            tc = w.spawn(1, "town_center", (14, 14), foundation=True)
+            helpers = [o for o in ai(w.observe(1)) if o.verb == "finish"]
+            self.assertEqual(helpers, [Order(uid, "finish", tc)]*count)
+
+    def test_manual_assignment_and_new_foundation_do_not_double_spend_a_worker(self):
+        w, ai, uid = self.start("""
+             (defrule (true) => (up-assign-builders c: house c: 3)
+               (set-goal 2 13) (set-goal 3 10) (up-build-line 2 2 c: house))
+        """, approximate=True)
+        w.spawn(1, "house", (11, 14), foundation=True)
+        orders = ai(w.observe(1))
+        self.assertEqual(orders, (Order(uid, "build", point=(13, 10), item="house"),))
+        self.assertFalse(ai.builder_orders)
+
+    def test_zone_avoids_visible_hostile_fire_only(self):
+        for enemy in (False, True):
+            w, ai, _ = self.start("""
+              (defrule (true) =>
+                (set-strategic-number sn-placement-zone-size 0)
+                (set-goal 42 12) (set-goal 43 12) (up-set-target-point 42)
+                (up-build place-point 0 c: house))
+            """, approximate=True)
+            if enemy:
+                w.spawn(2, "tower", (14, 10))
+            self.assertEqual(bool(ai(w.observe(1))), not enemy)
+
     def test_economic_fact_does_not_require_builder_but_an_order_does(self):
         w, ai, _ = self.start("""
           (defrule (can-build house) =>

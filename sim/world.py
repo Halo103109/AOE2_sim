@@ -13,6 +13,7 @@ from random import Random
 
 from . import combat, economy
 from .map import Grid, accelerator
+from .model import IncomingView, LivestockIncomingView
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
@@ -375,6 +376,12 @@ class World:
             return view
         base = {f.name: getattr(view, f.name) for f in fields(View)}
         extra = self.systems.view(self, owner)
+        if self.systems.incoming:
+            launches = self.systems.incoming.public(owner)
+            if self.livestock:
+                return LivestockIncomingView(**base, **extra, incoming=launches,
+                                              livestock=self.livestock.public(self, owner))
+            return IncomingView(**base, **extra, incoming=launches)
         if self.livestock:
             return LivestockView(**base, **extra, livestock=self.livestock.public(self, owner))
         return SystemsView(**base, **extra)

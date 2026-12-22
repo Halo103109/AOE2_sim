@@ -204,7 +204,7 @@ class Economy(Placement):
             return "producer_already_reserved"
         return "producer_queue_busy"
 
-    def request(self, f, verb, code, *, use=False, actor=None, point=None, check=False):
+    def request(self, f, verb, code, *, use=False, actor=None, point=None, check=False, mode=0):
         """One reservation for one actual site. Never redirect a named actor."""
         b = self.bank
         self.sync(f)
@@ -216,6 +216,12 @@ class Economy(Placement):
         who = None
         if affordable and b.affordable(item):
             if verb == "build":
+                if mode:
+                    point = self.zone_site(f, item, mode)
+                    if point is None:
+                        b.failures.append((verb, name, "no_managed_site"))
+                        f.event("order", verb=verb, item=code, reserved=False, actor=-1)
+                        return False
                 site = b.build_site(name, carrying=True) if point is None else self.placement(f, item, point)
                 if site and (actor is None or site[0].id == actor):
                     who = site[0]
@@ -312,6 +318,7 @@ class Economy(Placement):
         verb = "research" if tech else "train" if "train" in op else "build"
         use = op.endswith("with-escrow")
         point = None
+        mode = 0
         if op == "up-can-build-line":
             escrow = f.num(a[0])
             use = bool(escrow and f.get(escrow) == 0)
@@ -325,10 +332,8 @@ class Economy(Placement):
             use = bool(escrow and f.get(escrow) == 0)
             if op == "up-build":
                 mode = f.num(a[0])
-                if mode in (2, 3):
-                    point = self.mem["point"]
-                elif mode:
-                    f.approximate("placement:local-only")
+                if mode not in range(4):
+                    raise ScriptError(f"unknown placement type {mode}")
         if verb == "build" and op in Economy.facts:
             # can-build checks the tech tree and spendable stock, not free
             # builders or a prospective site. Only the line form has a tile.
@@ -340,5 +345,5 @@ class Economy(Placement):
             return bool(spec.footprint and self.available(spec)
                         and all(v >= cost for v, cost in zip(stock, spec.cost))
                         and (point is None or self.buildable_tile(spec, point) is not None))
-        ok = self.request(f, verb, code, use=use, point=point, check=op in Economy.facts)
+        ok = self.request(f, verb, code, use=use, point=point, check=op in Economy.facts, mode=mode)
         return ok if op in Economy.facts else True

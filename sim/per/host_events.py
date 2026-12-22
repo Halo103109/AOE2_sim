@@ -9,7 +9,7 @@ class Events:
         "up-compare-text": 4, "map-type": 1, "map-size": 1, "difficulty": 2, "starting-resources": 2,
         "game-type": 2, "victory-condition": 1, "death-match-game": 0,
         "taunt-detected": 2, "players-tribute-memory": 4, "town-under-attack": 0,
-        "up-projectile-detected": 3, "sheep-and-forage-too-far": 0, "wall-completed-percentage": 3, "enemy-captured-relics": 0, "hold-relics": 0,
+        "up-projectile-target": 3, "up-projectile-detected": 3, "sheep-and-forage-too-far": 0, "wall-completed-percentage": 3, "enemy-captured-relics": 0, "hold-relics": 0,
         "hold-koh-ruin": 0, "up-allied-goal": 4, "up-allied-sn": 4,
         "up-pending-placement": 2, "up-allied-resource-amount": 4,
         "up-allied-resource-percent": 4,
@@ -19,7 +19,7 @@ class Events:
         "set-difficulty-parameter": 2, "enable-wall-placement": 1, "up-assign-builders": 4,
         "up-set-placement-data": 4, "up-reset-placement": 2,
         "fe-cc-effect-amount": 4, "acknowledge-taunt": 2, "up-send-flare": 1,
-        "up-get-threat-data": 4, "up-get-victory-data": 3, "up-find-player-flare": 2,
+        "up-get-projectile-player": 2, "up-get-threat-data": 4, "up-get-victory-data": 3, "up-find-player-flare": 2,
         "chat-to-all": 1, "chat-to-enemies": 1, "chat-to-allies": 1,
         "chat-local-to-self": 1, "chat-to-player": 2, "up-chat-data-to-player": 4,
         "up-chat-data-to-self": 3, "up-chat-data-to-all": 3, "up-chat-data-to-allies": 3,
@@ -71,6 +71,45 @@ class Events:
         self.mem["hp"] = {u.id: u.hp for u in self.view.own}
         if hurt:
             self.mem["threat"] = (f.seconds, self.handle(hurt[0]))
+
+    def incoming(self, f, op, a):
+        category = f.num(a[0])
+        if category not in range(8):
+            raise ScriptError(f"invalid projectile type {category}")
+        if not hasattr(self.view, "incoming"):
+            f.approximate("unobserved:"+op)
+        for tick, player, kind, target in reversed(getattr(self.view, "incoming", ())):
+            code = self.catalog.ids.get(kind)
+            group = self.catalog.classes.get(code)
+            base = self.catalog.base.get(code, code)
+            if category == 7:
+                pass
+            elif category == 6:
+                if code not in (82, 79, 234, 235, 236):
+                    continue
+            elif category == 5:
+                if group not in (913, 954) or base in (279, 542):
+                    continue
+            elif category == 4:
+                if self.bank.public_types[kind].medium != "water":
+                    continue
+            elif code not in ((109,), (82,), (79, 234, 235), (236,))[category]:
+                continue
+            if op == "up-projectile-detected":
+                return f.test(f.ms - tick*1000//self.view.hz, *a[1:])
+            if op == "up-get-projectile-player":
+                f.put(f.key(a[1]), self.seat.ids[player])
+                return True
+            victim = self.catalog.classes.get(self.catalog.ids.get(target))
+            if victim is None:
+                f.approximate("projectile:unmapped-target")
+                return False
+            return f.test(victim, *a[1:])
+        if op == "up-get-projectile-player":
+            f.approximate("projectile:no-known-shooter")
+            f.put(f.key(a[1]), -1)
+            return True
+        return False
 
     def execute(self, f, op, a):
         if op in ("map-type", "map-size", "difficulty", "starting-resources", "game-type",
@@ -129,7 +168,9 @@ class Events:
             for slot in a:
                 if f.num(slot):
                     f.put(f.key(slot), -1)
-        elif op in ("up-projectile-detected", "hold-relics", "hold-koh-ruin", "enemy-captured-relics"):
+        elif op in ("up-projectile-detected", "up-projectile-target", "up-get-projectile-player"):
+            return self.incoming(f, op, a)
+        elif op in ("hold-relics", "hold-koh-ruin", "enemy-captured-relics"):
             f.approximate("unobserved:"+op)
             return False
         elif op.startswith("up-allied-"):
@@ -138,6 +179,8 @@ class Events:
                 return False
             f.approximate("unobserved:ally-private")
             return False
+        elif op in ("up-set-placement-data", "up-reset-placement"):
+            self.placement_data(f, op, a)
         elif op == "up-pending-placement":
             code = f.value(*a)
             return self.count(f, code, self.view.owner, True) > self.count(f, code, self.view.owner)
@@ -149,9 +192,10 @@ class Events:
                 raise ScriptError(f"unsupported data effect {effect} on {item} field {attr}")
             f.approximate("effect:flare-metadata")
             self.mem["flare_attr"] = value
-        elif op in ("up-set-defense-priority", "up-set-offense-priority", "up-assign-builders",
-                    "set-difficulty-parameter", "enable-wall-placement", "up-set-placement-data",
-                    "up-reset-placement"):
+        elif op == "up-assign-builders":
+            self.set_builders(f, a)
+        elif op in ("up-set-defense-priority", "up-set-offense-priority",
+                    "set-difficulty-parameter", "enable-wall-placement"):
             f.approximate("manager:"+op)
             key = tuple(f.resolve(t) for t in a[:-1])
             self.mem.setdefault("settings", {})[op, key] = (f.value(*a[-2:]) if len(a) == 4

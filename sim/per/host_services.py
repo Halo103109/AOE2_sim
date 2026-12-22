@@ -60,6 +60,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts):
 
     def finish(self, f):
         self.remember_scout_moves()
+        self.staff_foundations(f)
         self.mem["remaining"] = tuple(v+c for v, c in zip(self.bank.budget, self.held_cost))
         self.assisted = frozenset()
         if self.auto_gather:

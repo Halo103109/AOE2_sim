@@ -196,6 +196,20 @@ class LivestockView(SystemsView):
     livestock: tuple[tuple[int, int, bool, Point | None], ...] = ()
 
 
+# Keep the existing observation schemas unchanged when this module is off.
+Launch = tuple[int, int, str, str]  # release tick, shooter seat, shooter type, own target type
+
+
+@dataclass(frozen=True, slots=True)
+class IncomingView(SystemsView):
+    incoming: tuple[Launch, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LivestockIncomingView(LivestockView):
+    incoming: tuple[Launch, ...] = ()
+
+
 @dataclass(slots=True)
 class Player:
     slot: Slot
