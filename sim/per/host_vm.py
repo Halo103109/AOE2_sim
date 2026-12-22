@@ -9,6 +9,7 @@ import re
 
 from .host_loader import Script
 from .host_trace import Trace
+from .host_loops import advance
 from .language import ScriptError
 from .register_ops import compare, flag32, flag_test, math32, signed
 from .xs_host import XS
@@ -113,6 +114,8 @@ class Machine:
         if service is not None:
             service.begin(frame)
         left = self.budget
+        fast = bool(not detail and getattr(service, "batch_misses", False))
+        loops = Counter()
         while pc != stop:
             if not 0 <= pc < stop:
                 raise ScriptError(f"jump outside active rules to {pc}")
@@ -136,6 +139,12 @@ class Machine:
                     frame.jumped = False
                 except (ValueError, ArithmeticError, IndexError, KeyError, TypeError) as exc:
                     raise ScriptError(f"{row.location} #{pc} {frame.op}: {exc}") from exc
+            if fast and frame.next < pc:
+                loops[pc] += 1
+                if loops[pc] % 4 == 0:
+                    skipped = advance(frame, frame.next, pc, left, service.objects)
+                    left -= skipped
+                    frame.batched += skipped
             pc = frame.next
         if service is not None:
             service.finish(frame)
@@ -161,6 +170,7 @@ class Frame:
         self.fired = []
         self.jumped = False
         self.xs_calls = 0
+        self.batched = 0
 
     def event(self, name, **fields):
         self.state.trace.add(self.ms, self.seat, self.pc, name, **fields)
@@ -183,6 +193,11 @@ class Frame:
             return self.service.constants[token]
         if self.service is not None and token.startswith('my-'):
             return self.service.unique(self, token)
+        # Some scripts annotate a numeric operand with a dash and words.
+        # Do not assume the engine's interpretation in strict mode.
+        if self.service is not None and re.fullmatch(r"[0-9]{1,9}-[a-z][a-z0-9-]*", token):
+            self.approximate("number:numeric-prefix")
+            return integer(token.split("-", 1)[0])
         return integer(token)
 
     def key(self, token):
@@ -190,6 +205,9 @@ class Frame:
 
     def strategic_key(self, token):
         key = self.resolve(token)
+        if key in ("focus-player", "target-player"):
+            self.approximate("register:player-token-as-strategic")
+            return 251 if key == "focus-player" else 249
         if key.startswith("sn-") and key not in _CORE and (
                 self.service is None or key not in self.service.constants):
             return key
@@ -268,6 +286,9 @@ class Frame:
                 else:
                     bank[key] = (flag32 if op.endswith("-flag") else math32)(old, sign, rhs)
             else:
+                if op.endswith("-flag") and sign in ("<", ">", "<=", ">="):
+                    self.approximate("flag:ordered-bitmask")
+                    return compare(signed(old & rhs), sign, rhs)
                 return (flag_test if op.endswith("-flag") else compare)(old, sign, rhs)
         elif op == "goal":
             key, target = a

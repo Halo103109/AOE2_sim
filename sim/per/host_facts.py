@@ -5,6 +5,7 @@ from math import dist
 
 from .host_catalog import CIVS, RES, STOCK
 from .host_points import rounded
+from .host_scenario import civ_name
 from .language import ScriptError
 
 _KEYS = (
@@ -45,7 +46,7 @@ class Facts:
         **{"up-"+_KEYS[k]: 2 for k in (39, 40, 41)},
         "up-object-type-count": 4, "up-object-type-count-total": 4, "up-pending-objects": 4,
         "unit-count-total": 2, "building-count-total": 2, "up-resource-amount": 3, "up-resource-percent": 3,
-        "up-idle-unit-count": 3, "resource-found": 1, "enemy-buildings-in-town": 0,
+        "up-remaining-boar-amount": 2, "up-idle-unit-count": 3, "resource-found": 1, "enemy-buildings-in-town": 0,
         "enemy-units-in-town": 0, "player-valid": 1, "player-in-game": 1, "player-resigned": 1,
         "player-human": 1, "player-computer": 1, "stance-toward": 2, "players-stance": 2,
         "players-civ": 2, "civ-selected": 1, "up-players-in-game": 3, "starting-age": 2,
@@ -262,11 +263,10 @@ class Facts:
         if key == 19:
             return v.age-1
         if key == 21:
-            if self.scan.civ in self.bank.gov.rules.civilizations and self.scan.civ == "britons":
-                return 1
-            if self.scan.civ not in CIVS:
+            label = civ_name(self.scan.civ)
+            if label not in CIVS:
                 f.approximate("civilization:unknown")
-            return CIVS.get(self.scan.civ, -1)
+            return CIVS.get(label, -1)
         if key == 33:
             return f.state.roll
         if key in (34, 38):
@@ -346,6 +346,11 @@ class Facts:
                     return self.fact_value(f, p, 21, 0) == f.num(a[1])
                 return self.stance(p) == f.num(a[1])
             return self.owners(f, f.num(a[0]), matches)
+        if op == "up-remaining-boar-amount":
+            # No strategic-number boar lure in this host. The native unknown
+            # sentinel must not be replaced with the total visible food supply.
+            f.approximate("resource:no-native-boar-lure")
+            return f.test(65535, *a)
         if op == "resource-found":
             i = f.num(a[0])
             return 0 <= i < 4 and any(n[1] == RES[i] and n[3] for n in self.view.resources)

@@ -13,25 +13,27 @@ from .language import ScriptError
 
 
 def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, every=1,
-          reverse=False, civ="", allow_approximate=False, auto_gather=False, budget=3_000_000):
+          reverse=False, humans=(), civ="", allow_approximate=False, auto_gather=False, budget=3_000_000,
+          batch_misses=True):
     """Execute a single active script. Only aggregate orders and completion events."""
     if type(seconds) is not int or not 0 <= seconds <= 300 or type(every) is not int or every < 1:
         raise ValueError("expected 0..300 seconds and a positive scan interval in ticks")
     cfg = config or Match(limit_s=max(60, seconds+1))
     if seat not in range(1, len(cfg.teams)+1) or seconds >= cfg.limit_s:
         raise ValueError("seat or duration outside scenario")
-    cap = [d for d in program.defines if d.startswith("population-cap-")]
-    if cap and cap != ["population-cap-"+str(cfg.cap)]:
-        raise ValueError("population cap inconsistent with the expanded script")
     catalog = catalog or Catalog()
     world, _ = setup(cfg, rules=catalog.rules, seed=seed, trace=True, reverse=reverse)
-    ai = for_match(program, cfg, seat, catalog=catalog, seed=seed, reverse=reverse, civ=civ,
-                   allow_approximate=allow_approximate, auto_gather=auto_gather, budget=budget)
+    humans = tuple(sorted(set(humans)))
+    if seat in humans:
+        raise ValueError("active script cannot occupy a human slot")
+    ai = for_match(program, cfg, seat, catalog=catalog, seed=seed, reverse=reverse, civ=civ, humans=humans,
+                   allow_approximate=allow_approximate, auto_gather=auto_gather, budget=budget,
+                   batch_misses=batch_misses)
     result = dict(schema="sim.per.probe.v1", fixture="one-active-seat", training_eligible=False,
                   digest=program.digest, defines=sorted(program.defines), rules=len(program.rules),
                   engine_rules=catalog.rules.fingerprint, catalog=catalog.digest,
                   scenario=asdict(cfg), script_civ=civ, seat=seat, seed=seed, reverse=reverse,
-                  seconds=seconds, every=every, allow_approximate=allow_approximate,
+                  seconds=seconds, every=every, humans=humans, allow_approximate=allow_approximate,
                   auto_gather=auto_gather, budget=budget)
     counts, rejects, blocked = Counter(), Counter(), Counter()
     completed, requests = [], []

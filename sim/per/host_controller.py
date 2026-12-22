@@ -11,6 +11,7 @@ from .controller import Scan, public_seat
 from .host_loader import Script
 from .host_catalog import Catalog
 from .host_services import Services
+from .host_scenario import symbols
 from .host_vm import Machine
 
 
@@ -19,14 +20,15 @@ class HostController:
 
     def __init__(self, script, seat, *, rules=None, book=None, seed=0, budget=3_000_000,
                  trace=128, auto_gather=False, allow_approximate=False, detail=False,
-                 constants=None, catalog=None):
+                 constants=None, catalog=None, batch_misses=True):
         if not isinstance(script, Script) or not isinstance(seat, Seat):
             raise TypeError("expected an expanded Script and a public Seat")
-        if not all(type(v) is bool for v in (auto_gather, allow_approximate, detail)):
+        if not all(type(v) is bool for v in (auto_gather, allow_approximate, detail, batch_misses)):
             raise TypeError("expected boolean service options")
         self.script, self.seat = script, seat
         self.seed, self.budget, self.trace = seed, budget, trace
         self.auto_gather, self.allow_approximate, self.detail = auto_gather, allow_approximate, detail
+        self.batch_misses = batch_misses
         self.constants = dict(constants or {})
         if any(not isinstance(k, str) or k.lower() != k or type(v) is not int
                or not -(2**31) <= v < 2**31 for k, v in self.constants.items()):
@@ -50,7 +52,7 @@ class HostController:
         self._profile, self.last_view = None, None
         self.fired = self.blocked = self.orders = ()
         self.assisted = frozenset()
-        self.steps = self.xs_calls = 0
+        self.steps = self.xs_calls = self.batched = 0
 
     @property
     def state(self):
@@ -88,6 +90,7 @@ class HostController:
         result = self.machine.scan(view.tick * 1000 // view.hz, service, detail=self.detail)
         self._profile, self.last_view = scan.profile, view
         self.steps, self.xs_calls = result.steps, result.xs_calls
+        self.batched = result.batched
         self.fired = tuple(result.fired)
         self.blocked = tuple(scan.frame.failures)
         self.assisted = service.assisted
@@ -97,6 +100,12 @@ class HostController:
 
 def for_match(script, config, owner, *, reverse=False, book=None, seed=0, numbers=None,
               humans=(), civ="", **options):
+    humans = tuple(humans)
+    # Reject reusing another seat's expanded program, even on a reversed map.
+    if script.defines or civ:
+        symbols(config, owner, humans=humans, numbers=numbers, civ=civ, defines=script.defines)
+    if config.civs and config.civs[owner-1]:
+        civ = config.civs[owner-1]
     seat, book = public_seat(config, owner, reverse=reverse, book=book, seed=seed,
                              numbers=numbers, humans=humans, civ=civ)
     return HostController(script, seat, book=book, seed=seed, **options)

@@ -22,6 +22,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
         self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
         self.allow_approximate = controller.allow_approximate
         self.auto_gather = controller.auto_gather
+        self.batch_misses = controller.batch_misses
         self.own = {u.id: u for u in self.view.own}
         self.town_targets = None
 

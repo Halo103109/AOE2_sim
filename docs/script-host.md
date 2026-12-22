@@ -32,7 +32,31 @@ python -B -E -S -m sim.per.host probe PACKAGE drs/gamedata_x2/PromiDE.per2 --per
 - `--civ` 指定 PER 可见的文明标签。它不会改变生产成本。`--rules` 选择实际模拟器规则，`--faction` 选择规则内生效的文明，`--catalog` 可绑定与规则摘要一致的外部 `sim.catalog.index.v1`。参考规则下的英国标签不产生英国文明加成。阿拉伯标签不改变模拟器的开阔地形生成器。
 - Python 侧可用 `sim.per.host.read_package` 和 `sim.per.host_controller.for_match` 给每席提供独立控制器。直接传入 `world.observe(seat)`，再将各席指令一起交给 `world.issue`。不要把裁判对象传给脚本。`inspect --world` 只核对操作入口，报告中一个名字被识别仍可能遇到不支持的参数。
 
-### 32 秒开局检查
+### 用席位表生成编译条件
+
+建议传入 `--roster`，按场景生成与全局人数、队伍人数、盟友、敌人、真人席位、玩家编号、时代、人口上限和文明有关的条件。推导规则参考 [AIREF 编译条件表](https://airef.github.io/tables/load-if.html)。当前没有穷举地图、资源和胜利条件。用 `--define` 补充已知值。示例使用 1v1 的第 1 席，生成 16 项显式及自动条件。
+
+```sh
+python -B -E -S -m sim.per.host probe PACKAGE drs/gamedata_x2/PromiDE.per2 --per-root ai --xs-root xs --roster --define DIFFICULTY-EXTREME --define ARABIA-MAP --define LOW-RESOURCES-START --define RANDOM-MAP --define TINY-MAP --define CONQUEST --cap 100 --civ briton --seat 1 --teams 1,2 --seed 11 --seconds 32 --every 2 --allow-approximate --auto-gather
+```
+
+改用 `--teams 1,1,2 --humans 1,2 --seat 3` 可检查两个真人组队对一名 AI 的加载分支。真人标记不会提供操作。Python 可调用 `sim.per.host_scenario.load_for_match` 绑定同一份 `Match`。模拟器换出生点用 `reverse`。更换席位、队伍、真人身份或文明时请重新展开。接口会拒绝与公开场景冲突的已知条件。没有提供文明时，模拟器不会为对手猜测文明。
+
+在相同的 32 秒基准下，完整席位条件得到以下结果。旧版十条件检查保留在下一节供对照。
+
+| 脚本 | 活动规则 | 扫描 | XS 调用 | 首个村民 | 首座房屋 | 代分配采集 | 引擎拒单 | 发令前拦截 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB-Core | 8715 | 33 | 0 | 25 | 27 | 19 | 0 | 21 |
+| AB-NetK | 9254 | 33 | 42 | 25 | 27 | 19 | 0 | 21 |
+| Immortal 镜像 | 9736 | 33 | 0 | 25 | 26 | 15 | 0 | 94 |
+| PromiDE | 6525 | 33 | 2 | 25 | 15 | 6 | 0 | 25 |
+| Rehoboam 用户包 | 8610 | 33 | 0 | 25 | 未完成 | 0 | 0 | 42 |
+
+五套样本都依赖近似模式。Rehoboam 主动把四类资源的分配比重设为 0。它的 42 次拦截中有 39 次选区为空。此时实测仅接到一次村民训练和六次移动，尚未验证其采集管理。不要在全零时启用另一套经济策略来掩盖这个差异。
+
+旧脚本可能按编号逐个探测数万个对象。默认只在可证明连续未命中、比较结果稳定、计数不会溢出且扫描预算足够时合并检查，保留逻辑步数、规则触发序列与操作次数。单步调试和无法证明的分支走原始执行路径。传入 `--no-batch` 可做对照。五份报告的命令与事件摘要、拦截、资源、完工、步数和退出状态均与逐条执行一致。此处没有验证游戏的实际帧率。
+
+### 历史对照，十个条件下的 32 秒开局检查
 
 在上述十个条件下使用内置参考规则，场景为开阔地、人口上限 100、两个不同队伍，种子 11。每秒扫描一次，包含 0 秒和 32 秒。下表记录允许近似和代分配采集时的本地一次检查。时间单位为模拟秒。脚本版本见下方固定样本。
 

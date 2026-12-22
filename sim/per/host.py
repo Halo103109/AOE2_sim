@@ -65,6 +65,8 @@ def main(args=None):
     p.add_argument("--seat", type=int, default=1)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--world", action="store_true", help="include seat handlers in static inspection")
+    p.add_argument("--roster", action="store_true", help="derive DE team, seat, age and cap defines")
+    p.add_argument("--humans", default="", help="comma separated human seat numbers")
     p.add_argument("--seconds", type=int, default=0)
     p.add_argument("--every", type=int, default=1, help="number of simulator ticks per scan")
     p.add_argument("--teams", default="1,2", help="team ids in seat order")
@@ -76,32 +78,39 @@ def main(args=None):
     p.add_argument("--reverse", action="store_true")
     p.add_argument("--allow-approximate", action="store_true")
     p.add_argument("--auto-gather", action="store_true")
+    p.add_argument("--no-batch", action="store_true", help="run all object ID misses individually")
     ns = p.parse_args(args)
     result = {"mode": ns.mode, "ok": False}
     try:
-        program = read_package(ns.package, ns.entry, sha256=ns.sha256, defines=ns.define,
+        defines = ns.define
+        if ns.roster or ns.mode == "probe":
+            from ..match import Match
+            from .host_scenario import symbols
+            teams = tuple(int(t) for t in ns.teams.split(","))
+            humans = tuple(int(t) for t in ns.humans.split(",")) if ns.humans else ()
+            civs = tuple(ns.faction if i == ns.seat else "" for i in range(1, len(teams)+1))
+            cfg = Match(teams=teams, cap=ns.cap, civs=civs if ns.faction else (),
+                        limit_s=max(60, ns.seconds+1))
+            if ns.roster:
+                defines = symbols(cfg, ns.seat, humans=humans, civ=ns.civ, defines=ns.define)
+        program = read_package(ns.package, ns.entry, sha256=ns.sha256, defines=defines,
                                per_root=ns.per_root, xs_root=ns.xs_root)
         result.update(digest=program.digest, rules=len(program.rules))
         if ns.mode == "inspect":
             from .host_services import Services
             result.update(inspect(program, service=Services if ns.world else None))
         elif ns.mode == "probe":
-            from ..match import Match
             from ..rules import Rules
             from .host_catalog import Catalog
             from .host_probe import probe
-            teams = tuple(int(t) for t in ns.teams.split(","))
             if ns.catalog and not ns.rules:
                 raise ValueError("--catalog needs matching --rules")
             catalog = (Catalog.load(ns.rules, ns.catalog) if ns.catalog
                        else Catalog(Rules.load(ns.rules)))
-            civs = tuple(ns.faction if i == ns.seat else "" for i in range(1, len(teams)+1))
-            cfg = Match(teams=teams, cap=ns.cap, civs=civs if ns.faction else (),
-                        limit_s=max(60, ns.seconds+1))
-            result.update(probe(program, config=cfg, catalog=catalog, seat=ns.seat,
+            result.update(probe(program, config=cfg, catalog=catalog, seat=ns.seat, humans=humans,
                                 seed=ns.seed, seconds=ns.seconds, every=ns.every,
                                 reverse=ns.reverse, civ=ns.civ, auto_gather=ns.auto_gather,
-                                allow_approximate=ns.allow_approximate))
+                                allow_approximate=ns.allow_approximate, batch_misses=not ns.no_batch))
             return emit(result)
         else:
             machine = Machine(program, seat=ns.seat, seed=ns.seed)
