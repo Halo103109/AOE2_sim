@@ -101,7 +101,6 @@ class Placement:
         return None
 
     def set_builders(self, f, a):
-        f.approximate("manager:up-assign-builders")
         code, amount = f.value(*a[:2]), f.value(*a[2:])
         if not -1 <= amount <= 250:
             raise ScriptError(f"invalid assigned builder count {amount}")
@@ -109,10 +108,14 @@ class Placement:
             # Town centers require the distinct foundation type, 621.
             self.bank.failures.append(("up-assign-builders", "109", "requires_foundation_type"))
             return
-        if code != 621 and not self.catalog.object_ids(code):
-            self.bank.failures.append(("up-assign-builders", str(code), "unknown_profile_item"))
-            return
+        if code != 621:
+            names = (self.catalog.objects[k] for k in self.catalog.object_ids(code))
+            if not any(n in self.bank.types and self.bank.types[n].footprint for n in names):
+                f.approximate("manager:unknown-builder-type")
+                self.bank.failures.append(("up-assign-builders", str(code), "unknown_profile_item"))
+                return
         self.mem.setdefault("builder_quota", {})[code] = amount
+        f.event("builder-quota", code=code, amount=amount)
 
     def staff_foundations(self, f):
         """A minimum across all unfinished sites for a type, not per site."""
@@ -138,6 +141,7 @@ class Placement:
             return
         assigned = Counter()
         candidates = []
+        protected = set()
         managed = self.mem.get("helper_orders", {})
         for worker in self.view.own:
             spec = b.types[worker.kind]
@@ -146,12 +150,28 @@ class Placement:
             order = b.sent.get(worker.id) or worker.order
             if order.verb == "finish":
                 assigned[order.target] += 1
-            elif worker.id not in b.sent and (order.verb == "idle" or managed.get(worker.id) == order):
-                candidates.append(worker)
+            elif worker.id not in b.sent:
+                if order.verb == "idle" or managed.get(worker.id) == order:
+                    candidates.append(worker)
+                elif order.verb in ("gather", "drop"):
+                    protected.add(spec.medium)
         for key, sites in sorted(groups.items()):
             # A zero setting restores a one-worker minimum in this adapter.
             # A -1 disables extra allocations but does not cancel a first builder.
             deficit = max(1, quotas[key]) - sum(assigned[s.id] for s in sites)
+            if deficit <= 0:
+                continue
+            # The setting itself is exact. Only the single-site, forced choice
+            # of available idle builders has no manager-specific tie break.
+            # For the other cases retain the old, explicitly tagged heuristic.
+            site = sites[0]
+            medium = ("water" if site.kind in b.gov.rules.supplies
+                      and b.types[site.kind].medium == "water" else "land")
+            eligible = [u for u in candidates if b.types[u.kind].medium == medium]
+            if (quotas[key] == 0 or len(sites) > 1 or len(eligible) > deficit
+                    or any(u.order.verb != "idle" or u.cargo for u in eligible)
+                    or medium in protected or medium == "water"):
+                f.approximate("manager:up-assign-builders")
             for _ in range(min(deficit, len(candidates))):
                 pairs = []
                 for s in sites:

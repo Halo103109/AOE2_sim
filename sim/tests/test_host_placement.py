@@ -101,6 +101,52 @@ class PlacementTests(TestCase):
         self.assertEqual(ai(w.observe(1)), ())
         self.assertNotIn("house", ai.state.memory["zone_failures"])
 
+    def test_strict_declaration_future_foundation_and_unique_replacement(self):
+        w, ai, uid = self.start("""(defrule (true) =>
+          (up-assign-builders c: house c: 1) (disable-self))""")
+        self.assertEqual(ai(w.observe(1)), ())
+        self.assertNotIn("manager:up-assign-builders", ai.state.approximations)
+        w.step()
+        site = w.spawn(1, "house", (11, 14), foundation=True)
+        orders = ai(w.observe(1))
+        self.assertEqual(orders, (Order(uid, "finish", site),))
+        w.step({1: orders})
+        self.assertFalse(ai(w.observe(1)))
+        w.step({1: [Order(uid, "idle")]})
+        again = ai(w.observe(1))
+        self.assertEqual(again, orders)
+        w.step({1: again})
+        w.advance(until=99)
+        self.assertTrue(next(u for u in w.observe(1).own if u.id == site).finished)
+        self.assertFalse(ai.state.approximations)
+
+    def test_zero_setting_differs_from_disabling_and_ties_stay_explicit(self):
+        for amount in (0, 1, -1):
+            w, ai, uid = self.start(
+                f"(defrule (true) => (up-assign-builders c: house c: {amount}) (disable-self))")
+            self.assertEqual(ai(w.observe(1)), ())
+            w.spawn(1, "house", (11, 14), foundation=True)
+            w.spawn(1, "villager", (13.5, 13.5))
+            w.step()
+            if amount < 0:
+                self.assertFalse(ai(w.observe(1)))
+            else:
+                with self.assertRaisesRegex(ScriptError, "manager:up-assign-builders"):
+                    ai(w.observe(1))
+                self.assertEqual(ai.last_view.tick, 0)
+
+    def test_supported_setting_does_not_require_native_tie_break_until_needed(self):
+        w, ai, uid = self.start("""(defrule (true) =>
+            (up-assign-builders c: 621 c: 2)
+            (up-assign-builders c: house c: 1) (disable-self))""")
+        order = Order(uid, "finish", w.spawn(1, "house", (11, 14), foundation=True))
+        second = w.spawn(1, "villager", (13.5, 13.5))
+        w.step({1: [order]})
+        self.assertTrue(all(o.verb != "finish" for o in ai(w.observe(1))))
+        w.step()
+        center = w.spawn(1, "town_center", (19, 18), foundation=True)
+        self.assertIn(Order(second, "finish", center), ai(w.observe(1)))
+
     def test_builder_quota_is_shared_and_survives_a_scan(self):
         w, ai, uid = self.start("""
             (defrule (true) =>

@@ -44,9 +44,32 @@ class ProbeTests(TestCase):
         self.assertEqual(result["accepted"], {"train/villager": 1})
         self.assertEqual(result["completed"], [])
 
+    def test_only_flare_dying_graphic_is_metadata(self):
+        from sim.per.host_controller import HostController
+        from sim.per import Seat
+        from sim import World, Grid, Slot
+        g = Grid.plain(37, 30)
+        w = World(g, [Slot(1), Slot(3)])
+        w.spawn(1, "town_center", (6, 6))
+        w.spawn(3, "town_center", (26, 20))
+        starts = {1: (6, 6), 3: (26, 20)}
+        p = script("(defrule (true) => (fe-cc-effect-amount 0 274 73 1200))")
+        a, b = [HostController(p, Seat(k, g.rows, starts), rules=w.rules) for k in (1, 3)]
+        view = w.observe(1)
+        self.assertFalse(a(view))
+        self.assertEqual(a.state.memory["flare_attr"], 1200)
+        self.assertNotIn("flare_attr", b.state.memory)
+        self.assertEqual(w.observe(1), view)
+        self.assertFalse(a.state.approximations)
+        for effect in ("0 4 73 1200", "0 274 0 1200", "1 274 73 1200"):
+            bad = script(f"(defrule (true) => (fe-cc-effect-amount {effect}))")
+            for loose in (False, True):
+                self.assertIn("unsupported data effect", probe(bad, allow_approximate=loose)["error"])
+
     def test_strict_world_rejects_non_equivalent_manager_and_zero_divisor(self):
-        for command, marker in (("(up-assign-builders c: 70 c: 2)", "manager:up-assign-builders"),
-                                ("(up-modify-goal 1 c:/ 0)", "math:zero-divisor-preserve"),
+        for command, marker in (("(up-assign-builders c: 999999 c: 2)", "manager:unknown-builder-type"),
+                                ("(up-modify-goal 1 c:z/ 0)", "math:zero-divisor-preserve"),
+                                ("(up-modify-sn 1 c:/ 0)", "math:zero-divisor-preserve"),
                                 ("(up-get-point 2998 2)", "point:reversed-arguments")):
             p = script("(defrule (true) => "+command+")")
             result = probe(p)

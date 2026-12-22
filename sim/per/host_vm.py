@@ -326,7 +326,13 @@ class Frame:
             key = self.strategic_key(left) if strategic else self.key(left)
             old = bank.get(key, 0 if strategic else -1)
             if op.startswith("up-modify"):
-                if sign in ("/", "z/", "%/", "mod") and rhs == 0 and self.service is not None:
+                if op == "up-modify-goal" and sign == "/" and rhs == 0:
+                    # AIREF's fe-break-point example treats this one command
+                    # as a failed write. Do not materialize unset goals, abort
+                    # the scan, or infer semantics for other division variants.
+                    self.state.counters["skipped-goal-division"] += 1
+                    self.event("skipped-goal-division", goal=key)
+                elif sign in ("/", "z/", "%/", "mod") and rhs == 0 and self.service is not None:
                     self.approximate("math:zero-divisor-preserve")
                 else:
                     bank[key] = (flag32 if op.endswith("-flag") else math32)(old, sign, rhs)

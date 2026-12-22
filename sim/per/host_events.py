@@ -193,13 +193,14 @@ class Events:
             code = f.value(*a)
             return self.count(f, code, self.view.owner, True) > self.count(f, code, self.view.owner)
         elif op == "fe-cc-effect-amount":
-            # Flares have no entity in the standard simulator. Never apply a
-            # generic data mutation or suppress effects that would change combat.
+            # The only supported effect sets a flare's dying graphic. Preserve
+            # its identifier per seat, never infer a duration from an asset
+            # or route the value through the combat/economy modifiers.
             effect, item, attr, value = map(f.num, a)
             if (effect, item, attr) != (0, 274, 73):
                 raise ScriptError(f"unsupported data effect {effect} on {item} field {attr}")
-            f.approximate("effect:flare-metadata")
             self.mem["flare_attr"] = value
+            f.event("flare-graphic", graphic=value)
         elif op == "up-assign-builders":
             self.set_builders(f, a)
         elif op == "enable-wall-placement":

@@ -81,13 +81,34 @@ class MachineTests(TestCase):
 
     def test_bad_or_excessive_scans_are_atomic(self):
         for cmd in ("(unsupported)", "(up-jump-rule -1)", "(up-jump-direct c: 1)",
-                    "(set-goal 0 5)", "(up-modify-goal 1 c:/ 0)", "(up-modify-sn 1 x:+ 2)"):
+                    "(set-goal 0 5)", "(up-modify-goal 1 c:z/ 0)", "(up-modify-sn 1 c:/ 0)",
+                    "(up-modify-goal 1 c:%/ 0)", "(up-modify-goal 1 c:mod 0)", "(up-modify-sn 1 x:+ 2)"):
             m = Machine(script("(defrule (true) => (set-goal 1 7) "+cmd+")"), budget=5)
             with self.subTest(cmd=cmd), self.assertRaisesRegex(ScriptError, "start:1 #0"):
                 m.scan(1, detail=True)
             self.assertFalse(m.state.goals)
             self.assertEqual(m.state.trace.total, 0)
             self.assertEqual(m.state.ms, -1)
+
+    def test_zero_rhs_skips_only_division_and_continues_with_unchanged_goal(self):
+        p = script("""
+          (defrule (true) => (set-goal 101 0) (set-goal 102 43)
+                  (up-modify-goal 102 g:/ 101) (up-modify-goal 103 c:/ 0)
+                  (up-modify-goal 104 g:= 102) (up-modify-goal 102 c:/ 2))
+          (defrule (goal 104 43) => (set-goal 105 1))
+        """)
+        m = Machine(p)
+        a = m.scan(0)
+        self.assertEqual(a.goals, {101: 0, 102: 22, 104: 43, 105: 1})
+        self.assertEqual(a.state.counters["skipped-goal-division"], 2)
+        self.assertFalse(a.state.approximations)
+        with self.assertRaises(ScriptError):
+            math32(43, "/", 0)
+        broken = Machine(script("(defrule (true) => (up-modify-goal 11 c:/ 0) (unsupported))"))
+        with self.assertRaises(ScriptError):
+            broken.scan(0)
+        self.assertEqual(broken.state.counters["skipped-goal-division"], 0)
+        self.assertFalse(broken.state.trace.total)
 
     def test_clock_and_state_are_local(self):
         p = script("""
