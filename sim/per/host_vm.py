@@ -86,7 +86,7 @@ class Machine:
     """Private state per seat. Mutable registers never belong to the shared Script."""
 
     def __init__(self, script: Script, *, seat=1, seed=0, budget=100_000, trace=128):
-        if type(seat) is not int or seat < 1 or not 1 <= budget <= 2_000_000:
+        if type(seat) is not int or seat < 1 or not 1 <= budget <= 4_000_000:
             raise ValueError("invalid seat or execution budget")
         self.script = script
         self.budget = budget
@@ -110,6 +110,8 @@ class Machine:
         if not 0 <= pc < stop <= len(rules):
             raise ScriptError("invalid probe boundary")
         frame = Frame(self, ms, service)
+        if service is not None:
+            service.begin(frame)
         left = self.budget
         while pc != stop:
             if not 0 <= pc < stop:
@@ -135,6 +137,8 @@ class Machine:
                 except (ValueError, ArithmeticError, IndexError, KeyError, TypeError) as exc:
                     raise ScriptError(f"{row.location} #{pc} {frame.op}: {exc}") from exc
             pc = frame.next
+        if service is not None:
+            service.finish(frame)
         frame.state.passes += 1
         frame.steps = self.budget - left
         self.state = frame.state
@@ -177,6 +181,8 @@ class Frame:
             return _CORE[token]
         if self.service is not None and token in self.service.constants:
             return self.service.constants[token]
+        if self.service is not None and token.startswith('my-'):
+            return self.service.unique(self, token)
         return integer(token)
 
     def key(self, token):
@@ -187,7 +193,11 @@ class Frame:
         if key.startswith("sn-") and key not in _CORE and (
                 self.service is None or key not in self.service.constants):
             return key
-        return address(self.num(key), 0, 511)
+        n = self.num(key)
+        if n > 511 and token in self.symbols and n <= 16000:
+            self.approximate(f"register:extended-strategic:{n}")
+            return ("extended", n)
+        return address(n, 0, 511)
 
     def get(self, goal):
         return self.goals.get(address(goal), -1)
@@ -253,7 +263,10 @@ class Frame:
             key = self.strategic_key(left) if strategic else self.key(left)
             old = bank.get(key, 0 if strategic else -1)
             if op.startswith("up-modify"):
-                bank[key] = (flag32 if op.endswith("-flag") else math32)(old, sign, rhs)
+                if sign in ("/", "z/", "%/", "mod") and rhs == 0 and self.service is not None:
+                    self.approximate("math:zero-divisor-preserve")
+                else:
+                    bank[key] = (flag32 if op.endswith("-flag") else math32)(old, sign, rhs)
             else:
                 return (flag_test if op.endswith("-flag") else compare)(old, sign, rhs)
         elif op == "goal":
@@ -296,7 +309,7 @@ class Frame:
         elif op == "up-get-timer":
             tag, token, dest = a
             end = self.state.timers.get(self.timer(self.value(tag, token)))
-            self.put(self.key(dest), -1 if end is None else max(0, (end - self.ms + 999)//1000))
+            self.put(self.key(dest), -1 if end is None else end)
         elif op == "up-get-precise-time":
             origin, dest = map(self.num, a)
             self.put(dest, self.ms - (self.get(origin) if origin else 0))

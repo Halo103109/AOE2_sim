@@ -1,0 +1,249 @@
+"""Seat-local object identities and the public subset of object-data queries."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import dist, floor
+
+from ..rules import producers
+from .host_catalog import RES
+from .host_points import rounded
+from .language import ScriptError
+from .targeting import tile
+
+_GET = {"up-set-target-by-id": 2, "up-set-target-object": 3, "up-get-object-data": 2,
+        "up-get-object-type-data": 4, "up-get-object-target-data": 2}
+_NODE = {"food": (59, 907), "wood": (349, 915), "stone": (102, 908), "gold": (66, 932),
+         "fish": (53, 933)}
+_ACT = {"attack": 600, "finish": 602, "build": 602, "gather": 609, "move": 610,
+        "repair": 618, "train": 619}
+
+
+@dataclass(frozen=True)
+class Node:
+    id: int
+    kind: str
+    pos: tuple
+    hp: int
+    owner: int = 0
+    finished: bool = True
+
+
+def owner(u, local):
+    return getattr(u, "owner", local)
+
+
+def status(u):
+    return 3 if isinstance(u, Node) else 2 if u.finished else 0
+
+
+class Objects:
+    facts = {**_GET, "up-object-data": 3, "up-object-target-data": 3,
+             "up-object-type-data": 5}
+    actions = _GET
+
+    def prepare_objects(self, f):
+        # In the same View an Own.id, a Contact handle and a resource ID can
+        # occupy overlapping numeric ranges. Retain their namespace as well.
+        self.nodes = tuple(Node(r[0], "fish" if r[4] == "water" else r[1], r[2], r[3])
+                           for r in self.view.resources if r[3] and not r[-1])
+        self.handles = self.mem.setdefault("handles", {})
+        self.objects = {}
+        for u in (*self.view.own, *self.view.visible, *self.nodes):
+            key = owner(u, self.view.owner), u.id
+            self.objects[self.handles.setdefault(key, len(self.handles)+1)] = u
+        self.flags = self.mem.setdefault("flags", {})
+        self.groups = self.mem.setdefault("groups", {})
+        self.poses = self.mem.setdefault("poses", {})
+
+    def handle(self, u):
+        return self.handles[owner(u, self.view.owner), u.id]
+
+    def current_target(self, u):
+        if not hasattr(u, "order"):
+            return None
+        order = u.order
+        if order.verb == "attack":
+            return next((c for c in self.view.visible if c.id == order.target), None)
+        if order.verb == "gather":
+            return next((r for r in self.nodes if r.id == order.target), None)
+        return self.own.get(order.target)
+
+    def object_type(self, u):
+        if isinstance(u, Node):
+            return _NODE[u.kind]
+        k = self.catalog.ids.get(u.kind, -1)
+        return (621 if k == 109 and not u.finished else k), self.catalog.classes.get(k, -1)
+
+    def field(self, f, field, u=None, index=-1, *, code=None):
+        if u is None and code is None:
+            return -1
+        if code is None:
+            code, cls = self.object_type(u)
+        else:
+            code = self.catalog.lines.get(code, (code,))[0]
+            cls = self.catalog.classes.get(code, -1)
+        if field == -1:
+            return index
+        if field == 0 and u is not None:
+            return self.handle(u)
+        if field == 1:
+            return code
+        if field == 2:
+            return cls
+        if field == 81:
+            return self.catalog.base.get(code, code)
+        if field == 82:
+            name = self.catalog.objects.get(code)
+            return self.catalog.ids.get(self.bank.aliases.get(name, name), -1)
+        if u is not None:
+            if field in (8, 9):
+                return floor(u.pos[field-8])
+            if field in (38, 39):
+                return rounded(100*u.pos[field-38])
+            if field in (37, 40):
+                return int(self.grid.elevation(u.pos)) * (100 if field == 40 else 1)
+            if field in (44, 45, 46, 80):
+                point = self.mem["point"] if field == 80 else tile(self.mem["point"])
+                return rounded(dist(u.pos, point) * (100 if field in (45, 80) else 1))
+            if field == 10:
+                return int(u.hp)
+            if field == 19:
+                return status(u)
+            if field == 20:
+                return self.seat.ids.get(owner(u, self.view.owner), 0)
+            if field == 73:
+                return self.flags.get(self.handle(u), -2)
+            if field in (7, 23):
+                target = self.current_target(u)
+                if not target:
+                    return -1
+                return self.object_type(target)[1] if field == 7 else self.handle(target)
+        if isinstance(u, Node):
+            if field == 3:
+                return 15 if u.kind == "wood" else 10
+            if field == 4:
+                return 1
+            if field in (15, 16):
+                return u.hp
+            if field in (5, 6, 17, 18, 28):
+                return -1 if field in (5, 6) else 0
+            f.approximate(f"node:field:{field}")
+            return -1
+        name = self.catalog.objects.get(code) if u is None else u.kind
+        public = u is not None and owner(u, self.view.owner) != self.view.owner
+        spec = (self.bank.public_types if public else self.bank.types).get(name)
+        if spec is None:
+            f.approximate(f"type-data:unavailable:{code}")
+            return -1
+        if field == 3:
+            return 80 if spec.footprint else 70
+        if field == 4:
+            if spec.footprint:
+                return 10 if spec.attack or spec.producer else 2
+            return 3 if spec.gathers else 4
+        if field in (11, 12, 13, 26, 27, 28, 54, 57, 62, 78, 89, 90):
+            if public:
+                f.approximate("contact:base-stats")
+            return rounded({11: spec.hp, 12: spec.reach, 13: spec.speed*100,
+                            26: spec.armor, 27: spec.shield, 28: spec.attack,
+                            54: spec.reload*1000, 57: spec.seconds, 62: spec.minimum,
+                            78: spec.windup*1000, 89: spec.windup*1000,
+                            90: spec.reload*1000}[field])
+        if field in (58, 59):
+            if hasattr(self.view, "partners"):
+                f.approximate("object:base-blast")
+            return 0 if field == 58 else 3
+        if field == 56:
+            return next((self.catalog.ids[k] for k in producers(spec, self.bank.aliases) if k in self.catalog.ids), -1)
+        if u is not None:
+            order = getattr(u, "order", None)
+            if field in (5, 6):
+                if not order and u.id in self.view.building_workers:
+                    return 602 if field == 5 else 702
+                verb = order.verb if order else ""
+                action = _ACT.get(verb, -1)
+                return action+100 if field == 6 and action >= 0 else action
+            if field in (32, 33, 34, 36):
+                if field == 32 and not public:
+                    return len(u.queue) + int(u.order.verb not in ("idle", "guard"))
+                f.approximate("contact:tasks-or-attacker-unknown")
+                if field == 33:
+                    return sum(o.order.verb == "attack" and o.order.target == u.id
+                               for o in self.view.own) if public else 0
+                if field == 36:
+                    t, handle = self.mem.get("threat", (-1, -1))
+                    return f.seconds-t if handle == self.handle(u) else -1
+                return -1
+            if field == 61:
+                if public or not u.finished or u.queue:
+                    f.approximate("object:progress-unavailable")
+                    return -1
+                return 0
+            if field == 60:
+                if public:
+                    f.approximate("contact:unknown-activity")
+                    return -1
+                if not u.queue:
+                    return 0
+                return 103 if u.queue[0] in self.bank.techs else 102
+            if field in (17, 18, 31, 41, 49):
+                if public:
+                    f.approximate("contact:unknown-activity")
+                    return -1
+                if field == 17:
+                    return int(bool(u.inside))
+                if field == 18:
+                    return u.capacity_used
+                if field == 31:
+                    return len(u.queue)
+                if field == 41:
+                    return int(bool(u.queue and u.queue[0] in self.bank.techs))
+                return int(order.verb in ("idle", "guard") and not u.queue)
+            if field == 16:
+                return getattr(u, "cargo", -1)
+            if field in (15, 71, 72):
+                target = self.current_target(u)
+                if isinstance(target, Node):
+                    r = RES.index("food" if target.kind == "fish" else target.kind)
+                    return r+978 if field == 72 else r
+                return -1
+            if field in (21, 24, 25):
+                pose = self.poses.get(self.handle(u), (-1, 0, 0))
+                return pose[{21: 1, 24: 0, 25: 2}[field]]
+            if field == 55 and not public:
+                return max(0, (u.ready-self.view.tick)*1000 // self.view.hz)
+            if field == 35:
+                return int(self.mem.get("threat") == (f.seconds, self.handle(u)))
+            if field in (50, 51, 52, 53):
+                f.approximate("movement:destination")
+                point = order.point if order and order.point else u.pos
+                return rounded(point[(field-50)%2] * (100 if field >= 52 else 1))
+            if field in (47, 48):
+                f.approximate("point:medium-only")
+                return int(spec.medium == "land") if field == 48 else 1 + int(spec.medium == "water")
+        raise ScriptError(f"unsupported object data field {field} for {code}")
+
+    def execute(self, f, op, a):
+        if op.startswith("up-set-target"):
+            if op == "up-set-target-object":
+                ids = self.entries[self.side(f, a[0])]
+                i = f.value(*a[1:])
+                handle = ids[i] if 0 <= i < len(ids) else None
+            else:
+                handle = f.value(*a)
+            if handle not in self.objects:
+                return False
+            self.mem["selected"] = handle
+            return True
+        code, obj = None, self.selected
+        if "type-data" in op:
+            code, obj = f.value(*a[:2]), None
+            a = a[2:]
+        if "target-data" in op:
+            obj = self.current_target(obj)
+        exists = obj is not None or code is not None
+        v = self.field(f, f.num(a[0]), obj, code=code)
+        if op.startswith("up-get-"):
+            f.put(f.key(a[1]), v)
+            return exists
+        return exists and f.test(v, *a[1:])

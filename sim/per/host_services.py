@@ -1,0 +1,82 @@
+"""Transactional world operations. Only observe one player's View and public terrain."""
+from __future__ import annotations
+
+from .host_catalog import LABOR
+from .host_points import Points
+from .host_economy import Economy
+from .host_facts import Facts
+from .host_events import Events
+from .host_objects import Objects
+from .host_search import Search
+from .host_orders import Orders
+from .language import ScriptError
+
+
+class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
+    modules = (Points, Economy, Facts, Events, Objects, Search, Orders)
+
+    def __init__(self, scan, controller):
+        self.scan, self.view, self.seat = scan, scan.view, scan.seat
+        self.bank, self.grid = scan.frame, scan.seat.grid
+        self.catalog = controller.catalog
+        self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
+        self.allow_approximate = controller.allow_approximate
+        self.auto_gather = controller.auto_gather
+        self.own = {u.id: u for u in self.view.own}
+        self.town_targets = None
+
+    @classmethod
+    def supports(cls, side, row):
+        return any(row[0] in (module.facts if side == "fact" else module.actions)
+                   for module in cls.modules)
+
+    def begin(self, f):
+        self.mem = f.state.memory
+        self.mem.setdefault("point", tuple(self.seat.home))
+        if self.mem.get("age") != self.view.age:
+            self.mem.update(age=self.view.age, age_since=f.seconds)
+        self.prepare_objects(f)
+        self.prepare_search(f)
+        self.prepare_points(f)
+        self.prepare_economy(f)
+        self.prepare_events(f)
+        self.mem.setdefault("starting_age", self.view.age-1)
+
+    def sync(self, f):
+        self.bank.sn.update({name: f.sn[i] for i, name in LABOR.items() if i in f.sn})
+
+    def finish(self, f):
+        self.mem["remaining"] = tuple(self.bank.budget)
+        self.assisted = frozenset()
+        if self.auto_gather:
+            self.sync(f)
+            prior = set(self.bank.sent)
+            self.bank.gather()
+            self.assisted = frozenset(self.bank.sent.keys() - prior)
+
+    def unique(self, f, token):
+        if self.scan.civ in ("briton", "britons"):
+            by_civ = {"my-unique-unit": 8, "my-elite-unique-unit": 530,
+                      "my-unique-unit-line": -276, "my-unique-unit-upgrade": 360,
+                      "my-unique-research": 461, "my-unique-research-castle": 3,
+                      "my-second-unique-research": 3}
+            if token in by_civ:
+                return by_civ[token]
+        raise ScriptError(f"unknown civilization constant {token}")
+
+    def focus(self, f, which=251):
+        return self.seat.players.get(f.sn.get(which, -1))
+
+    @property
+    def selected(self):
+        return self.objects.get(self.mem.get("selected"))
+
+    def invoke(self, f, row, fact):
+        op, *a = row
+        for module in self.modules:
+            widths = module.facts if fact else module.actions
+            if op in widths:
+                if len(a) != widths[op]:
+                    raise ScriptError(f"expected {widths[op]} operands, received {len(a)}")
+                return module.execute(self, f, op, a)
+        raise ScriptError("unknown operation or unsupported position")

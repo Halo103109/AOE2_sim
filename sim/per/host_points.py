@@ -1,0 +1,160 @@
+"""Points and distances in the space visible to a single script seat."""
+from math import dist, floor, hypot
+
+from .language import ScriptError
+from .targeting import tile
+
+
+def rounded(x):
+    return int(x + .5 if x >= 0 else x - .5)
+
+
+class Points:
+    actions = {"up-add-point": 4, "up-copy-point": 2, "up-get-point": 2,
+               "up-set-target-point": 1, "up-set-precise-target-point": 1,
+               "up-get-point-distance": 3, "up-bound-point": 2, "up-bound-precise-point": 4,
+               "up-cross-tiles": 4, "up-lerp-tiles": 4, "up-lerp-percent": 4, "up-get-path-distance": 3,
+               "up-get-point-terrain": 2, "up-get-point-zone": 2, "up-get-point-elevation": 2}
+    facts = {"up-point-distance": 4, "up-path-distance": 4, "up-point-explored": 3,
+             "up-point-terrain": 3, "up-point-zone": 3, "up-point-elevation": 3}
+
+    def prepare_points(self, f):
+        self.center = self.grid.width // 2, self.grid.height // 2
+        self.extent = self.grid.width, self.grid.height
+        self.seen = self.mem.setdefault("seen", set())
+        # Track observations at scan cadence, never use a hidden visibility bitmap.
+        for c in self.view.visible:
+            self.seen.add(tile(c.pos))
+        for u in self.view.own:
+            if not u.finished or u.inside:
+                continue
+            r = self.bank.types[u.kind].sight
+            x, y = u.pos
+            for i in range(max(0, floor(x-r)), min(self.extent[0], floor(x+r)+1)):
+                for j in range(max(0, floor(y-r)), min(self.extent[1], floor(y+r)+1)):
+                    if (x-i)**2 + (y-j)**2 <= r*r:
+                        self.seen.add((i, j))
+
+    def point(self, f, k):
+        i = f.num(k)
+        if not i:
+            return tile(self.mem["point"])
+        return f.get(i), f.get(i+1)
+
+    def write(self, f, k, xy):
+        i = f.key(k)
+        f.put(i, xy[0])
+        f.put(i+1, xy[1])
+
+    def bound(self, xy, margin=0, scale=1):
+        if margin < 0:
+            raise ScriptError("negative margin")
+        return tuple(max(min(margin, (n-1)//2)*scale,
+                         min(x, (n - min(margin, (n-1)//2))*scale-1))
+                     for x, n in zip(xy, self.extent))
+
+    def origin(self, f, option):
+        if option == 0:
+            return self.center
+        if option == 7:
+            return 0, 0
+        if option == 8:
+            return self.extent
+        if option == 9:
+            return tile(self.seat.home)
+        if option == 12:
+            return tile(self.selected.pos) if self.selected else (-1, -1)
+        if option == 13:
+            return tile(self.mem["point"])
+        if option in (10, 11):
+            owner = self.focus(f, 249 if option == 10 else 251)
+            if owner == self.view.owner:
+                return tile(self.seat.home)
+            base = next((u for u in (*self.view.visible, *self.view.memory)
+                         if u.owner == owner and u.kind == "town_center"), None)
+            return tile(base.pos) if base else (-1, -1)
+        if option in (1, 2, 3, 4, 5, 6):
+            f.approximate("point:map-estimate")
+            home = tile(self.seat.home)
+            if option == 2:
+                return tuple(0 if v < n//2 else n-1 for v, n in zip(home, self.extent))
+            if option == 3:
+                known = next((u for u in (*self.view.visible, *self.view.memory)
+                              if u.owner not in self.view.allies and u.kind == "town_center"), None)
+                if known:
+                    return tile(known.pos)
+            if option == 4:
+                x, y = home
+                return min(((0, y), (x, 0), (self.grid.width-1, y), (x, self.grid.height-1)),
+                           key=lambda p: dist(p, home))
+            if option == 6:
+                return self.bound((self.center[0] + home[1] - self.center[1],
+                                   self.center[1] - home[0] + self.center[0]))
+            return tuple(n - 1 - v for n, v in zip(self.extent, home))
+        raise ScriptError(f"unimplemented position {option}")
+
+    def path(self, f, point, option):
+        obj = self.selected
+        if not obj or not self.grid.contains(point):
+            return 65535
+        if tile(obj.pos) == point:
+            return 0
+        f.approximate("point:public-path")
+        medium = self.bank.types[obj.kind].medium
+        path = self.bank.gov.grid.route(obj.pos, point, medium, 0 if option else 2, self.seat.facing)
+        if not path:
+            return 65535
+        return rounded(sum(map(dist, [obj.pos, *path[:-1]], path)))
+
+    def execute(self, f, op, a):
+        if op == "up-get-point":
+            where, goal = a
+            if f.num(where) >= 41 and 0 <= f.num(goal) <= 13:
+                f.approximate("point:reversed-arguments")
+                where, goal = goal, where
+            self.write(f, goal, self.origin(f, f.num(where)))
+        elif op in ("up-set-target-point", "up-set-precise-target-point"):
+            xy = self.point(f, a[0])
+            self.mem["point"] = (tuple(v / 100 for v in xy)
+                                 if "precise" in op else self.bound(xy))
+        elif op in ("up-copy-point", "up-bound-point"):
+            xy = self.point(f, a[1])
+            self.write(f, a[0], self.bound(xy) if "bound" in op else xy)
+        elif op == "up-bound-precise-point":
+            self.write(f, a[0], self.bound(self.point(f, a[0]), f.value(*a[2:]),
+                                           100 if f.num(a[1]) else 1))
+        elif op in ("up-add-point", "up-lerp-tiles", "up-cross-tiles", "up-lerp-percent"):
+            p, q = self.point(f, a[0]), self.point(f, a[1])
+            k = f.value(*a[2:])
+            if op == "up-add-point":
+                result = tuple(x+k*y for x, y in zip(p, q))
+            else:
+                dx, dy = q[0]-p[0], q[1]-p[1]
+                if op == "up-cross-tiles":
+                    dx, dy = -dy, dx
+                step = k/100 if op == "up-lerp-percent" else k/(hypot(dx, dy) or 1)
+                result = rounded(p[0]+step*dx), rounded(p[1]+step*dy)
+            self.write(f, a[0], result)
+        else:
+            pos = self.point(f, a[0])
+            if op.endswith("point-distance"):
+                v = rounded(dist(pos, self.point(f, a[1])))
+            elif op.endswith("path-distance"):
+                v = self.path(f, pos, f.num(a[1]))
+            elif op == "up-point-explored":
+                v = 15 if self.scan.duc.sight(pos) else 128 if pos in self.seen else 0
+            elif not self.grid.contains(pos):
+                v = -1
+            elif op.endswith("elevation"):
+                v = self.grid.elevation(pos)
+            elif op.endswith(("zone", "terrain")):
+                f.approximate("point:medium-only")
+                water = self.grid.allows(pos, "water")
+                v = (2 if water else 1) if op.endswith("zone") else int(water)
+            else:
+                raise ScriptError(f"unimplemented point {op}")
+            if op.startswith("up-get-"):
+                f.put(f.key(a[-1]), v)
+            else:
+                return f.test(v, *a[-2:])
+        return True

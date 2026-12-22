@@ -1,0 +1,102 @@
+"""Bind expanded scripts to the public view of one seat in a simulation."""
+from __future__ import annotations
+
+from copy import deepcopy
+
+from ..match import openings
+from ..model import View
+from ..settlement import Governor
+from .bindings import Seat
+from .controller import Scan, public_seat
+from .host_loader import Script
+from .host_catalog import Catalog
+from .host_services import Services
+from .host_vm import Machine
+
+
+class HostController:
+    """Stateful policy. No live World, referee callbacks or fallback opponent."""
+
+    def __init__(self, script, seat, *, rules=None, book=None, seed=0, budget=3_000_000,
+                 trace=128, auto_gather=False, allow_approximate=False, detail=False,
+                 constants=None, catalog=None):
+        if not isinstance(script, Script) or not isinstance(seat, Seat):
+            raise TypeError("expected an expanded Script and a public Seat")
+        if not all(type(v) is bool for v in (auto_gather, allow_approximate, detail)):
+            raise TypeError("expected boolean service options")
+        self.script, self.seat = script, seat
+        self.seed, self.budget, self.trace = seed, budget, trace
+        self.auto_gather, self.allow_approximate, self.detail = auto_gather, allow_approximate, detail
+        self.constants = dict(constants or {})
+        if any(not isinstance(k, str) or k.lower() != k or type(v) is not int
+               or not -(2**31) <= v < 2**31 for k, v in self.constants.items()):
+            raise ValueError("expected lowercase constant names and signed integers")
+        self.catalog = catalog or Catalog(rules)
+        if rules is not None and rules is not self.catalog.rules:
+            raise ValueError("controller and catalog must use the same rules")
+        self.rules = self.catalog.rules
+        config = deepcopy(openings(book))
+        config.setdefault("economy", {})["siege_reserve"] = False
+        # Shared helper supplies worker allocation and legal site searches only.
+        self.support = Governor(seat.grid.rows, self.rules, config, config["default"],
+                                seat.home, (), seat.cap, seat.facing)
+        self.name = "host-" + script.digest[:12]
+        self.names, self.civilizations = {}, {}
+        self.reset()
+
+    def reset(self):
+        self.machine = Machine(self.script, seat=self.seat.ids[self.seat.owner], seed=self.seed,
+                               budget=self.budget, trace=self.trace)
+        self._profile, self.last_view = None, None
+        self.fired = self.blocked = self.orders = ()
+        self.assisted = frozenset()
+        self.steps = self.xs_calls = 0
+
+    @property
+    def state(self):
+        return self.machine.state
+
+    @property
+    def goals(self):
+        return self.state.goals
+
+    @property
+    def strategic(self):
+        return self.state.strategic
+
+    @property
+    def timers(self):
+        return self.state.timers
+
+    @property
+    def disabled(self):
+        return self.state.disabled
+
+    def __call__(self, view: View):
+        if not isinstance(view, View):
+            raise TypeError("only a seat View is accepted")
+        self.seat.check(view)
+        if self.last_view is not None:
+            if view.hz != self.last_view.hz or view.tick < self.last_view.tick:
+                raise ValueError("clock changed discontinuously")
+            if view.tick == self.last_view.tick:
+                if view != self.last_view:
+                    raise ValueError("different observations at one tick")
+                return self.orders
+        scan = Scan(self, view)
+        service = Services(scan, self)
+        result = self.machine.scan(view.tick * 1000 // view.hz, service, detail=self.detail)
+        self._profile, self.last_view = scan.profile, view
+        self.steps, self.xs_calls = result.steps, result.xs_calls
+        self.fired = tuple(result.fired)
+        self.blocked = tuple(scan.frame.failures)
+        self.assisted = service.assisted
+        self.orders = tuple(o for o in scan.frame.sent.values() if o is not None)
+        return self.orders
+
+
+def for_match(script, config, owner, *, reverse=False, book=None, seed=0, numbers=None,
+              humans=(), civ="", **options):
+    seat, book = public_seat(config, owner, reverse=reverse, book=book, seed=seed,
+                             numbers=numbers, humans=humans, civ=civ)
+    return HostController(script, seat, book=book, seed=seed, **options)

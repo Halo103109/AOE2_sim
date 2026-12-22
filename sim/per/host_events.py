@@ -1,0 +1,147 @@
+"""Scenario metadata, bounded diagnostics and explicit native-manager gaps."""
+from __future__ import annotations
+
+from .language import ScriptError
+
+
+class Events:
+    facts = {
+        "up-compare-text": 4, "map-type": 1, "map-size": 1, "difficulty": 2, "starting-resources": 2,
+        "game-type": 2, "victory-condition": 1, "death-match-game": 0,
+        "taunt-detected": 2, "players-tribute-memory": 4, "town-under-attack": 0,
+        "up-projectile-detected": 3, "sheep-and-forage-too-far": 0, "wall-completed-percentage": 3, "enemy-captured-relics": 0, "hold-relics": 0,
+        "hold-koh-ruin": 0, "up-allied-goal": 4, "up-allied-sn": 4,
+        "up-pending-placement": 2, "up-allied-resource-amount": 4,
+        "up-allied-resource-percent": 4,
+    }
+    actions = {
+        "up-set-defense-priority": 4, "up-set-offense-priority": 4,
+        "set-difficulty-parameter": 2, "enable-wall-placement": 1, "up-assign-builders": 4,
+        "up-reset-scouts": 0, "up-set-placement-data": 4, "up-reset-placement": 2,
+        "fe-cc-effect-amount": 4, "acknowledge-taunt": 2, "up-send-flare": 1,
+        "up-get-threat-data": 4, "up-get-victory-data": 3, "up-find-player-flare": 2,
+        "chat-to-all": 1, "chat-to-enemies": 1, "chat-to-allies": 1,
+        "chat-local-to-self": 1, "chat-to-player": 2, "up-chat-data-to-player": 4,
+        "up-chat-data-to-self": 3, "up-chat-data-to-all": 3, "up-chat-data-to-allies": 3,
+        "chat-to-allies-using-id": 1, "chat-to-player-using-id": 2,
+        "up-chat-data-to-player-using-id": 4, "chat-to-all-using-id": 1,
+        "chat-to-all-using-range": 2, "up-store-type-name": 2,
+        "up-store-player-name": 1, "up-store-player-chat": 1,
+    }
+
+    def scenario(self, f, op, a):
+        defines = f.script.defines
+        if op in ("map-type", "map-size"):
+            f.approximate("map:scenario-tag")
+            tags = {key[:-4] for key in defines if key.endswith("-map")}
+            token = f.resolve(a[0])
+            if token.lstrip("-").isdigit():
+                return any(self.constants.get(t) == int(token) for t in tags)
+            return token in tags
+        if op == "difficulty":
+            n = next((self.constants[k[11:]] for k in defines
+                      if k.startswith("difficulty-") and k[11:] in self.constants), None)
+            if n is None:
+                raise ScriptError("missing difficulty define")
+            return f.test(n, *a)
+        if op == "starting-resources":
+            resource = next((self.constants[k[:-6]] for k in defines
+                             if k.endswith("-resources-start") and k[:-6] in self.constants), None)
+            if resource is None:
+                raise ScriptError("missing starting resource define")
+            return f.test(resource, *a)
+        if op == "victory-condition":
+            f.approximate("victory:simulation")
+            return f.num(a[0]) == int("standard-victory" not in defines)
+        if op == "game-type":
+            return f.test(2 if "death-match" in defines else 0, *a)
+        return "death-match" in defines
+
+    def prepare_events(self, f):
+        hp = self.mem.get("hp", {})
+        hurt = [u for u in self.view.own if u.hp < hp.get(u.id, u.hp)]
+        self.mem["hp"] = {u.id: u.hp for u in self.view.own}
+        if hurt:
+            self.mem["threat"] = (f.seconds, self.handle(hurt[0]))
+
+    def execute(self, f, op, a):
+        if op in ("map-type", "map-size", "difficulty", "starting-resources", "game-type",
+                  "victory-condition", "death-match-game"):
+            return self.scenario(f, op, a)
+        if op == "sheep-and-forage-too-far":
+            f.approximate("resource:food-source")
+            distance = self.fact_value(f, self.view.owner, 12, 0)
+            return not 0 <= distance <= 8
+        if op == "wall-completed-percentage":
+            f.approximate("walls:known-foundations-only")
+            built, total = self.bank.ready["wall"], self.bank.items["wall"]
+            return f.test(100*built//total if total else 0, *a[1:])
+        if op == "up-compare-text":
+            needle = f.resolve(a[1])
+            if a[0] != "c:" or not (needle.startswith('"') and needle.endswith('"')):
+                raise ScriptError("text comparison needs a string constant")
+            return f.test(self.mem.get("text", "").find(needle[1:-1]), *a[2:])
+        if op == "up-store-player-chat":
+            self.mem["text"] = ""
+            return True
+        if op in ("up-store-player-name", "up-store-type-name"):
+            f.approximate("text:local-name")
+            self.mem["text"] = ("player-"+str(f.num(a[0])) if op == "up-store-player-name"
+                                else self.catalog.objects.get(f.value(*a), ""))
+            return True
+        if op == "taunt-detected":
+            # This offline host has an explicitly empty inbound chat stream.
+            return False
+        if op == "up-find-player-flare":
+            self.write(f, a[1], (-1, -1))
+        elif op == "players-tribute-memory":
+            f.approximate("events:no-tribute-or-special-mode")
+            return bool(self.players(f, f.num(a[0]))) and f.test(0, *a[2:])
+        elif op in ("up-get-threat-data", "town-under-attack"):
+            f.approximate("threat:observed-damage-only")
+            t, handle = self.mem.get("threat", (-1, -1))
+            if op == "town-under-attack":
+                return (t >= 0 and f.seconds-t <= 10 and handle in self.objects
+                        and self.in_town(f, self.objects[handle]))
+            for slot, value in zip(a, (f.seconds-t if t >= 0 else -1, -1, -1, handle)):
+                if f.num(slot):
+                    f.put(f.key(slot), value)
+        elif op == "up-get-victory-data":
+            f.approximate("victory:no-special-countdown")
+            for slot in a:
+                if f.num(slot):
+                    f.put(f.key(slot), -1)
+        elif op in ("up-projectile-detected", "hold-relics", "hold-koh-ruin", "enemy-captured-relics"):
+            f.approximate("unobserved:"+op)
+            return False
+        elif op.startswith("up-allied-"):
+            if not any(p in self.view.allies and p != self.view.owner
+                       for p in self.players(f, f.num(a[0]))):
+                return False
+            f.approximate("unobserved:ally-private")
+            return False
+        elif op == "up-pending-placement":
+            code = f.value(*a)
+            return self.count(f, code, self.view.owner, True) > self.count(f, code, self.view.owner)
+        elif op == "up-reset-scouts":
+            f.approximate("manager:no-automatic-scouts")
+            self.mem.pop("scouts", None)
+        elif op == "fe-cc-effect-amount":
+            # Flares have no entity in the standard simulator. Never apply a
+            # generic data mutation or suppress effects that would change combat.
+            effect, item, attr, value = map(f.num, a)
+            if (effect, item, attr) != (0, 274, 73):
+                raise ScriptError(f"unsupported data effect {effect} on {item} field {attr}")
+            f.approximate("effect:flare-metadata")
+            self.mem["flare_attr"] = value
+        elif op in ("up-set-defense-priority", "up-set-offense-priority", "up-assign-builders",
+                    "set-difficulty-parameter", "enable-wall-placement", "up-set-placement-data",
+                    "up-reset-placement"):
+            f.approximate("manager:"+op)
+            key = tuple(f.resolve(t) for t in a[:-1])
+            self.mem.setdefault("settings", {})[op, key] = (f.value(*a[-2:]) if len(a) == 4
+                                                           else f.num(a[-1]))
+        else:
+            # Output does not change other players or reach a user interface.
+            f.event("diagnostic", kind=op)
+        return True

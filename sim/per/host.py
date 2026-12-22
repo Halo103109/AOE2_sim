@@ -55,7 +55,7 @@ def read_package(path, entry, *, sha256=None, **options):
 
 def main(args=None):
     p = ArgumentParser(description=__doc__)
-    p.add_argument("mode", choices=("inspect", "isolated"))
+    p.add_argument("mode", choices=("inspect", "isolated", "probe"))
     p.add_argument("package", type=Path, help="directory or ZIP, never extracted")
     p.add_argument("entry", help="relative entry within the package")
     p.add_argument("--per-root", default="")
@@ -64,6 +64,18 @@ def main(args=None):
     p.add_argument("--sha256", help="pin the input ZIP")
     p.add_argument("--seat", type=int, default=1)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--world", action="store_true", help="include seat handlers in static inspection")
+    p.add_argument("--seconds", type=int, default=0)
+    p.add_argument("--every", type=int, default=1, help="number of simulator ticks per scan")
+    p.add_argument("--teams", default="1,2", help="team ids in seat order")
+    p.add_argument("--cap", type=int, default=100)
+    p.add_argument("--civ", default="", help="civilization label visible to the script")
+    p.add_argument("--faction", default="", help="actual sim rules faction for the active seat")
+    p.add_argument("--rules", type=Path)
+    p.add_argument("--catalog", type=Path)
+    p.add_argument("--reverse", action="store_true")
+    p.add_argument("--allow-approximate", action="store_true")
+    p.add_argument("--auto-gather", action="store_true")
     ns = p.parse_args(args)
     result = {"mode": ns.mode, "ok": False}
     try:
@@ -71,7 +83,26 @@ def main(args=None):
                                per_root=ns.per_root, xs_root=ns.xs_root)
         result.update(digest=program.digest, rules=len(program.rules))
         if ns.mode == "inspect":
-            result.update(inspect(program))
+            from .host_services import Services
+            result.update(inspect(program, service=Services if ns.world else None))
+        elif ns.mode == "probe":
+            from ..match import Match
+            from ..rules import Rules
+            from .host_catalog import Catalog
+            from .host_probe import probe
+            teams = tuple(int(t) for t in ns.teams.split(","))
+            if ns.catalog and not ns.rules:
+                raise ValueError("--catalog needs matching --rules")
+            catalog = (Catalog.load(ns.rules, ns.catalog) if ns.catalog
+                       else Catalog(Rules.load(ns.rules)))
+            civs = tuple(ns.faction if i == ns.seat else "" for i in range(1, len(teams)+1))
+            cfg = Match(teams=teams, cap=ns.cap, civs=civs if ns.faction else (),
+                        limit_s=max(60, ns.seconds+1))
+            result.update(probe(program, config=cfg, catalog=catalog, seat=ns.seat,
+                                seed=ns.seed, seconds=ns.seconds, every=ns.every,
+                                reverse=ns.reverse, civ=ns.civ, auto_gather=ns.auto_gather,
+                                allow_approximate=ns.allow_approximate))
+            return emit(result)
         else:
             machine = Machine(program, seat=ns.seat, seed=ns.seed)
             frame = machine.scan(0)
@@ -79,6 +110,10 @@ def main(args=None):
         result["ok"] = True
     except (OSError, ValueError, BadZipFile, ArithmeticError, NotImplementedError) as exc:
         result["error"] = str(exc)
+    return emit(result)
+
+
+def emit(result):
     print(json.dumps(result, sort_keys=True))
     return 0 if result["ok"] else 1
 

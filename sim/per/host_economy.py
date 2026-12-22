@@ -1,0 +1,274 @@
+"""Costs, escrow and actor-specific orders. Amount fields follow native F/W/S/G order."""
+from __future__ import annotations
+
+from math import dist, floor
+
+from ..rules import prerequisites, producers
+from .host_catalog import RESEARCH, RES, STOCK
+from .language import ScriptError
+from .register_ops import math32
+
+
+class Economy:
+    facts = {
+        **{name: 1 for verb in ("train", "build", "research") for name in
+           (f"can-{verb}", f"can-{verb}-with-escrow")},
+        **{f"up-can-{verb}": 3 for verb in ("train", "build", "research")},
+        "can-afford-unit": 1, "can-afford-building": 1, "can-afford-research": 1,
+        "unit-available": 1, "building-available": 1, "research-available": 1,
+        "research-completed": 1, "up-research-status": 4, "up-train-site-ready": 2,
+        "can-buy-commodity": 1, "can-sell-commodity": 1,
+        "escrow-amount": 3, "up-can-build-line": 4,
+    }
+    actions = {
+        "up-setup-cost-data": 2, "up-reset-cost-data": 1, "up-add-object-cost": 4,
+        "up-add-research-cost": 4, "up-modify-escrow": 3, "up-release-escrow": 0,
+        "release-escrow": 1, "set-escrow-percentage": 2, "train": 1, "build": 1,
+        "research": 1, "up-train": 3, "up-build": 4, "up-research": 3,
+        "up-build-line": 4, "up-buy-commodity": 4, "up-sell-commodity": 4,
+        "buy-commodity": 1, "sell-commodity": 1,
+    }
+
+    def prepare_economy(self, f):
+        self.escrow = self.mem.setdefault("escrow", [0]*4)
+        self.rates = self.mem.setdefault("escrow_rates", [0]*4)
+        self.occupied = set()
+        for u in (*self.view.own, *self.view.visible):
+            if getattr(u, "inside", False):
+                continue
+            width = self.bank.public_types[u.kind].footprint
+            if width:
+                self.occupied.update(self.grid.footprint(u.pos, width))
+            else:
+                self.occupied.add((floor(u.pos[0]), floor(u.pos[1])))
+        self.occupied.update((floor(x), floor(y)) for _, _, (x, y), n, *_ in self.view.resources if n)
+        prior = self.mem.get("remaining", self.view.stock)
+        for i, amount in enumerate(self.view.stock):
+            gained = max(0, amount - prior[i])
+            if gained and self.rates[i]:
+                f.approximate("escrow:net-receipts")
+            self.escrow[i] = min(amount, self.escrow[i] + gained*self.rates[i]//100)
+
+    def free(self):
+        return [v - e for v, e in zip(self.bank.budget, self.escrow)]
+
+    def unit_code(self, f, tag, raw, tech=False):
+        word = f.resolve(raw)
+        if tag == "c:" and tech and word in RESEARCH:
+            return RESEARCH[word]
+        return f.value(tag, raw)
+
+    def item_name(self, f, code, tech=False):
+        if tech:
+            name = self.catalog.techs.get(code)
+        else:
+            if code == 621:
+                code = 109
+            choices = self.catalog.lines.get(code, (code,))
+            name = self.catalog.objects.get(choices[0])
+            if name:
+                name = self.bank.aliases.get(name, name)
+        if name not in (self.bank.techs if tech else self.bank.types):
+            f.approximate(f"unavailable:{'tech' if tech else 'object'}:{code}")
+            return None
+        return name
+
+    def research_status(self, name):
+        b = self.bank
+        if name is None or name in b.disabled:
+            return -1
+        item = b.techs[name]
+        if name in b.complete or item.new_age and self.view.age >= item.new_age:
+            return 3
+        if b.items[name]:
+            return 2 if any(u.queue and u.queue[0] == name for u in self.view.own) else 4
+        return int(self.available(item) and any(b.ready[k] for k in producers(item, b.aliases)))
+
+    def available(self, spec):
+        b = self.bank
+        return bool(spec.age <= self.view.age and spec.name not in b.disabled
+                    and spec.name not in b.aliases and prerequisites(spec, b.complete, b.aliases))
+
+    def cost(self, f, op, a):
+        if op in ("up-reset-cost-data", "up-setup-cost-data"):
+            base = f.key(a[-1])
+            if op == "up-setup-cost-data":
+                self.mem["cost"] = base
+                if not f.num(a[0]):
+                    return
+            for i in range(4):
+                f.put(base+i, 0)
+            return
+        if "cost" not in self.mem:
+            raise ScriptError("cost goals not configured")
+        base = self.mem["cost"]
+        tech = op == "up-add-research-cost"
+        code = self.unit_code(f, *a[:2], tech=tech)
+        name = self.item_name(f, code, tech)
+        multiple = f.value(*a[2:])
+        if name:
+            spec = (self.bank.techs if tech else self.bank.types)[name]
+            for i, which in enumerate(STOCK):
+                f.put(base+i, f.get(base+i)+multiple*spec.cost[which])
+
+    def escrow_op(self, f, op, a):
+        if op == "up-release-escrow":
+            self.escrow[:] = [0]*4
+            return True
+        index = f.num(a[0])
+        if index not in range(4):
+            raise ScriptError("invalid escrow resource")
+        i = STOCK[index]
+        if op == "escrow-amount":
+            return f.test(self.escrow[i], *a[1:])
+        if op == "set-escrow-percentage":
+            self.rates[i] = max(0, min(100, f.num(a[1])))
+        elif op == "release-escrow":
+            self.escrow[i] = 0
+        else:
+            value = math32(self.escrow[i], a[1].split(":")[-1], f.value(*a[1:]))
+            self.escrow[i] = max(0, min(self.bank.budget[i], value))
+        return True
+
+    def producer(self, spec, tech, actor=None):
+        b = self.bank
+        limit = 5 if b.sn.get("sn-enable-"+("research" if tech else "training")+"-queue") else 1
+        sites = (u for kind in producers(spec, b.aliases) for u in b.by_type[kind])
+        return min((u for u in sites if u.finished and not u.inside and u.id not in b.sent
+                    and len(u.queue) < limit and (actor is None or u.id == actor)),
+                   key=lambda u: (len(u.queue), u.id), default=None)
+
+    def placement(self, f, spec, point):
+        if not self.grid.contains(point):
+            return None
+        b = self.bank
+        if not spec.footprint or not b.affordable(spec):
+            return None
+        point = tuple(floor(v) + .5*(spec.footprint%2) for v in point)
+        if any((x, y) in self.occupied or (x, y) in b.gov.grid.solid
+               or not b.gov.grid.buildable(x, y, spec.medium)
+               for x, y in b.gov.grid.footprint(point, spec.footprint)):
+            return None
+        workers = [u for u in b.workers if u.id not in b.sent and u.finished and not u.cargo
+                   and dist(u.pos, point) <= b.types[u.kind].sight]
+        if not workers:
+            return None
+        return b.builder(workers, point), "build", point
+
+    def request(self, f, verb, code, *, use=False, actor=None, point=None, check=False):
+        """One reservation for one actual site. Never redirect a named actor."""
+        b = self.bank
+        self.sync(f)
+        tech = verb == "research"
+        name = self.item_name(f, code, tech)
+        item = (b.techs if tech else b.types).get(name)
+        affordable = item and all(n <= v for n, v in zip(item.cost, b.budget if use else self.free()))
+        success = False
+        who = None
+        if affordable and b.affordable(item):
+            if verb == "build":
+                site = b.build_site(name) if point is None else self.placement(f, item, point)
+                if site and (actor is None or site[0].id == actor):
+                    who = site[0]
+                    if not check:
+                        b.ranked_sites[name] = site
+                        b.request(verb, name)
+                    success = True
+            elif (self.research_status(name) == 1 if tech else
+                  not item.footprint and b.used + item.pop <= self.view.limit):
+                who = self.producer(item, tech, actor)
+                if who is not None:
+                    success = True
+                    if not check:
+                        b.send(who, verb, item=name)
+                        b.items[name] += 1
+                        if not tech:
+                            b.used += item.pop
+                        b.pay(item)
+        if not check:
+            if not success:
+                b.failures.append((verb, name or str(code), "no_eligible_site_or_budget"))
+            elif use:
+                self.escrow[:] = [min(v, e) for v, e in zip(b.budget, self.escrow)]
+            f.event("order", verb=verb, item=code, reserved=success,
+                    actor=self.handle(who) if who else -1)
+        return success
+
+    def market(self, f, op, a):
+        dynamic = op.startswith("up-")
+        i = f.value(*a[:2]) if dynamic else f.num(a[0])
+        if i not in range(3):
+            raise ScriptError(f"invalid commodity resource {i}")
+        q = next((x for x in getattr(self.view, "quotes", ()) if x.item == RES[i]), None)
+        b = self.bank
+        market = next((u for u in b.by_type["market"] if u.finished and u.id not in b.sent), None)
+        buy = "buy" in op
+        if not q or not market:
+            if market and not q:
+                f.approximate("market:trading-disabled")
+            if not op.startswith("can-"):
+                b.failures.append((op, RES[i], "no_available_exchange"))
+            return False
+        resource, cost = (2, q.buy) if buy else (STOCK[i], q.lot)
+        if self.free()[resource] < cost:
+            return False
+        if not op.startswith("can-"):
+            if dynamic and f.value(*a[2:]) != q.lot:
+                raise ScriptError("only single-lot trades are supported")
+            if b.send(market, "buy" if buy else "sell", item=q.item):
+                b.budget[resource] -= cost
+        return True
+
+    def execute(self, f, op, a):
+        if op.endswith("-commodity"):
+            return self.market(f, op, a)
+        if "cost" in op:
+            self.cost(f, op, a)
+            return True
+        if "escrow" in op and not op.startswith("can-"):
+            return self.escrow_op(f, op, a)
+        if op in ("unit-available", "building-available", "can-afford-unit", "can-train"):
+            token = f.resolve(a[0])
+            if token.endswith("-line") and token not in self.constants:
+                f.approximate(f"unavailable:line:{token}")
+                return False
+        if op == "up-research-status":
+            code = self.unit_code(f, *a[:2], tech=True)
+            return f.test(self.research_status(self.item_name(f, code, True)), *a[2:])
+        tech = "research" in op
+        code = self.unit_code(f, *(a[-2:] if op.startswith("up-") else ("c:", a[-1])), tech=tech)
+        if op.startswith("can-afford") or op.endswith(("-available", "-completed", "-site-ready")):
+            name = self.item_name(f, code, tech)
+            if not name:
+                return False
+            spec = (self.bank.techs if tech else self.bank.types)[name]
+            if op.startswith("can-afford"):
+                return all(v >= cost for v, cost in zip(self.free(), spec.cost))
+            if op == "up-train-site-ready":
+                self.sync(f)
+                return self.producer(spec, False) is not None
+            if tech:
+                return self.research_status(name) == (1 if op.endswith("available") else 3)
+            return self.available(spec)
+        verb = "research" if tech else "train" if "train" in op else "build"
+        use = op.endswith("with-escrow")
+        point = None
+        if op == "up-can-build-line":
+            escrow = f.num(a[0])
+            use = bool(escrow and f.get(escrow) == 0)
+            point = self.point(f, a[1])
+        elif op == "up-build-line":
+            point = self.point(f, a[0])
+            if point != self.point(f, a[1]):
+                raise ScriptError("multiple foundations in one line not supported")
+        elif op.startswith("up-"):
+            escrow = f.num(a[-3])
+            use = bool(escrow and f.get(escrow) == 0)
+            if op == "up-build":
+                mode = f.num(a[0])
+                if mode in (2, 3):
+                    point = self.mem["point"]
+                elif mode:
+                    f.approximate("placement:local-only")
+        ok = self.request(f, verb, code, use=use, point=point, check=op in Economy.facts)
+        return ok if op in Economy.facts else True

@@ -271,8 +271,8 @@ class Controller:
         return orders
 
 
-def for_match(program, config, owner, *, reverse=False, book=None, seed=0, numbers=None,
-              humans=(), civ="", **options):
+def public_seat(config, owner, *, reverse=False, book=None, seed=0, numbers=None,
+                humans=(), civ=""):
     """Bind using the same public map generator as match.setup, with no live-world access."""
     book = openings(book)
     terrain, starts, _ = layout(config, reverse, book, seed)
@@ -290,4 +290,11 @@ def for_match(program, config, owner, *, reverse=False, book=None, seed=0, numbe
     facing = 1 if x < terrain.width / 2 or (x == terrain.width / 2 and not reverse) else -1
     seat = Seat(owner, terrain.rows, starts, teams=dict(enumerate(config.teams, 1)),
                 numbers=numbers, humans=humans, cap=config.cap, facing=facing, civ=civ)
+    return seat, book
+
+
+def for_match(program, config, owner, *, reverse=False, book=None, seed=0, numbers=None,
+              humans=(), civ="", **options):
+    seat, book = public_seat(config, owner, reverse=reverse, book=book, seed=seed,
+                             numbers=numbers, humans=humans, civ=civ)
     return Controller(program, seat, book=book, **options)

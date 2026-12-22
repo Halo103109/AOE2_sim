@@ -1,0 +1,380 @@
+"""Player-relative facts. Foreign queries are restricted to observable evidence."""
+from __future__ import annotations
+
+from math import dist
+
+from .host_catalog import CIVS, RES, STOCK
+from .host_points import rounded
+from .language import ScriptError
+
+_KEYS = (
+    "game-time population-cap population-headroom housing-headroom idle-farm-count "
+    "food-amount wood-amount stone-amount gold-amount escrow-amount commodity-buying-price "
+    "commodity-selling-price dropsite-min-distance soldier-count attack-soldier-count "
+    "defend-soldier-count warboat-count attack-warboat-count defend-warboat-count current-age "
+    "current-score civilization player-number player-in-game unit-count unit-type-count "
+    "unit-type-count-total building-count building-type-count building-type-count-total "
+    "population military-population civilian-population random-number resource-amount "
+    "player-distance allied-goal allied-sn resource-percent enemy-buildings-in-town "
+    "enemy-units-in-town enemy-villagers-in-town players-in-game defender-count "
+    "building-type-in-town unit-type-in-town villager-type-in-town gaia-type-count "
+    "gaia-type-count-total cc-gaia-type-count current-age-time timer-status players-tribute "
+    "players-tribute-memory treaty-time battle-royale-time idle-pasture-count"
+).split()
+KEYS = {s: i for i, s in enumerate(_KEYS)}
+_GET = {"up-get-fact": 3, "up-get-focus-fact": 3, "up-get-target-fact": 3,
+        "up-get-player-fact": 4, "up-get-fact-max": 4, "up-get-fact-min": 4,
+        "up-get-fact-sum": 4}
+_SIMPLE = (1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 17, 18, 19, 20, 24, 27, 30, 31, 32, 50)
+_PARAMS = (10, 11, 12, 25, 26, 28, 29)
+_GROUPS = {101: "ally", 102: "computer", 103: "computer-ally", 104: "computer-enemy",
+           105: "computer-neutral", 106: "enemy", 107: "human", 108: "human-ally",
+           109: "human-enemy", 110: "human-neutral", 111: "neutral", 201: "ally",
+           202: "computer", 203: "enemy", 204: "human", 205: "neutral"}
+_RESOURCE = {907: "food", 59: "food", 915: "wood", 932: "gold", 66: "gold",
+             908: "stone", 102: "stone", 905: "fish", 933: "fish"}
+
+
+class Facts:
+    facts = {
+        **_GET, **{_KEYS[k]: 2 for k in _SIMPLE}, **{_KEYS[k]: 3 for k in _PARAMS},
+        **{"players-"+_KEYS[k]: 3 for k in _SIMPLE},
+        **{"players-"+_KEYS[k]: 4 for k in _PARAMS},
+        **{"cc-players-"+_KEYS[k]: 4 for k in (25, 28)},
+        **{"up-"+_KEYS[k]: 4 for k in (44, 45, 46, 47, 48)},
+        **{"up-"+_KEYS[k]: 2 for k in (39, 40, 41)},
+        "up-object-type-count": 4, "up-object-type-count-total": 4, "up-pending-objects": 4,
+        "unit-count-total": 2, "building-count-total": 2, "up-resource-amount": 3, "up-resource-percent": 3,
+        "up-idle-unit-count": 3, "resource-found": 1, "enemy-buildings-in-town": 0,
+        "enemy-units-in-town": 0, "player-valid": 1, "player-in-game": 1, "player-resigned": 1,
+        "player-human": 1, "player-computer": 1, "stance-toward": 2, "players-stance": 2,
+        "players-civ": 2, "civ-selected": 1, "up-players-in-game": 3, "starting-age": 2,
+    }
+    actions = {**_GET, "up-find-player": 3, "up-find-next-player": 3, "up-update-targets": 0}
+
+    def stance(self, who):
+        return 0 if who in self.view.allies else 3
+
+    def players(self, f, code):
+        """Return simulation owner IDs. A number can name a seat, a group or a reference."""
+        if code in (-206, -207):
+            code = f.sn.get(251 if code == -206 else 249, -1)
+        if code in self.seat.players:
+            return [self.seat.players[code]]
+        if code in (-201,):
+            return [self.view.owner]
+        group = _GROUPS.get(abs(code))
+        if not group:
+            return []
+        labels = group.split("-")
+        found = []
+        for number, p in sorted(self.seat.players.items()):
+            if p == self.view.owner or p not in self.scan.active:
+                continue
+            traits = {"human" if p in self.seat.humans else "computer",
+                      "ally" if self.stance(p) == 0 else "enemy"}
+            if traits.issuperset(labels):
+                found.append(p)
+        if 101 <= code <= 111:
+            return [self.mem.get("this", {}).get(code)] if self.mem.get("this", {}).get(code) in found else []
+        return found
+
+    def owners(self, f, code, test):
+        targets = self.players(f, code)
+        if 201 <= code <= 205:
+            return bool(targets) and all(test(p) for p in targets)
+        for p in targets:
+            if test(p):
+                if -111 <= code <= -101:
+                    self.mem.setdefault("this", {})[-code] = p
+                return True
+        return False
+
+    def nearest(self, f, owner):
+        if owner == self.view.owner:
+            return self.seat.home
+        units = [u for u in (*self.view.visible, *self.view.memory) if u.owner == owner]
+        if not units:
+            return None
+        return min(units, key=lambda u: (u.kind != "town_center", dist(u.pos, self.seat.home))).pos
+
+    def find_player(self, f, op, a):
+        stance, method, dest = map(f.num, a)
+        ids = [p for n, p in sorted(self.seat.players.items())
+               if p in self.scan.active and p != self.view.owner and self.stance(p) == stance]
+        if method == 0:
+            f.approximate("player:visible-threat")
+            ids = [p for p in ids if any(u.owner == p for u in self.bank.enemies)]
+        elif method == 1:
+            f.state.random.shuffle(ids)
+        elif method == 2:
+            ids.sort(key=lambda p: dist(self.nearest(f, p), self.seat.home)
+                     if self.nearest(f, p) else float("inf"))
+        elif method != 3:
+            raise ScriptError(f"unknown player search method {method}")
+        if op == "up-find-next-player" and self.seat.players.get(f.get(dest)) in ids:
+            ids = ids[ids.index(self.seat.players[f.get(dest)])+1:]
+        f.put(dest, self.seat.ids[ids[0]] if ids else -1)
+
+    def names_for(self, f, code):
+        names = tuple(self.catalog.objects[k] for k in self.catalog.object_ids(code))
+        if code == 621:
+            return ("town_center",)
+        if 973 <= code <= 984:
+            return ("villager",)
+        if code == -1:
+            return tuple(self.bank.types)
+        if not names:
+            f.approximate(f"unavailable:object:{code}")
+        return names
+
+    def matches(self, f, u, code):
+        if u.kind not in self.names_for(f, code):
+            return False
+        if code == 621:
+            return not u.finished
+        if code in range(973, 985):
+            if code == 984:
+                return True
+            order = getattr(u, "order", None)
+            if not order:
+                return False
+            if code in (982, 983):
+                return order.verb in (("build", "finish") if code == 982 else ("repair",))
+            key = next((r[1] for r in self.view.resources if r[0] == order.target), None)
+            if 978 <= code <= 981:
+                return key == RES[code-978] and order.verb == "gather"
+            f.approximate("labor:food-subtype")
+            return code == 975 and order.verb == "gather" and any(
+                r[0] == order.target and r[-1] for r in self.view.resources)
+        return True
+
+    def count(self, f, code, owner, total=False, town=False):
+        b = self.bank
+        if owner == self.view.owner and not town and code != 621 and not 973 <= code <= 984:
+            return sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
+        return sum(self.matches(f, u, code) and (total or u.finished) and (
+                   not town or self.in_town(f, u)) for u in self.units(owner))
+
+    def units(self, owner):
+        if owner == self.view.owner:
+            return self.view.own
+        return tuple(u for u in self.view.visible if u.owner == owner)
+
+    def in_town(self, f, u):
+        if self.town_targets is not None and hasattr(u, "owner") and u.owner not in self.view.allies:
+            return self.handle(u) in self.town_targets
+        return dist(u.pos, self.seat.home) <= f.sn.get(74, self.bank.opts["danger"])
+
+    def resource_value(self, f, code):
+        b = self.bank
+        if 0 <= code <= 3:
+            return b.budget[STOCK[code]]
+        if code == 4:
+            return self.view.limit - b.used
+        if code == 6:
+            return self.view.age - 1
+        if code == 11:
+            return self.view.pop
+        if code == 19:
+            return len(self.view.own)
+        if code == 21:
+            return len(self.view.techs)
+        if code == 22:
+            f.approximate("exploration:scan-time")
+            return len(self.seen)*100/(self.grid.width*self.grid.height)
+        if code in (37, 40):
+            return self.fact_value(f, self.view.owner, 32 if code == 37 else 31, 0)
+        if code == 48:
+            return int(not b.ready["town_center"])
+        if code == 80:
+            return sum(map(lambda u: len(u.queue), self.view.own))
+        if code == 81:
+            return sum(bool(u.queue) for u in self.view.own)
+        f.approximate(f"resource:unavailable:{code}")
+        return 0
+
+    def fact_value(self, f, owner, key, param):
+        v, b = self.view, self.bank
+        local = owner == v.owner
+        if key == 22:
+            return self.seat.ids.get(owner, -1)
+        if key == 23:
+            return int(owner in self.scan.active)
+        if key in (25, 26, 28, 29, 44, 45, 46):
+            return self.count(f, param, owner, key in (26, 29), key >= 44)
+        if key in (24, 27):
+            return sum(u.finished and bool(b.public_types[u.kind].footprint) == (key == 27)
+                       for u in self.units(owner))
+        if key == 35:
+            p = self.nearest(f, owner)
+            return rounded(dist(self.seat.home, p)) if p else -1
+        if key == 0:
+            return f.seconds
+        if key == 1:
+            return b.cap
+        if key == 42:
+            return sum(p != v.owner and self.stance(p) == param for p in self.scan.active)
+        if key in (13, 14, 15, 16, 17, 18, 30, 31, 32):
+            if key == 30 and local:
+                return v.pop
+            if key in (14, 15, 17, 18):
+                f.approximate("military:orders-as-roles")
+            count = 0
+            for u in self.units(owner):
+                t = b.public_types[u.kind]
+                if not u.finished or not t.pop:
+                    continue
+                if key >= 30:
+                    if key == 30 or (key == 32) == bool(t.gathers):
+                        count += t.pop
+                elif not t.gathers and (key >= 16) == (t.medium == "water"):
+                    attack = getattr(getattr(u, "order", None), "verb", "") in ("attack", "raid")
+                    count += key in (13, 16) or attack == (key in (14, 17))
+            return count
+        if not local:
+            f.approximate(f"private:unknown:{key}")
+            return -1
+        if key == 2:
+            return b.cap - b.used
+        if key == 3:
+            return v.limit - b.used
+        if key == 4:
+            assigned = {u.order.target for u in v.own if u.order.verb == "gather"}
+            return sum(u.kind == "farm" and u.finished and u.resource_id not in assigned for u in v.own)
+        if 5 <= key <= 8:
+            return self.free()[STOCK[key-5]]
+        if key == 9 and 0 <= param < 4:
+            return self.escrow[STOCK[param]]
+        if key in (10, 11) and 0 <= param < 3:
+            quote = next((q for q in getattr(v, "quotes", ()) if q.item == RES[param]), None)
+            if quote is not None:
+                return quote.buy if key == 10 else quote.sell
+            f.approximate("market:initial-quotes")
+            return ((130, 130, 169) if key == 10 else (70, 70, 91))[param]
+        if key == 12:
+            resource = RES[param] if 0 <= param < 4 else "food"
+            if not 0 <= param < 4:
+                f.approximate("resource:food-source")
+            ds = [u.pos for u in v.own if u.finished and resource in b.types[u.kind].accepts]
+            return min((rounded(dist(pos, node[2])) for node in v.resources
+                        if node[1] == resource and node[3] for pos in ds), default=-1)
+        if key == 19:
+            return v.age-1
+        if key == 21:
+            if self.scan.civ in self.bank.gov.rules.civilizations and self.scan.civ == "britons":
+                return 1
+            if self.scan.civ not in CIVS:
+                f.approximate("civilization:unknown")
+            return CIVS.get(self.scan.civ, -1)
+        if key == 33:
+            return f.state.roll
+        if key in (34, 38):
+            return int(self.resource_value(f, param)*(100 if key == 38 else 1))
+        if key == 36:
+            return f.get(param)
+        if key == 37:
+            return f.sn.get(param, 0)
+        if key in (39, 40, 41):
+            return sum(self.in_town(f, u) and (
+                u.kind == "villager" if key == 41 else bool(b.public_types[u.kind].footprint) == (key == 39))
+                       for u in b.enemies)
+        if key in (47, 48, 49):
+            return sum(resource_matches(r, param) for r in v.resources)
+        if key == 50:
+            return f.seconds - self.mem["age_since"]
+        if key == 51:
+            return f.status(param)
+        if key in (52, 53, 54, 55, 56):
+            f.approximate("events:no-tribute-or-special-mode")
+            return 0
+        raise ScriptError(f"unimplemented fact {key} ({param})")
+
+    def get_fact(self, f, op, a):
+        raw, param, out = a[-3:]
+        key = KEYS.get(f.resolve(raw))
+        if key is None:
+            key = f.num(raw)
+        if op == "up-get-fact":
+            ids = [self.view.owner]
+        elif "focus" in op or "target" in op:
+            ids = self.players(f, -206 if "focus" in op else -207)
+        else:
+            ids = self.players(f, f.num(a[0]))
+        word = f.resolve(param)
+        if key in (25, 26, 28, 29, 44, 45, 46) and word.endswith("-line") and word not in self.constants:
+            f.approximate(f"unavailable:line:{word}")
+            values = [0 for _ in ids]
+        else:
+            values = [self.fact_value(f, p, key, f.num(param)) for p in ids]
+        reduce = {"up-get-fact-max": max, "up-get-fact-min": min, "up-get-fact-sum": sum}.get(op)
+        result = (reduce(values) if reduce else values[0]) if values else -1
+        f.put(f.key(out), result)
+        return bool(values)
+
+    def execute(self, f, op, a):
+        if op in _GET:
+            return self.get_fact(f, op, a)
+        if op == "up-update-targets":
+            self.town_targets = None
+            self.town_targets = {self.handle(u) for u in self.bank.enemies if self.in_town(f, u)}
+            f.event("town", count=len(self.town_targets))
+            return True
+        if op in ("up-find-player", "up-find-next-player"):
+            self.find_player(f, op, a)
+            return True
+        if "type-count" in op:
+            raw = a[-3]
+            word = f.resolve(raw)
+            if word.endswith("-line") and word not in self.constants:
+                f.approximate(f"unavailable:line:{word}")
+                return f.test(0, *a[-2:])
+        if op == "starting-age":
+            return f.test(self.mem["starting_age"], *a)
+        if op == "civ-selected":
+            return self.fact_value(f, self.view.owner, 21, 0) == f.num(a[0])
+        if op in ("player-valid", "player-in-game", "player-resigned", "player-human",
+                  "player-computer", "players-civ", "players-stance", "stance-toward"):
+            def matches(p):
+                if op == "player-valid":
+                    return True
+                if op in ("player-in-game", "player-resigned"):
+                    return (p in self.scan.active) == (op == "player-in-game")
+                if op in ("player-human", "player-computer"):
+                    return (p in self.seat.humans) == (op == "player-human")
+                if op == "players-civ":
+                    return self.fact_value(f, p, 21, 0) == f.num(a[1])
+                return self.stance(p) == f.num(a[1])
+            return self.owners(f, f.num(a[0]), matches)
+        if op == "resource-found":
+            i = f.num(a[0])
+            return 0 <= i < 4 and any(n[1] == RES[i] and n[3] for n in self.view.resources)
+        if op in ("unit-count-total", "building-count-total"):
+            n = sum(v for k, v in self.bank.items.items() if k in self.bank.types
+                    and bool(self.bank.types[k].footprint) == (op == "building-count-total"))
+        elif op in ("up-object-type-count", "up-object-type-count-total", "up-pending-objects"):
+            code = f.value(*a[:2])
+            n = self.count(f, code, self.view.owner, op != "up-object-type-count")
+            if op == "up-pending-objects":
+                n -= self.count(f, code, self.view.owner)
+        elif op == "up-idle-unit-count":
+            option = f.num(a[0])
+            n = sum(u.order.verb == "idle" and (option != 0 or bool(self.bank.types[u.kind].gathers))
+                    for u in self.view.own)
+        elif op.startswith(("players-", "cc-players-")):
+            key = KEYS[op.split("players-")[1]]
+            param = f.num(a[1]) if len(a) == 4 else 0
+            if op.startswith("cc-"):
+                f.approximate("count:visible-only")
+            return self.owners(f, f.num(a[0]),
+                               lambda p: f.test(self.fact_value(f, p, key, param), *a[-2:]))
+        else:
+            key = KEYS[op.removeprefix("up-")]
+            param = f.value(*a[:2]) if len(a) == 4 else f.num(a[0]) if len(a) == 3 else 0
+            n = self.fact_value(f, self.view.owner, key, param)
+        return f.test(n, *a[-2:]) if a else bool(n)
+
+
+def resource_matches(node, code):
+    key = "fish" if node[4] == "water" else node[1]
+    return bool(node[3]) and (code == -1 or _RESOURCE.get(code) == key)

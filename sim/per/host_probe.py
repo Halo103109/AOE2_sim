@@ -1,0 +1,84 @@
+"""Reproducible functional checks. An idle peer is a fixture, never a match result."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import asdict
+
+from ..economy import audit
+from ..match import Match, setup
+from ..rules import digest
+from .host_catalog import Catalog
+from .host_controller import for_match
+from .language import ScriptError
+
+
+def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, every=1,
+          reverse=False, civ="", allow_approximate=False, auto_gather=False, budget=3_000_000):
+    """Execute a single active script. Only aggregate orders and completion events."""
+    if type(seconds) is not int or not 0 <= seconds <= 300 or type(every) is not int or every < 1:
+        raise ValueError("expected 0..300 seconds and a positive scan interval in ticks")
+    cfg = config or Match(limit_s=max(60, seconds+1))
+    if seat not in range(1, len(cfg.teams)+1) or seconds >= cfg.limit_s:
+        raise ValueError("seat or duration outside scenario")
+    cap = [d for d in program.defines if d.startswith("population-cap-")]
+    if cap and cap != ["population-cap-"+str(cfg.cap)]:
+        raise ValueError("population cap inconsistent with the expanded script")
+    catalog = catalog or Catalog()
+    world, _ = setup(cfg, rules=catalog.rules, seed=seed, trace=True, reverse=reverse)
+    ai = for_match(program, cfg, seat, catalog=catalog, seed=seed, reverse=reverse, civ=civ,
+                   allow_approximate=allow_approximate, auto_gather=auto_gather, budget=budget)
+    result = dict(schema="sim.per.probe.v1", fixture="one-active-seat", training_eligible=False,
+                  digest=program.digest, defines=sorted(program.defines), rules=len(program.rules),
+                  engine_rules=catalog.rules.fingerprint, catalog=catalog.digest,
+                  scenario=asdict(cfg), script_civ=civ, seat=seat, seed=seed, reverse=reverse,
+                  seconds=seconds, every=every, allow_approximate=allow_approximate,
+                  auto_gather=auto_gather, budget=budget)
+    counts, rejects, blocked = Counter(), Counter(), Counter()
+    completed, requests = [], []
+    initial = world.observe(seat)
+    scans, steps = 0, 0
+    for tick in range(seconds * cfg.hz + 1):
+        if world.outcome is not None:
+            result["error"] = "world ended before probe deadline"
+            break
+        if tick % every == 0:
+            try:
+                orders = ai(world.observe(seat))
+            except ScriptError as exc:
+                result.update(error=str(exc), failed_tick=tick)
+                break
+            scans += 1
+            steps += ai.steps
+            blocked.update(reason for _, _, reason in ai.blocked)
+            receipts = {actor: reason for _, actor, reason in world.issue({seat: orders})}
+            if len(receipts) != len(orders):
+                raise AssertionError("expected one receipt for each distinct actor")
+            for order in orders:
+                reason = receipts[order.actor]
+                command = order.verb + ("/"+order.item if order.item else "")
+                # Host helper orders remain separate from script-authored orders.
+                if order.actor in ai.assisted:
+                    command = "helper/"+command
+                if reason:
+                    rejects[command+"/"+reason] += 1
+                else:
+                    counts[command] += 1
+                requests.append((tick, command, ai.state.memory["handles"][seat, order.actor],
+                                 order.target, order.point, reason))
+        if tick < seconds*cfg.hz:
+            world.step()
+    audit(world)
+    for event in world.events:
+        if event["event"] in ("constructed", "trained", "researched") and event.get("owner") == seat:
+            completed.append(dict(tick=event["tick"], event=event["event"],
+                                  item=event.get("kind_name", event.get("item"))))
+    last = world.observe(seat)
+    flags = sorted(ai.state.approximations)
+    result.update(ok="error" not in result, end_tick=world.tick, scans=scans, steps=steps,
+                  accepted=dict(counts), rejected=dict(rejects), blocked=dict(blocked),
+                  completed=completed, xs_calls=ai.state.counters["xs-script-call"],
+                  xs_default_reads=ai.state.xs.default_reads, order_digest=digest(requests),
+                  trace_digest=ai.state.trace.chain.hex(), approximations=flags,
+                  initial_stock=initial.stock, final_stock=last.stock,
+                  initial_population=initial.pop, final_population=last.pop)
+    return result

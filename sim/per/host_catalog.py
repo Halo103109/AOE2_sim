@@ -1,0 +1,227 @@
+"""Explicit DE object, class and technology bridges for the standard sim profile.
+
+An unknown item is reported, never replaced with a look-alike. Token domains
+are separate: e.g. technology 101 and building 101 are not interchangeable.
+"""
+import json
+from hashlib import sha256
+from pathlib import Path
+
+from ..rules import Rules
+from .bindings import BUILDINGS, TECHS as TECH_NAMES, UNITS
+from .language import ScriptError
+
+
+def _ids(names):
+    return {int(keys.split()[0]): kind for kind, keys in names.items()}
+
+
+OBJECTS = {**_ids(UNITS), **_ids(BUILDINGS), 45: "dock", 209: "university",
+           280: "mangonel", 283: "cavalier", 128: "trade_cart", 17: "trade_ship",
+           21: "war_galley", 532: "heavy_fire_ship"}
+TECHS = {101: "feudal", 102: "castle_age", 103: "imperial", 22: "loom",
+         14: "horse_collar", 213: "wheelbarrow", 249: "hand_cart",
+         202: "double_bit_axe", 203: "bow_saw", 435: "bloodlines", 200: "bodkin_arrow",
+         197: "pikes", 100: "crossbows", 98: "elite_skirm", 67: "forging", 199: "fletching",
+         55: "gold_mining", 278: "stone_mining", 209: "cavalier_line", 50: "masonry"}
+CLASSES = {**dict.fromkeys(_ids(BUILDINGS), 903), 209: 903, 79: 952, 83: 904,
+           4: 900, 7: 900, 24: 900, 6: 900, 74: 906, 93: 906, 358: 906,
+           38: 912, 283: 912, 448: 947, 35: 913, 280: 913, 125: 918, 117: 927,
+           539: 922, 529: 922, 420: 922, 13: 921, 21: 922, 532: 922}
+LINES = {-299: (4, 24), -297: (7, 6), -295: (93, 358), -287: (38, 283), -286: (448,),
+         -296: (74,), -398: (79,), -291: (35,), -292: (539, 21), -290: (280,),
+         -293: (529, 532)}
+BASE = {u: ids[0] for ids in LINES.values() for u in ids}
+ID = {v: k for k, v in OBJECTS.items()}
+TECH_ID = {v: k for k, v in TECHS.items()}
+RES = ("food", "wood", "stone", "gold")
+# Simulator stock and costs are F/W/G/S, unlike native F/W/S/G resource ids.
+STOCK = (0, 1, 3, 2)
+LABOR = {117: "sn-food-gatherer-percentage", 118: "sn-gold-gatherer-percentage",
+         119: "sn-stone-gatherer-percentage", 120: "sn-wood-gatherer-percentage",
+         264: "sn-enable-training-queue", 306: "sn-enable-research-queue"}
+NAMES = {s: ID[kind] for kind, names in (UNITS | BUILDINGS).items()
+         for s in (kind, kind.replace("_", "-"), *names.split()[1:])}
+RESEARCH = {s: TECH_ID[kind] for kind, names in TECH_NAMES.items() if kind in TECH_ID
+            for s in (kind, kind.replace("_", "-"), *names.split())}
+RESEARCH.update({"ri-feudal-age": 101, "ri-castle-age": 102, "ri-imperial-age": 103,
+                 "ri-crossbowman": 100, "ri-wheelbarrow": 213, "ri-hand-cart": 249,
+                 "ri-gold-mining": 55, "ri-stone-mining": 278, "ri-cavalier": 209,
+                 "ri-masonry": 50})
+NAMES.update({"town-center-foundation": 621, "archer-line": -299, "skirmisher-line": -297,
+              "spearman-line": -295, "knight-line": -287, "scout-cavalry-line": -286,
+              "militia-line": -296, "militiaman-line": -296, "watch-tower-line": -398,
+              "battering-ram-line": -291, "villager-food": 978, "villager-wood": 979,
+              "villager-stone": 980, "villager-gold": 981})
+CIVS = {name: i+1 for i, name in enumerate((
+    "briton", "frankish", "gothic", "teutonic", "japanese", "chinese", "byzantine",
+    "persian", "saracen", "turkish", "viking", "mongol", "celtic", "spanish", "aztec",
+    "mayan", "hun", "korean", "italian", "hindustanis", "incan", "magyar", "slavic",
+    "portuguese", "ethiopian", "malian", "berbers", "khmer", "malay", "burmese",
+    "vietnamese", "bulgarians", "tatars", "cumans", "lithuanians", "burgundians",
+    "sicilians", "poles", "bohemians", "dravidians", "bengalis", "gurjaras", "romans",
+    "armenians", "georgians"))}
+CONSTANTS = {
+    **NAMES, **CIVS, "fish-trap": 199, "hunting": 4, "boar-hunting": 5,
+    "turkey": 833, "sheep": 594, "forage-bush": 59, "gold-mine": 66, "stone-mine": 102,
+    "stone-wall-line": -399, "mangonel-line": -290, "galley-line": -292,
+    "fire-galley-line": -293, "camel-rider-line": -288, "cavalry-archer-line": -298,
+    "random-map": 0, "death-match": 2, "standard": 0, "conquest": 1, "tiny": 0,
+    "extreme": -1, "hardest": 0, "hard": 1, "moderate": 2, "standard-difficulty": 3,
+    "easiest": 4, "low-resources": 0, "medium-resources": 1, "high-resources": 2,
+    "ultra-high-resources": 3,
+    "enemy": 3, "ally": 0, "neutral": 1, "gaia": 0, "this-player": -201,
+    "sn-target-player-number": 249, "sn-focus-player-number": 251,
+    "find-attacker": 0, "find-random": 1, "find-closest": 2, "find-ordered": 3,
+    **{f"player-{k}": k for k in range(1, 9)},
+    **{prefix+name: sign*(i+101) for i, name in enumerate((
+        "ally", "computer", "computer-ally", "computer-enemy", "computer-neutral",
+        "enemy", "human", "human-ally", "human-enemy", "human-neutral", "neutral"))
+       for prefix, sign in (("any-", -1), ("this-any-", 1))},
+    **{"every-"+name: 201+i for i, name in enumerate((
+        "ally", "computer", "enemy", "human", "neutral"))},
+    "villager-shepherd": 973, "villager-forager": 974, "villager-farmer": 975,
+    "villager-hunter": 976, "villager-fisherman": 977, "villager-builder": 982,
+    "villager-repairer": 983, "villager-base": 984, "trade-cart": 128, "trade-cog": 17, "palisade-wall": 72, "longbowman": 8,
+    "elite-longbowman": 530, "longbowman-line": -276, "class-wall": 927,
+    "class-warship": 922, "class-fishing-boat": 921, "class-relic": 942,
+    "camel-line": -288, "turtle-ship-line": -282, "demolition-raft-line": -294, "caravel-line": -257,
+    "gate": 487, "gate-ascending": 487, "gate-descending": 490, "palisade-gate": 792,
+    "demolition-ship": 527, "fire-ship": 529, "galleon": 442,
+    "grp-none": -2, "search-order-none": 0, "search-order-ascending": 1,
+    "search-order-descending": 2, "action-guard": 3, "action-follow": 4,
+    "action-attack-ground": 6, "action-delete": 8, "action-unload": 9,
+    "action-set-gather-point": 11, "action-goto-work": 13, "action-ungarrison-unit": 14,
+    "stance-aggressive": 0, "stance-defensive": 1, "stance-stand-ground": 2, "stance-no-attack": 3,
+    "scorpion-line": -289, "bombard-tower": 236, "trebuchet-set": 971,
+    "eagle-warrior-line": -266, "university": 209, "wonder": 276, "deer-hunting": 6,
+    "ri-onager": 257, "longboat-line": -283, "ri-elite-eagle-warrior": 434,
+    "bombard-cannon": 36, "live-boar": 7, "ri-heavy-scorpion": 239, "hand-cannoneer": 5,
+    "woad-raider-line": -268, "ri-man-at-arms": 222, "trebuchet": 331, "ri-champion": 264,
+    "ri-halberdier": 429, "ri-banking": 17, "ri-long-swordsman": 207,
+    "ri-two-handed-swordsman": 217, "teutonic-knight-line": -272, "missionary": 775,
+    "outpost": 598, "islands": 19, "ri-heavy-cavalry-archer": 218, "ri-siege-onager": 320,
+    "ri-blast-furnace": 75, "ri-galleon": 35, "mameluke-line": -275, "ri-fast-fire-ship": 246,
+    "cavalry-archer": 39, "ri-heavy-camel": 236, "ri-caravan": 48, "ri-war-galley": 34,
+    "team-islands": 23, "jaguar-man-line": -267, "monk-set": 970, "ri-careening": 374,
+    "ri-dry-dock": 375, "ri-hussar": 428, "petard": 440, "samurai-line": -273,
+    "huskarl-line": -278, "rocket-cart-line": -206, "ri-light-cavalry": 254, "camel": 329,
+    "ri-siege-engineers": 377, "ri-parthian-tactics": 436, "easy": 3, "throwing-axeman-line": -271,
+    "war-elephant-line": -270, "huskarl-set": 972, "ri-architecture": 51, "fire-lancer-line": -207,
+    "plumed-archer-line": -265, "ri-cartography": 19, "ri-cannon-galleon": 37,
+    "ri-heresy": 439, "ri-redemption": 316, "ri-sanctity": 231, "ri-bombard-tower": 64,
+    "ri-hoardings": 379,
+    "ri-elite-longboat": 372, "ri-elite-turtle-ship": 448, "ri-block-printing": 230,
+    "ri-siege-ram": 255, "ri-atonement": 319, "ri-theocracy": 438, "ri-capped-ram": 96,
+    "ri-gambesons": 875, "ri-shipwright": 373, "ri-heavy-demolition-ship": 244,
+    "ri-devotion": 46, "ri-faith": 45, "ri-illumination": 233, "ri-fervor": 252,
+    "ri-guilds": 15, "ri-tracking": 90, "ri-keep": 63, "ri-aznauri-cavalry": 924,
+    "ri-savar": 526, "eagle-warrior": 751, "militiaman": 74, "ri-arson": 602,
+    "socotra": 87, "conquistador": 771, "cavalier": 283, "any": 2, "halberdier": 359,
+    "janissary": 46, "paladin": 569, "arambai-line": -250, "coastal": 13,
+    "four-lakes": 140, "oasis": 31, "man-at-arms": 75, "gbeto-line": -255,
+    "tarkan-line": -264, "catapult-ship-line": -213, "tiger-cavalry-line": -210,
+    "white-feather-guard-line": -209,
+    "long-swordsman": 77, "two-handed-swordsman": 473, "dromon": 1795,
+    "heavy-demolition-ship": 528, "elite-longboat": 533, "turtle-ship": 831,
+    "elite-turtle-ship": 832, "samurai": 291, "small": 1,
+    "champion": 567, "elite-teutonic-knight": 554, "elite-eagle-warrior": 752,
+    "elite-cataphract": 553, "elite-tarkan": 757, "elite-war-elephant": 558,
+    "elite-berserk": 694, "siege-onager": 588, "onager": 550, "heavy-scorpion": 542,
+    "arbalest": 492, "heavy-cavalry-archer": 474, "teutonic-knight": 25,
+    "war-galley": 21, "fast-fire-ship": 532, "chu-ko-nu": 73, "elite-chu-ko-nu": 559,
+    "cataphract": 40, "longboat": 250, "jaguar-warrior": 725,
+    "janissary-line": -277, "conquistador-line": -263, "mangudai-line": -274,
+    "war-wagon-line": -269, "berserk-line": -281, "cataphract-line": -280,
+    "chu-ko-nu-line": -279, "leitis-line": -244,
+    "fortified-wall": 155, "keep": 235, "guard-tower": 234, "monastery": 104,
+    "scorpion": 279, "mangonel": 280, "capped-ram": 422, "siege-ram": 548,
+    "ri-scale-mail": 74, "ri-chain-mail": 76, "ri-plate-mail": 77,
+    "ri-scale-barding": 81, "ri-chain-barding": 82, "ri-plate-barding": 80,
+    "ri-padded-archer-armor": 211, "ri-leather-archer-armor": 212, "ri-ring-archer-armor": 219,
+    "ri-padded-armor": 211, "ri-leather-armor": 212, "ri-ring-armor": 219,
+    "ri-arbalester": 237, "ri-iron-casting": 68, "ri-chemistry": 47, "ri-ballistics": 93,
+    "ri-murder-holes": 322, "ri-heated-shot": 380, "ri-squires": 215, "ri-thumb-ring": 437,
+    "ri-town-watch": 8, "ri-town-patrol": 280, "ri-treadmill-crane": 54,
+    "ri-guard-tower": 140, "ri-gold-shaft-mining": 182, "ri-stone-shaft-mining": 279,
+    "ri-two-man-saw": 221, "ri-paladin": 265, "ri-fortified-wall": 194,
+    "ri-heavy-plow": 13, "ri-crop-rotation": 12, "ri-coinage": 23, "ri-husbandry": 39,
+    "ri-gillnets": 65, "ri-bracer": 201, "ri-arbalest": 237, "ri-conscription": 315,
+    "with-escrow": 0, "without-escrow": 1, "place-normal": 0, "place-forward": 1,
+    "place-control": 2, "place-point": 3, "formation-ignore": -1, "stance-ignore": -1,
+    "class-all-units": -1, "class-berry-bush": 907, "class-livestock": 958,
+    "class-prey-animal": 909, "class-ocean-fish": 905, "class-fish": 933,
+    **{k: v for k, v in RESEARCH.items() if k.startswith("ri-")},
+    **{v: k for k, v in LABOR.items()}, "sn-maximum-town-size": 74,
+    "search-local": 1, "search-remote": 2, "focus": -206, "target": -207,
+    "focus-player": -206, "target-player": -207, "arabia": 9,
+    "research-disabled": -1, "research-unavailable": 0, "research-available": 1,
+    "research-pending": 2, "research-complete": 3, "research-queued": 4,
+    "status-ignore": -1, "status-pending": 0, "status-ready": 2, "status-resource": 3,
+    "status-down": 4, "status-gather": 5, "list-active": 0, "list-inactive": 1,
+    "class-archery": 900, "class-building": 903, "class-villager": 904,
+    "class-infantry": 906, "class-cavalry": 912, "class-siege-weapon": 913,
+    "class-scout": 947, "class-tower": 952, "class-monk": 918,
+    "class-tree": 915, "class-gold-mine": 932, "class-stone-mine": 908,
+    "amount-food": 0, "amount-wood": 1, "amount-stone": 2, "amount-gold": 3,
+    "amount-total-queued-count": 80, "explored-visible": 15, "explored-dark": 128,
+    "explored-unexplored": 0, "position-object": 12, "action-attack-move": 19,
+    "action-default": 0, "action-move": 1, "action-patrol": 2, "action-stop": 5,
+    "action-garrison": 7, "action-train": 10, "action-research": 21, "action-none": 18,
+    **{"position-"+s: i for i, s in enumerate(("center", "opposite", "corner", "enemy",
+       "border", "mirror", "flank", "zero", "map-size", "self", "target-player",
+       "focus-player", "curr-object", "targeting-point"))},
+}
+
+
+class Catalog:
+    """Optional, explicit object/tech bindings for a local sim.catalog.index.v1."""
+
+    def __init__(self, rules=None, index=None):
+        self.rules = rules or Rules.load()
+        self.objects, self.techs = dict(OBJECTS), dict(TECHS)
+        self.lines, self.classes = dict(LINES), dict(CLASSES)
+        self.ids = dict(ID)
+        self.constants = dict(CONSTANTS)
+        self.digest = None
+        if index is not None:
+            if index.get("schema") != "sim.catalog.index.v1":
+                raise ScriptError("unknown simulation catalog")
+            self.digest = sha256(json.dumps(index, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            for name, data in index["types"].items():
+                if name not in self.rules.types or type(data["id"]) is not int:
+                    raise ScriptError(f"unknown catalog object {name}")
+                self.objects[data["id"]] = name
+                self.ids[name] = data["id"]
+                self.constants.setdefault(name.replace("_", "-"), data["id"])
+            for name, data in index["techs"].items():
+                if name not in self.rules.techs or type(data["id"]) is not int:
+                    raise ScriptError(f"unknown catalog research {name}")
+                self.techs[data["id"]] = name
+                self.constants.setdefault("ri-"+name.replace("_", "-"), data["id"])
+            for key, raw in index["lines"].items():
+                ids = tuple(x["id"] for x in raw if x.get("key") in self.rules.types
+                            and self.objects.get(x["id"]) == x["key"])
+                if ids:
+                    self.lines[int(key)] = ids
+        self.base = {u: ids[0] for ids in self.lines.values() for u in ids}
+        for k, name in self.objects.items():
+            if name not in self.rules.types:
+                continue
+            if self.base.get(k) in self.classes:
+                self.classes.setdefault(k, self.classes[self.base[k]])
+            if self.rules.types[name].footprint:
+                self.classes.setdefault(k, 903)
+
+    def object_ids(self, token):
+        if token in self.objects:
+            return (token,)
+        return self.lines.get(token, tuple(k for k, v in self.classes.items() if token == v))
+
+    @classmethod
+    def load(cls, rules_path, index_path):
+        raw = Path(rules_path).read_bytes()
+        index = json.loads(Path(index_path).read_bytes())
+        if sha256(raw).hexdigest() != index.get("rules_sha256"):
+            raise ScriptError("rules and catalog digest mismatch")
+        return cls(Rules.from_dict(json.loads(raw)), index)

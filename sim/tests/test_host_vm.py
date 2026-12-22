@@ -60,14 +60,20 @@ class MachineTests(TestCase):
           (defrule (timer-triggered 2) => (up-get-precise-time 0 5) (disable-timer 2))
           (defrule (true) => (up-get-timer c: 2 6) (generate-random-number 8))""")
         a, b = Machine(p, seat=5), Machine(p, seat=9)
-        self.assertEqual(a.scan(100).goals, {4: 5, 6: 2})
+        self.assertEqual(a.scan(100).goals, {4: 5, 6: 2100})
         clone = deepcopy(a)
-        self.assertEqual(a.scan(2099).goals[6], 1)
+        self.assertEqual(a.scan(2099).goals[6], 2100)
         self.assertEqual(a.state.roll, clone.scan(2099).state.roll)
         self.assertEqual(a.scan(2100).goals, {4: 5, 5: 2100, 6: -1})
-        self.assertEqual(b.scan(2100).goals, {4: 9, 6: 2})
+        self.assertEqual(b.scan(2100).goals, {4: 9, 6: 4100})
         with self.assertRaises(ScriptError):
             a.scan(999)
+
+    def test_zero_interval_reads_absolute_simulation_milliseconds(self):
+        p = script("(defrule (true) => (up-set-timer c: 8 c: 0) (up-get-timer c: 8 9))")
+        m = Machine(p)
+        self.assertEqual(m.scan(500).goals[9], 500)
+        self.assertEqual(m.scan(1500).goals[9], 1500)
 
     def test_signed_math_flags_and_trace(self):
         self.assertEqual(math32(2**31-1, "+", 1), -(2**31))

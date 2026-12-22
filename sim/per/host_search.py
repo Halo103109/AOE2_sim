@@ -1,0 +1,200 @@
+"""Direct targeting lists, cursors, filters and control groups for one seat."""
+from __future__ import annotations
+
+from math import dist
+
+from .host_catalog import RES
+from .host_objects import status
+from .language import ScriptError
+
+_FIND = {name: 4 for name in ("up-find-local", "up-find-remote", "up-find-resource",
+                              "up-find-status-local", "up-find-status-remote")}
+_BOTH = {**_FIND, "up-add-object-by-id": 3}
+_CAP = 240
+
+
+def within(value, limits):
+    lo, hi = limits
+    return (lo == -1 or value >= lo) and (hi == -1 or value <= hi)
+
+
+class Search:
+    facts = {**_BOTH, "up-can-search": 1, "up-group-size": 4}
+    actions = {
+        **_BOTH, "up-reset-search": 4, "up-full-reset-search": 0, "up-reset-filters": 0,
+        "up-get-search-state": 1, "up-clean-search": 3, "up-remove-objects": 4,
+        "up-create-group": 4, "up-modify-group-flag": 3, "up-reset-group": 2,
+        "up-set-group": 3, "up-get-group-size": 3,
+        "up-filter-include": 4, "up-filter-exclude": 4, "up-filter-distance": 4,
+        "up-filter-range": 4, "up-filter-garrison": 4, "up-filter-status": 4,
+        "fe-filter-garrisoned": 2,
+    }
+
+    def prepare_search(self, f):
+        self.entries = self.mem.setdefault("lists", {1: [], 2: []})
+        self.last = self.mem.setdefault("last", {1: 0, 2: 0})
+        self.cursors = self.mem.setdefault("cursors", {})
+        self.filters = self.mem.setdefault("filters", {})
+        for group in (self.entries, self.groups):
+            for handles in group.values():
+                handles[:] = [i for i in handles if i in self.objects]
+
+    def side(self, f, raw):
+        n = f.num(raw)
+        if n not in (1, 2):
+            raise ScriptError(f"invalid search source {n}")
+        return n
+
+    def reset_search(self, f, a):
+        local_index, local_list, remote_index, remote_list = map(f.num, a)
+        for side, clear, empty in ((1, local_index, local_list), (2, remote_index, remote_list)):
+            if clear:
+                self.cursors.pop(side, None)
+            if empty:
+                self.entries[side].clear()
+                self.last[side] = 0
+
+    def filter_setup(self, f, op, a):
+        if op == "fe-filter-garrisoned":
+            self.filters["inside"] = f.value(*a)
+        elif op == "up-filter-range":
+            self.filters["garrison"] = tuple(map(f.num, a[:2]))
+            self.filters["distance"] = tuple(map(f.num, a[2:]))
+        elif op in ("up-filter-include", "up-filter-exclude"):
+            self.filters[op[10:]] = tuple(map(f.num, a))
+        else:
+            self.filters[op[10:]] = (f.value(*a[:2]), f.value(*a[2:]))
+
+    def eligible(self, f, u, use_status):
+        filters = self.filters
+        if use_status:
+            if not within(status(u), filters.get("status", (-1, -1))):
+                return False
+        elif not u.finished:
+            return False
+        inside = bool(getattr(u, "inside", False))
+        mode = filters.get("inside", 0)
+        if mode != 2 and inside != bool(mode):
+            return False
+        if "garrison" in filters and not within(getattr(u, "capacity_used", 0), filters["garrison"]):
+            return False
+        if "distance" in filters and not within(dist(u.pos, self.mem["point"]), filters["distance"]):
+            return False
+        for key, fields in (("include", (4, 5, 6, 48)), ("exclude", (4, 5, 6, 2))):
+            for field, k in zip(fields, filters.get(key, ())):
+                if k != -1 and (self.field(f, field, u) == k) != (key == "include"):
+                    return False
+        return True
+
+    def find(self, f, op, a):
+        code, limit = f.value(*a[:2]), max(0, f.value(*a[2:]))
+        side = 1 if op.endswith("local") else 2
+        resources = op == "up-find-resource"
+        focus = self.view.owner if side == 1 else self.focus(f)
+        if resources or (side == 2 and f.sn.get(251) == 0):
+            focus = 0
+            def matches_node(u):
+                if resources and code in range(4):
+                    return (u.kind == RES[code] or code == 0 and u.kind == "fish")
+                return code == -1 or code in self.object_type(u)
+            candidates = [u for u in self.nodes if matches_node(u)]
+        else:
+            candidates = [u for u in self.units(focus) if self.matches(f, u, code)]
+        key = (focus, code, resources)
+        previous, offset, _ = self.cursors.get(side, (None, 0, True))
+        if previous != key:
+            offset = 0
+        entries = self.entries[side]
+        start = len(entries)
+        while offset < len(candidates) and len(entries)-start < limit and len(entries) < _CAP:
+            obj = candidates[offset]
+            offset += 1
+            if self.eligible(f, obj, "status" in op or resources):
+                entries.append(self.handle(obj))
+        self.last[side] = len(entries)-start
+        self.cursors[side] = key, offset, offset < len(candidates)
+        return self.last[side] > 0
+
+    def update_list(self, f, op, a):
+        side = self.side(f, a[0])
+        ids = self.entries[side]
+        if op == "up-add-object-by-id":
+            handle = f.value(*a[1:])
+            obj = self.objects.get(handle)
+            if obj is None or len(ids) >= _CAP:
+                return False
+            ids.append(handle)
+            return True
+        field = f.num(a[1])
+        if op == "up-remove-objects":
+            ids[:] = [h for i, h in enumerate(ids) if not f.test(
+                self.field(f, field, self.objects[h], i), *a[2:])]
+        else:
+            how = f.num(a[2])
+            if field == -1:
+                ids[:] = dict.fromkeys(ids)
+            if how in (1, 2):
+                ids.sort(key=lambda h: h if field == -1 else self.field(f, field, self.objects[h]),
+                         reverse=how == 2)
+            elif how:
+                raise ScriptError(f"unimplemented search ordering {how}")
+        return True
+
+    def control_group(self, f, op, a):
+        gid = f.value(*((a[:2]) if op in ("up-group-size", "up-get-group-size") else a[-2:]))
+        if not 0 <= gid <= 19:
+            if op in ("up-group-size", "up-get-group-size"):
+                f.approximate(f"group:out-of-range:{gid}")
+                if op == "up-group-size":
+                    return f.test(0, *a[2:])
+                f.put(f.key(a[2]), 0)
+                return True
+            raise ScriptError(f"invalid group {gid}")
+        handles = self.groups.setdefault(gid, [])
+        if op == "up-create-group":
+            start, n = map(f.num, a[:2])
+            start = max(0, f.get(start)) if start else 0
+            n = min(40, max(0, f.get(n))) if n else 40
+            handles[:] = self.entries[1][start:start+n]
+        elif op == "up-reset-group":
+            handles.clear()
+        elif op == "up-set-group":
+            self.entries[self.side(f, a[0])][:] = handles
+        elif op == "up-modify-group-flag":
+            enabled = f.num(a[0])
+            for h in handles:
+                if enabled:
+                    self.flags[h] = gid
+                else:
+                    self.flags.pop(h, None)
+        elif op == "up-group-size":
+            return f.test(len(handles), *a[2:])
+        elif op == "up-get-group-size":
+            f.put(f.key(a[2]), len(handles))
+        return True
+
+    def execute(self, f, op, a):
+        if op in _FIND:
+            return self.find(f, op, a)
+        if op == "up-full-reset-search":
+            self.reset_search(f, ("1",)*4)
+            self.filters.clear()
+        elif op == "up-reset-search":
+            self.reset_search(f, a)
+        elif op == "up-reset-filters":
+            self.filters.clear()
+        elif op == "up-get-search-state":
+            base = f.key(a[0])
+            for side in (1, 2):
+                f.put(base+2*side-2, len(self.entries[side]))
+                f.put(base+2*side-1, self.last[side])
+        elif op == "up-can-search":
+            side = self.side(f, a[0])
+            return len(self.entries[side]) < _CAP and self.cursors.get(side, (None, 0, True))[2]
+        elif op in ("up-add-object-by-id", "up-remove-objects", "up-clean-search"):
+            return self.update_list(f, op, a)
+        elif "group" in op:
+            return self.control_group(f, op, a)
+        else:
+            self.filter_setup(f, op, a)
+        return True
