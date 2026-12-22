@@ -143,6 +143,24 @@ class ResourceTests(TestCase):
         self.assertIn("point:expanded-bounds", ai.state.approximations)
         self.assertEqual(ai.blocked[0][2], "no_eligible_direct_order")
 
+    def test_unchecked_search_is_strict_only_if_both_scales_agree(self):
+        for low, high, expected in ((-1, 40, 1), (40, -1, 0), (-1, 2, 0)):
+            with self.subTest(low=low, high=high):
+                w, ai, *_ = self.fixture(f"""
+                    (defrule (true) =>
+                      (set-goal 61 5) (set-goal 62 5)
+                      (up-set-precise-target-point 61)
+                      (up-filter-status c: 3 c: 0)
+                      (up-filter-distance c: {low} c: {high})
+                      (up-find-resource c: gold c: 8)
+                      (up-get-search-state 71))""")
+                w.resource("gold", (11.5, 8.5), 180)
+                w.step()
+                ai(w.observe(1))
+                self.assertEqual(ai.goals[73], expected)
+                self.assertFalse(ai.state.approximations)
+                self.assertEqual(ai.state.counters["point/equal-distance-filter"], 1)
+
     def test_both_coordinate_domains_are_consumed_in_their_native_units(self):
         # The unchecked setter can carry a regular position for resource
         # search, or hundredths for object-data-to-precise.

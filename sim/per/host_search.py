@@ -90,9 +90,18 @@ class Search:
         if "garrison" in filters and not within(getattr(u, "capacity_used", 0), filters["garrison"]):
             return False
         if "distance" in filters:
-            if self.mem.get("unchecked_point") and filters["distance"] != (-1, -1):
-                f.approximate("point:unchecked-search-center")
-            if not within(dist(u.pos, self.mem["point"]), filters["distance"]):
+            center, limits = self.mem["point"], filters["distance"]
+            accepts = within(dist(u.pos, center), limits)
+            if self.mem.get("unchecked_point") and limits != (-1, -1):
+                # Direct searches often receive plain map coordinates through
+                # the unchecked setter. Do not guess when choosing a different
+                # scale would change the decision for this candidate.
+                precise = (center[0] / 100, center[1] / 100)
+                if within(dist(u.pos, precise), limits) != accepts:
+                    f.approximate("point:unchecked-search-center")
+                else:
+                    f.state.counters["point/equal-distance-filter"] += 1
+            if not accepts:
                 return False
         for key, fields in (("include", (4, 5, 6, 48)), ("exclude", (4, 5, 6, 2))):
             for field, k in zip(fields, filters.get(key, ())):

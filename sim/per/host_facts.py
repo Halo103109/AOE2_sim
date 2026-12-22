@@ -156,8 +156,21 @@ class Facts:
             return node.worker(code)
         return True
 
+    def absent_local(self, f, code, owner):
+        if owner != self.view.owner or getattr(self.catalog, "inventory", None) is None:
+            return False
+        why = self.catalog.inventory.classify(code, self.view)
+        if why is None:
+            return False
+        if why == "unmodeled":
+            f.approximate(f"unavailable:object:{code}")
+        f.state.counters[f"inventory/{why}/{code}"] += 1
+        return True
+
     def search_objects(self, f, code, player):
         """Living herds can move, but never contribute to the army or population."""
+        if self.absent_local(f, code, player):
+            return []
         if not self.has_livestock or code not in (-1, 594, 958):
             return [u for u in self.units(player) if self.matches(f, u, code)]
         actors = list(self.units(player)) if code == -1 else []
@@ -165,6 +178,8 @@ class Facts:
         return actors
 
     def count(self, f, code, owner, total=False, town=False):
+        if self.absent_local(f, code, owner):
+            return 0
         if self.has_livestock and code in (594, 958):
             return sum(not town or self.in_town(f, u) for u in self.search_objects(f, code, owner))
         b = self.bank

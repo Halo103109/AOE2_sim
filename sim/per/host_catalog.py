@@ -238,6 +238,7 @@ class Catalog:
                                   "my-unique-research": 461, "my-unique-research-castle": 3,
                                   "my-second-unique-research": 3}}
         self.digest = None
+        self.inventory = None
         if civilizations is not None or labels:
             from .host_civs import bind
             values = bind(index, civilizations, labels, CIVS)
@@ -296,6 +297,13 @@ class Catalog:
         for code, group in self.classes.items():
             by_class.setdefault(group, []).append(code)
         self._class_ids = {g: tuple(ids) for g, ids in by_class.items()}
+
+        if index is not None and "inventory_classes" in index:
+            from .host_inventory import QueryRoster
+            live = {i for i, name in self.objects.items() if name in self.rules.types}
+            for groups in (self.lines, self._class_ids):
+                live.update(k for k, ids in groups.items() if live.intersection(ids))
+            self.inventory = QueryRoster(index, live)
 
     def object_ids(self, token):
         if token in SETS:
