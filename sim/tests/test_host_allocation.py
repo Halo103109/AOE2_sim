@@ -68,6 +68,27 @@ class AllocationTests(TestCase):
         with self.assertRaises(TypeError):
             ai.allocate_idle(w)
 
+    def test_protected_assignments_count_towards_labor_share_and_site_capacity(self):
+        for amount, wood in ((200, 30), (10, 10)):
+            grid = Grid.plain(32, 32)
+            w = World(grid, [Slot(1), Slot(2)], hz=2)
+            seat = Seat(1, grid.rows, {1: (5, 5), 2: (26, 26)})
+            w.spawn(1, "town_center", (5, 5))
+            actors = [w.spawn(1, "villager", (8.5+i, 5.5)) for i in range(4)]
+            w.resource("food", (8.5, 8.5), amount)
+            w.resource("wood", (9.5, 8.5), 200)
+            ai = HostController(script(f"""
+                (defrule (true) =>
+                    (set-strategic-number sn-food-gatherer-percentage {100-wood})
+                    (set-strategic-number sn-wood-gatherer-percentage {wood})
+                    (disable-self))"""), seat, rules=w.rules, auto_gather=True)
+            ai(w.observe(1))
+            w.step({1: [Order(worker, "gather", -1) for worker in actors[:3]]})
+            view = w.observe(1)
+            # First three commands belong to a separate caller.
+            self.assertEqual(ai.allocate_idle(view), (Order(actors[3], "gather", -2),))
+            self.assertTrue(all(u.order.target == -1 for u in view.own if u.id in actors[:3]))
+
     def test_new_worker_after_scan_has_no_prior_script_handle(self):
         report = probe(script("""
           (defrule (true) =>

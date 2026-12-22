@@ -65,11 +65,11 @@ class Points:
         f.put(i+1, xy[1])
 
     def bound(self, xy, margin=0, scale=1):
-        if margin < 0:
-            raise ScriptError("negative margin")
-        return tuple(max(min(margin, (n-1)//2)*scale,
-                         min(x, (n - min(margin, (n-1)//2))*scale-1))
-                     for x, n in zip(xy, self.extent))
+        # In precise mode the caller already supplies the margin in
+        # hundredths. Scale only the map extents, never the margin again.
+        limits = (n*scale-1 for n in self.extent)
+        return tuple(max(lo, min(x, edge-lo)) for x, edge in zip(xy, limits)
+                     for lo in (min(margin, edge//2),))
 
     def origin(self, f, option):
         if option == 0:
@@ -136,14 +136,26 @@ class Points:
             self.write(f, goal, self.origin(f, f.num(where)))
         elif op in ("up-set-target-point", "up-set-precise-target-point"):
             xy = self.point(f, a[0])
-            self.mem["point"] = (tuple(v / 100 for v in xy)
-                                 if "precise" in op else self.bound(xy))
+            # Store the unchecked pair verbatim. Only a precision-aware
+            # consumer (e.g. object data 80) interprets a pair in hundredths.
+            # Ordinary resource filters use the stored tile coordinates.
+            self.mem["point"] = xy if "precise" in op else self.bound(xy)
+            if "precise" in op:
+                self.mem["unchecked_point"] = True
+            else:
+                self.mem.pop("unchecked_point", None)
         elif op in ("up-copy-point", "up-bound-point"):
             xy = self.point(f, a[1])
             self.write(f, a[0], self.bound(xy) if "bound" in op else xy)
         elif op == "up-bound-precise-point":
-            self.write(f, a[0], self.bound(self.point(f, a[0]), f.value(*a[2:]),
-                                           100 if f.num(a[1]) else 1))
+            option, margin = f.num(a[1]), f.value(*a[2:])
+            if option not in (0, 1):
+                raise ScriptError("invalid point precision")
+            if margin < 0:
+                # Some scripts compare virtual flanks outside the map. This
+                # affects arithmetic only. World orders still check map bounds.
+                f.approximate("point:expanded-bounds")
+            self.write(f, a[0], self.bound(self.point(f, a[0]), margin, 100 if option else 1))
         elif op in ("up-add-point", "up-lerp-tiles", "up-cross-tiles", "up-lerp-percent"):
             p, q = self.point(f, a[0]), self.point(f, a[1])
             k = f.value(*a[2:])

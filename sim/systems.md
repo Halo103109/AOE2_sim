@@ -11,6 +11,7 @@
 | `relations` | `sim.relations.Relations` | `locked_teams`、`shared_vision`、`offer_s`、`truce_s`、`gates` | `w.systems.relations` |
 | `construction` | `sim.construction.Construction` | [construction.md](construction.md) 中的 JSON | `w.construction` |
 | `harvest` | `sim.harvest.Harvest.from_settings` | `sim.harvest.v1` 配置，另可加独立的 `farm_sources` | `w.harvest` |
+| `arrival` | `sim.arrival.Arrival` | `crowding_radii` 取 0 到 4，`building_edge` 为布尔值，详见[开局核验](../docs/script-host.md#较长开局的核验方法) | `w.systems.arrival` |
 | `objectives` | `sim.objectives.Objectives` | [objectives.md](objectives.md) 中的 JSON | `w.objectives` |
 | `battlefield` | `sim.battlefield.Battlefield` | [battlefield.md](battlefield.md) 中的 JSON | `w.battlefield` |
 | `timing` | `sim.attack_clock.AttackClock` | 空对象，累计装填小数拍 | `w.systems.timing` |

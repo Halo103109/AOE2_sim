@@ -39,6 +39,7 @@ SYSTEM_MODULE_VERBS = {
     "battlefield": frozenset((HEAL,)),
     "harvest": frozenset(),
     "livestock": frozenset(),
+    "arrival": frozenset(),
     "timing": frozenset(),
     "auras": frozenset(),
     "projectiles": frozenset(),
@@ -281,6 +282,8 @@ def _validate_in_view(order: Order, view: View, own_by_id: dict,
         if not actor.queue:
             return "empty_queue"
     elif verb == "unload":
+        if order.target and (order.target not in own_by_id or own_by_id[order.target].inside != actor.id):
+            return "passenger_unavailable"
         if actor.capacity_used <= 0:
             return "empty_carrier"
     elif verb == RESIGN:

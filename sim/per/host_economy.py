@@ -5,11 +5,12 @@ from math import dist, floor
 
 from ..rules import prerequisites, producers
 from .host_catalog import RESEARCH, RES, STOCK
+from .host_placement import Placement
 from .language import ScriptError
 from .register_ops import math32
 
 
-class Economy:
+class Economy(Placement):
     facts = {
         **{name: 1 for verb in ("train", "build", "research") for name in
            (f"can-{verb}", f"can-{verb}-with-escrow")},
@@ -50,7 +51,7 @@ class Economy:
             self.escrow[i] = min(amount, self.escrow[i] + gained*self.rates[i]//100)
 
     def free(self):
-        return [v - e for v, e in zip(self.bank.budget, self.escrow)]
+        return [max(0, v - e) for v, e in zip(self.bank.budget, self.escrow)]
 
     def unit_code(self, f, tag, raw, tech=False):
         word = f.resolve(raw)
@@ -138,7 +139,7 @@ class Economy:
                     and len(u.queue) < limit and (actor is None or u.id == actor)),
                    key=lambda u: (len(u.queue), u.id), default=None)
 
-    def placement(self, f, spec, point):
+    def buildable_tile(self, spec, point):
         if not self.grid.contains(point):
             return None
         b = self.bank
@@ -149,11 +150,59 @@ class Economy:
                or not b.gov.grid.buildable(x, y, spec.medium)
                for x, y in b.gov.grid.footprint(point, spec.footprint)):
             return None
-        workers = [u for u in b.workers if u.id not in b.sent and u.finished and not u.cargo
+        return point
+
+    def placement(self, f, spec, point):
+        point = self.buildable_tile(spec, point)
+        if point is None:
+            return None
+        b = self.bank
+        workers = [u for u in b.workers if u.id not in b.sent and u.finished
+                   and (not u.cargo or u.order.verb in ("gather", "idle"))
                    and dist(u.pos, point) <= b.types[u.kind].sight]
         if not workers:
             return None
-        return b.builder(workers, point), "build", point
+        return b.builder([u for u in workers if not u.cargo] or workers, point), "build", point
+
+    def denied(self, item, name, verb, actor, point, affordable):
+        """First failing constraint on an actual request, not a speculative fact."""
+        b = self.bank
+        if item is None:
+            return "unknown_profile_item"
+        if name in b.disabled:
+            return "disabled"
+        if name in b.aliases:
+            return "replaced"
+        if item.age > self.view.age:
+            return "age_required"
+        if not prerequisites(item, b.complete, b.aliases):
+            return "missing_prerequisite"
+        if verb == "research":
+            if name in b.complete or item.new_age and self.view.age >= item.new_age:
+                return "already_researched"
+            if b.items[name]:
+                return "already_queued"
+        if not affordable:
+            if all(n <= v for n, v in zip(item.cost, b.budget)):
+                return "reserved_in_escrow"
+            return "insufficient_resources"
+        if verb == "build":
+            if not any(u.finished and u.id not in b.sent and (not u.cargo or u.order.verb in ("gather", "idle"))
+                       for u in b.workers):
+                return "no_available_builder"
+            return "specified_site_unavailable" if point is not None else "no_build_site"
+        if verb == "train":
+            if item.footprint:
+                return "not_trainable"
+            if b.used + item.pop > self.view.limit:
+                return "population_cap" if b.used + item.pop > b.cap else "housing_required"
+        sites = [u for kind in producers(item, b.aliases) for u in b.by_type[kind]
+                 if u.finished and not u.inside and (actor is None or u.id == actor)]
+        if not sites:
+            return "missing_producer"
+        if all(u.id in b.sent for u in sites):
+            return "producer_already_reserved"
+        return "producer_queue_busy"
 
     def request(self, f, verb, code, *, use=False, actor=None, point=None, check=False):
         """One reservation for one actual site. Never redirect a named actor."""
@@ -167,13 +216,17 @@ class Economy:
         who = None
         if affordable and b.affordable(item):
             if verb == "build":
-                site = b.build_site(name) if point is None else self.placement(f, item, point)
+                site = b.build_site(name, carrying=True) if point is None else self.placement(f, item, point)
                 if site and (actor is None or site[0].id == actor):
                     who = site[0]
                     if not check:
                         b.ranked_sites[name] = site
                         b.request(verb, name)
                     success = True
+                elif not check and point is not None and actor is None:
+                    worker = self.approach_site(f, item, point, use)
+                    if worker:
+                        return True
             elif (self.research_status(name) == 1 if tech else
                   not item.footprint and b.used + item.pop <= self.view.limit):
                 who = self.producer(item, tech, actor)
@@ -187,7 +240,8 @@ class Economy:
                         b.pay(item)
         if not check:
             if not success:
-                b.failures.append((verb, name or str(code), "no_eligible_site_or_budget"))
+                reason = self.denied(item, name, verb, actor, point, affordable)
+                b.failures.append((verb, name or str(code), reason))
             elif use:
                 self.escrow[:] = [min(v, e) for v, e in zip(b.budget, self.escrow)]
             f.event("order", verb=verb, item=code, reserved=success,
@@ -197,6 +251,11 @@ class Economy:
     def market(self, f, op, a):
         dynamic = op.startswith("up-")
         i = f.value(*a[:2]) if dynamic else f.num(a[0])
+        if i == 3 and op.startswith("can-"):
+            # Gold is the payment medium. A gold commodity probe cannot
+            # authorize an exchange, even when a market exists.
+            f.approximate("market:gold-commodity-probe")
+            return False
         if i not in range(3):
             raise ScriptError(f"invalid commodity resource {i}")
         q = next((x for x in getattr(self.view, "quotes", ()) if x.item == RES[i]), None)
@@ -270,5 +329,16 @@ class Economy:
                     point = self.mem["point"]
                 elif mode:
                     f.approximate("placement:local-only")
+        if verb == "build" and op in Economy.facts:
+            # can-build checks the tech tree and spendable stock, not free
+            # builders or a prospective site. Only the line form has a tile.
+            name = self.item_name(f, code)
+            if name is None:
+                return False
+            spec = self.bank.types[name]
+            stock = self.bank.budget if use else self.free()
+            return bool(spec.footprint and self.available(spec)
+                        and all(v >= cost for v, cost in zip(stock, spec.cost))
+                        and (point is None or self.buildable_tile(spec, point) is not None))
         ok = self.request(f, verb, code, use=use, point=point, check=op in Economy.facts)
         return ok if op in Economy.facts else True

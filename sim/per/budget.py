@@ -41,7 +41,36 @@ class Budget(Decisions):
         self.renewing = set()
         self.failures = []
 
+    def gather_unassigned(self):
+        """Count protected workers and their claims without re-tasking them.
+
+        A reserved actor has either a new command or (for None) its current
+        order. Ignoring these actors biases every one-worker allocation to the
+        highest percentage and can allocate a second worker to a full site.
+        """
+        self.reserved_labor = Counter()
+        original = self.slots
+        self.slots = original.copy()
+        try:
+            for u in self.view.own:
+                if u.id not in self.sent or u.inside:
+                    continue
+                order = self.sent[u.id] or u.order
+                if order.verb != "gather" or order.target not in self.slots:
+                    continue
+                target = order.target
+                self.slots[target] = max(0, self.slots[target]-1)
+                node = self.known[target]
+                if node[4] == "land":
+                    self.reserved_labor[node[1]] += 1
+            self.gather()
+        finally:
+            self.slots = original
+            del self.reserved_labor
+
     def quotas(self, count, capacity, held=None, *, wood=0):
+        if hasattr(self, 'reserved_labor'):
+            held = (held or Counter()) + self.reserved_labor
         if not any(k in self.sn for k in LABOR):
             return super().quotas(count, capacity, held, wood=wood)
         weights = {r: max(0, self.sn.get(k, 0)) for r, k in zip(RESOURCES, LABOR)}
@@ -70,13 +99,16 @@ class Budget(Decisions):
                  and u.id not in self.sent and len(u.queue) < limit]
         return min(sites, key=lambda u: (len(u.queue), u.id), default=None)
 
-    def build_site(self, name):
+    def build_site(self, name, *, carrying=False):
         spec = self.types.get(name)
         if not spec or not spec.footprint or not self.affordable(spec):
             return None
         if name in self.ranked_sites:
             return self.ranked_sites[name]
         candidates = [w for w in self.workers if w.id not in self.sent and w.finished and not w.cargo]
+        if not candidates and carrying:
+            candidates = [w for w in self.workers if w.id not in self.sent and w.finished
+                          and w.order.verb in ("gather", "idle")]
         if not candidates:
             return None
         if name in self.gov.rules.supplies:

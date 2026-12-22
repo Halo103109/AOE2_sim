@@ -91,6 +91,8 @@ def prepare(view, batch, maximum):
             raise ValueError("actor is not in this seat's view")
         if o.verb == "attack" and o.target not in visible:
             raise ValueError("attack requires a currently visible enemy handle")
+        if o.verb == "unload" and o.target and o.target not in own:
+            raise ValueError("selective unload requires an own passenger")
         if o.verb == "gather" and o.target not in resources:
             raise ValueError("gather requires a known resource handle")
         if o.verb in ("finish", "board", "renew") and o.target not in own:

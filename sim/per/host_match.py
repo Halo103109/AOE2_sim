@@ -68,6 +68,7 @@ class _Policy:
         self.assisted = {}
         self.workers = Counter()
         self.first_blocked = None
+        self.denied = Counter()
 
     def __call__(self, view):
         self.assisted = {}
@@ -89,9 +90,13 @@ class _Policy:
         self.workers.update(u.order.verb for u in view.own
                             if u.finished and self.ai.rules.types[u.kind].gathers)
         self.blocked.update(reason for _, _, reason in self.ai.blocked)
+        self.denied.update((op, name, reason) for op, name, reason in self.ai.blocked
+                           if op in ("build", "train", "research"))
         if self.first_blocked is None and self.ai.blocked:
             self.first_blocked = [view.tick, *self.ai.blocked[0]]
         self.assisted = {actor: "helper/" for actor in self.ai.assisted}
+        self.assisted.update({actor: "scout/" for actor in self.ai.scout_orders})
+        self.assisted.update({actor: "approach/" for actor in self.ai.site_orders})
         return orders
 
     def record(self, frame):
@@ -113,6 +118,7 @@ class _Policy:
                     xs_default_reads=state.xs.default_reads, accepted=dict(self.accepted),
                     rejected=dict(self.rejected), blocked=dict(self.blocked),
                     first_blocked=deepcopy(self.first_blocked), worker_observations=dict(self.workers),
+                    denied_requests=[[*key, count] for key, count in self.denied.most_common(32)],
                     approximation_tags=dict(Counter(x.split(":")[0] for x in state.approximations)),
                     trace_digest=state.trace.chain.hex(), machine_digest=machine_digest(self.ai))
 
@@ -246,6 +252,9 @@ class ScriptMatch:
             row.update(stock=view.stock, age=view.age, population=view.pop, completed=dict(completed[k]),
                        accounts={name: tuple(v) for name, v in game._world.players[k].totals.items()})
             rows[str(k)] = row
-        return dict(schema="sim.per.match.v1", training_eligible=False, turn=asdict(game.turn),
+        diagnostics = {}
+        if game._world.systems and game._world.systems.arrival:
+            diagnostics["arrival"] = game._world.systems.arrival.state()
+        return dict(schema="sim.per.match.v1", training_eligible=False, turn=asdict(game.turn), **diagnostics,
                     inputs=deepcopy(self._identity), input_digest=self._input_digest,
                     session_digest=game.checksum, scripts=rows)

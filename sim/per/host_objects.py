@@ -135,6 +135,31 @@ class Objects:
         k = self.catalog.ids.get(u.kind, -1)
         return (621 if k == 109 and not u.finished else k), self.catalog.classes.get(k, -1)
 
+    def worker_language(self, f, u, order):
+        """DE field 72, derived only from the observer's own worker task."""
+        if order.verb in ("build", "finish"):
+            return 5122
+        if order.verb == "repair":
+            return 5127
+        if order.verb == "gather":
+            node = self.supply.get(order.target)
+            if node:
+                if node.kind in ("wood", "stone", "gold", "fish"):
+                    return {"wood": 5125, "stone": 5126, "gold": 5482, "fish": 5499}[node.kind]
+                if node.source in ("hunt", "boar", "deer"):
+                    return 5124
+                if node.source in ("herd", "sheep"):
+                    return 5496
+                if node.source == "farm":
+                    return 5123
+                if node.source == "berry":
+                    return 5402
+            f.approximate("labor:unknown-source-name")
+            return -1
+        if order.verb == "drop":
+            f.approximate("labor:drop-role-unavailable")
+        return 5606
+
     def field(self, f, field, u=None, index=-1, *, code=None):
         if u is None and code is None:
             return -1
@@ -164,8 +189,13 @@ class Objects:
             if field in (37, 40):
                 return int(self.grid.elevation(u.pos)) * (100 if field == 40 else 1)
             if field in (44, 45, 46, 80):
-                point = self.mem["point"] if field == 80 else tile(self.mem["point"])
-                return rounded(dist(u.pos, point) * (100 if field in (45, 80) else 1))
+                point = self.mem["point"]
+                if field == 80:
+                    point = tuple(k/100 for k in point)
+                distance = dist(u.pos, point)
+                if field == 46:
+                    return rounded(distance*distance)
+                return rounded(distance * (100 if field in (45, 80) else 1))
             if field == 10:
                 return int(u.hp)
             if field == 19:
@@ -229,6 +259,8 @@ class Objects:
                     return 602 if field == 5 else 702
                 verb = order.verb if order else ""
                 action = _ACT.get(verb, -1)
+                if verb == "move" and not public and u.id in self.explorers:
+                    action = 605
                 if verb == "gather":
                     node = self.supply.get(order.target)
                     if node and (node.source in ("herd", "sheep", "hunt", "deer", "boar")
@@ -256,6 +288,15 @@ class Objects:
                 if not u.queue:
                     return 0
                 return 103 if u.queue[0] in self.bank.techs else 102
+            if field == 30:
+                if public:
+                    f.approximate("contact:unknown-carrier")
+                    return -2
+                if not u.inside:
+                    return -2
+                f.approximate("object:own-carrier-handle")
+                carrier = self.own.get(u.inside)
+                return self.handle(carrier) if carrier else -2
             if field in (17, 18, 31, 41, 49):
                 if public:
                     f.approximate("contact:unknown-activity")
@@ -310,12 +351,19 @@ class Objects:
                 f.approximate("object:tech-beneficiary:"+tech)
                 return int(tech in self.view.techs)
             if field == 72:
+                if not public and order is not None and (u.kind == "villager" or code == 83):
+                    return self.worker_language(f, u, order)
                 f.approximate("object:unknown-language-id")
                 return -1
             if field in (21, 24, 25):
                 pose = self.poses.get(self.handle(u), (-1, 0, 0))
                 return pose[{21: 1, 24: 0, 25: 2}[field]]
-            if field == 55 and not public:
+            if field == 55:
+                if public:
+                    # The visible contact has no private weapon timer. Treat
+                    # it as ready rather than consulting the referee.
+                    f.approximate("contact:assume-ready")
+                    return 0
                 return max(0, (u.ready-self.view.tick)*1000 // self.view.hz)
             if field == 35:
                 return int(self.mem.get("threat") == (f.seconds, self.handle(u)))

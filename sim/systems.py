@@ -13,6 +13,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from .attack_clock import AttackClock
+from .arrival import Arrival
 from .auras import Auras
 from .battlefield import Battlefield
 from .projectiles import Projectiles
@@ -45,6 +46,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "construction": _json_dict("construction", Construction),
            "harvest": _json_dict("harvest", Harvest.from_settings),
            "livestock": _json_dict("livestock", Livestock),
+           "arrival": _json_dict("arrival", Arrival),
            "objectives": _json_dict("objectives", Objectives),
            "battlefield": _json_dict("battlefield", Battlefield),
            "timing": _json_dict("timing", AttackClock),
@@ -87,6 +89,7 @@ class Systems:
         self.construction = self.modules.get("construction")
         self.harvest = self.modules.get("harvest")
         self.livestock = self.modules.get("livestock")
+        self.arrival = self.modules.get("arrival")
         self.objectives = self.modules.get("objectives")
         self.battlefield = self.modules.get("battlefield")
         self.timing = self.modules.get("timing")
@@ -254,6 +257,8 @@ class Systems:
 
     def report(self, w):
         out = {}
+        if self.arrival:
+            out["arrival"] = self.arrival.state()
         if self.endgame:
             out["endgame"] = self.endgame.standings(w)
         if self.exchange:

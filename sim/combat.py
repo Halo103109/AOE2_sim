@@ -244,8 +244,14 @@ def travel(w, u, dest, stop, moves):
         nearby = routes.around(dest, 5, spec.medium, facing=facing)
         if nearby:
             dest = nearby[0]
+    arrival = w.systems.arrival if w.systems and u.order.verb == "move" and not stop else None
+    original = dest
+    if arrival:
+        dest = arrival.endpoint(w, u, spec, dest, routes, facing)
     distance = hypot(u.x-dest[0], u.y-dest[1])
-    if distance <= stop + 1e-8:
+    if distance <= stop + 1e-8 or (arrival and arrival.reached(w, u, spec, dest, routes, distance)):
+        if arrival and original != dest:
+            arrival.perimeter += 1
         if u.order.verb in ("move", "assault", "attack"):
             w.event("arrive", u.id, pos=u.pos)
             u.assign(Order(u.id, "guard" if u.order.verb == "assault" else "idle"))

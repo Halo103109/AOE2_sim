@@ -61,7 +61,7 @@ class HostController:
                                budget=self.budget, trace=self.trace)
         self._profile, self.last_view = None, None
         self.fired = self.blocked = self.orders = ()
-        self.assisted = frozenset()
+        self.assisted = self.scout_orders = self.site_orders = frozenset()
         self.steps = self.xs_calls = self.batched = 0
 
     @property
@@ -104,12 +104,13 @@ class HostController:
         idle = {u.id for u in view.own if u.finished and not u.inside and not u.cargo
                 and u.order.verb == "idle" and self.rules.types[u.kind].gathers
                 and (self.rules.types[u.kind].medium == "land" or self.strategic.get(117, 0) > 0)}
+        idle.difference_update(self.state.memory.get("approaches", {}))
         if not idle:
             return ()
         bank = Scan(self, view).frame
         bank.sn.update(weights)
         bank.sent.update({u.id: None for u in view.own if u.id not in idle})
-        bank.gather()
+        bank.gather_unassigned()
         orders = tuple(o for o in bank.sent.values() if o and o.actor in idle and o.verb == "gather")
         if orders:
             self.state.memory.setdefault("helper_orders", {}).update({o.actor: o for o in orders})
@@ -135,6 +136,8 @@ class HostController:
         self.fired = tuple(result.fired)
         self.blocked = tuple(scan.frame.failures)
         self.assisted = service.assisted
+        self.scout_orders = frozenset(service.scout_orders)
+        self.site_orders = frozenset(service.approaches)
         self.orders = tuple(o for o in scan.frame.sent.values() if o is not None)
         return self.orders
 

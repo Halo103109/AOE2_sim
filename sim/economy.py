@@ -238,7 +238,7 @@ def command(w, u, order):
         _assign_gather(u, order)
         return ""
     if order.verb == "unload":
-        return _unload(w, u, order.point)
+        return _unload(w, u, order.point, passenger_id=order.target)
     other = w.units.get(order.target)
     if not other or other.owner != u.owner or u.id == other.id:
         return "unavailable"
@@ -464,10 +464,14 @@ def _board_transport(w, u, host, moves):
     travel(w, u, goal, 0., moves)
 
 
-def _unload(w, u, dest):
+def _unload(w, u, dest, *, passenger_id=0):
     spec = w.spec(u)
     if not spec.transport and not spec.garrison:
         return "not_a_carrier"
+    if passenger_id:
+        chosen = w.units.get(passenger_id)
+        if not chosen or chosen.owner != u.owner or chosen.inside != u.id:
+            return "passenger_unavailable"
     shore = dest or u.pos
     if not w.grid.contains(shore) or hypot(u.x-shore[0], u.y-shore[1]) > 2:
         return "too_far"
@@ -480,7 +484,7 @@ def _unload(w, u, dest):
         else None
     )
     for passenger in w.units.values():
-        if passenger.inside != u.id:
+        if passenger.inside != u.id or (passenger_id and passenger.id != passenger_id):
             continue
         cells = w.grid.around(shore, 1.75+spec.footprint/2, w.spec(passenger).medium, taken, w.players[u.owner].slot.facing or 1)
         if beach is not None:

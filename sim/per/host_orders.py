@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from math import dist
 
+from ..rules import producers
 from .host_catalog import RES
 from .host_objects import Node, owner
 from .language import ScriptError
@@ -126,7 +127,31 @@ class Orders:
         if action == 8:
             return self.remove(f, u)
         if action == 9:
-            return bool(u.capacity_used and self.grid.contains(point) and b.send(u, "unload", point=point))
+            if not u.capacity_used or not self.grid.contains(point):
+                return False
+            # A distant building exit is directional. Keep the actual spawn
+            # inside the world's unload radius. Never project a transport.
+            if spec.footprint and not spec.transport and (d := dist(u.pos, point)) > 2:
+                f.approximate("order:building-unload-direction")
+                point = tuple(x+(y-x)*1.75/d for x, y in zip(u.pos, point))
+            return b.send(u, "unload", point=point)
+        if action == 11:
+            if "construction" not in getattr(self.view, "modules", ()):
+                f.approximate("manager:rally-unavailable")
+                return False
+            if not spec.footprint or not u.finished:
+                return False
+            if not any(not s.footprint and s.name not in b.disabled
+                       and u.kind in producers(s, b.aliases) for s in b.types.values()):
+                return False
+            if target is not None:
+                # The construction system stores a point, not a resource or
+                # object follow order, so never imply that it auto-harvests.
+                f.approximate("order:rally-object-position")
+                point = target.pos
+            if point == (-1, -1) and not f.sn.get(292, 0):
+                point = None
+            return (point is None or self.grid.contains(point)) and b.send(u, "rally", point=point)
         if action == 13:
             if u.capacity_used and spec.footprint:
                 f.approximate("order:return-to-work")
@@ -166,6 +191,26 @@ class Orders:
         actors = [self.objects[i] for i in self.entries[1]
                   if owner(self.objects[i], self.view.owner) == self.view.owner]
         remotes = [self.objects[k] for k in self.entries[2]]
+        if action == 14 and not by_object:
+            # One command per carrier. Selecting every passenger permits an
+            # ordinary unload. A partial selection may never eject extra units.
+            selected = {}
+            for u in actors:
+                if getattr(u, "inside", 0) in self.own:
+                    selected.setdefault(u.inside, []).append(u.id)
+            if not selected:
+                self.bank.failures.append((op, str(action), "no_selected_passengers"))
+            for actor, ids in selected.items():
+                carrier = self.own[actor]
+                passenger = 0 if len(ids) == carrier.capacity_used else ids[0]
+                if passenger and len(ids) > 1:
+                    f.approximate("order:one-passenger-per-carrier")
+                    self.bank.failures.append((op, str(action), "partial_unload_selection"))
+                if not self.bank.send(carrier, "unload", passenger):
+                    self.bank.failures.append((op, str(action), "carrier_already_reserved"))
+                else:
+                    f.event("ungarrison", actor=self.handle(carrier), count=1 if passenger else len(ids))
+            return
         if action in (10, 21):
             if by_object:
                 raise ScriptError("production requires a point command")
@@ -174,11 +219,22 @@ class Orders:
             for u in actors:
                 self.request(f, "research" if tech else "train", code, actor=u.id)
             return
+        if by_object and f.num(a[0]) == 1:
+            # Option one uses the current target, even if the remote list
+            # contains other objects. A stale selection never falls back.
+            remotes = [self.selected] if self.selected is not None else []
         if not actors or by_object and not remotes:
             self.bank.failures.append((op, str(action), "empty_selection"))
             return
         formation, stance = map(f.num, a[2:])
-        point = None if by_object else self.destination(f, a[0])
+        point = None
+        if not by_object:
+            if action == 11 and f.num(a[0]) == -1:
+                # The documented reset uses coordinates (-1, -1). Some DE
+                # scripts supply a literal -1 instead of a goal pair.
+                f.approximate("order:rally-negative-index")
+            elif action not in (5, 8, 13, 18):
+                point = self.destination(f, a[0])
         for i, u in enumerate(actors):
             h = self.handle(u)
             if formation >= 0 or stance >= 0 or action == 2:

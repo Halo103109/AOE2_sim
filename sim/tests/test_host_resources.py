@@ -93,7 +93,83 @@ class ResourceTests(TestCase):
                   (set-strategic-number sn-target-point-adjustment {mode})
                   (up-target-point 62 action-move -1 -1))""")
                 self.assertEqual(ai(w.observe(1)), (Order(v, "move", point=pair),))
-                self.assertEqual(ai.state.memory["point"], (8.25, 9.75))
+                self.assertEqual(ai.state.memory["point"], (825, 975))
+
+    def test_worker_task_names_protect_builders_from_a_gather_selection(self):
+        w, ai, _, busy = self.fixture("""
+        (defrule (true) =>
+          (up-full-reset-search) (up-find-local c: villager c: 8)
+          (up-remove-objects 1 object-data-language-id c:== 5122)
+          (up-remove-objects 1 object-data-language-id c:== 5496)
+          (up-get-search-state 41)
+          (up-filter-status c: status-resource c: list-active)
+          (up-find-resource c: gold c: 1)
+          (up-target-objects 0 action-default -1 -1))""")
+        w.resource("food", (9.5, 9.5), 120, source="herd")
+        w.resource("gold", (11.5, 9.5), 200)
+        shepherd = w.spawn(1, "villager", (10.5, 8.5))
+        free = w.spawn(1, "villager", (11.5, 8.5))
+        site = w.spawn(1, "house", (13, 7), foundation=True, hp=1)
+        w.step({1: [Order(busy, "finish", site), Order(shepherd, "gather", -1)]})
+        orders = ai(w.observe(1))
+        self.assertEqual(orders, (Order(free, "gather", -2),))
+        self.assertEqual(ai.goals[41], 1)
+        w.step({1: orders})
+        self.assertEqual(w.units[busy].order.verb, "finish")
+        self.assertEqual(w.units[shepherd].order.target, -1)
+
+    def test_boundary_margin_uses_same_units_as_point(self):
+        w, ai, _, _ = self.fixture("""
+          (defrule (true) =>
+            (set-goal 51 0) (set-goal 52 3000)
+            (up-bound-precise-point 51 1 c: 500)
+            (set-goal 53 -30) (set-goal 54 30)
+            (up-bound-precise-point 53 0 c: 5))""")
+        ai(w.observe(1))
+        self.assertEqual([ai.goals[i] for i in (51, 52, 53, 54)], [500, 2199, 5, 21])
+        self.assertFalse(ai.state.approximations)
+
+    def test_virtual_negative_margin_cannot_move_outside_map(self):
+        w, ai, _, _ = self.fixture("""
+          (defrule (true) =>
+            (set-goal 51 -2000) (set-goal 52 3300)
+            (up-bound-precise-point 51 1 c: -500)
+            (up-full-reset-search) (up-find-local c: villager c: 1)
+            (set-strategic-number sn-target-point-adjustment 6)
+            (up-target-point 51 action-move -1 -1))""")
+        ai.allow_approximate = True
+        self.assertEqual(ai(w.observe(1)), ())
+        self.assertEqual([ai.goals[51], ai.goals[52]], [-500, 3199])
+        self.assertIn("point:expanded-bounds", ai.state.approximations)
+        self.assertEqual(ai.blocked[0][2], "no_eligible_direct_order")
+
+    def test_both_coordinate_domains_are_consumed_in_their_native_units(self):
+        # The unchecked setter can carry a regular position for resource
+        # search, or hundredths for object-data-to-precise.
+        w, ai, tc, worker = self.fixture("""
+            (defrule (true) =>
+              (up-full-reset-search)
+              (up-find-local c: villager c: 1)
+              (up-set-target-object 1 c: 0)
+              (up-get-point 12 61)
+              (up-set-precise-target-point 61)
+              (up-filter-status c: 3 c: 0)
+              (up-filter-distance c: -1 c: 3)
+              (up-find-resource c: gold c: 8)
+              (up-get-search-state 71)
+              (set-goal 61 1050) (set-goal 62 850)
+              (up-set-precise-target-point 61)
+              (up-get-object-data 80 74)
+              (set-goal 61 14) (set-goal 62 10)
+              (up-set-target-point 61)
+              (up-get-object-data 46 75))""")
+        ai.allow_approximate = True
+        w.resource("gold", (11.5, 8.5), 180)
+        w.step()
+        ai(w.observe(1))
+        self.assertEqual((ai.goals[73], ai.goals[74], ai.goals[75]), (1, 100, 19))
+        self.assertIn("point:unchecked-search-center", ai.state.approximations)
+        self.assertNotIn("unchecked_point", ai.state.memory)
 
     def test_only_a_real_field_counts_as_a_farm(self):
         w, ai, _, worker = self.fixture("""

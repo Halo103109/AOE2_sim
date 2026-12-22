@@ -85,8 +85,11 @@ class Search:
             return False
         if "garrison" in filters and not within(getattr(u, "capacity_used", 0), filters["garrison"]):
             return False
-        if "distance" in filters and not within(dist(u.pos, self.mem["point"]), filters["distance"]):
-            return False
+        if "distance" in filters:
+            if self.mem.get("unchecked_point") and filters["distance"] != (-1, -1):
+                f.approximate("point:unchecked-search-center")
+            if not within(dist(u.pos, self.mem["point"]), filters["distance"]):
+                return False
         for key, fields in (("include", (4, 5, 6, 48)), ("exclude", (4, 5, 6, 2))):
             for field, k in zip(fields, filters.get(key, ())):
                 if k != -1 and (self.field(f, field, u) == k) != (key == "include"):

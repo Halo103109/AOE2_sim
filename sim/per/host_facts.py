@@ -116,7 +116,7 @@ class Facts:
         f.put(dest, self.seat.ids[ids[0]] if ids else -1)
 
     def names_for(self, f, code):
-        names = tuple(self.catalog.objects[k] for k in self.catalog.object_ids(code))
+        names = tuple(dict.fromkeys(self.catalog.objects[k] for k in self.catalog.object_ids(code)))
         if code == 621:
             return ("town_center",)
         if 973 <= code <= 984:

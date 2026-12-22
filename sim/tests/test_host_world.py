@@ -160,7 +160,7 @@ class WorldTests(TestCase):
         w.spawn(5, "range", (13.5, 14.5))
         self.issue(w, (Order(site, "train", item="skirmisher"),))
         self.assertFalse(ai(w.observe(5)))
-        self.assertEqual(ai.blocked, (("train", "skirmisher", "no_eligible_site_or_budget"),))
+        self.assertEqual(ai.blocked, (("train", "skirmisher", "producer_queue_busy"),))
 
     def test_actual_queue_cancellation_and_refund(self):
         ai, w, site = self.make("""

@@ -9,17 +9,18 @@ from .host_events import Events
 from .host_objects import Objects
 from .host_search import Search
 from .host_orders import Orders
+from .host_scout import Scouts
 from .language import ScriptError
 
 
-_MODULES = (Points, Economy, Facts, Events, Objects, Search, Orders)
+_MODULES = (Points, Economy, Facts, Events, Objects, Search, Orders, Scouts)
 # Preserve first matching module, including commands valid in both positions.
 _DISPATCH = {(fact, op): (module, width)
              for module in reversed(_MODULES) for fact in (False, True)
              for op, width in (module.facts if fact else module.actions).items()}
 
 
-class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
+class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts):
     modules = _MODULES
 
     def __init__(self, scan, controller):
@@ -45,8 +46,10 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
             self.mem.update(age=self.view.age, age_since=f.seconds)
         self.prepare_objects(f)
         self.prepare_search(f)
+        self.prepare_scouts()
         self.prepare_points(f)
         self.prepare_economy(f)
+        self.start_foundations(f)
         self.prepare_events(f)
         self.mem.setdefault("starting_age", self.view.age-1)
 
@@ -54,7 +57,8 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
         self.bank.sn.update({name: f.sn[i] for i, name in LABOR.items() if i in f.sn})
 
     def finish(self, f):
-        self.mem["remaining"] = tuple(self.bank.budget)
+        self.remember_scout_moves()
+        self.mem["remaining"] = tuple(v+c for v, c in zip(self.bank.budget, self.held_cost))
         self.assisted = frozenset()
         if self.auto_gather:
             self.sync(f)
@@ -72,7 +76,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders):
                     sent[u.id] = None
                     protected.add(u.id)
             prior = set(sent)
-            self.bank.gather()
+            self.bank.gather_unassigned()
             self.assisted = frozenset(sent.keys() - prior)
             for actor in protected:
                 del sent[actor]

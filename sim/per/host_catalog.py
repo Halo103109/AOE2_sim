@@ -31,6 +31,9 @@ CLASSES = {**dict.fromkeys(_ids(BUILDINGS), 903), 209: 903, 79: 952, 83: 904,
 LINES = {-299: (4, 24), -297: (7, 6), -295: (93, 358), -287: (38, 283), -286: (448,),
          -296: (74,), -398: (79,), -291: (35,), -292: (539, 21), -290: (280,),
          -293: (529, 532)}
+# Sets are predicates, not trainable objects. A local profile may contain
+# barracks and Donjon variants, or only a subset of the ranks.
+SETS = {991: (93, 358, 359, 1786, 1787, 1788)}
 BASE = {u: ids[0] for ids in LINES.values() for u in ids}
 ID = {v: k for k, v in OBJECTS.items()}
 TECH_ID = {v: k for k, v in TECHS.items()}
@@ -49,7 +52,7 @@ RESEARCH.update({"ri-feudal-age": 101, "ri-castle-age": 102, "ri-imperial-age": 
                  "ri-gold-mining": 55, "ri-stone-mining": 278, "ri-cavalier": 209,
                  "ri-masonry": 50})
 NAMES.update({"town-center-foundation": 621, "archer-line": -299, "skirmisher-line": -297,
-              "spearman-line": -295, "knight-line": -287, "scout-cavalry-line": -286,
+              "spearman-set": 991, "spearman-line": -295, "knight-line": -287, "scout-cavalry-line": -286,
               "militia-line": -296, "militiaman-line": -296, "watch-tower-line": -398,
               "battering-ram-line": -291, "villager-food": 978, "villager-wood": 979,
               "villager-stone": 980, "villager-gold": 981})
@@ -71,6 +74,10 @@ CONSTANTS = {
     "easiest": 4, "low-resources": 0, "medium-resources": 1, "high-resources": 2,
     "ultra-high-resources": 3,
     "enemy": 3, "ally": 0, "neutral": 1, "gaia": 0, "this-player": -201,
+    "group-type-land-explore": 101, "group-type-water-explore": 103,
+    "actionid-explore": 605, "orderid-explore": 705,
+    "scout-center": 0, "scout-opposite": 1, "scout-corner": 2,
+    "scout-enemy": 3, "scout-border": 4, "scout-mirror": 5, "scout-flank": 6,
     "sn-target-player-number": 249, "sn-focus-player-number": 251,
     "find-attacker": 0, "find-random": 1, "find-closest": 2, "find-ordered": 3,
     **{f"player-{k}": k for k in range(1, 9)},
@@ -178,6 +185,8 @@ CONSTANTS = {
     "object-data-gather-type": 71, "object-data-language-id": 72,
     "explored-unexplored": 0, "position-object": 12, "action-attack-move": 19,
     "action-default": 0, "action-move": 1, "action-patrol": 2, "action-stop": 5,
+    "object-data-garrison-id": 30, "action-gather": 11, "action-work": 13,
+    "action-ungarrison": 14,
     "action-garrison": 7, "action-train": 10, "action-research": 21, "action-none": 18,
     **{"position-"+s: i for i, s in enumerate(("center", "opposite", "corner", "enemy",
        "border", "mirror", "flank", "zero", "map-size", "self", "target-player",
@@ -202,6 +211,11 @@ class Catalog:
             for name, data in index["types"].items():
                 if name not in self.rules.types or type(data["id"]) is not int:
                     raise ScriptError(f"unknown catalog object {name}")
+                if "class_id" in data:
+                    raw = data["class_id"]
+                    if type(raw) is not int or not 0 <= raw < 70:
+                        raise ScriptError(f"invalid catalog class for {name}")
+                    self.classes[data["id"]] = 900+raw
                 self.objects[data["id"]] = name
                 self.ids[name] = data["id"]
                 self.constants.setdefault(name.replace("_", "-"), data["id"])
@@ -225,6 +239,8 @@ class Catalog:
                 self.classes.setdefault(k, 903)
 
     def object_ids(self, token):
+        if token in SETS:
+            return tuple(k for k in SETS[token] if k in self.objects and self.objects[k] in self.rules.types)
         if token in self.objects:
             return (token,)
         return self.lines.get(token, tuple(k for k, v in self.classes.items() if token == v))

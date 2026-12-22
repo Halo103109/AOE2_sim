@@ -17,7 +17,7 @@ class Events:
     actions = {
         "up-set-defense-priority": 4, "up-set-offense-priority": 4,
         "set-difficulty-parameter": 2, "enable-wall-placement": 1, "up-assign-builders": 4,
-        "up-reset-scouts": 0, "up-set-placement-data": 4, "up-reset-placement": 2,
+        "up-set-placement-data": 4, "up-reset-placement": 2,
         "fe-cc-effect-amount": 4, "acknowledge-taunt": 2, "up-send-flare": 1,
         "up-get-threat-data": 4, "up-get-victory-data": 3, "up-find-player-flare": 2,
         "chat-to-all": 1, "chat-to-enemies": 1, "chat-to-allies": 1,
@@ -27,6 +27,7 @@ class Events:
         "up-chat-data-to-player-using-id": 4, "chat-to-all-using-id": 1,
         "chat-to-all-using-range": 2, "up-store-type-name": 2,
         "up-store-player-name": 1, "up-store-player-chat": 1,
+        "up-store-tech-name": 2, "up-store-object-name": 0,
     }
 
     def scenario(self, f, op, a):
@@ -91,6 +92,16 @@ class Events:
         if op == "up-store-player-chat":
             self.mem["text"] = ""
             return True
+        if op in ("up-store-tech-name", "up-store-object-name"):
+            # A seat-local diagnostic buffer. No language tables, cross-seat
+            # string leakage or external chat are involved.
+            f.approximate("text:local-name")
+            if op == "up-store-tech-name":
+                code = self.unit_code(f, *a, tech=True)
+                self.mem["text"] = self.catalog.techs.get(code, "")
+            else:
+                self.mem["text"] = self.selected.kind if self.selected else ""
+            return True
         if op in ("up-store-player-name", "up-store-type-name"):
             f.approximate("text:local-name")
             self.mem["text"] = ("player-"+str(f.num(a[0])) if op == "up-store-player-name"
@@ -130,9 +141,6 @@ class Events:
         elif op == "up-pending-placement":
             code = f.value(*a)
             return self.count(f, code, self.view.owner, True) > self.count(f, code, self.view.owner)
-        elif op == "up-reset-scouts":
-            f.approximate("manager:no-automatic-scouts")
-            self.mem.pop("scouts", None)
         elif op == "fe-cc-effect-amount":
             # Flares have no entity in the standard simulator. Never apply a
             # generic data mutation or suppress effects that would change combat.
