@@ -28,6 +28,35 @@ class ScoutTests(TestCase):
         self.assertFalse(any(reason for _, _, reason in receipts), receipts)
         w.advance(until=end)
 
+    def test_retreat_uses_public_home_and_ignores_explorers_workers_and_boats(self):
+        ai, w = self.scene("(up-send-scout 101 0) (up-retreat-now)", extra="""
+            (defrule (game-time >= 1) =>
+                (up-reset-scouts) (up-retreat-now) (disable-self))""")
+        army = w.spawn(1, "archer", (23.5, 13.5))
+        scout = w.spawn(1, "scout", (30.5, 8.5))
+        w.spawn(1, "archer", (12.5, 11.5))
+        w.spawn(1, "villager", (21.5, 12.5))
+        w.spawn(1, "galley", (22.5, 32.5))
+        orders = ai(w.observe(1))
+        self.assertEqual(ai.retreat_orders, {army})
+        self.assertEqual(ai.scout_orders, {scout})
+        self.assertEqual({o.actor for o in orders}, {scout, army})
+        self.assertLessEqual(dist(next(o.point for o in orders if o.actor == army), (8, 10)), 6)
+        self.issue(w, orders, w.hz)
+        again = ai(w.observe(1))
+        self.assertFalse(ai.scout_orders)
+        self.assertIn(scout, ai.retreat_orders)
+        self.assertEqual([o.verb for o in again if o.actor == scout], ["move"])
+        self.assertNotIn(scout, ai.state.memory.get("scout_moves", {}))
+        self.issue(w, again, 30*w.hz)
+        for uid in (scout, army):
+            self.assertLessEqual(dist(w.units[uid].pos, (8, 10)), 6)
+
+    def test_retreat_fails_closed_in_strict_mode(self):
+        ai, w = self.scene("(up-retreat-now)", approximate=False)
+        with self.assertRaisesRegex(ScriptError, "retreat-land"):
+            ai(w.observe(1))
+
     def test_prefer_scout_observe_task_then_stop_only_land(self):
         ai, w = self.scene("""
             (up-send-scout group-type-land-explore scout-opposite)

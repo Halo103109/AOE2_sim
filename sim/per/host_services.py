@@ -22,6 +22,7 @@ _DISPATCH = {(fact, op): (module, width)
 
 class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts):
     modules = _MODULES
+    static_constants = True
 
     def __init__(self, scan, controller):
         self.scan, self.view, self.seat = scan, scan.view, scan.seat
@@ -33,6 +34,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts):
         self.batch_misses = controller.batch_misses
         self.own = {u.id: u for u in self.view.own}
         self.town_targets = None
+        self._names = {}
 
     @classmethod
     def supports(cls, side, row):

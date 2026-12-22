@@ -61,7 +61,7 @@ class HostController:
                                budget=self.budget, trace=self.trace)
         self._profile, self.last_view = None, None
         self.fired = self.blocked = self.orders = ()
-        self.assisted = self.scout_orders = self.site_orders = frozenset()
+        self.assisted = self.scout_orders = self.site_orders = self.retreat_orders = frozenset()
         self.steps = self.xs_calls = self.batched = 0
 
     @property
@@ -137,6 +137,7 @@ class HostController:
         self.blocked = tuple(scan.frame.failures)
         self.assisted = service.assisted
         self.scout_orders = frozenset(service.scout_orders)
+        self.retreat_orders = frozenset(service.retreat_orders)
         self.site_orders = frozenset(service.approaches)
         self.orders = tuple(o for o in scan.frame.sent.values() if o is not None)
         return self.orders

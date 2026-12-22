@@ -18,6 +18,27 @@ STEP = """
 
 
 class BatchTests(TestCase):
+    def test_guarded_scan_read_only_facts_and_stable_marker(self):
+        text = """
+        (defrule (true) => (set-goal 1 6500) (set-goal 4 99))
+        (defrule (current-age < castle-age) (unit-type-count villager > 0)
+                 (up-set-target-by-id g: 1) => (set-goal 4 123))
+        (defrule (true) => (set-goal 4 -1))
+        (defrule (goal 4 123) => (set-goal 5 45))
+        (defrule (current-age < castle-age) (unit-type-count villager > 0)
+                 (up-compare-goal 1 < 7400) (can-afford-building house)
+              => (up-modify-goal 1 c:+ 1) (up-jump-rule -4))
+        """
+        fast = self.run_both(text)
+        self.assertGreater(fast[0], 3400)
+        self.assertEqual(fast[2], {1: 7400, 4: -1})
+        # A goal-dependent condition can turn false even without any new
+        # objects entering the otherwise empty interval.
+        changing = text.replace("current-age < castle-age", "current-age g:< 1")
+        self.assertEqual(self.run_both(changing)[0], 0)
+        modified = text.replace("(set-goal 4 -1)", "(set-goal 4 -1) (up-modify-goal 4 c:+ 1)")
+        self.assertEqual(self.run_both(modified)[0], 0)
+
     def run_both(self, code, **kw):
         p = script(code)
         cfg = Match(limit_s=60)

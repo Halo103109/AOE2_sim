@@ -1,4 +1,4 @@
-"""Explicit scout tasks on public terrain. No automatic exploration planner."""
+"""Explicit scout tasks and retreats on public terrain. No autonomous strategy."""
 from math import dist
 
 from .language import ScriptError
@@ -7,11 +7,12 @@ from .targeting import tile
 
 class Scouts:
     facts = {}
-    actions = {"up-send-scout": 2, "up-reset-scouts": 0}
+    actions = {"up-send-scout": 2, "up-reset-scouts": 0, "up-retreat-now": 0}
 
     def prepare_scouts(self):
         # Keep ownership only while the visible order is still ours. A later
         # attack, new destination, completed path or lost unit breaks the lease.
+        self.retreat_orders = set()
         self.scout_orders = set()
         self.scout_moves = self.mem.get("scout_moves", {})
         for key, expected in list(self.scout_moves.items()):
@@ -33,6 +34,7 @@ class Scouts:
             if actor in self.scout_orders or order is not None:
                 self.scout_moves.pop(actor, None)
             if (order and order.verb == "move" and actor not in self.scout_orders
+                    and actor not in self.retreat_orders
                     and actor in self.own and self.dedicated_scout(self.own[actor])):
                 self.scout_moves[actor] = order
         if self.scout_moves:
@@ -91,7 +93,43 @@ class Scouts:
                 return goal
         return None
 
+    def retreat(self, f):
+        """Return eligible soldiers. A live exploration task is not a soldier order."""
+        f.approximate("manager:retreat-land-to-home")
+        b, grid, facing = self.bank, self.bank.gov.grid, self.seat.facing
+        home = min((u for u in self.view.own if u.kind == "town_center" and u.finished),
+                   key=lambda u: (dist(u.pos, self.seat.home), u.id), default=None)
+        if home is None:
+            b.failures.append(("up-retreat-now", "", "no_home_town_center"))
+            return
+        avoid = grid.footprint(home.pos, b.types[home.kind].footprint)
+        goals = grid.around(home.pos, 6, "land", avoid=avoid, facing=facing)
+        for u in self.view.own:
+            spec = b.types[u.kind]
+            if (not u.finished or u.inside or not spec.speed or spec.medium != "land"
+                    or spec.footprint or spec.gathers or spec.transport or not spec.attack
+                    or u.id in self.explorers or dist(u.pos, home.pos) <= 6):
+                continue
+            # Reset immediately followed by retreat releases the scout for
+            # this command. Preserve all unrelated same-scan reservations.
+            reset = u.id in self.scout_orders
+            if u.id in b.sent and not reset:
+                continue
+            goal = next((p for p in sorted(goals, key=lambda p: dist(p, u.pos))
+                         if grid.route(u.pos, p, "land", 0, facing)), None)
+            if goal is None:
+                b.failures.append(("up-retreat-now", u.kind, "no_route_home"))
+                continue
+            if reset:
+                self.scout_orders.remove(u.id)
+                del b.sent[u.id]
+            if b.send(u, "move", point=goal):
+                self.retreat_orders.add(u.id)
+                f.event("retreat", actor=self.handle(u), x=int(goal[0]), y=int(goal[1]))
+
     def execute(self, f, op, a):
+        if op == "up-retreat-now":
+            return self.retreat(f)
         bank = self.bank
         if op == "up-reset-scouts":
             f.approximate("manager:explicit-land-scouts")

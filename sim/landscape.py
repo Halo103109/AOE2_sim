@@ -16,7 +16,7 @@ from random import Random
 
 from .islands import DEFAULT_SHORE_DISTANCE, component
 from .map import CARDINAL, Grid, SYMBOL
-from .match import Match, _layout, openings
+from .match import Match, _layout, openings, site_groups
 from .rules import integer, number
 
 TOP_KEYS = frozenset({"enabled", "safe_radius", "hills", "river", "forests", "minerals"})
@@ -220,6 +220,7 @@ def _collect_protections(cfg, base_grid, base_homes, book, safe_radius):
         fallback = openings()
     start_rows = book.get("start") if "start" in book else fallback["start"]
     site_rows = book.get("sites") if "sites" in book else fallback["sites"]
+    offsets = site_groups(book, site_rows)
 
     shore_y = None
     island_sets = {}
@@ -272,7 +273,7 @@ def _collect_protections(cfg, base_grid, base_homes, book, safe_radius):
                     anchors.add((tx, ty))
 
         # Starting resource sites for both orientations and all paired site offsets.
-        for row in site_rows:
+        for row, group in zip(site_rows, offsets):
             _, dx, dy, _, *media = row
             medium = media[0] if media else "land"
             if medium == "water" and cfg.terrain == "open":
@@ -280,8 +281,8 @@ def _collect_protections(cfg, base_grid, base_homes, book, safe_radius):
             dy_eff = dy + shift_water if medium == "water" else dy
             shifts = (-1, 0, 1) if abs(dx) >= 5 else (0,)
             for orient in (1, -1):
-                for shift in shifts:
-                    tx, ty = floor(hx + orient * (dx + shift)), floor(hy + dy_eff)
+                for sx, sy in ((shift + ox, oy) for shift in shifts for ox, oy in group):
+                    tx, ty = floor(hx + orient * (dx + sx)), floor(hy + dy_eff + sy)
                     if not (0 <= tx < width and 0 <= ty < height):
                         continue
                     if medium == "land" and in_home_land(tx, ty):

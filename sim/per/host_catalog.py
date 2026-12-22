@@ -238,12 +238,17 @@ class Catalog:
             if self.rules.types[name].footprint:
                 self.classes.setdefault(k, 903)
 
+        by_class = {}
+        for code, group in self.classes.items():
+            by_class.setdefault(group, []).append(code)
+        self._class_ids = {g: tuple(ids) for g, ids in by_class.items()}
+
     def object_ids(self, token):
         if token in SETS:
             return tuple(k for k in SETS[token] if k in self.objects and self.objects[k] in self.rules.types)
         if token in self.objects:
             return (token,)
-        return self.lines.get(token, tuple(k for k, v in self.classes.items() if token == v))
+        return self.lines.get(token, self._class_ids.get(token, ()))
 
     @classmethod
     def load(cls, rules_path, index_path):

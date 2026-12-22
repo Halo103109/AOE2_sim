@@ -96,6 +96,7 @@ class _Policy:
             self.first_blocked = [view.tick, *self.ai.blocked[0]]
         self.assisted = {actor: "helper/" for actor in self.ai.assisted}
         self.assisted.update({actor: "scout/" for actor in self.ai.scout_orders})
+        self.assisted.update({actor: "retreat/" for actor in self.ai.retreat_orders})
         self.assisted.update({actor: "approach/" for actor in self.ai.site_orders})
         return orders
 

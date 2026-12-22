@@ -10,6 +10,7 @@ import re
 from .host_loader import Script
 from .host_trace import Trace
 from .host_loops import advance
+from .host_predicates import decode, matches, next_match, tables
 from .language import ScriptError
 from .register_ops import compare, flag32, flag_test, math32, signed
 from .xs_host import XS
@@ -94,11 +95,13 @@ class Machine:
         self.state = State(seat, XS(compile_xs(script.includes), seat, seed),
                            Random(seed), Trace(trace))
         self.resolved = {name: script.resolve(name) for name in script.symbols}
+        self._predicates = None
 
     def __deepcopy__(self, memo):
         clone = object.__new__(type(self))
         memo[id(self)] = clone
         clone.script, clone.budget, clone.resolved = self.script, self.budget, self.resolved
+        clone._predicates = self._predicates
         clone.state = deepcopy(self.state, memo)
         return clone
 
@@ -121,10 +124,32 @@ class Machine:
             service.begin(frame)
         left = self.budget
         fast = bool(until is None and not detail and getattr(service, "batch_misses", False))
+        plans = None
+        indexed = {}
+        if fast and getattr(service, "static_constants", False):
+            # The seat and the optional binding table are part of decoding.
+            # A changed binding must never reuse a previous scan's operands.
+            identity = (frame.seat, service.constants)
+            if self._predicates is None or self._predicates[0] != identity:
+                decoded = tuple(decode(frame, r, _CORE) for r in rules)
+                self._predicates = ((frame.seat, dict(service.constants)), decoded,
+                                    tables(rules, decoded))
+            _, plans, indexed = self._predicates
+            disabled = {indexed[p][0] for p in frame.state.disabled if p in indexed}
         loops = Counter()
         while pc != stop and pc != until:
             if not 0 <= pc < stop:
                 raise ScriptError(f"jump outside active rules to {pc}")
+            table = indexed.get(pc)
+            if table and table[0] not in disabled:
+                dest = next_match(frame, table, pc, stop)
+                skipped = dest-pc
+                if 0 < skipped <= left:
+                    frame.pc, frame.next, frame.op = dest-1, dest, "goal"
+                    frame.state.counters["goal"] += skipped
+                    left -= skipped
+                    pc = dest
+                    continue
             row = rules[pc]
             left -= 1
             if left < 0:
@@ -132,7 +157,8 @@ class Machine:
             frame.pc, frame.next = pc, pc + 1
             if pc not in frame.state.disabled:
                 try:
-                    if all(frame.fact(test) for test in row.facts):
+                    if (matches(frame, plans[pc]) if plans is not None else
+                            all(frame.fact(test) for test in row.facts)):
                         frame.fired.append(pc)
                         if detail:
                             frame.event("fire")

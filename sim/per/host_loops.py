@@ -2,7 +2,8 @@
 
 Some PERs walk a huge sparse ID range. We can batch an interval where every
 address probe misses, every tested comparison is stable, and the only writes
-are integer counter increments. All other loops use normal dispatch.
+are integer counter increments or idempotent constant writes. All other loops
+use normal dispatch.
 """
 from collections import Counter
 import re
@@ -20,7 +21,7 @@ class _Slow(Exception):
 
 def _number(frame, raw):
     token = frame.resolve(raw)
-    if not _LITERAL.fullmatch(token):
+    if not _LITERAL.fullmatch(token) or token in getattr(frame.service, "constants", {}):
         raise _Slow
     n = int(token)
     if not _LOW <= n <= _HIGH:
@@ -73,6 +74,14 @@ def _run(f, start, end, count, objects):
             _number(f, row[3])
             fixed.update((key, key+1))
             return f.service.invoke(f, row, True)
+        # Within this restricted body these facts have no mutable inputs:
+        # no reservations, unit changes, clock advance or strategic writes.
+        # Dynamic comparisons must still be evaluated one step at a time.
+        if getattr(f.service, "static_constants", False) and (
+                op == "current-age" and len(row) == 3 and ":" not in row[1]
+                or op == "unit-type-count" and len(row) == 4 and ":" not in row[2]
+                or op == "can-afford-building" and len(row) == 2):
+            return f.service.invoke(f, row, True)
         if op == "game-time" and len(row) == 3 and ":" not in row[1]:
             return compare(f.seconds, row[1], _number(f, row[2]))
         if op == "goal" and len(row) == 3:
@@ -113,6 +122,11 @@ def _run(f, start, end, count, objects):
             calls[op] += 1
             if op == "up-modify-goal":
                 modify(row)
+            elif op == "set-goal" and len(row) == 3:
+                key = _number(f, row[1])
+                if key not in f.goals or goal(key) != _number(f, row[2]):
+                    raise _Slow
+                fixed.add(key)
             elif pc == end and (
                 op == "up-jump-rule" and len(row) == 2 and end+1+_number(f, row[1]) == start or
                 op == "up-jump-direct" and len(row) == 3 and row[1] == "c:" and _number(f, row[2]) == start
@@ -152,7 +166,7 @@ def _run(f, start, end, count, objects):
 
 def advance(frame, start, end, left, objects):
     """Never cross a PC budget or introduce a new error on an unsupported body."""
-    if start < 0 or end-start not in range(1, 16):
+    if start < 0 or end-start not in range(1, 16) or left < 2*(end-start+1):
         return 0
     try:
         return _run(frame, start, end, left//(end-start+1), objects)
