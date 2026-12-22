@@ -43,6 +43,41 @@ class AllocationTests(TestCase):
               (up-target-point 0 action-stop -1 -1))""")):
             self.assertFalse(probe(plan, **args, auto_gather=True, between_scans=True)["accepted"])
 
+    def test_zero_shares_release_control_without_stopping_previous_work(self):
+        grid = Grid.plain(32, 32)
+        w = World(grid, [Slot(1), Slot(2)], hz=2)
+        seat = Seat(1, grid.rows, {1: (5, 5), 2: (26, 26)})
+        w.spawn(1, "town_center", (5, 5))
+        worker = w.spawn(1, "villager", (8.5, 5.5))
+        w.resource("wood", (12.5, 6.5), 400)
+        w.resource("food", (8.5, 6.5), 100)
+        ai = HostController(script("""
+            (defrule (game-time == 0) => (set-strategic-number 120 100))
+            (defrule (game-time == 1) => (set-strategic-number 120 0))
+            (defrule (game-time == 2) => (set-strategic-number 117 100))
+            (defrule (game-time == 3) => (set-strategic-number 117 0)
+              (up-full-reset-search) (up-find-local c: villager c: 1)
+              (up-target-point 0 action-stop -1 -1))"""),
+            seat, rules=w.rules, auto_gather=True)
+        first = ai(w.observe(1))
+        self.assertEqual(first, (Order(worker, "gather", -1),))
+        w.advance({1: first}, until=1)
+        self.assertFalse(w.units[worker].cargo)
+        self.assertEqual(ai(w.observe(1)), ())
+        self.assertFalse(ai.assisted)
+        self.assertEqual(ai.state.memory["helper_orders"][worker], first[0])
+        w.step()
+        self.assertEqual(ai.allocate_idle(w.observe(1)), ())
+        self.assertEqual(w.units[worker].order, first[0])
+        w.step()
+        next_order = ai(w.observe(1))
+        self.assertEqual(next_order, (Order(worker, "gather", -2),))
+        w.advance({1: next_order}, until=3)
+        stop = ai(w.observe(1))
+        self.assertEqual(stop, (Order(worker, "idle"),))
+        self.assertFalse(ai.assisted)
+        self.assertFalse(ai.state.memory["helper_orders"])
+
     def test_only_empty_idle_workers_and_no_register_updates(self):
         grid = Grid.plain(32, 32)
         w = World(grid, [Slot(1), Slot(2)], hz=2)

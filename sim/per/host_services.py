@@ -88,7 +88,12 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                     sent[u.id] = None
                     protected.add(u.id)
             prior = set(sent)
-            self.bank.gather_unassigned()
+            # A script may turn off allocation by clearing the active shares.
+            # The helper must not convert its previous assignments to idle.
+            # No weighting instructions at all keep the legacy default plan.
+            weights = [f.sn[k] for k in range(117, 121) if k in f.sn]
+            if not weights or max(weights) > 0:
+                self.bank.gather_unassigned()
             self.assisted = frozenset(sent.keys() - prior)
             for actor in protected:
                 del sent[actor]
