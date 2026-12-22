@@ -451,7 +451,7 @@ def _validate_structure_pos(grid: Grid, spec, pos: tuple[float, float], occupied
                             *, require_shore: bool = False):
     if not grid.contains(pos):
         raise ValueError(f"structure {spec.name} out of bounds at {pos}")
-    tiles = set(grid.footprint(pos, spec.footprint))
+    tiles = set(grid.footprint(pos, spec.dimensions))
     if not tiles.isdisjoint(occupied):
         raise ValueError(f"structure {spec.name} overlaps another placement at {pos}")
     if not all(grid.open(x, y, spec.medium) for x, y in tiles):

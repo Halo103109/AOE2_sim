@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from math import ceil, floor
 
-from .combat import separation, travel
+from .combat import contact_goal, separation, travel
 from .economy import _can_build, _credit, _pay
 from .map import SYMBOL
 from .model import Order
@@ -453,10 +453,9 @@ class Construction:
 
         worker_spec = w.spec(u)
         if separation(u, host, worker_spec, target) > self._repair_range + 1e-8:
-            stop = max(0.0, self._repair_range - 0.1) + worker_spec.radius + (
-                target.footprint / 2 if target.footprint else target.radius
-            )
-            travel(w, u, host.pos, stop, moves)
+            goal, radius = contact_goal(u, host, target)
+            stop = max(0.0, self._repair_range - 0.1) + worker_spec.radius + radius
+            travel(w, u, goal, stop, moves)
             return
 
         ledger = self._repair.get(host.id)

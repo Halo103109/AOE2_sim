@@ -39,9 +39,9 @@ class Economy(Placement):
         for u in (*self.view.own, *self.view.visible):
             if getattr(u, "inside", False):
                 continue
-            width = self.bank.public_types[u.kind].footprint
-            if width:
-                self.occupied.update(self.grid.footprint(u.pos, width))
+            spec = self.bank.public_types[u.kind]
+            if spec.footprint:
+                self.occupied.update(self.grid.footprint(u.pos, spec.dimensions))
             else:
                 self.occupied.add((floor(u.pos[0]), floor(u.pos[1])))
         self.occupied.update((floor(x), floor(y)) for _, _, (x, y), n, *_ in self.view.resources if n)
@@ -147,10 +147,10 @@ class Economy(Placement):
         b = self.bank
         if not spec.footprint or not b.affordable(spec):
             return None
-        point = tuple(floor(v) + .5*(spec.footprint%2) for v in point)
+        point = tuple(floor(v) + .5*(n%2) for v, n in zip(point, spec.dimensions))
         if any((x, y) in self.occupied or (x, y) in b.gov.grid.solid
                or not b.gov.grid.buildable(x, y, spec.medium)
-               for x, y in b.gov.grid.footprint(point, spec.footprint)):
+               for x, y in b.gov.grid.footprint(point, spec.dimensions)):
             return None
         return point
 

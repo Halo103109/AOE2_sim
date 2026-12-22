@@ -149,7 +149,7 @@ class World:
         # Per-player sequence: hidden enemy production cannot change our next id.
         uid = (owner << 32) + p.next_id
         if spec.footprint:
-            tiles = set(self.grid.footprint(pos, spec.footprint))
+            tiles = set(self.grid.footprint(pos, spec.dimensions))
             if (any(not v.inside and not self.spec(v).footprint and (floor(v.x),floor(v.y)) in tiles
                     for v in self.units.values()) or
                     any(n.amount and (floor(n.pos[0]),floor(n.pos[1])) in tiles for n in self.nodes.values())):
@@ -310,7 +310,7 @@ class World:
                 layer = self.routes[owner]
                 layer.solid = {cell: uid for uid, kind, pos in sorted(mapped)
                                if kind not in self.rules.supplies
-                               for cell in layer.footprint(pos, self.rules.types[kind].footprint)}
+                               for cell in layer.footprint(pos, self.rules.types[kind].dimensions)}
                 layer.revision += 1
                 self._mapped[owner] = frozenset(mapped)
             for n in self.nodes.values():

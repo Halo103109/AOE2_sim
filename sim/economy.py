@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from math import floor, hypot
 
-from .combat import separation, travel
+from .combat import contact_goal, separation, travel
 from .dropoff import adjacent_berths, path_length, select_dropoff
 from .model import Job, Order
 from .rules import RESOURCES, prerequisites, producers
@@ -121,7 +121,7 @@ def _foundation(w, p, u, order):
     if hypot(u.x - order.point[0], u.y - order.point[1]) > w.spec(u).sight:
         return "unseen_site"
     try:
-        cells = set(w.grid.footprint(order.point, item.footprint))
+        cells = set(w.grid.footprint(order.point, item.dimensions))
     except ValueError:
         return "bad_alignment"
     # buildable: open, not shallows or forest, and no structure at all (even a walkable field).
@@ -608,8 +608,8 @@ def plan(w, u, moves):
         if select_dropoff(w, u, [host], moves, reach=0.9) is None:
             return
     elif separation(u, host, w.spec(u), target) > .9:
-        stop = .8 + w.spec(u).radius + (target.footprint/2 or target.radius)
-        travel(w, u, host.pos, stop, moves)
+        goal, radius = contact_goal(u, host, target)
+        travel(w, u, goal, .8 + w.spec(u).radius + radius, moves)
         return
     if boarding:
         if host.capacity_used < (target.transport or target.garrison):

@@ -207,7 +207,7 @@ class Crossing:
         for u in (*self.view.own, *self.view.visible, *self.view.memory):
             s = self.types[u.kind]
             if s.footprint and u.kind != g.book["field"]:
-                blocked.update(g.grid.footprint(u.pos, s.footprint))
+                blocked.update(g.grid.footprint(u.pos, s.dimensions))
         if away:
             # A known empty dry tile directly adjacent to the ship is enough for at
             # least one passenger. Recheck occupied tiles after a partial landing.

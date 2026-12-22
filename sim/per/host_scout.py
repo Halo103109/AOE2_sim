@@ -113,7 +113,7 @@ class Scouts:
                 b.failures.append(("up-retreat-now", "", "no_home_town_center"))
                 return
         width = b.types[home.kind].footprint
-        avoid = grid.footprint(home.pos, width) if width else (tile(home.pos),)
+        avoid = grid.footprint(home.pos, b.types[home.kind].dimensions) if width else (tile(home.pos),)
         destinations = {}
         for u in self.view.own:
             spec = b.types[u.kind]

@@ -30,7 +30,7 @@ class Orders:
             if not self.matches(f, obj, code):
                 continue
             spec = self.bank.public_types[obj.kind]
-            if tile(obj.pos) == pos or (spec.footprint and pos in self.grid.footprint(obj.pos, spec.footprint)):
+            if tile(obj.pos) == pos or (spec.footprint and pos in self.grid.footprint(obj.pos, spec.dimensions)):
                 return handle
         return -1
 

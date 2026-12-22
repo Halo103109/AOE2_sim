@@ -25,14 +25,14 @@ class Arrival:
         building = w.units.get(routes.solid.get((floor(dest[0]), floor(dest[1]))))
         if not building or building.owner != u.owner:
             return dest
-        width = w.spec(building).footprint
+        width, height = w.spec(building).dimensions
         if not width:
             return dest
         # Only immediately adjoining cells. Don't jump to the other side of
         # a wall or walk through a foundation. Hold a reachable goal en route.
         x, y = building.pos
-        cells = [p for p in routes.around(building.pos, width*.71+1, spec.medium, facing=facing)
-                 if max(abs(p[0]-x), abs(p[1]-y)) == width/2+.5]
+        cells = [p for p in routes.around(building.pos, max(width, height)*.71+1, spec.medium, facing=facing)
+                 if max(abs(p[0]-x)-width/2, abs(p[1]-y)-height/2) == .5]
         if u.path_goal and u.path_goal[3] == routes.revision and u.path_goal[:2] in cells and u.path:
             return u.path_goal[:2]
         for point in sorted(cells, key=lambda p: (dist(p, u.pos)+dist(p, dest), dist(p, u.pos))):

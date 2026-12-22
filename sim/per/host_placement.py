@@ -219,7 +219,7 @@ class Placement:
         b.send(worker, "move", point=goal)
         self.approaches.add(worker.id)
         self.mem.setdefault("approaches", {})[worker.id] = (spec.name, site, goal, expires, escrow)
-        self.occupied.update(self.grid.footprint(site, spec.footprint))
+        self.occupied.update(self.grid.footprint(site, spec.dimensions))
         b.items[spec.name] += 1
         b.pay(spec)
         self.held_cost = [v+c for v, c in zip(self.held_cost, spec.cost)]
@@ -229,7 +229,7 @@ class Placement:
         site = self.buildable_tile(spec, point)
         if site is None or spec.medium != "land":
             return None
-        cells = frozenset(grid.footprint(site, spec.footprint))
+        cells = frozenset(grid.footprint(site, spec.dimensions))
         workers = [u for u in b.workers if u.id not in b.sent and not u.inside and u.finished
                    and u.order.verb in ("idle", "gather", "guard")
                    and dist(u.pos, site) > b.types[u.kind].sight]

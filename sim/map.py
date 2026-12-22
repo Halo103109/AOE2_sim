@@ -138,14 +138,16 @@ class Grid:
 
     @staticmethod
     def footprint(point, width):
-        left, top = point[0] - width / 2, point[1] - width / 2
+        """A square width or explicit (width, height), centered on tile edges."""
+        width, height = width if isinstance(width, tuple) else (width, width)
+        left, top = point[0] - width / 2, point[1] - height / 2
         if left != int(left) or top != int(top):
             raise ValueError("footprint must align with tile edges")
-        return tuple((x, y) for y in range(int(top), int(top) + width)
+        return tuple((x, y) for y in range(int(top), int(top) + height)
                      for x in range(int(left), int(left) + width))
 
     def place(self, point, spec, uid):
-        tiles = self.footprint(point, spec.footprint)
+        tiles = self.footprint(point, spec.dimensions)
         if not all(self.buildable(x, y, spec.medium) for x, y in tiles):
             raise ValueError("illegal footprint")
         for tile in tiles:
@@ -153,7 +155,7 @@ class Grid:
         self.revision += 1
 
     def remove(self, point, spec):
-        for tile in self.footprint(point, spec.footprint):
+        for tile in self.footprint(point, spec.dimensions):
             self.walkable.discard(self.solid.pop(tile))
         self.revision += 1
 

@@ -48,7 +48,7 @@ class Spec:
     speed: float = 0
     sight: float = 7
     medium: str = "land"
-    footprint: int = 0   # square structure width, 0 for mobile
+    footprint: int = 0   # structure width, 0 for mobile
     radius: float = .25
     group: str = "infantry"
     cost: Cost = FREE
@@ -84,13 +84,18 @@ class Spec:
     bypass_any: tuple[str, ...] = ()
     producers: tuple[str, ...] = ()
     work_multiplier: float = 1.0
+    footprint_height: int = 0  # 0 keeps the legacy square
+
+    @property
+    def dimensions(self):
+        return self.footprint, self.footprint_height or self.footprint
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name or self.medium not in ("land", "water"):
             raise ValueError("a named land/water type is required")
         for attr in ("hp", "age", "shots", "capacity"):
             integer(getattr(self, attr), 1)
-        for attr in ("footprint", "pop", "housing", "garrison", "transport"):
+        for attr in ("footprint", "footprint_height", "pop", "housing", "garrison", "transport"):
             integer(getattr(self, attr))
         for attr in ("speed", "sight", "radius", "seconds", "attack",
                      "reach", "minimum", "reload", "windup", "projectile", "accuracy"):
@@ -99,6 +104,8 @@ class Spec:
             number(getattr(self, attr), -10000)
         if self.reload <= 0 or self.accuracy > 1 or self.minimum > self.reach:
             raise ValueError(f"invalid weapon settings for {self.name}")
+        if self.footprint_height and not self.footprint:
+            raise ValueError("height requires a building width")
         if self.footprint and (self.speed or self.pop):
             raise ValueError("buildings must be immobile and have pop=0")
         if set(self.gathers + self.accepts) - set(RESOURCES):
@@ -324,7 +331,7 @@ class Rules:
             # Omit neutral optional keys so the original reference fingerprint is stable.
             optional = {"requires_any": (), "min_required": 1, "bypass_any": (), "conversions": (),
                         "effects": (), "rates": (), "supplies": (), "producers": (),
-                        "work_multiplier": 1.0}
+                        "work_multiplier": 1.0, "footprint_height": 0}
             return {key: {k: v for k, v in asdict(item).items() if k != "name" and
                           (k not in optional or v != optional[k])}
                     for key, item in items.items()}

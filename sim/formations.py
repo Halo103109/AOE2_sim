@@ -92,7 +92,7 @@ def _mapped_obstacles(view, rules):
 def _stamp_grid(grid, mapped, rules):
     for kind, pos, uid in mapped:
         spec = rules.types[kind]
-        for cell in grid.footprint(pos, spec.footprint):
+        for cell in grid.footprint(pos, spec.dimensions):
             if 0 <= cell[0] < grid.width and 0 <= cell[1] < grid.height:
                 grid.solid[cell] = uid
     return grid

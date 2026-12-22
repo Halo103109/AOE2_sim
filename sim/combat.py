@@ -36,8 +36,21 @@ def separation(a, b, sa, sb):
     """Approximate shortest range from the edge of one hit box to another."""
     dx, dy = abs(a.x-b.x), abs(a.y-b.y)
     width = (sa.footprint + sb.footprint) / 2
+    height = ((sa.footprint_height or sa.footprint) + (sb.footprint_height or sb.footprint)) / 2
     radius = (0 if sa.footprint else sa.radius) + (0 if sb.footprint else sb.radius)
-    return max(0., hypot(max(0., dx-width), max(0., dy-width))-radius)
+    return max(0., hypot(max(0., dx-width), max(0., dy-height))-radius)
+
+
+def contact_goal(u, target, spec):
+    """Aim at the nearest internal tile center along a non-square edge."""
+    if not spec.footprint:
+        return target.pos, spec.radius
+    if not spec.footprint_height:
+        return target.pos, spec.footprint/2
+    def near(x, center, width):
+        r = (width-1)/2
+        return min(max(x, center-r), center+r)
+    return (near(u.x, target.x, spec.footprint), near(u.y, target.y, spec.footprint_height)), .5
 
 
 def armed(unit, spec):
@@ -160,8 +173,8 @@ def _standard_shots(w, u, target, spec, them, shots):
 
 def _pursue(w, u, target, spec, them, previous, d, moves):
     """Track at most one step of observed retreat, using no opposing intents."""
-    goal = target.pos
-    stop = spec.reach+spec.radius+(them.footprint/2 if them.footprint else them.radius)
+    goal, radius = contact_goal(u, target, them)
+    stop = spec.reach+spec.radius+radius
     if previous is not None and not them.footprint:
         dx, dy = target.x-previous[0], target.y-previous[1]
         length = hypot(dx, dy)
@@ -175,7 +188,7 @@ def _pursue(w, u, target, spec, them, previous, d, moves):
                     and w.routes[u.owner].straight(goal, predicted, them.medium)):
                 goal = predicted
     # travel() clears the order upon arrival. Do not call it for an in-range hold.
-    if d > spec.reach + 1e-8 or goal != target.pos:
+    if d > spec.reach + 1e-8 or (not them.footprint and goal != target.pos):
         travel(w, u, goal, stop, moves)
 
 

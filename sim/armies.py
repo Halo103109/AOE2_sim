@@ -1287,7 +1287,7 @@ def _setup_internal(
                 cpos = (anchor[0] + f0 * u["offset"][0], anchor[1] + u["offset"][1])
             if not grid0.contains(cpos):
                 raise ValueError(f"structure {u['kind']!r} at {cpos} is outside map")
-            tiles = grid0.footprint(cpos, spec.footprint)
+            tiles = grid0.footprint(cpos, spec.dimensions)
             for tx, ty in tiles:
                 if (tx, ty) in blocked_tiles or not grid0.open(tx, ty, spec.medium):
                     raise ValueError(f"illegal or overlapping structure {u['kind']!r} at {cpos}")

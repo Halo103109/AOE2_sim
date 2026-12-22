@@ -42,8 +42,9 @@ def _extended_rules(
 class SpecAndEffectValidationTests(unittest.TestCase):
     def test_spec_field_order_default_and_neutral_export_stability(self):
         spec_fields = fields(Spec)
-        self.assertEqual(spec_fields[-1].name, "work_multiplier")
-        self.assertEqual(spec_fields[-1].default, 1.0)
+        # Preserve the original positional field when extending Spec.
+        self.assertEqual([(f.name, f.default) for f in spec_fields[-2:]],
+                         [("work_multiplier", 1.0), ("footprint_height", 0)])
 
         ref = Rules.load()
         self.assertEqual(ref.fingerprint, REFERENCE_FINGERPRINT)

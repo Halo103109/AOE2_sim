@@ -379,7 +379,7 @@ class Decisions:
         for u in (*self.view.own, *self.view.visible):
             block = self.types[u.kind].footprint
             if block:
-                cells = grid.footprint(u.pos, block)
+                cells = grid.footprint(u.pos, self.types[u.kind].dimensions)
                 occupied.update(cells)
                 if name != self.book["field"] or u.kind != name:
                     margin.update((x + dx, y + dy) for x, y in cells for dx, dy in CARDINAL)
@@ -389,23 +389,23 @@ class Decisions:
         for u in self.view.memory:
             block = self.types[u.kind].footprint
             if block and self.gov.remember_structures:
-                occupied.update(grid.footprint(u.pos, block))
+                occupied.update(grid.footprint(u.pos, self.types[u.kind].dimensions))
             if (not block and self.gov.mobile_memory_s
                     and self.view.tick - u.tick <= self.gov.mobile_memory_s * self.view.hz):
                 occupied.add((floor(u.pos[0]), floor(u.pos[1])))
         for (kind, point), tick in self.gov.placements.get(self.view.owner, {}).items():
             if tick < self.view.tick:
-                occupied.update(grid.footprint(point, self.types[kind].footprint))
+                occupied.update(grid.footprint(point, self.types[kind].dimensions))
         cx, cy = center
         candidates = []
-        shift = width % 2 / 2
+        shift, vertical = (n % 2 / 2 for n in spec.dimensions)
         r = (12 if name == self.book["field"] else 8) + extra
         origin = floor(cx * self.gov.facing)
         buildable = getattr(grid, "buildable", grid.open)
         for i in range(origin - r, origin + r + 1):
             for j in range(floor(cy) - r, floor(cy) + r + 1):
-                p = (i + shift) * self.gov.facing, j + shift
-                cells = grid.footprint(p, width)
+                p = (i + shift) * self.gov.facing, j + vertical
+                cells = grid.footprint(p, spec.dimensions)
                 if not occupied.isdisjoint(cells) or not all(
                     buildable(x, y, spec.medium) for x, y in cells
                 ):
@@ -640,14 +640,14 @@ class Decisions:
                 continue
             u = self.builder(available, p)
             sight = self.types[u.kind].sight
-            unseen = self.survey(p, s.footprint) if self.gov.survey_building else ()
+            unseen = self.survey(p, s.dimensions) if self.gov.survey_building else ()
             if not unseen and dist(u.pos, p) <= sight:
                 self.send(u, "build", point=p, item=name)
                 self.pay(s)
                 if name == rescue:
                     self.wood_floor = 0
             else:
-                occupied.update(self.gov.grid.footprint(p, s.footprint))
+                occupied.update(self.gov.grid.footprint(p, s.dimensions))
                 approach = self.gov.grid.around(
                     p, sight, "land", occupied, self.gov.facing
                 )
@@ -824,7 +824,7 @@ class Decisions:
             spec = self.types[u.kind]
             if spec.footprint:
                 if u.kind not in self.gov.rules.supplies:
-                    for tile in grid.footprint(u.pos, spec.footprint):
+                    for tile in grid.footprint(u.pos, spec.dimensions):
                         grid.solid[tile] = 1
             elif not getattr(u, "inside", 0) and spec.medium == "land":
                 taken[cell(u.pos)] += 1

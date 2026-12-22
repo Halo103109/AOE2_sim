@@ -141,7 +141,7 @@ class Budget(Decisions):
             if point is None:
                 continue
             builders = [w for w in candidates if dist(w.pos, point) <= self.types[w.kind].sight]
-            if builders and not (self.gov.survey_building and self.survey(point, spec.footprint)):
+            if builders and not (self.gov.survey_building and self.survey(point, spec.dimensions)):
                 result = self.builder(builders, point), "build", point
                 break
         self.ranked_sites[name] = result
@@ -164,7 +164,7 @@ class Budget(Decisions):
                 self.renewing.add(target)
             else:
                 self.send(worker, "build", point=target, item=name)
-                for cell in self.gov.grid.footprint(target, self.types[name].footprint):
+                for cell in self.gov.grid.footprint(target, self.types[name].dimensions):
                     self.gov.grid.solid[cell] = -1
                 self.items[name] += 1
             self.pay(self.types[name])
