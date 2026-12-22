@@ -131,8 +131,11 @@ def _run(f, start, end, count, objects):
                 op == "up-jump-rule" and len(row) == 2 and end+1+_number(f, row[1]) == start or
                 op == "up-jump-direct" and len(row) == 3 and row[1] == "c:" and _number(f, row[2]) == start
             ):
+                # A jump does not truncate the remaining commands. The
+                # scalar interpreter handles any non-terminal jump.
+                if row is not rule.actions[-1]:
+                    raise _Slow
                 jumped = True
-                break
             else:
                 raise _Slow
 

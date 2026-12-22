@@ -162,10 +162,10 @@ class Machine:
                         frame.fired.append(pc)
                         if detail:
                             frame.event("fire")
+                        # A jump selects the next rule. The current
+                        # action list, including disable-self, finishes.
                         for command in row.actions:
                             frame.dispatch(command, False)
-                            if frame.jumped:
-                                break
                     if frame.jumped and not 0 <= frame.next < len(rules):
                         raise ScriptError(f"invalid jump to {frame.next}")
                     frame.jumped = False
@@ -351,6 +351,8 @@ class Frame:
         elif op == "up-get-rule-id":
             self.put(self.key(a[0]), self.pc)
         elif op in ("up-jump-rule", "up-jump-direct"):
+            if self.jumped:
+                raise ScriptError("multiple jumps in one action list")
             self.next = self.pc + 1 + self.num(a[0]) if op == "up-jump-rule" else self.value(*a)
             self.jumped = True
         elif op in ("enable-timer", "disable-timer", "up-set-timer"):

@@ -33,6 +33,41 @@ class MachineTests(TestCase):
         self.assertEqual(m.scan(1).goals[1], 4)
         self.assertEqual(a.goals[1], 3)
 
+    def test_point_fallbacks_disable_after_scheduling_backward_jumps(self):
+        p = script("""
+          (defrule (true) => (up-modify-goal 1 c:+ 1))
+          (defrule (true) => (up-jump-rule -2) (disable-self))
+          (defrule (true) => (up-jump-rule -3) (disable-self))
+          (defrule (true) => (set-goal 2 9))
+        """)
+        m = Machine(p, budget=10)
+        m.state.goals[1] = 0
+        first = m.scan(1000)
+        self.assertEqual((first.fired, first.steps), ([0, 1, 0, 2, 0, 3], 9))
+        self.assertEqual(first.goals, {1: 3, 2: 9})
+        self.assertEqual(first.state.disabled, {1, 2})
+        self.assertEqual(m.scan(2000).fired, [0, 3])
+
+    def test_indirect_destination_latched_before_tail_writes(self):
+        p = script("""
+          (defrule (true) => (set-goal 1 2) (up-jump-direct g: 1)
+                               (up-modify-goal 1 c:- 1) (set-strategic-number 5 22))
+          (defrule (true) => (unreachable))
+          (defrule (goal 1 1) => (set-goal 2 8))
+        """)
+        result = Machine(p).scan(0)
+        self.assertEqual((result.fired, result.goals, result.sn[5]), ([0, 2], {1: 1, 2: 8}, 22))
+
+    def test_bad_tail_or_ambiguous_second_jump_rolls_back_scan(self):
+        for tail in ("(unsupported)", "(up-jump-direct c: 1)"):
+            p = script("(defrule (true) => (set-goal 1 3) (up-jump-rule 0) (disable-self) "
+                       + tail + ") (defrule (true) => (do-nothing))")
+            m = Machine(p)
+            with self.assertRaises(ScriptError):
+                m.scan(1)
+            self.assertEqual(m.state.passes, 0)
+            self.assertFalse(m.state.goals or m.state.disabled)
+
     def test_side_effect_facts_do_not_break_short_circuit(self):
         p = script("""
           (defrule (or (true) (unsupported)) (up-modify-goal 2 c:= 77) (false)
