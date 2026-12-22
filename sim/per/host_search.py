@@ -55,7 +55,10 @@ class Search:
 
     def filter_setup(self, f, op, a):
         if op == "fe-filter-garrisoned":
-            self.filters["inside"] = f.value(*a)
+            mode = f.value(*a)
+            if mode not in (0, 1, 2):
+                raise ScriptError(f"invalid garrison filter {mode}")
+            self.filters["inside"] = mode
         elif op == "up-filter-range":
             self.filters["garrison"] = tuple(map(f.num, a[:2]))
             self.filters["distance"] = tuple(map(f.num, a[2:]))
@@ -81,7 +84,8 @@ class Search:
             return False
         inside = bool(getattr(u, "inside", False))
         mode = filters.get("inside", 0)
-        if mode != 2 and inside != bool(mode):
+        # DE: 0 excludes passengers, 1 includes both, 2 only passengers.
+        if mode == 0 and inside or mode == 2 and not inside:
             return False
         if "garrison" in filters and not within(getattr(u, "capacity_used", 0), filters["garrison"]):
             return False

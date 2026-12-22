@@ -47,7 +47,7 @@ class RallyTests(TestCase):
         w.step({1: [Order(i, "board", tc) for i in actors]})
         w.advance(until=14)
         self.assertEqual(w.units[tc].capacity_used, 2)
-        _, _, select = self.scene("(up-full-reset-search) (fe-filter-garrisoned c: 1)"
+        _, _, select = self.scene("(up-full-reset-search) (fe-filter-garrisoned c: 2)"
                                   "(up-find-local c: villager c: 1)"
                                   "(up-target-point 0 action-ungarrison -1 -1)")
         orders = select(w.observe(1))
@@ -60,12 +60,47 @@ class RallyTests(TestCase):
         self.assertEqual(w.issue({1: orders}), ((1, tc, "passenger_unavailable"),))
         self.assertEqual(sum(w.units[i].inside == tc for i in actors), 1)
 
+    def test_filter_modes_distinguish_inside_outside_and_both_lists(self):
+        w, tc, _ = self.scene("(do-nothing)")
+        outside = w.spawn(1, "villager", (12.5, 5.5))
+        passenger = w.spawn(1, "villager", (8.5, 8.5))
+        w.step({1: [Order(passenger, "board", tc)]})
+        w.advance(until=14)
+        self.assertEqual(w.units[passenger].inside, tc)
+        for mode, count in ((0, 1), (1, 2), (2, 1)):
+            _, _, ai = self.scene(f"""
+                (set-strategic-number sn-focus-player-number my-player-number)
+                (up-full-reset-search) (fe-filter-garrisoned c: {mode})
+                (up-find-local c: villager c: 5) (up-find-remote c: villager c: 5)
+                (up-get-search-state 20) (up-set-target-object 1 c: 0)
+                (up-get-object-data 17 34)
+                (up-reset-search 1 1 1 1) (up-reset-filters)
+                (up-find-local c: villager c: 5) (up-get-search-state 40)
+                (up-set-target-object 1 c: 0) (up-get-object-data 17 44)
+                (fe-filter-garrisoned c: 2) (up-full-reset-search)
+                (up-find-local c: villager c: 5) (up-get-search-state 50)
+                (up-set-target-object 1 c: 0) (up-get-object-data 17 54)
+            """)
+            self.assertFalse(ai(w.observe(1)))
+            with self.subTest(mode=mode):
+                self.assertEqual((ai.goals[20], ai.goals[22]), (count, count))
+                if mode != 1:
+                    self.assertEqual(ai.goals[34], int(mode == 2))
+                self.assertEqual((ai.goals[40], ai.goals[44], ai.goals[50], ai.goals[54]), (1, 0, 1, 0))
+        self.assertFalse(w.units[outside].inside)
+
+    def test_invalid_garrison_filter_does_not_broaden_selection(self):
+        w, _, ai = self.scene("(fe-filter-garrisoned c: 3)")
+        with self.assertRaisesRegex(ScriptError, "garrison filter"):
+            ai(w.observe(1))
+        self.assertEqual(ai.state.passes, 0)
+
     def test_own_carrier_and_directional_unload_are_isolated(self):
         w, tc, ai = self.scene("""
             (up-set-target-object 1 c: 0)
             (up-get-object-data 0 80)
             (up-full-reset-search)
-            (fe-filter-garrisoned c: 1)
+            (fe-filter-garrisoned c: 2)
             (up-find-local c: villager c: 1)
             (up-set-target-object 1 c: 0)
             (up-get-object-data object-data-garrison-id 81)
