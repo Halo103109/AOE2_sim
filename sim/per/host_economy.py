@@ -4,6 +4,7 @@ from __future__ import annotations
 from math import dist, floor
 
 from ..rules import prerequisites, producers
+from .budget import queue_limit
 from .host_catalog import RESEARCH, RES, STOCK
 from .host_placement import Placement
 from .language import ScriptError
@@ -134,7 +135,7 @@ class Economy(Placement):
 
     def producer(self, spec, tech, actor=None):
         b = self.bank
-        limit = 5 if b.sn.get("sn-enable-"+("research" if tech else "training")+"-queue") else 1
+        limit = queue_limit(b.sn, tech)
         sites = (u for kind in producers(spec, b.aliases) for u in b.by_type[kind])
         return min((u for u in sites if u.finished and not u.inside and u.id not in b.sent
                     and len(u.queue) < limit and (actor is None or u.id == actor)),

@@ -12,6 +12,15 @@ from .bindings import LABOR
 from .language import ScriptError
 
 
+def queue_limit(settings, research):
+    """SN 264 counts waiting items in addition to the active job. SN 306
+    permits research to share that capacity, never to exceed it.
+    """
+    if research and settings.get("sn-enable-research-queue", 0) != 1:
+        return 1
+    return 1 + min(4, max(0, settings.get("sn-enable-training-queue", 0)))
+
+
 class Budget(Decisions):
     """Reuse public site search and worker allocation, never Governor.orders or its build plan."""
 
@@ -93,8 +102,7 @@ class Budget(Decisions):
                 return None
         elif item.footprint or (item.pop and self.used + item.pop > self.view.limit):
             return None
-        flag = "sn-enable-research-queue" if tech else "sn-enable-training-queue"
-        limit = 5 if self.sn.get(flag, 0) else 1
+        limit = queue_limit(self.sn, tech)
         sites = [u for kind in producers(item, self.aliases) for u in self.by_type[kind] if u.finished and not u.inside
                  and u.id not in self.sent and len(u.queue) < limit]
         return min(sites, key=lambda u: (len(u.queue), u.id), default=None)

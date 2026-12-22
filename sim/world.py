@@ -13,7 +13,7 @@ from random import Random
 
 from . import combat, economy
 from .map import Grid, accelerator
-from .model import IncomingView, LivestockIncomingView
+from .model import IncomingView, LivestockIncomingView, ProjectileOwn
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
@@ -360,9 +360,19 @@ class World:
                 return Order(u.id, "gather", sites[u.order.target])
             return u.order
 
-        own = tuple(Own(u.id, u.kind, self._carried_pos(u), u.hp, public_order(u), u.ready, u.inside, u.capacity_used,
-                        not u.builders_needed, tuple(j.item for j in u.queue), u.cargo, u.cargo_kind, sites.get(u.resource_id, 0))
-                    for u in self.units.values() if u.owner == owner)
+        weapons = self.systems.projectiles if self.systems else None
+
+        def own_unit(u):
+            info = (u.id, u.kind, self._carried_pos(u), u.hp, public_order(u), u.ready, u.inside,
+                    u.capacity_used, not u.builders_needed, tuple(j.item for j in u.queue),
+                    u.cargo, u.cargo_kind, sites.get(u.resource_id, 0))
+            if weapons and self.spec(u).projectile:
+                weapon = weapons.weapon(u.kind)
+                if weapon:
+                    return ProjectileOwn(*info, projectile_lead=weapon.leads(p.techs))
+            return Own(*info)
+
+        own = tuple(own_unit(u) for u in self.units.values() if u.owner == owner)
         building = tuple(sorted(p.handles[i] for i, site in p.work_seen.items()
                                 if i in p.visible and site in p.visible))
         view = View(self.tick, self.hz, owner, tuple(k for k in self.players if self.allied(owner, k)),

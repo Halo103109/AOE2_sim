@@ -176,6 +176,8 @@ class Objects:
             return code
         if field == 2:
             return cls
+        if field == 70 and isinstance(u, Node):
+            return 0
         if field == 81:
             return self.catalog.base.get(code, code)
         if field == 82:
@@ -238,6 +240,18 @@ class Objects:
             if spec.footprint:
                 return 10 if spec.attack or spec.producer else 2
             return 3 if spec.gathers else 4
+        if field == 70:
+            if not spec.projectile:
+                return 0
+            if public:
+                f.approximate("contact:unknown-projectile-lead")
+                return 0
+            if u is None:
+                f.approximate("type-data:unknown-projectile-lead")
+                return 0
+            if "projectiles" not in getattr(self.view, "modules", ()):
+                f.approximate("object:no-projectile-model")
+            return int(getattr(u, "projectile_lead", False))
         if field in (11, 12, 13, 26, 27, 28, 54, 57, 62, 78, 89, 90):
             if public:
                 f.approximate("contact:base-stats")

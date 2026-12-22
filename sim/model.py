@@ -163,6 +163,12 @@ class Own:
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectileOwn(Own):
+    """Own weapon benefits from leading. Never attached to foreign contacts."""
+    projectile_lead: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class View:
     tick: int
     hz: int

@@ -23,6 +23,9 @@ class Weapon:
     lead_tech: str = ''
     accuracy_tech: str = ''
 
+    def leads(self, techs):
+        return self.lead or bool(self.lead_tech and self.lead_tech in techs)
+
     @classmethod
     def parse(cls, row):
         if not isinstance(row, dict) or set(row) - cls.__dataclass_fields__.keys():
@@ -124,7 +127,7 @@ class Projectiles:
             return old
         at = target.pos
         if (old is None or old == at or target.id not in w.players[u.owner].visible
-                or not (cfg.lead or cfg.lead_tech in w.players[u.owner].techs)):
+                or not cfg.leads(w.players[u.owner].techs)):
             return at
         velocity = (at[0] - old[0]) * w.hz, (at[1] - old[1]) * w.hz
         horizon = hypot(w.grid.width, w.grid.height) / spec.projectile
