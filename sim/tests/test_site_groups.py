@@ -64,6 +64,66 @@ class SiteGroupsTests(TestCase):
                 self.assertEqual(points[i], p)
         audit(w)
 
+    def test_reserved_cells_hold_other_terrain_and_budgets_fixed(self):
+        book = example()
+        book["landscape"] = {"safe_radius": 5, "forests": {"groves_per_seat": 3},
+                             "hills": {"count_per_seat": 2, "cliffs": 2},
+                             "minerals": {"gold_per_seat": 1, "stone_per_seat": 1}}
+        points = [[i, j] for i in range(3) for j in range(-2, 2)]
+        wood = next(i for i, row in enumerate(book["sites"]) if row[0] == "wood" and row[3] == 3400)
+        book["site_reservations"] = [None] * len(book["sites"])
+        book["site_reservations"][wood] = points
+        split = dict(book, site_groups=list(book["site_groups"]))
+        split["site_groups"][wood] = points
+
+        def fixed(world):
+            return (world.grid.rows, world.grid.heights, world.grid.forest, sorted(
+                (n.kind, n.pos, n.amount) for k, n in world.nodes.items()
+                if n.kind != "wood" or k in world.passage.trees))
+
+        for cfg in (Match(), Match(teams=(1, 1, 2))):
+            for seed in (2, 7, 19):
+                with self.subTest(cfg=cfg, seed=seed):
+                    a, _ = setup(cfg, book=book, seed=seed)
+                    b, _ = setup(cfg, book=split, seed=seed)
+                    self.assertEqual(fixed(a), fixed(b))
+                    self.assertEqual(sum(n.amount for n in a.nodes.values()),
+                                     sum(n.amount for n in b.nodes.values()))
+                    self.assertEqual(len(b.nodes)-len(a.nodes), len(cfg.teams)*(len(points)-1))
+                    audit(a)
+                    audit(b)
+
+    def test_opening_wood_can_use_real_obstacles_and_release(self):
+        from sim.session import Session
+
+        book = example()
+        book["site_blocking"] = [k[0] == "wood" for k in book["sites"]]
+        book["site_groups"][3] = [[0, 0], [1, 0], [0, 1]]
+        live = Session.match(Match(), book=book, manual=(1, 2))
+        world = live._world
+        trees = world.passage.remaining
+        self.assertEqual(len(trees), 10)
+        self.assertTrue(all(not world.grid.open(*cell, "land") for cell in trees.values()))
+        self.assertLess(len(world.routes[1].forest), len(trees))
+        live.step({1: [], 2: []})
+        self.assertEqual(live.dumps(), Session.loads(live.dumps()).dumps())
+        uid, cell = next(iter(trees.items()))
+        world.nodes[uid].amount = 0
+        world.passage.harvested(world)
+        self.assertTrue(world.grid.open(*cell, "land"))
+        self.assertFalse(live._world.grid.open(*cell, "land"))
+
+    def test_invalid_blocking_and_reservations_do_not_silently_fall_back(self):
+        book = example()
+        size = len(book["sites"])
+        for cfg in (dict(site_blocking=[]), dict(site_blocking=[0]*size),
+                    dict(site_blocking=[True]*size), dict(site_reservations=[None]*size),
+                    dict(landscape={"safe_radius": 5}, site_reservations=[[]]*size),
+                    dict(landscape={"enabled": False}, site_reservations=[None]*size),
+                    dict(landscape={"safe_radius": 5}, site_reservations=[None])):
+            with self.subTest(cfg=cfg), self.assertRaises(ValueError):
+                setup(Match(), book=dict(book, **cfg))
+
     def test_null_and_single_offsets_leave_world_unchanged(self):
         book = example()
         book["site_groups"][0] = [[0, 0]]

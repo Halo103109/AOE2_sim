@@ -221,6 +221,12 @@ def _collect_protections(cfg, base_grid, base_homes, book, safe_radius):
     start_rows = book.get("start") if "start" in book else fallback["start"]
     site_rows = book.get("sites") if "sites" in book else fallback["sites"]
     offsets = site_groups(book, site_rows)
+    if "site_reservations" in book:
+        # Keep the map generator's occupied area identical across group sizes.
+        # These extra cells do not spawn objects or consume a resource budget.
+        reserve = site_groups(book, site_rows, "site_reservations")
+        offsets = tuple(tuple(dict.fromkeys(actual + extra))
+                        for actual, extra in zip(offsets, reserve))
 
     shore_y = None
     island_sets = {}

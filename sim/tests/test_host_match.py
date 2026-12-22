@@ -97,6 +97,43 @@ class MatchTests(TestCase):
             with self.assertRaises(ValueError):
                 m.operation_counts(seat)
 
+    def test_summary_follows_committed_input_and_does_not_change_a_match(self):
+        pkg = local("""(defrule (true) => (set-goal 5 8) (set-strategic-number 77 33))
+                     (defrule (true) => (up-modify-goal 5 c:- 1))
+                     (defrule (up-compare-goal 5 c:> 2) => (up-jump-direct c: 1))""")
+        game = ScriptMatch(Match(), {1: pkg}, humans=[2],
+                           schedule=Schedule(auto_gather=True, between_scans=True))
+        before = game.scan_summary(1, goals=[5], strategic=[77], rules=[0, 1])
+        self.assertIsNone(before["tick"])
+        self.assertEqual(before["goals"], {5: -1})
+        self.assertEqual(before["strategic"], {77: 0})
+        self.assertEqual(before["hits"], {0: 0, 1: 0})
+        game.step({2: []})
+        original = game.report()
+        def observe():
+            return game.scan_summary(1, goals=[5, 6], strategic=[77], rules=[0, 1, 2, 1])
+        first = observe()
+        self.assertEqual(first["tick"], 0)
+        self.assertEqual(first["hits"], {0: 1, 1: 6, 2: 5})
+        self.assertEqual(first["goals"], {5: 2, 6: -1})
+        self.assertEqual(first["strategic"], {77: 33})
+        self.assertEqual(first["xs_calls"], 0)
+        for key in ("goals", "strategic", "hits"):
+            self.assertIsNot(first[key], observe()[key])
+        self.assertEqual(original, game.report())
+        game.step({2: []})
+        self.assertEqual(observe(), first)
+        with self.assertRaises(ValueError):
+            game.step({})
+        self.assertEqual(observe(), first)
+        game.step({2: []})
+        self.assertEqual(observe()["tick"], 2)
+        with self.assertRaises(ValueError):
+            game.scan_summary(2)
+        for arg in (dict(rules=[3]), dict(goals=[True]), dict(goals=[0]), dict(strategic=[512])):
+            with self.assertRaises(ValueError):
+                game.scan_summary(1, **arg)
+
     def test_slot_compilation_independent_xs_and_fork(self):
         pkg = branching()
         cfg = Match()

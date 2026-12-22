@@ -110,9 +110,9 @@ def _validate(book, rules, plans):
         raise ValueError(f"missing upgrades: {sorted(missing)}")
 
 
-def site_groups(book, rows):
-    """Relative tile offsets within one rolled resource budget per original row."""
-    raw = book.get("site_groups", [None] * len(rows))
+def site_groups(book, rows, key="site_groups"):
+    """Relative tile offsets for actual sites or optional layout reservations."""
+    raw = book.get(key, [None] * len(rows))
     if not isinstance(raw, (list, tuple)) or len(raw) != len(rows):
         raise ValueError("expected one optional group per opening site")
     result = []
@@ -217,6 +217,16 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         for row in book["sites"]
     ]
     groups = site_groups(book, book["sites"])
+    blocking = book.get("site_blocking", [False] * len(groups))
+    if (not isinstance(blocking, (list, tuple)) or len(blocking) != len(groups)
+            or any(type(v) is not bool for v in blocking)):
+        raise ValueError("expected one blocking flag per opening site")
+    for row, blocks in zip(book["sites"], blocking):
+        if blocks and (row[0] != "wood" or len(row) > 4 and row[4] != "land"):
+            raise ValueError("only land wood sites can block movement")
+    landscape = book.get("landscape")
+    if "site_reservations" in book and (not landscape or not landscape.get("enabled", True)):
+        raise ValueError("site reservations require a generated landscape")
     sources = book.get("site_sources", [None] * len(amounts))
     extra = book.get("landscape_sources", {})
     if not isinstance(sources, (list, tuple)) or len(sources) != len(amounts):
@@ -241,7 +251,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         w.spawn(k, seat_book["base"], (x, y))
         for name, dx, dy in seat_book["start"]:
             w.spawn(k, name, (x + orient * dx, y + dy))
-        for row, amount, source, group in zip(book["sites"], amounts, sources, groups):
+        for row, amount, source, group, blocks in zip(book["sites"], amounts, sources, groups, blocking):
             kind, dx, dy, _, *media = row
             medium = media[0] if media else "land"
             if medium == "water" and cfg.terrain == "open":
@@ -254,7 +264,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
                 raise ValueError("opening site has less supply than group members")
             for i, (ox, oy) in enumerate(group):
                 w.resource(kind, (x + orient * (dx + shift + ox), y + dy + oy),
-                           per_node + (i < extra_units), medium=medium, source=source)
+                           per_node + (i < extra_units), medium=medium, source=source, blocks=blocks)
         rivals = [pos for i, pos in homes.items() if not w.allied(i, k)]
         rivals.sort(key=lambda pos: dist(pos, (x, y)))
         # Only public terrain, starting locations and rules cross the policy boundary.

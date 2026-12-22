@@ -278,6 +278,39 @@ class ScriptMatch:
         ai = self._policy(seat).ai
         return object_fields(ai.script, ai.catalog.constants | ai.constants)
 
+    def scan_summary(self, seat, *, goals=(), strategic=(), rules=()):
+        """Detached readings from the last committed scan of a scripted seat.
+
+        The tick is the input time, even after a worker-only step. Values are
+        post-scan, so a register overwritten more than once is only seen once.
+        Counts of requested rules preserve repeated calls. No source or XS
+        function text is returned to the caller. Never expose this to policies.
+        """
+        if type(seat) is not int or seat not in self._scripts:
+            raise ValueError("expected a script-controlled seat")
+        ai = self._policy(seat).ai
+        registers = {}
+        for key, indices, bank, lo, hi, default in (
+                ("goals", goals, ai.goals, 1, 16000, -1),
+                ("strategic", strategic, ai.strategic, 0, 511, 0)):
+            out = registers[key] = {}
+            for i in indices:
+                if type(i) is not int or not lo <= i <= hi:
+                    raise ValueError(f"invalid {key} register")
+                out[i] = bank.get(i, default)
+        hits = {}
+        for i in rules:
+            if type(i) is not int or not 0 <= i < len(ai.script.rules):
+                raise ValueError("invalid rule index")
+            hits[i] = 0
+        if hits:
+            for i in ai.fired:
+                if i in hits:
+                    hits[i] += 1
+        return dict(tick=ai.last_view.tick if ai.last_view is not None else None,
+                    hits=hits, xs_calls=ai.xs_calls, steps=ai.steps,
+                    blocked=tuple(ai.blocked), **registers)
+
     def operation_counts(self, seat):
         """Aggregate counters for a referee, never projected onto another seat's view."""
         if type(seat) is not int or seat not in self._scripts:
