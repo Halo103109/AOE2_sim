@@ -10,17 +10,18 @@ from .host_objects import Objects
 from .host_search import Search
 from .host_orders import Orders
 from .host_scout import Scouts
+from .host_diplomacy import Diplomacy
 from .language import ScriptError
 
 
-_MODULES = (Points, Economy, Facts, Events, Objects, Search, Orders, Scouts)
+_MODULES = (Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, Diplomacy)
 # Preserve first matching module, including commands valid in both positions.
 _DISPATCH = {(fact, op): (module, width)
              for module in reversed(_MODULES) for fact in (False, True)
              for op, width in (module.facts if fact else module.actions).items()}
 
 
-class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts):
+class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, Diplomacy):
     modules = _MODULES
     static_constants = True
 
@@ -34,12 +35,18 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts):
         self.batch_misses = controller.batch_misses
         self.own = {u.id: u for u in self.view.own}
         self.town_targets = None
+        self.transfers = []
         self._names = {}
 
     @classmethod
     def supports(cls, side, row):
         return any(row[0] in (module.facts if side == "fact" else module.actions)
                    for module in cls.modules)
+
+    @classmethod
+    def operand_count(cls, side, row):
+        handler = _DISPATCH.get((side == "fact", row[0]))
+        return handler[1] if handler else None
 
     def begin(self, f):
         self.mem = f.state.memory

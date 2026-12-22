@@ -134,8 +134,13 @@ class Seat:
             raise ValueError("controller belongs to another seat")
         if self.civ and getattr(view, "civ", "") and view.civ.lower() != self.civ:
             raise ValueError("configured civilization differs from observed civilization")
-        if self.allies is not None and frozenset(view.allies) != self.allies:
-            raise ValueError("configured teams differ from observed allies")
+        if self.allies is not None:
+            relations = getattr(view, "relations", None)
+            expected = self.allies
+            if relations and not relations.locked_teams:
+                expected = expected.union(relations.alliances, dict(relations.truces))
+            if frozenset(view.allies) != expected:
+                raise ValueError("configured teams differ from observed allies")
         if (not set(view.allies) <= self.starts.keys()
                 or not set(getattr(view, "active_players", ())) <= self.starts.keys()
                 or any(x.owner not in self.starts for x in (*view.visible, *view.memory))):

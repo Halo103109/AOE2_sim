@@ -20,6 +20,7 @@ from .projectiles import Projectiles
 from .volley import Volleys
 from .construction import Construction
 from .endgame import Endgame
+from .aid import Aid
 from .exchange import Exchange, VERBS as EXCHANGE_VERBS
 from .harvest import Harvest
 from .livestock import Livestock
@@ -49,6 +50,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "livestock": _json_dict("livestock", Livestock),
            "arrival": _json_dict("arrival", Arrival),
            "incoming": _json_dict("incoming", Incoming),
+           "aid": _json_dict("aid", Aid),
            "objectives": _json_dict("objectives", Objectives),
            "battlefield": _json_dict("battlefield", Battlefield),
            "timing": _json_dict("timing", AttackClock),
@@ -88,6 +90,9 @@ class Systems:
         self.endgame = self.modules.get("endgame")
         self.exchange = self.modules.get("exchange")
         self.relations = self.modules.get("relations")
+        self.aid = self.modules.get("aid")
+        if self.aid and not (self.exchange and self.relations):
+            raise ValueError("aid requires both exchange and relations")
         self.construction = self.modules.get("construction")
         self.harvest = self.modules.get("harvest")
         self.livestock = self.modules.get("livestock")
@@ -237,8 +242,10 @@ class Systems:
         if self.harvest:
             # Seat-local handles of nodes this seat has seen; never referee IDs or unseen nodes.
             sources = tuple(sorted(self.harvest.observed_sources(w, owner).items(), reverse=True))
-        return dict(partners=partners, vision=self.vision(w, owner),
-                    relations=self.relations.public(w, owner) if self.relations else None,
+        relations = self.relations.public(w, owner) if self.relations else None
+        if self.aid:
+            relations = self.aid.public(relations, w.players[owner], owner, self.exchange)
+        return dict(partners=partners, vision=self.vision(w, owner), relations=relations,
                     quotes=quotes, routes=routes,
                     resign_pending=bool(self.endgame and owner in self.endgame.pending),
                     modules=tuple(self.modules),
@@ -248,6 +255,8 @@ class Systems:
     def audit(self, w):
         if self.exchange:
             self.exchange.check(w)
+        if self.aid:
+            self.aid.audit(w, self.exchange)
         if self.harvest:
             self.harvest.audit(w)
         if self.livestock:

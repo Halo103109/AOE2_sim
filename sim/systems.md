@@ -103,6 +103,14 @@ print(w.outcome, w.observe(1).modules, w.units[ally].hp)
 - `quotes`：公开的市场价格；`routes`：本席商路的 `(商队 ID, 本席句柄, 阶段, 货值)`，不暴露其他席位的裁判 ID。
 - `resign_pending`：本席是否有尚未生效的投降申请。
 
+## 盟友进贡账本（aid）
+
+在 `systems` 同时设置 `exchange`、`relations` 和 `aid`。三者均可使用空对象。旧的 `Order(market, "tribute", peer, item="wood")` 按固定批量从发送人扣费，税从批量内扣。
+
+新增的 `Tribute(market, "tribute", peer, item="wood", amount=100)` 中，`amount` 是期望对方收到的正整数。费用按实际净额乘税率向上取整，发送人另付。默认税率下有 130 木材时对方可收到 100，只有 65 时最多收到 50。可通过 `aid.rates` 按本地科技名称配置更低税率，生效条件为出资席已研究该科技。未配置的科技不改变税率。进贡不消耗生产队列，按输入顺序执行。所有扣款、进账和税费由 `audit` 对照总账与双方明细。命令超过库存会缩减，余额不足以发送一个单位时拒绝。
+
+`view.relations.received` 只含本席累计净收款，按出资席编号排序，资源顺序为食物、木材、黄金、石头。收款细节不进入其他席的视野。账本不依赖事件录制，支持分叉和命令回放。两类订单的计费方式不可混用。
+
 ## 施工（construction）
 
 - 地基：扣款前要求覆盖格全部 `w.grid.buildable`（不能在浅滩 `=`、森林、任何建筑包括可通行农田上建造），否则返回 `occupied` 且不扣款。这一检查对未启用系统的引擎同样生效：原先这些位置会在扣款后由 `Grid.place` 抛异常，合法建造不受影响。

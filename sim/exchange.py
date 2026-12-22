@@ -27,7 +27,8 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 from .combat import separation, travel
-from .model import Order
+from .aid import quote
+from .model import Order, Tribute
 from .rules import RESOURCES
 
 SCHEMA = "sim.exchange.v1"
@@ -424,9 +425,19 @@ class Exchange:
             return "unknown_item"
         p, q = w.players[u.owner], w.players[target]
         index, lot = RESOURCES.index(order.item), self.config["tribute_lot"]
-        if p.stock[index] < lot:
-            return "resources"
-        tax = (lot * self.config["tribute_tax"] + 99) // 100
+        aid = getattr(getattr(w, "systems", None), "aid", None)
+        rate = self.config["tribute_tax"]
+        if isinstance(order, Tribute):
+            if not aid:
+                return "aid_disabled"
+            net, tax = quote(order.amount, p.stock[index], aid.rate(p, rate))
+            if net <= 0:
+                return "resources"
+            lot = net + tax
+        else:
+            if p.stock[index] < lot:
+                return "resources"
+            tax = (lot * rate + 99) // 100
         sent, received = _bundle(index, lot), _bundle(index, lot - tax)
         self._transfer(p, sent, None)
         self._transfer(q, None, received)
@@ -434,6 +445,8 @@ class Exchange:
         self._add(target, "tribute_received", received)
         self._add(u.owner, "tribute_tax", _bundle(index, tax))
         self._count(u.owner, "tributes")
+        if aid:
+            aid.credit(u.owner, target, index, lot - tax)
         w.event("tribute", u.id, owner=u.owner, recipient=target, item=order.item,
                 amount=lot, tax=tax)
         return ""

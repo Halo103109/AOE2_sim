@@ -22,6 +22,7 @@ class Economy(Placement):
         "escrow-amount": 3, "up-can-build-line": 4,
     }
     actions = {
+        "build-forward": 1,
         "up-setup-cost-data": 2, "up-reset-cost-data": 1, "up-add-object-cost": 4,
         "up-add-research-cost": 4, "up-modify-escrow": 3, "up-release-escrow": 0,
         "release-escrow": 1, "set-escrow-percentage": 2, "train": 1, "build": 1,
@@ -318,7 +319,7 @@ class Economy(Placement):
         verb = "research" if tech else "train" if "train" in op else "build"
         use = op.endswith("with-escrow")
         point = None
-        mode = 0
+        mode = 1 if op == "build-forward" else 0
         if op == "up-can-build-line":
             escrow = f.num(a[0])
             use = bool(escrow and f.get(escrow) == 0)

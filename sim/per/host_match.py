@@ -239,6 +239,29 @@ class ScriptMatch:
             self.step(ticks=min(self.interval, until_tick-self.turn.tick))
         return self.turn
 
+    def preflight(self, seat):
+        """Static shape checks against the exact program selected for this seat.
+
+        Omit paths, literal operands, XS function names and file contents from
+        the local sources. A clean result does not imply runtime equivalence.
+        """
+        from .host import inspect
+        from .host_services import Services
+
+        if type(seat) is not int or seat not in self._scripts:
+            raise ValueError("expected a script-controlled seat")
+        program = self._policy(seat).ai.script
+        data = inspect(program, service=Services)
+        gaps = []
+        for item in data["gaps"]:
+            row = {k: item[k] for k in ("side", "operation", "reason", "count", "first_rule")}
+            if row["reason"].startswith("unresolved XS "):
+                row["reason"] = "unresolved XS"
+            gaps.append(row)
+        return dict(script=data["digest"], rules=data["rules"], operations=data["operations"],
+                    xs_targets=len(data["xs_calls"]), gaps=gaps,
+                    denied_resource_actions=data["operations"].get("action:up-cc-add-resource", 0))
+
     def operation_counts(self, seat):
         """Aggregate counters for a referee, never projected onto another seat's view."""
         if type(seat) is not int or seat not in self._scripts:

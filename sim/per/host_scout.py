@@ -7,7 +7,7 @@ from .targeting import tile
 
 class Scouts:
     facts = {}
-    actions = {"up-send-scout": 2, "up-reset-scouts": 0, "up-retreat-now": 0}
+    actions = {"up-send-scout": 2, "up-reset-scouts": 0, "up-retreat-now": 0, "up-retreat-to": 3}
 
     def prepare_scouts(self):
         # Keep ownership only while the visible order is still ours. A later
@@ -93,32 +93,50 @@ class Scouts:
                 return goal
         return None
 
-    def retreat(self, f):
+    def retreat(self, f, a):
         """Return eligible soldiers. A live exploration task is not a soldier order."""
-        f.approximate("manager:retreat-land-to-home")
         b, grid, facing = self.bank, self.bank.gov.grid, self.seat.facing
-        home = min((u for u in self.view.own if u.kind == "town_center" and u.finished),
-                   key=lambda u: (dist(u.pos, self.seat.home), u.id), default=None)
-        if home is None:
-            b.failures.append(("up-retreat-now", "", "no_home_town_center"))
-            return
-        avoid = grid.footprint(home.pos, b.types[home.kind].footprint)
-        goals = grid.around(home.pos, 6, "land", avoid=avoid, facing=facing)
+        if a:
+            f.approximate("manager:retreat-to-object")
+            dest, unit = f.num(a[0]), f.value(*a[1:])
+            candidates = [u for u in self.view.own if u.finished and not u.inside
+                          and self.matches(f, u, dest)]
+            if not candidates:
+                b.failures.append(("up-retreat-to", str(dest), "no_retreat_target"))
+                return
+            home = f.state.random.choice(candidates)
+        else:
+            f.approximate("manager:retreat-land-to-home")
+            home = min((u for u in self.view.own if u.kind == "town_center" and u.finished),
+                       key=lambda u: (dist(u.pos, self.seat.home), u.id), default=None)
+            if home is None:
+                b.failures.append(("up-retreat-now", "", "no_home_town_center"))
+                return
+        width = b.types[home.kind].footprint
+        avoid = grid.footprint(home.pos, width) if width else (tile(home.pos),)
+        destinations = {}
         for u in self.view.own:
             spec = b.types[u.kind]
-            if (not u.finished or u.inside or not spec.speed or spec.medium != "land"
-                    or spec.footprint or spec.gathers or spec.transport or not spec.attack
+            if (not u.finished or u.inside or not spec.speed or spec.footprint
                     or u.id in self.explorers or dist(u.pos, home.pos) <= 6):
                 continue
+            if a:
+                if not self.matches(f, u, unit):
+                    continue
+            elif spec.medium != "land" or spec.gathers or spec.transport or not spec.attack:
+                continue
+            if spec.medium not in destinations:
+                destinations[spec.medium] = grid.around(home.pos, 6, spec.medium, avoid=avoid, facing=facing)
+            goals = destinations[spec.medium]
             # Reset immediately followed by retreat releases the scout for
             # this command. Preserve all unrelated same-scan reservations.
             reset = u.id in self.scout_orders
             if u.id in b.sent and not reset:
                 continue
             goal = next((p for p in sorted(goals, key=lambda p: dist(p, u.pos))
-                         if grid.route(u.pos, p, "land", 0, facing)), None)
+                         if grid.route(u.pos, p, spec.medium, 0, facing)), None)
             if goal is None:
-                b.failures.append(("up-retreat-now", u.kind, "no_route_home"))
+                b.failures.append(("up-retreat-to" if a else "up-retreat-now", u.kind, "no_route_home"))
                 continue
             if reset:
                 self.scout_orders.remove(u.id)
@@ -128,8 +146,8 @@ class Scouts:
                 f.event("retreat", actor=self.handle(u), x=int(goal[0]), y=int(goal[1]))
 
     def execute(self, f, op, a):
-        if op == "up-retreat-now":
-            return self.retreat(f)
+        if op in ("up-retreat-now", "up-retreat-to"):
+            return self.retreat(f, a)
         bank = self.bank
         if op == "up-reset-scouts":
             f.approximate("manager:explicit-land-scouts")

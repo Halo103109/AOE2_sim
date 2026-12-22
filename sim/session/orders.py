@@ -5,7 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from types import FunctionType
 
-from ..model import Order
+from ..model import Order, Tribute
 from ..relations import DIPLOMACY
 from ..rules import integer, number
 
@@ -50,10 +50,10 @@ def seat_list(seats, allowed):
 def parse_order(raw, *, livestock=()):
     if isinstance(raw, dict):
         try:
-            raw = Order(**raw)
+            raw = (Tribute if "amount" in raw else Order)(**raw)
         except TypeError as exc:
             raise ValueError("unknown or missing command field") from exc
-    if type(raw) is not Order:
+    if type(raw) not in (Order, Tribute):
         raise TypeError("expected an Order or an order object")
     if type(raw.actor) is not int or raw.actor not in livestock:
         integer(raw.actor, 1)
@@ -65,6 +65,8 @@ def parse_order(raw, *, livestock=()):
             raise ValueError("expected a coordinate pair")
         # Negative positions are finite input. The kernel decides whether they are legal.
         point = tuple(number(v, -float("inf")) for v in point)
+    if type(raw) is Tribute:
+        return raw
     return Order(raw.actor, raw.verb, raw.target, point, raw.item)
 
 

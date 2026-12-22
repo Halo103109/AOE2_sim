@@ -65,11 +65,10 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
                 scans += 1
                 steps += ai.steps
                 blocked.update(reason for _, _, reason in ai.blocked)
-            receipts = {actor: reason for _, actor, reason in world.issue({seat: orders})}
-            if len(receipts) != len(orders):
-                raise AssertionError("expected one receipt for each distinct actor")
-            for order in orders:
-                reason = receipts[order.actor]
+            receipts = world.issue({seat: orders})
+            for order, (owner, actor, reason) in zip(orders, receipts, strict=True):
+                if (owner, actor) != (seat, order.actor):
+                    raise AssertionError("inconsistent command receipt")
                 command = order.verb + ("/"+order.item if order.item else "")
                 # Host helper orders remain separate from script-authored orders.
                 if not scan:

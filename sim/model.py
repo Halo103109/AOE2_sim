@@ -47,6 +47,17 @@ class Order:
     item: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class Tribute(Order):
+    """Instant, explicit net request. Orders without amount retain fixed-lot semantics."""
+    amount: int = 0
+
+    def __post_init__(self):
+        if self.verb != "tribute" or self.point is not None:
+            raise ValueError("a tribute amount is only valid for a targeted tribute")
+        integer(self.amount, 1)
+
+
 @dataclass(slots=True)
 class Job:
     item: str

@@ -144,6 +144,18 @@ class PlacementTests(TestCase):
         self.assertEqual(orders, (Order(uid, "build", point=(13, 10), item="house"),))
         self.assertFalse(ai.builder_orders)
 
+    def test_forward_only_uses_scouted_destinations(self):
+        w, ai, uid = self.start("(defrule (true) => (build-forward house))", approximate=True)
+        self.assertFalse(ai(w.observe(1)))
+        self.assertEqual(ai.blocked[-1][-1], "no_managed_site")
+        w.spawn(1, "scout", (36.5, 23.5))
+        w.step()
+        orders = ai(w.observe(1))
+        self.assertEqual(len(orders), 1)
+        self.assertEqual((orders[0].actor, orders[0].verb), (uid, "move"))
+        self.assertIn(uid, ai.site_orders)
+        self.assertGreater(orders[0].point[0], 21)
+
     def test_zone_avoids_visible_hostile_fire_only(self):
         for enemy in (False, True):
             w, ai, _ = self.start("""

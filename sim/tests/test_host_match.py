@@ -46,6 +46,28 @@ void Count() {
 
 
 class MatchTests(TestCase):
+    def test_preflight_is_for_the_compiled_seat_and_does_not_execute(self):
+        pkg = local("""
+#load-if-defined UP-PLAYER-2
+(defrule (false) => (up-cc-add-resource c: food c: 1) (tribute-to-player 1 food))
+(defrule (false) => (xs-script-call "PrivateFunction"))
+#else
+(defrule (true) => (up-tribute-to-player 2 wood c: 10))
+#end-if
+""")
+        m = ScriptMatch(Match(), {1: pkg, 2: pkg})
+        a, b = m.preflight(1), m.preflight(2)
+        self.assertNotEqual(a["script"], b["script"])
+        self.assertEqual(a["gaps"], [])
+        self.assertEqual([r["reason"] for r in b["gaps"]], ["operand count", "unresolved XS"])
+        self.assertEqual(b["denied_resource_actions"], 1)
+        self.assertNotIn("PrivateFunction", str(b))
+        self.assertNotIn(".per", str(b))
+        self.assertEqual(m.operation_counts(2), {})
+        for seat in (0, 3, True):
+            with self.assertRaises(ValueError):
+                m.preflight(seat)
+
     def test_operation_counters_are_detached_per_seat_referee_readings(self):
         m = ScriptMatch(Match(), {1: branching(), 2: simple()}, seed=12)
         self.assertEqual(m.operation_counts(1), {})

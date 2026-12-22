@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from math import ceil, hypot
 
-from .model import Order, View
+from .model import Order, Tribute, View
 from .relations import DIPLOMACY, GATES
 from .rules import integer, number
 from .session.orders import prepare as prepare_orders
@@ -41,6 +41,7 @@ SYSTEM_MODULE_VERBS = {
     "livestock": frozenset(),
     "arrival": frozenset(),
     "incoming": frozenset(),
+    "aid": frozenset(),
     "timing": frozenset(),
     "auras": frozenset(),
     "projectiles": frozenset(),
@@ -87,10 +88,10 @@ def _peak_in_window(ticks: list[int], window_ticks: int) -> int:
 def _normalize_order(raw) -> Order:
     if isinstance(raw, dict):
         try:
-            raw = Order(**raw)
+            raw = (Tribute if "amount" in raw else Order)(**raw)
         except TypeError as exc:
             raise ValueError("unknown or missing command field") from exc
-    if type(raw) is not Order:
+    if type(raw) not in (Order, Tribute):
         raise TypeError("expected an Order or an order mapping")
     integer(raw.actor, 1)
     if type(raw.target) is not int or type(raw.item) is not str or type(raw.verb) is not str:
@@ -100,6 +101,8 @@ def _normalize_order(raw) -> Order:
         if type(point) not in (list, tuple) or len(point) != 2:
             raise ValueError("expected a coordinate pair")
         point = tuple(number(v, -float("inf")) for v in point)
+    if type(raw) is Tribute:
+        return raw
     return Order(raw.actor, raw.verb, raw.target, point, raw.item)
 
 

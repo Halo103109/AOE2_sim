@@ -14,7 +14,7 @@ from random import Random
 from . import combat, economy
 from .map import Grid, accelerator
 from .model import IncomingView, LivestockIncomingView
-from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Unit, View
+from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
 from .passage import Passage
@@ -456,10 +456,14 @@ class World:
                               and -len(sites) <= o.target < 0 else 0)
                     o = Order(o.actor, o.verb, target, o.point, o.item)
                 pending.append((owner, o))
-        counts = Counter((owner, o.actor) for owner, o in pending)
+        # A typed transfer uses an already built market as proof of access.
+        # It debits immediately and installs no persistent unit task. Multiple
+        # resources can be sent through that same market in one PER scan.
+        counts = Counter((owner, o.actor) for owner, o in pending if not isinstance(o, Tribute))
         result, retired = [], []
         for owner, o in sorted(pending, key=lambda pair: pair[0]):
-            reason = "conflict" if counts[owner, o.actor] > 1 else self._install(owner, o)
+            conflict = not isinstance(o, Tribute) and counts[owner, o.actor] > 1
+            reason = "conflict" if conflict else self._install(owner, o)
             result.append((owner, o.actor, reason))
             if o.verb == "retire" and not reason:
                 retired.append(o.actor)

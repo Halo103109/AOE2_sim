@@ -52,7 +52,10 @@ class Facts:
     actions = {**_GET, "up-find-player": 3, "up-find-next-player": 3, "up-update-targets": 0}
 
     def stance(self, who):
-        return 0 if who in self.view.allies else 3
+        if who not in self.view.allies:
+            return 3
+        r = getattr(self.view, "relations", None)
+        return 1 if r and who in dict(r.truces) else 0
 
     def players(self, f, code):
         """Return simulation owner IDs. A number can name a seat, a group or a reference."""
@@ -71,7 +74,7 @@ class Facts:
             if p == self.view.owner or p not in self.scan.active:
                 continue
             traits = {"human" if p in self.seat.humans else "computer",
-                      "ally" if self.stance(p) == 0 else "enemy"}
+                      {0: "ally", 1: "neutral", 3: "enemy"}[self.stance(p)]}
             if traits.issuperset(labels):
                 found.append(p)
         if 101 <= code <= 111:
@@ -211,6 +214,8 @@ class Facts:
     def fact_value(self, f, owner, key, param):
         v, b = self.view, self.bank
         local = owner == v.owner
+        if key in (52, 53):
+            return self.tribute_value(f, owner, param, key == 53)
         if key == 22:
             return self.seat.ids.get(owner, -1)
         if key == 23:
@@ -306,7 +311,7 @@ class Facts:
             return f.seconds - self.mem["age_since"]
         if key == 51:
             return f.status(param)
-        if key in (52, 53, 54, 55, 56):
+        if key in (54, 55, 56):
             f.approximate("events:no-tribute-or-special-mode")
             return 0
         raise ScriptError(f"unimplemented fact {key} ({param})")

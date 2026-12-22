@@ -8,7 +8,7 @@ class Events:
     facts = {
         "up-compare-text": 4, "map-type": 1, "map-size": 1, "difficulty": 2, "starting-resources": 2,
         "game-type": 2, "victory-condition": 1, "death-match-game": 0,
-        "taunt-detected": 2, "players-tribute-memory": 4, "town-under-attack": 0,
+        "taunt-detected": 2, "town-under-attack": 0,
         "up-projectile-target": 3, "up-projectile-detected": 3, "sheep-and-forage-too-far": 0, "wall-completed-percentage": 3, "enemy-captured-relics": 0, "hold-relics": 0,
         "hold-koh-ruin": 0, "up-allied-goal": 4, "up-allied-sn": 4,
         "up-pending-placement": 2, "up-allied-resource-amount": 4,
@@ -151,9 +151,6 @@ class Events:
             return False
         if op == "up-find-player-flare":
             self.write(f, a[1], (-1, -1))
-        elif op == "players-tribute-memory":
-            f.approximate("events:no-tribute-or-special-mode")
-            return bool(self.players(f, f.num(a[0]))) and f.test(0, *a[2:])
         elif op in ("up-get-threat-data", "town-under-attack"):
             f.approximate("threat:observed-damage-only")
             t, handle = self.mem.get("threat", (-1, -1))

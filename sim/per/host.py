@@ -33,6 +33,8 @@ def inspect(program, *, service=None):
                     reason = "needs world"
         elif not service or not service.supports(side, row):
             reason = "missing handler"
+        elif hasattr(service, "operand_count") and service.operand_count(side, row) != len(row) - 1:
+            reason = "operand count"
         if reason:
             key = side, op, reason
             if key not in gaps:

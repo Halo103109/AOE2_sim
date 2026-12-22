@@ -52,6 +52,26 @@ class ScoutTests(TestCase):
         for uid in (scout, army):
             self.assertLessEqual(dist(w.units[uid].pos, (8, 10)), 6)
 
+    def test_only_requested_troops_retreat_to_the_named_object(self):
+        ai, w = self.scene("(up-retreat-to town-center c: scout-cavalry-line)")
+        far = w.spawn(1, "scout", (22.5, 8.5))
+        near = w.spawn(1, "scout", (12.5, 10.5))
+        other = w.spawn(1, "knight", (23.5, 10.5))
+        orders = ai(w.observe(1))
+        self.assertEqual(ai.retreat_orders, {far})
+        self.assertNotIn(near, ai.retreat_orders)
+        self.assertNotIn(other, ai.retreat_orders)
+        self.issue(w, orders, 25*w.hz)
+        self.assertLessEqual(dist(w.units[far].pos, (8, 10)), 6)
+
+    def test_retreat_to_a_mobile_anchor_does_not_require_a_building_footprint(self):
+        ai, w = self.scene("(up-retreat-to villager c: knight)")
+        knight = w.spawn(1, "knight", (22.5, 8.5))
+        orders = ai(w.observe(1))
+        self.assertEqual(ai.retreat_orders, {knight})
+        self.issue(w, orders, 25*w.hz)
+        self.assertLessEqual(dist(w.units[knight].pos, w.units[self.worker].pos), 6)
+
     def test_retreat_fails_closed_in_strict_mode(self):
         ai, w = self.scene("(up-retreat-now)", approximate=False)
         with self.assertRaisesRegex(ScriptError, "retreat-land"):
