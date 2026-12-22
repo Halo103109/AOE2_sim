@@ -63,6 +63,8 @@ class HostController:
         # the six containers, keeping mutable state (including the VM) private.
         other = object.__new__(type(self))
         memo[id(self)] = other
+        # Large, flat tuple of rule indices, replaced after each scan.
+        memo[id(self.fired)] = self.fired
         if self._profile is not None:
             memo[id(self._profile)] = tuple(copy(part) for part in self._profile)
         other.__dict__ = deepcopy(self.__dict__, memo)

@@ -4,6 +4,7 @@ An unknown item is reported, never replaced with a look-alike. Token domains
 are separate: e.g. technology 101 and building 101 are not interchangeable.
 """
 import json
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 
@@ -204,6 +205,17 @@ CONSTANTS = {
 
 class Catalog:
     """Optional, explicit object/tech bindings for a local sim.catalog.index.v1."""
+
+    def __deepcopy__(self, memo):
+        # Only these validated lookup tables have scalar or tuple-of-int values.
+        # Keep editable tables separate even on a manual Match fork.
+        other = object.__new__(type(self))
+        memo[id(self)] = other
+        for table in (self.objects, self.techs, self.lines, self.classes, self.ids,
+                      self.frame_delays, self.hero_flags, self.constants, self.base, self._class_ids):
+            memo[id(table)] = table.copy()
+        other.__dict__ = deepcopy(self.__dict__, memo)
+        return other
 
     def __init__(self, rules=None, index=None):
         self.rules = rules or Rules.load()

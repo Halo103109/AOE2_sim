@@ -206,7 +206,14 @@ class Session:
 
         # World.events is an append-only log. Copy the physical state, not the entire
         # history every turn. Publish all state only after successful validation.
-        fresh = deepcopy(world, {id(world.events): []})
+        memo = {id(world.events): []}
+        # Session rules are round-tripped through Rules.from_dict. The two
+        # profile tables map names to frozen values. Applying research replaces
+        # entries or the tables themselves. No mutable table crosses a commit.
+        for player in world.players.values():
+            for table in (player.types, player.definitions):
+                memo[id(table)] = table.copy()
+        fresh = deepcopy(world, memo)
         batches = {k: batches[k] for k in active}
         raw = fresh.advance(batches, until=end / world.hz)
         audit(fresh)

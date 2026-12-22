@@ -5,6 +5,7 @@ occupy a separate soft-collision layer. No diagonal corner cuts in tile paths.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import heapq
 from math import floor, hypot, ceil, isfinite, isclose
 from .rules import integer
@@ -66,6 +67,17 @@ class Grid:
         self.walkable = set()
         self.forest = frozenset()
         self.revision = 0
+
+    def __deepcopy__(self, memo):
+        # Terrain and integer elevations are normalized to tuples at creation.
+        # Replacing the forest never changes an existing frozenset. Keep the
+        # sparse structure overlays and any additional state branch-local.
+        other = object.__new__(type(self))
+        memo[id(self)] = other
+        for layer in (self.rows, self.heights, self.forest):
+            memo[id(layer)] = layer
+        other.__dict__ = deepcopy(self.__dict__, memo)
+        return other
 
     @classmethod
     def plain(cls, width, height, *, water_y=None):
