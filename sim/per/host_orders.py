@@ -28,15 +28,29 @@ class Orders:
         resource_only = (not self.catalog.object_ids(code) and
                          (code in NODE_CODES or any(900+row["class_id"] == code
                                                     for row in self.catalog.resources.values())))
+        # Test coverage before type: only an object on this tile may resolve
+        # the code, so an unknown id is reported there and nowhere else.
         for handle, obj in self.objects.items():
             if isinstance(obj, Node):
-                if tile(obj.pos) == pos and (code == -1 or code in self.object_type(obj)):
+                if tile(obj.pos) != pos:
+                    continue
+                if code == -1 or code in self.object_type(obj):
                     return handle
+                if not resource_only:
+                    # An unresolved id cannot be ruled out on an occupied tile.
+                    self.names_for(f, code)
                 continue
-            if resource_only or not self.matches(f, obj, code):
+            if resource_only:
                 continue
             spec = self.bank.public_types[obj.kind]
-            if tile(obj.pos) == pos or (spec.footprint and pos in self.grid.footprint(obj.pos, spec.dimensions)):
+            if spec.footprint:
+                # Bounds of Grid.footprint, without listing its cells.
+                width, height = spec.dimensions
+                covers = (0 <= pos[0] - obj.pos[0] + width/2 < width and
+                          0 <= pos[1] - obj.pos[1] + height/2 < height)
+            else:
+                covers = tile(obj.pos) == pos
+            if covers and self.matches(f, obj, code):
                 return handle
         return -1
 
