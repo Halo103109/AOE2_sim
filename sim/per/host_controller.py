@@ -2,19 +2,63 @@
 from __future__ import annotations
 
 from copy import copy, deepcopy
+from dataclasses import fields
+from operator import attrgetter
 
+from .. import model
+from ..aid import AidView
+from ..exchange import Quote
 from ..match import openings
 from ..model import View
+from ..objectives import ObjectiveView, RelicView, SiteView
+from ..relations import RelationView
+from ..rules import Spec, Tech
 from ..settlement import Governor
 from .bindings import Seat
 from .controller import Scan, public_seat
 from .host_loader import Script
-from .host_catalog import Catalog, LABOR
+from .host_catalog import _ATOMS, Catalog, LABOR, private_copy
 from .host_services import Services
 from .host_groups import GROUP_CONSTANTS
 from .host_accounting import decisions
 from .host_scenario import symbols
 from .host_vm import Machine
+
+
+# Frozen, slotted observation records. Exact types only: a subclass may add state.
+_RECORDS = {kind: attrgetter(*(f.name for f in fields(kind))) for kind in (
+    model.View, model.SystemsView, model.LivestockView, model.IncomingView,
+    model.LivestockIncomingView, model.ThreatView, model.LivestockThreatView,
+    model.ReactionView, model.LivestockReactionView,
+    model.Own, model.ProjectileOwn, model.StanceOwn, model.StanceProjectileOwn,
+    model.Order, model.Tribute, model.Contact,
+    RelationView, AidView, ObjectiveView, SiteView, RelicView)}
+_ROWS = frozenset({tuple, frozenset, Quote})
+_ENTRIES = _ATOMS | {Spec, Tech}
+
+
+def deeply_immutable(value):
+    """Whether every value reachable from an observation is known to be immutable.
+
+    An annotation does not prove this: a caller can build a View around a list.
+    Unknown types answer False, so the caller must make a private copy.
+    """
+    layer = (value,)
+    while layer:
+        below = []
+        for item in layer:
+            kind = type(item)
+            if kind in _ATOMS:
+                continue
+            read = _RECORDS.get(kind)
+            if read is not None:
+                below += read(item)
+            elif kind not in _ROWS:
+                return False
+            elif not _ATOMS.issuperset(map(type, item)):
+                below += item
+        layer = below
+    return True
 
 
 class HostController:
@@ -68,14 +112,21 @@ class HostController:
         self.reset()
 
     def __deepcopy__(self, memo):
-        # Types and technologies in a derived profile are frozen Specs. Copy
-        # the six containers, keeping mutable state (including the VM) private.
+        # Keep every mutable value (including the VM) private. The shortcuts
+        # below share or bulk-copy only what they have checked on this copy.
         other = object.__new__(type(self))
         memo[id(self)] = other
         # Large, flat tuple of rule indices, replaced after each scan.
         memo[id(self.fired)] = self.fired
+        if self.last_view is not None and deeply_immutable(self.last_view):
+            memo.setdefault(id(self.last_view), self.last_view)
+        # Nested settings. Governor.config stays an alias into its own book.
+        private_copy(self.support.book, memo)
         if self._profile is not None:
-            memo[id(self._profile)] = tuple(copy(part) for part in self._profile)
+            # Types and technologies in a derived profile are frozen Specs.
+            memo[id(self._profile)] = tuple(
+                copy(part) if type(part) is dict and _ENTRIES.issuperset(map(type, part.values()))
+                else private_copy(part, memo) for part in self._profile)
         other.__dict__ = deepcopy(self.__dict__, memo)
         return other
 

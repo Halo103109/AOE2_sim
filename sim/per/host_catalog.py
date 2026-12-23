@@ -214,17 +214,53 @@ CONSTANTS = {
 }
 
 
+_ATOMS = frozenset({int, str, float, bool, type(None)})
+
+
+def private_copy(value, memo):
+    """deepcopy for plain tables, with a shorter path for exact built-in types.
+
+    Every dict and list is copied at once, at every depth, and recorded in memo
+    so that aliases stay aliases. Only values proven to consist of atoms are
+    copied in bulk. Anything else goes through deepcopy itself.
+    """
+    kind = type(value)
+    if kind in _ATOMS:
+        return value
+    known = memo.get(id(value))
+    if known is not None:
+        return known
+    if kind is dict and _ATOMS.issuperset(map(type, value)):
+        if _ATOMS.issuperset(map(type, value.values())):
+            out = memo[id(value)] = value.copy()
+            return out
+        out = memo[id(value)] = {}
+        for key, item in value.items():
+            out[key] = item if type(item) in _ATOMS else private_copy(item, memo)
+        return out
+    if kind is list:
+        out = memo[id(value)] = []
+        for item in value:
+            out.append(item if type(item) in _ATOMS else private_copy(item, memo))
+        return out
+    if kind is tuple and _ATOMS.issuperset(map(type, value)):
+        return value
+    return deepcopy(value, memo)
+
+
 class Catalog:
     """Optional, explicit object/tech bindings for a local sim.catalog.index.v1."""
 
     def __deepcopy__(self, memo):
-        # Only these validated lookup tables have scalar or tuple-of-int values.
-        # Keep editable tables separate even on a manual Match fork.
+        # Tables stay editable and separate even on a manual Match fork,
+        # including rows and values inserted by hand after construction.
         other = object.__new__(type(self))
         memo[id(self)] = other
         for table in (self.objects, self.techs, self.lines, self.classes, self.ids,
-                      self.frame_delays, self.hero_flags, self.constants, self.base, self._class_ids):
-            memo[id(table)] = table.copy()
+                      self.frame_delays, self.hero_flags, self.blast, self.constants,
+                      self.civilizations, self.unique, self.resources, self.research_gates,
+                      self.base, self._class_ids):
+            private_copy(table, memo)
         other.__dict__ = deepcopy(self.__dict__, memo)
         return other
 
