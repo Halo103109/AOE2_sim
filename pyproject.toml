@@ -4,21 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aoe2-sim"
-version = "0.6.10"
+version = "0.7.0"
 description = "Standalone offline RTS simulator for arena battles and multi-seat matches"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
 dependencies = []
 
+[project.optional-dependencies]
+studio = ["aiohttp>=3.12,<4"]
+
 [project.scripts]
 aoe2-sim = "sim.__main__:main"
 aoe2-sim-viewer = "sim.viewer.__main__:main"
+aoe2-sim-studio = "sim.studio.__main__:main"
 
 [tool.setuptools]
-packages = ["sim", "sim.native", "sim.per", "sim.session", "sim.viewer"]
+packages = ["sim", "sim.native", "sim.per", "sim.session", "sim.viewer", "sim.studio"]
 include-package-data = false
 
 [tool.setuptools.package-data]
 sim = ["*.json", "examples/*.json"]
 "sim.viewer" = ["*.html", "*.css", "*.js"]
+"sim.studio" = ["static/*.html", "static/*.css", "static/*.js", "static/*.txt"]

@@ -1992,7 +1992,12 @@ def main(argv=None) -> int:
     try:
         if args.output and args.output.exists():
             raise FileExistsError(f"output path already exists: {args.output}")
+        from .converted import configured
+        original = getattr(args, "file", None)
+        configured("match" if args.command == "skirmish" else args.command, args)
         result = _run_cli(args)
+        if original is not None and args.command == "scenario":
+            result["source"]["file"] = str(original)
         payload = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
         cli_output.emit(args, "timeout", payload)
         return 0

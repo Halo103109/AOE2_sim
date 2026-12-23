@@ -1,0 +1,77 @@
+import {useEffect,useRef,useState} from 'react'
+import {Catalog, Frame, Live, Replay} from './model'
+
+type Request = {resolve:(data:Live|null)=>void;reject:(err:Error)=>void;timeout:number}
+async function request<T>(path:string):Promise<T>{
+  const res=await fetch(path,{cache:'no-store'})
+  if(!res.ok)throw Error('读取失败 · '+res.status)
+  return res.json()
+}
+export const listReplays=()=>request<string[]>('/api/replays')
+export const readReplay=(name:string)=>request<Replay>('/api/replays/'+encodeURIComponent(name))
+
+export function useStudio(alert:(msg:string)=>void){
+  const [catalog,setCatalog]=useState<{match:Catalog;arena:Catalog}>()
+  const [live,setLive]=useState<Live|null>(null), [ready,setReady]=useState(false)
+  const history=useRef<Frame[]>([]),ws=useRef<WebSocket>(), state=useRef<Live|null>(null)
+  const tasks=useRef(new Map<number,Request>()), seq=useRef(0)
+  useEffect(()=>{
+    let closed=false, retry=0, failed=0
+    function connect(){
+      if(closed)return
+      const socket=ws.current=new WebSocket('ws://'+location.host+'/control')
+      socket.onmessage=(event)=>{
+        const msg=JSON.parse(event.data)
+        const pending=tasks.current.get(msg.ack)
+        if(pending){clearTimeout(pending.timeout);tasks.current.delete(msg.ack)}
+        if(msg.type==='error'){
+          if(pending)pending.reject(Error(msg.message))
+          else alert(msg.message)
+          return
+        }
+        failed=0;setReady(true)
+        if(msg.type==='ready'){
+          history.current=[];setLive(null);state.current=null;pending?.resolve(null)
+        }else if(msg.type==='state'){
+          const old=state.current
+          const next:Live={...old,...msg,meta:msg.meta||old?.meta}
+          if(!next.meta)return
+          if(msg.meta||old?.seat!==next.seat)history.current=[]
+          const frames=history.current
+          if(frames.length&&frames[frames.length-1].tick===next.frame.tick)frames.pop()
+          frames.push(next.frame)
+          if(frames.length>Math.min(1800,Math.max(80,Math.floor(180000/Math.max(1,next.frame.units.length)))))frames.shift()
+          state.current=next;setLive(next);pending?.resolve(next)
+        }
+      }
+      socket.onclose=()=>{
+        if(closed)return
+        setReady(false)
+        for(const t of tasks.current.values()){clearTimeout(t.timeout);t.reject(Error('控制连接已中断'))}
+        tasks.current.clear()
+        if(++failed===2)alert('正在重连本机服务，请确认没有另一个控制页面。')
+        retry=window.setTimeout(connect,Math.min(5000,1000+failed*500))
+      }
+    }
+    request<{match:Catalog;arena:Catalog}>('/api/catalog').then(c=>{if(!closed){setCatalog(c);connect()}}).catch(e=>alert(e.message))
+    return ()=>{closed=true;clearTimeout(retry);ws.current?.close()}
+  },[])
+  function send(op:string,data:Record<string,unknown>={}):Promise<Live|null>{
+    return new Promise((resolve,reject)=>{
+      const socket=ws.current
+      if(!socket||socket.readyState!==WebSocket.OPEN||!ready)return reject(Error('请等待本机服务连接'))
+      const id=++seq.current
+      const timeout=window.setTimeout(()=>{tasks.current.delete(id);reject(Error('服务仍在处理，请稍候'))},60000)
+      tasks.current.set(id,{resolve,reject,timeout})
+      socket.send(JSON.stringify({id,op,...data}))
+    })
+  }
+  return {live,ready,catalog,history,send}
+}
+
+export function saveFile(value:unknown, filename:string){
+  const url=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'}))
+  const a=document.createElement('a')
+  a.href=url;a.download=filename;a.click()
+  window.setTimeout(()=>URL.revokeObjectURL(url),5000)
+}

@@ -224,7 +224,7 @@ def _parse_config(config, rules, rotation_override=None, limits=None):
         raise TypeError("limits must be a Limits instance")
     if not isinstance(config, dict):
         raise ValueError("armies config must be a dict")
-    allowed = {"schema", "map", "seats", "limit_s", "hz", "interval", "jitter", "rotation", "victory"}
+    allowed = {"schema", "map", "seats", "limit_s", "hz", "interval", "jitter", "rotation", "victory", "systems"}
     unknown = set(config) - allowed
     if unknown:
         raise ValueError(f"unknown config options: {sorted(unknown)}")
@@ -254,7 +254,7 @@ def _parse_config(config, rules, rotation_override=None, limits=None):
     if limits is not None and len(raw_seats) > limits.entities:
         raise ReplayError("armies exceeds entity budget")
     total_entities = len(raw_seats)
-    seat_allowed = {"id", "team", "age", "techs", "tactic", "roster", "units", "pos", "formation"}
+    seat_allowed = {"id", "team", "age", "techs", "tactic", "roster", "units", "pos", "formation", "civ"}
     seats = []
     seen_ids = set()
     media = set()
@@ -274,6 +274,9 @@ def _parse_config(config, rules, rotation_override=None, limits=None):
         if team is not None:
             team = integer(team)
         age = integer(row.get("age", 4), 1)
+        civ = row.get("civ", "")
+        if not isinstance(civ, str) or (civ and civ not in rules.civilizations):
+            raise ValueError(f"unknown army civilization {civ!r}")
         raw_techs = row.get("techs", ())
         if not isinstance(raw_techs, (list, tuple)) or not all(isinstance(t, str) and t for t in raw_techs):
             raise ValueError("techs must be a list of technology names")
@@ -325,6 +328,7 @@ def _parse_config(config, rules, rotation_override=None, limits=None):
                 id=sid,
                 team=team,
                 age=age,
+                civ=civ,
                 techs=techs,
                 tactic=tactic,
                 roster=roster,
@@ -408,6 +412,7 @@ def _parse_config(config, rules, rotation_override=None, limits=None):
         rotation=rotation,
         victory=victory,
         media=frozenset(media),
+        systems=config.get("systems"),
     )
 
 
@@ -429,6 +434,8 @@ def _export_config(parsed):
             techs=list(s["techs"]),
             tactic=s["tactic"],
         )
+        if s["civ"]:
+            row["civ"] = s["civ"]
         if s["roster"]:
             row["roster"] = [[k, n] for k, n in s["roster"]]
         if s["units"]:
@@ -467,6 +474,7 @@ def _export_config(parsed):
         jitter=parsed["jitter"],
         rotation=parsed["rotation"],
         victory=parsed["victory"],
+        **({"systems": deepcopy(parsed["systems"])} if parsed["systems"] is not None else {}),
     )
 
 
@@ -1249,7 +1257,8 @@ def _setup_internal(
         f0 = 1 if ax <= cx else -1
         facing0_by_id[sid] = f0
         facing = -f0 if reverse else f0
-        slots.append(Slot(sid, team=s["team"], age=s["age"], techs=s["techs"], facing=facing))
+        slots.append(Slot(sid, team=s["team"], age=s["age"], civ=s["civ"],
+                          techs=s["techs"], facing=facing))
 
     grid_rows = tuple(row[::-1] for row in grid0.rows) if reverse else grid0.rows
     world_grid = Grid(grid_rows)
@@ -1262,6 +1271,7 @@ def _setup_internal(
         limit_s=parsed["limit_s"],
         victory=parsed["victory"],
         trace=trace,
+        systems=parsed["systems"],
     )
 
     # Plan all spawns in canonical (reverse=False) frame so reverse=True is bit-exact.
@@ -1649,7 +1659,11 @@ def main(argv=None):
         if args.output and args.output.exists():
             raise FileExistsError(args.output)
         cfg = load(args.config)
-        rules = Rules.load(args.rules) if args.rules else Rules.load()
+        from .converted import apply_systems, configured
+        profile = configured("arena", args)
+        if profile:
+            cfg = apply_systems(cfg, profile)
+        rules = profile.rules if profile else Rules.load(args.rules)
         sweep = args.pairs is not None or args.rotations
         if sweep:
             if args.trace:

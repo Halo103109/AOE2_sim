@@ -1,0 +1,96 @@
+"""Trusted local package registry. HTTP clients can only select registered keys."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+
+from ..per.host_catalog import Catalog
+from ..per.host_controller import for_match
+from ..per.host_map import SIZES, TYPE_TAGS
+from ..per.host_scenario import load_for_match
+from ..per.sources import Archive, Directory
+from .scenes import fields
+
+
+@dataclass(frozen=True)
+class LocalAI:
+    label: str
+    source: object
+    entry: str
+    per_root: str = ""
+    xs_root: str = ""
+    defines: tuple = ("de-available", "random-map", "conquest")
+    approximate: bool = False
+    gather: bool = False
+    catalog: object = None
+    civ: str = ""
+    playable: tuple = ()
+
+    def bind(self, cfg, owner, difficulty, rules, **settings):
+        selected = (cfg.civs[owner-1] if cfg.civs else "") or self.civ
+        if self.playable and selected not in self.playable:
+            raise ValueError(f"{self.label} 需要已核验特色单位和科技编号的文明")
+        name = "standard-difficulty" if difficulty == "standard" else difficulty
+        defines = [*self.defines, "difficulty-" + name]
+        # These are declared compatibility presets. The actual map is always sim.match's.
+        if not TYPE_TAGS.keys() & set(defines):
+            defines.append({"open": "arabia-map", "coast": "coastal-map", "islands": "islands-map"}[cfg.terrain])
+        if not SIZES.keys() & set(defines):
+            n = len(cfg.teams)
+            defines.append("tiny-map" if n <= 2 else "small-map" if n <= 4 else
+                           "medium-map" if n <= 6 else "normal-map" if n <= 8 else "large-map")
+        if not any(d.endswith("-resources-start") for d in defines):
+            defines.append("low-resources-start")
+        script = load_for_match(self.source, self.entry, cfg, owner, defines=defines,
+                                per_root=self.per_root, xs_root=self.xs_root, civ=self.civ)
+        ai = for_match(script, cfg, owner, catalog=self.catalog or Catalog(rules=rules),
+                       allow_approximate=self.approximate, auto_gather=self.gather,
+                       civ=self.civ, **settings)
+        identity = dict(label=self.label, digest=script.digest, defines=sorted(script.defines),
+                        rules=len(script.rules), approximate=self.approximate, gather=self.gather)
+        return ai, cfg.hz, identity
+
+
+def registry(path, catalog=None, labels=()):
+    if not path:
+        return {}
+    path = Path(path)
+    doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(doc, dict):
+        raise ValueError("expected an object of local PER packages")
+    if doc and not catalog:
+        raise ValueError("本机脚本需要联合转换档的对象索引")
+    scripts = {}
+    for key, data in doc.items():
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", key) or key == "builtin":
+            raise ValueError("invalid package key")
+        fields(data, "label root entry per_root xs_root defines approximate gather sha256 civ require_civ")
+        if not all(isinstance(data.get(k), str) and data[k] for k in ("root", "label", "entry")):
+            raise ValueError("a package requires root, label and entry")
+        if any(type(data.get(k, False)) is not bool for k in ("approximate", "gather", "require_civ")):
+            raise ValueError("invalid script options")
+        if not all(isinstance(data.get(k, ""), str) for k in ("xs_root", "per_root", "civ")):
+            raise ValueError("invalid local script root or civilization")
+        spec = data.copy()
+        if spec.pop("require_civ", False):
+            if not labels:
+                raise ValueError("该脚本需转换档的 civilizations.json，请补齐文明编号或使用 --builtin-only")
+            spec["playable"] = tuple(labels)
+        base = path.parent / spec.pop("root")
+        sha = spec.pop("sha256", None)
+        if base.is_dir():
+            if sha is not None:
+                raise ValueError("only archives can be pinned by sha256")
+            source = Directory(base)
+        else:
+            source = Archive(base, sha256=sha)
+        if "defines" in spec:
+            defs = spec["defines"]
+            if (not isinstance(defs, list) or any(not isinstance(d, str) or
+                    d.lower().startswith("difficulty-") for d in defs)):
+                raise ValueError("select difficulty in the lobby")
+            spec["defines"] = tuple(defs)
+        scripts[key] = LocalAI(source=source, catalog=catalog, **spec)
+    return scripts

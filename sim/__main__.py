@@ -148,6 +148,8 @@ def main(argv=None):
     try:
         if args.output and args.output.exists():
             raise FileExistsError(args.output)
+        from .converted import configured
+        configured("match" if args.command == "list" else args.command, args)
         result = execute(args)
         out = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
         if args.command == "list" and not args.output and args.data_dir is None:

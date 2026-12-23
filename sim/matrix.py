@@ -310,7 +310,7 @@ def _geometry_signature(mode, config):
     return {"mode": mode, **{k: config[k] for k in keys}}
 
 
-def build_plan(spec, *, book=None):
+def build_plan(spec, *, book=None, systems=None):
     """Expand a sim.matrix.v1 spec into paired groups and sim.batch.v1 jobs."""
     _check_keys(spec, _TOP_KEYS, "matrix spec")
     if spec.get("schema") != "sim.matrix.v1":
@@ -487,6 +487,8 @@ def build_plan(spec, *, book=None):
                         }
                         if mode == "match" and book_copy is not None:
                             job["book"] = deepcopy(book_copy)
+                        if mode == "arena" and systems is not None:
+                            job["config"] = dict(job["config"], systems=deepcopy(systems))
                         jobs.append(job)
                         variants.append({
                             "job_id": job_id,
@@ -967,9 +969,12 @@ def main(argv=None):
 
     args = cli.parse_args(argv)
     try:
+        from . import converted
+        pair = converted.configured("match", args) if args.command in ("plan", "run") else None
+        arena = converted.load("arena") if pair else None
         if args.command == "plan":
             book = _read_json(args.openings) if args.openings else None
-            plan = build_plan(_read_json(args.file), book=book)
+            plan = build_plan(_read_json(args.file), book=book, systems=arena.options if arena else None)
             if args.batch_output:
                 _write_new_json(args.batch_output, batch_document(plan))
             if args.output:
@@ -990,8 +995,18 @@ def main(argv=None):
         if args.command == "run":
             book = _read_json(args.openings) if args.openings else None
             profiles = _parse_profile_flags(args.profile)
+            spec = _read_json(args.file)
+            if pair:
+                profiles = converted.named_profiles(profiles)
+                if spec.get("schema") == "sim.matrix.v1":
+                    spec = build_plan(spec, book=book, systems=arena.options)
+                else:
+                    validate_plan(spec)
+                    if converted.bind_jobs(spec["jobs"], pair, arena) != spec["jobs"]:
+                        raise ValueError("该冻结计划没有绑定当前转换档的配套机制，请重新生成计划")
+                book = None
             report = run_matrix(
-                _read_json(args.file),
+                spec,
                 workers=args.workers,
                 rules=args.rules,
                 profiles=profiles,

@@ -1,0 +1,192 @@
+"""Translate the Studio form into native skirmish or multi-army inputs."""
+from __future__ import annotations
+
+from collections import defaultdict
+from copy import deepcopy
+from dataclasses import dataclass
+from math import isfinite
+import re
+
+from .. import armies, match
+from ..converted import Converted, verified
+from ..session import Limits
+
+# Only the decision interval changes for built-in economy governors.
+# PER packages instead receive their actual load-time difficulty symbol.
+DIFFICULTIES = {
+    "easiest": ("最简单", 10), "standard": ("标准", 6), "moderate": ("中等", 3),
+    "hard": ("困难", 2), "hardest": ("极难", 1.5), "extreme": ("极限", 1),
+}
+COLORS = ("#54a8ff", "#ef6255", "#44c795", "#e6bb58", "#b195fa", "#ef8ac3",
+          "#63d7dd", "#eb9354")
+BUDGET = Limits(entities=4096, cells=250_000, ticks=120_000, frames=60_000)
+
+
+def integer(n, lo, hi, label):
+    if type(n) is not int or not lo <= n <= hi:
+        raise ValueError(f"{label}应为 {lo} 至 {hi} 的整数")
+    return n
+
+
+def choice(value, valid, label):
+    if not isinstance(value, str) or value not in valid:
+        raise ValueError(f"不支持的{label} {value!r}")
+    return value
+
+
+def fields(obj, allowed):
+    if not isinstance(obj, dict) or obj.keys() - set(allowed.split()):
+        raise ValueError("场景包含未知字段或对象类型错误")
+
+
+def point(coords):
+    if (not isinstance(coords, list) or len(coords) != 2
+            or any(type(c) not in (int, float) or abs(c) > 4096 or not isfinite(c) for c in coords)):
+        raise ValueError("单位坐标无效")
+    return tuple(coords)
+
+
+@dataclass
+class Scenario:
+    source: dict
+    mode: str
+    seats: list
+    seed: int
+    reverse: bool
+    world: object
+    controllers: dict
+    periods: dict
+    scripts: dict
+    configuration: object
+
+
+def _seats(config, rules, book, scripts):
+    seats = config.get("seats")
+    if not isinstance(seats, list) or not 2 <= len(seats) <= 32:
+        raise ValueError("每局需要 2 至 32 个席位")
+    for index, seat in enumerate(seats):
+        fields(seat, "name color team age civ tactic formation techs strategy difficulty ai")
+        name = seat.setdefault("name", f"玩家 {index + 1}")
+        if not isinstance(name, str) or not name.strip() or len(name) > 32:
+            raise ValueError("玩家名称长度应为 1 至 32 个字符")
+        color = seat.setdefault("color", COLORS[index % len(COLORS)])
+        if not isinstance(color, str) or not re.fullmatch("#[0-9a-fA-F]{6}", color):
+            raise ValueError("请选择有效的玩家颜色")
+        if seat.setdefault("team", None) is not None:
+            integer(seat["team"], 1, 32, "队伍编号")
+        integer(seat.setdefault("age", 4 if config["mode"] == "arena" else 1), 1, 4, "时代")
+        choice(seat.setdefault("civ", ""), ["", *rules.civilizations], "文明")
+        if config["mode"] == "arena":
+            if seat.get("ai", "builtin") != "builtin":
+                raise ValueError("自由布兵使用战术控制器，完整经济脚本只可用于常规对局")
+            choice(seat.setdefault("tactic", "charge"), armies.TACTICS, "战术")
+            choice(seat.setdefault("formation", ""), ("", "line", "box", "column",
+                                                     "staggered", "spread", "flank"), "阵型")
+            techs = seat.setdefault("techs", [])
+            if not isinstance(techs, list) or not all(isinstance(t, str) for t in techs):
+                raise ValueError("科技列表格式错误")
+        else:
+            choice(seat.setdefault("ai", "builtin"), ["builtin", *scripts], "控制器")
+            if seat["ai"] != "builtin":
+                valid = getattr(scripts[seat["ai"]], "playable", ())
+                if valid and seat["civ"] not in valid:
+                    raise ValueError(f"席位 {index + 1} · 请选择已核验特色单位和科技编号的文明")
+            choice(seat.setdefault("difficulty", "moderate"), DIFFICULTIES, "难度")
+            choice(seat.setdefault("strategy", book["default"]), book["plans"], "策略")
+    if len({s["team"] if s["team"] else -i for i, s in enumerate(seats, 1)}) < 2:
+        raise ValueError("至少需要两个敌对阵营")
+    return seats
+
+
+def _arena(cfg, seats, rules, seed, rev, duration, systems):
+    rows = cfg.get("rows")
+    if (not isinstance(rows, list) or not 8 <= len(rows) <= 128
+            or not isinstance(rows[0], str) or not 8 <= len(rows[0]) <= 192
+            or any(not isinstance(s, str) or len(s) != len(rows[0])
+                   or set(s) - set(".#~") for s in rows)):
+        raise ValueError("战场网格无效")
+    units = cfg.get("units")
+    if not isinstance(units, list) or not 2 <= len(units) <= 1500:
+        raise ValueError("请放置 2 至 1500 个对象")
+    by_owner = defaultdict(list)
+    for unit in units:
+        fields(unit, "owner kind pos hp garrison")
+        owner = integer(unit.get("owner"), 1, len(seats), "单位所属席位")
+        kind = choice(unit.get("kind"), rules.types, "单位")
+        record = dict(kind=kind, pos=list(point(unit.get("pos"))))
+        for field in ("hp", "garrison"):
+            if field in unit:
+                record[field] = integer(unit[field], int(field == "hp"), 1_000_000, field)
+        by_owner[owner].append(record)
+    players = []
+    for k, seat in enumerate(seats, 1):
+        if not by_owner[k]:
+            raise ValueError(f"请先为 {seat['name']} 放置单位")
+        player = dict(id=k, team=seat["team"], age=seat["age"], civ=seat["civ"],
+                      units=by_owner[k], techs=seat["techs"], tactic=seat["tactic"])
+        if seat["formation"]:
+            player["formation"] = seat["formation"]
+        players.append(player)
+    victory = choice(cfg.get("victory", "last_standing"), armies.VICTORIES, "胜利条件")
+    settings = dict(map={"terrain": "custom", "rows": rows}, seats=players,
+                    hz=4, limit_s=duration, interval=1, victory=victory, systems=systems)
+    world, controllers = armies.setup(settings, seed=seed, rules=rules, reverse=rev, limits=BUDGET)
+    return Scenario(cfg, "arena", seats, seed, rev, world, controllers,
+                    {i: world.hz for i in world.players}, {}, settings)
+
+
+def build(config, profile: Converted, *, scripts=None, preview=False):
+    """Create a complete candidate before replacing the current local battle."""
+    fields(config, "version mode seed reverse limit_s seats rows units victory terrain spacing cap stock")
+    cfg = deepcopy(config)
+    integer(cfg.get("version", 1), 1, 1, "版本")
+    mode = choice(cfg.get("mode"), ("match", "arena"), "模式")
+    seed = integer(cfg.get("seed", 771), 0, 2**31 - 1, "种子")
+    duration = integer(cfg.get("limit_s", 300 if mode == "arena" else 3000), 1, 14400, "对局秒数")
+    reverse = cfg.get("reverse", False)
+    if type(reverse) is not bool:
+        raise ValueError("镜像选项无效")
+    rules = profile.rules
+    verified(mode, rules, profile.options)
+    scripts = scripts or {}
+    book = profile.options if mode == "match" else None
+    seats = _seats(cfg, rules, book, scripts)
+    if mode == "arena":
+        if preview:
+            raise ValueError("只能预览常规对局地图")
+        return _arena(cfg, seats, rules, seed, reverse, duration, profile.options)
+    if cfg.get("victory", "conquest") != "conquest":
+        raise ValueError("常规对局使用征服胜利")
+    terrain = choice(cfg.get("terrain", "open"), match.TERRAINS, "地图")
+    stock = cfg.get("stock")
+    if stock is not None and (not isinstance(stock, list) or len(stock) != 4 or
+                              any(type(n) is not int or not 0 <= n <= 99999 for n in stock)):
+        raise ValueError("初始资源应包含食物、木材、黄金、石料")
+    settings = match.Match(teams=tuple(s["team"] for s in seats),
+                           strategies=tuple(s["strategy"] for s in seats),
+                           civs=tuple(s["civ"] for s in seats),
+                           ages=tuple(s["age"] for s in seats),
+                           terrain=terrain, limit_s=duration, stock=stock,
+                           spacing=integer(cfg.get("spacing", 36), 25, 80, "出生间距"),
+                           cap=integer(cfg.get("cap", 100), 5, 500, "人口上限"),
+                           interval=3, hz=2)
+    world, controllers = match.setup(settings, seed=seed, rules=rules, book=book, reverse=reverse)
+    BUDGET.grid(world.grid.width, world.grid.height)
+    if preview:
+        # Use the exact starting world. Never bind or run a local script during configuration.
+        from ..viewer import frame
+        view = frame(world, None)["views"]["ref"]
+        return dict(rows=list(world.grid.rows), forest=view.get("forest", []),
+                    resources=[(n["kind"], n["pos"]) for n in view["nodes"]],
+                    spawns=[(u["owner"], u["pos"]) for u in view["units"] if u["kind"] == book["base"]],
+                    rules=rules.fingerprint)
+    periods, identities = {}, {}
+    for k, seat in enumerate(seats, 1):
+        if seat["ai"] == "builtin":
+            periods[k] = int(DIFFICULTIES[seat["difficulty"]][1] * world.hz)
+        else:
+            loaded = scripts[seat["ai"]].bind(settings, k, seat["difficulty"], rules,
+                                               seed=seed, reverse=reverse, book=book)
+            controllers[k], periods[k], identities[k] = loaded
+    return Scenario(cfg, mode, seats, seed, reverse, world, controllers,
+                    periods, identities, settings)

@@ -1,0 +1,163 @@
+import React,{ReactNode,useEffect,useState} from 'react'
+import { Plus, Minus, X, ChevronDown, Trash2, Shuffle, Dices, RotateCcw, Check, Swords, Hourglass, UsersRound, Settings2 } from 'lucide-react'
+import {MapPreview} from './MapPreview'
+import {ages,tactics,formations,Mode,Seat,Setup,Catalog,colors,seat,preset} from './model'
+
+export function Modal({title,close,children,wide=false}:{title:string;close:()=>void;children:ReactNode;wide?:boolean}){
+  useEffect(()=>{
+    const f=(e:KeyboardEvent)=>{if(e.key==='Escape')close()}
+    window.addEventListener('keydown',f)
+    return ()=>window.removeEventListener('keydown',f)
+  },[close])
+  return <div className="shade" onMouseDown={e=>{if(e.target===e.currentTarget)close()}}>
+    <section aria-modal="true" role="dialog" aria-label={title} className={'dialog'+(wide?' wide':'')}>
+      <header><h2>{title}</h2><button className="icon" title="关闭" onClick={close}><X/></button></header>
+      {children}
+    </section></div>
+}
+export function Numeric({value,onChange,min=0,max=99999,step=1,label,arrows=false}:{value:number;onChange:(n:number)=>void;min?:number;max?:number;step?:number;label:string;arrows?:boolean}){
+  const [val,write]=useState(String(value))
+  useEffect(()=>write(String(value)),[value])
+  const set=(n:number)=>{const next=Number.isFinite(n)?Math.min(max,Math.max(min,Math.round(n))):value;onChange(next);write(String(next))}
+  return <div className={'number'+(arrows?' arrows':'')}>
+    {arrows&&<button title={'减少'+label} disabled={value<=min} onClick={()=>set(value-step)}><Minus/></button>}
+    <input type="number" inputMode="numeric" aria-label={label} value={val} min={min} max={max} step={step}
+      onChange={e=>write(e.target.value)} onBlur={()=>set(val===''?value:Number(val))}
+      onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}}/>
+    {arrows&&<button title={'增加'+label} disabled={value>=max} onClick={()=>set(value+step)}><Plus/></button>}
+  </div>
+}
+export function Pick({value,options,onChange,label,disabled=false}:{value:string;options:Record<string,string>;onChange:(v:string)=>void;label:string;disabled?:boolean}){
+  return <div className="pick"><select aria-label={label} disabled={disabled} value={value} onChange={e=>onChange(e.target.value)}>
+    {Object.entries(options).map(([v,t])=><option value={v} key={v}>{t}</option>)}
+  </select><ChevronDown size={14}/></div>
+}
+export const options=(items:{kind:string;label:string}[])=>Object.fromEntries(items.map(u=>[u.kind,u.label]))
+const ageOptions=Object.fromEntries(ages.map((v,i)=>[i+1,v]))
+const teams=Object.fromEntries([['free','独立'],...Array.from({length:32},(_,i)=>[String(i+1),'队伍 '+(i+1)])])
+export function Seed({cfg,change}:{cfg:Setup;change:(s:Setup)=>void}){
+  return <div className="seed"><Numeric label="随机种子" value={cfg.seed} max={2147483647} onChange={seed=>change({...cfg,seed})}/><button className="icon" title="更换种子" onClick={()=>change({...cfg,seed:Math.floor(Math.random()*10000000)})}><Dices/></button></div>
+}
+export function fieldSeat(cfg:Setup,index:number,patch:Partial<Seat>){
+  return {...cfg,seats:cfg.seats.map((s,i)=>i===index?{...s,...patch}:s)}
+}
+export function withoutSeat(cfg:Setup,index:number){
+  return {...cfg,seats:cfg.seats.filter((_,i)=>i!==index),
+    units:cfg.units.filter(u=>u.owner!==index+1).map(u=>u.owner>index+1?{...u,owner:u.owner-1}:u)}
+}
+function Faction({s,onChange}:{s:Seat;onChange:(patch:Partial<Seat>)=>void}){
+  return <div className="factionInput"><label style={{background:s.color}} title="阵营颜色"><input aria-label="阵营颜色" type="color" value={s.color} onChange={e=>onChange({color:e.target.value})}/></label>
+    <input aria-label="阵营名称" type="text" value={s.name} maxLength={32} onChange={e=>onChange({name:e.target.value})}/></div>
+}
+export function ArmySettings({cfg,owner,catalog,close,apply}:{cfg:Setup;owner:number;catalog:Catalog;close:()=>void;apply:(next:Setup,n:number)=>void}){
+  const [draft,change]=useState(cfg),[index,choose]=useState(owner-1)
+  const s=draft.seats[index]
+  function update(p:Partial<Seat>){change(fieldSeat(draft,index,p))}
+  function append(){const n=draft.seats.length;change({...draft,seats:[...draft.seats,seat(n)]});choose(n)}
+  return <Modal title="阵营与科技" close={close}>
+    <div className="tabs armyTabs">
+      {draft.seats.map((item,i)=><button className={index===i?'active':''} key={i} onClick={()=>choose(i)}><i style={{background:item.color}}/>{item.name||'玩家'}</button>)}
+      <button disabled={draft.seats.length>=32} onClick={append}><Plus/>添加阵营</button>
+    </div>
+    <div className="pairs">
+      <label>颜色与名称<Faction s={s} onChange={update}/></label>
+      <label>外交关系<Pick label="队伍" value={String(s.team??'free')} options={teams} onChange={v=>update({team:v==='free'?null:+v})}/></label>
+      <label>文明<Pick label="文明" value={s.civ} options={{'':'通用',...options(catalog.civs)}} onChange={civ=>update({civ})}/></label>
+      <label>时代<Pick label="时代" value={String(s.age)} options={ageOptions} onChange={v=>update({age:+v})}/></label>
+      <label>作战策略<Pick label="作战策略" value={s.tactic} options={tactics} onChange={tactic=>update({tactic})}/></label>
+      <label>行军阵型<Pick label="行军阵型" value={s.formation} options={formations} onChange={formation=>update({formation})}/></label>
+    </div>
+    <h3 className="subhead">已研究科技 <small>{s.techs.length} 项</small></h3>
+    <div className="checks">{catalog.techs.map(t=><label key={t.kind}>
+      <input type="checkbox" checked={s.techs.includes(t.kind)} onChange={e=>update({techs:e.target.checked?[...s.techs,t.kind]:s.techs.filter(k=>k!==t.kind)})}/>{t.label}</label>)}</div>
+    <footer><button className="muted danger" disabled={draft.seats.length<=2} onClick={()=>{change(withoutSeat(draft,index));choose(Math.max(0,index-1))}}><Trash2/>移除阵营及单位</button>
+      <button className="primary" disabled={draft.seats.some(s=>!s.name.trim())} onClick={()=>apply(draft,index+1)}><Check/>应用设置</button></footer>
+  </Modal>
+}
+export function FieldSettings({cfg,close,apply}:{cfg:Setup;close:()=>void;apply:(s:Setup)=>void}){
+  const [draft,change]=useState(cfg)
+  const [width,setW]=useState(cfg.rows[0].length),[height,setH]=useState(cfg.rows.length)
+  const [terrain,setMap]=useState('keep')
+  const cropped=draft.units.some(u=>u.pos[0]>=width||u.pos[1]>=height)
+  function save(){
+    const rows=Array.from({length:height},(_,y)=>{
+      if(terrain==='keep')return (cfg.rows[y]||'').padEnd(width,'.').slice(0,width)
+      return (terrain==='water'||terrain==='shore'&&y>=height*.45?'~':'.').repeat(width)
+    })
+    apply({...draft,rows})
+  }
+  return <Modal title="战场设置" close={close}>
+    <div className="pairs">
+      <label>宽度 · 格<Numeric value={width} min={8} max={192} label="宽度" onChange={setW}/></label>
+      <label>高度 · 格<Numeric value={height} min={8} max={128} label="高度" onChange={setH}/></label>
+      <label>地形<Pick label="地形" value={terrain} onChange={setMap} options={{keep:'保留现有地形',land:'平原',water:'水域',shore:'海岸'}}/></label>
+      <label>胜利条件<Pick label="胜利条件" value={draft.victory} options={{last_standing:'消灭全部单位与建筑',conquest:'征服',sandbox:'沙盒 · 仅限时'}} onChange={victory=>change({...draft,victory})}/></label>
+      <label>演练上限 · 秒<Numeric min={1} max={14400} label="时限" value={draft.limit_s} onChange={limit_s=>change({...draft,limit_s})}/></label>
+      <label>随机种子<Seed cfg={draft} change={change}/></label>
+    </div>
+    <p className="hint">{cropped?'缩小地图会覆盖已有单位，请先调整单位位置。':'更换地形会保留现有部队。开局前会检查占地、碰撞和水陆限制。'}</p>
+    <footer><button className="muted" onClick={close}>取消</button><button className="primary" onClick={save} disabled={cropped}><Check/>应用设置</button></footer>
+  </Modal>
+}
+const lands={open:'开阔陆地',coast:'海岸',islands:'群岛'}
+export function Lobby({cfg,catalog,change,start,ready}:{cfg:Setup;catalog:Catalog;change:(s:Setup)=>void;start:()=>void;ready:boolean}){
+  const strategies=options(catalog.strategies),difficulties=options(catalog.levels)
+  const scripts={builtin:'内置 AI',...options(catalog.scripts)}
+  const civs={'':'通用',...options(catalog.civs)}
+  function add(){change({...cfg,seats:[...cfg.seats,{...seat(cfg.seats.length),age:1}]})}
+  const fields=['食物','木材','黄金','石料']
+  return <section className="lobby">
+    <div className="hall">
+      <div className="welcome"><div><div className="kicker">SKIRMISH</div><h1>常规对局</h1>
+        <p>从城镇中心起步，观察经济、升代、生产和交战。地图上的数字对应参战席位。</p></div>
+        <button className="outline" onClick={()=>change(preset('match'))}><RotateCcw/>恢复默认</button>
+      </div>
+      <div className="panel lobbyPanel">
+        <h2><UsersRound/>参战席位 <small>{cfg.seats.length} 席</small></h2>
+        {cfg.seats.map((s,i)=>{
+          function edit(p:Partial<Seat>){change(fieldSeat(cfg,i,p))}
+          const per=catalog.scripts.find(a=>a.kind===s.ai)
+          const missing=s.ai!=='builtin'&&!per
+          const readyCivs=per?.playable.length?options(catalog.civs.filter(c=>per.playable.includes(c.kind))):civs
+          const needsCiv=per?.playable.length&&!per.playable.includes(s.civ)
+          function pickController(ai:string){
+            const list=catalog.scripts.find(a=>a.kind===ai)?.playable
+            edit(list?.length&&!s.civ?{ai,civ:list.includes('britons')?'britons':list[0]}:{ai})
+          }
+          return <section className="seatCard" key={i} style={{borderLeftColor:s.color}}>
+            <div><Faction s={s} onChange={edit}/>
+              <Pick label={'队伍 '+(i+1)} value={String(s.team??'free')} options={teams} onChange={v=>edit({team:v==='free'?null:+v})}/>
+              <button className="icon danger" title="移除席位" disabled={cfg.seats.length<=2} onClick={()=>change(withoutSeat(cfg,i))}><Trash2/></button>
+            </div>
+            <div className="seatFields">
+              <label>控制器<Pick label={'控制器 '+(i+1)} value={s.ai} options={missing?{...scripts,[s.ai]:'未挂载 · '+s.ai}:scripts} onChange={pickController}/></label>
+              <label>文明<Pick label={'文明 '+(i+1)} value={s.civ} options={needsCiv?{[s.civ]:'请重新选择文明',...readyCivs}:readyCivs} onChange={civ=>edit({civ})}/></label>
+              <label>难度<Pick label={'难度 '+(i+1)} value={s.difficulty} options={difficulties} onChange={difficulty=>edit({difficulty})}/></label>
+              <label>起始时代<Pick label={'时代 '+(i+1)} value={String(s.age)} options={ageOptions} onChange={v=>edit({age:+v})}/></label>
+              {!per&&<label>策略<Pick label={'策略 '+(i+1)} value={s.strategy} options={strategies} onChange={strategy=>edit({strategy})}/></label>}
+            </div>
+            <small>{needsCiv?'当前文明的特色科技编号未核实，请另选文明':missing?'本机未挂载此脚本，请选择可用控制器':per?'PER + XS · '+(per.approximate?'实验近似':'严格运行')+(per.gather?' · 辅助派工':'')+' · 难度传入脚本':'内置决策间隔 '+catalog.levels.find(l=>l.kind===s.difficulty)?.seconds+' 秒'}</small>
+          </section>
+        })}
+        <button className="addSeat" disabled={cfg.seats.length>=32} onClick={add}><Plus/>添加席位</button>
+        <p className="hint">同队共享胜负，独立席位互为敌方。内置 AI 的难度只影响决策频率，实际表现取决于控制器。{catalog.scripts.length?'脚本仅列出已核验特色编号的文明。地图和资源标签用于兼容，脚本能力仍需实机验证。':'本次启动未挂载外部 PER 脚本。'}</p>
+      </div>
+    </div>
+    <aside className="panel gameOptions">
+      <h2><Settings2/>对局设置</h2>
+      <MapPreview cfg={cfg} rules={catalog.rules}/>
+      <label>地图类型<Pick label="地图类型" options={lands} value={cfg.terrain} onChange={terrain=>change({...cfg,terrain})}/></label>
+      <div className="pairs">
+        <label>出生间距<Numeric label="出生间距" value={cfg.spacing} min={25} max={80} onChange={spacing=>change({...cfg,spacing})}/></label>
+        <label>人口上限<Numeric label="人口上限" value={cfg.cap} min={5} max={500} onChange={cap=>change({...cfg,cap})}/></label>
+      </div>
+      <label>随机种子<Seed cfg={cfg} change={change}/></label>
+      <label>对局时限 · 秒<Numeric label="对局时限" min={1} max={14400} value={cfg.limit_s} onChange={limit_s=>change({...cfg,limit_s})}/></label>
+      <label className="check"><input type="checkbox" checked={cfg.reverse} onChange={e=>change({...cfg,reverse:e.target.checked})}/>镜像换边</label>
+      <label className="check"><input type="checkbox" checked={cfg.stock!=null} onChange={e=>change({...cfg,stock:e.target.checked?[200,200,100,150]:null})}/>自定义初始资源</label>
+      {cfg.stock&&<div className="pairs">{cfg.stock.map((v,i)=><label key={i}>{fields[i]}<Numeric label={fields[i]} value={v} onChange={n=>change({...cfg,stock:cfg.stock!.map((a,j)=>i===j?n:a)})}/></label>)}</div>}
+      <div className="hint">{catalog.provenance}<br/>征服胜利 · 超时记为未决</div>
+      <button className="primary" disabled={!ready} onClick={start}><Swords/>开始对局</button>
+    </aside>
+  </section>
+}

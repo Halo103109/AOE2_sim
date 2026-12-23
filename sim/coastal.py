@@ -1110,10 +1110,13 @@ def setup(
     rules: Rules | None = None,
     trace: bool = True,
     limits: Limits = Limits(),
+    systems: dict | None = None,
 ) -> tuple[World, dict[int, CoastalPolicy]]:
     """Construct a fresh World and isolated seat controllers for a coastal scenario."""
     rules = Rules.load() if rules is None else rules
     scenario, briefs = _plan(config, rules=rules, limits=limits)
+    if systems is not None:
+        scenario = dict(scenario, systems=systems)
     world = reset_scenario(scenario, rules=rules, trace=trace)
     bots = {seat: CoastalPolicy(rules, brief) for seat, brief in sorted(briefs.items())}
     return world, bots

@@ -135,6 +135,8 @@ def main(argv=None):
             raise FileExistsError('output already exists, choose another name')
         if path.suffix.lower() != '.html':
             raise ValueError('output must end in .html')
+        from ..converted import configured
+        configured(args.mode, args)
         record = generate(args)
         save(record, path)
         cli_output.saved(args, path)

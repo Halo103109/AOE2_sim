@@ -1,5 +1,7 @@
 # 本地输出目录
 
+[Studio](../docs/studio.md) 在这里读取 `profiles/live-v1/`，可选的本机脚本包放在 `profiles/local-ai/`。默认回放写入 `simulations/studio/`。这些文件与个人 `.env` 一样仅留在本机。
+
 本文件保证全新克隆后即有可用的输出目录。除本说明以外，本目录的内容默认不进 Git。
 
 - 在本仓库运行示例会写入 `simulations/`，用 `--output` 指定的回放示例写入 `viewer/`。

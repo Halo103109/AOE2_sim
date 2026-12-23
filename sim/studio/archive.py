@@ -1,0 +1,108 @@
+"""Bounded, self-contained referee replays and their launch settings."""
+from __future__ import annotations
+
+from argparse import Namespace
+from datetime import datetime, timezone
+import gzip
+import json
+from pathlib import Path
+import re
+from uuid import uuid4
+import zlib
+
+from ..output import destination
+
+NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[a-f0-9]{10}\.json\.gz")
+MAX_RAW = 48 * 1024**2
+MAX_PACKED = 24 * 1024**2
+
+
+def encoded(obj):
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+class Tape:
+    """Keep the whole timeline. When full, halve temporal resolution, not world steps."""
+    def __init__(self, battle, *, budget=MAX_RAW):
+        self.meta = battle.info()
+        self.stride = 1 if battle.s.mode == "arena" else 2 * battle.world.hz
+        self.budget = budget
+        self.frames = []
+        self.size = self.packed = 0
+        self.capture(battle, True)
+
+    def capture(self, battle, force=False):
+        tick = battle.world.tick
+        if not force and not battle.closed and tick % self.stride:
+            return
+        frame = encoded(battle.snapshot())
+        blob = zlib.compress(frame, level=1)
+        if self.frames and self.frames[-1][0] == tick:
+            _, old, n = self.frames.pop()
+            self.size -= n
+            self.packed -= len(old)
+        self.frames.append((tick, blob, len(frame)))
+        self.size += len(frame)
+        self.packed += len(blob)
+        while (len(self.frames) > 2 and
+               (self.size > self.budget or self.packed > MAX_PACKED or len(self.frames) > 3600)):
+            self.stride *= 2
+            last = self.frames[-1]
+            self.frames = [f for f in self.frames[:-1] if f[0] % self.stride == 0] + [last]
+            self.size = sum(f[2] for f in self.frames)
+            self.packed = sum(len(f[1]) for f in self.frames)
+
+    def write(self, battle, stream):
+        self.capture(battle, True)
+        header = dict(schema="sim.studio.v1", meta=self.meta, summary=battle.summary(),
+                      sampleTicks=self.stride, created=datetime.now(timezone.utc).isoformat())
+        stream.write(encoded(header)[:-1] + b',"frames":[')
+        for i, (_, blob, _) in enumerate(self.frames):
+            if i:
+                stream.write(b",")
+            stream.write(zlib.decompress(blob))
+        stream.write(b"]}")
+
+
+class Store:
+    def __init__(self, data_dir=None):
+        options = Namespace(data_dir=data_dir, output=None, stdout_only=False)
+        self.root = destination(options, "studio", ".json.gz").parent.absolute()
+
+    def save(self, tape, battle):
+        self.root.mkdir(parents=True, exist_ok=True)
+        name = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}-{uuid4().hex[:10]}.json.gz"
+        path = self.root / name
+        try:
+            with path.open("xb") as stream:
+                try:
+                    with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=2) as zipped:
+                        tape.write(battle, zipped)
+                except Exception:
+                    stream.close()
+                    path.unlink(missing_ok=True)
+                    raise
+        except FileExistsError:
+            raise ValueError("回放名冲突，请再保存一次") from None
+        return name
+
+    def listing(self):
+        if not self.root.is_dir():
+            return []
+        names = sorted((p.name for p in self.root.iterdir() if NAME.fullmatch(p.name)
+                        and not p.is_symlink() and p.is_file()), reverse=True)
+        return names[:100]
+
+    def read(self, name):
+        if not NAME.fullmatch(name):
+            raise ValueError("回放编号无效")
+        path = self.root / name
+        if (path.is_symlink() or not path.is_file() or path.resolve().parent != self.root.resolve()
+                or path.stat().st_size > 64 * 1024**2):
+            raise ValueError("找不到该回放")
+        cap = 64 * 1024**2
+        with gzip.open(path, "rb") as stream:
+            body = stream.read(cap + 1)
+        if len(body) > cap or not body.startswith(b'{"schema":"sim.studio.v1",'):
+            raise ValueError("回放格式或长度无效")
+        return body

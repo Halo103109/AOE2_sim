@@ -60,6 +60,12 @@ def _init(args):
                 "supply --left and --right together for an arena without --config")
         config = dict(left=args.left, right=args.right)
     require(args.mode == "match" or config is not None, "provide a game configuration")
+    from ..converted import apply_systems, configured
+    pair = configured(args.mode, args)
+    if pair and args.mode != "match":
+        if isinstance(config, Path):
+            config = read(config, Limits())
+        config = apply_systems(config, pair)
     game = Session.create(args.mode, {} if config is None else config, rules=args.rules,
                           seed=args.seed, reverse=args.reverse, interval=args.interval, book=args.book)
     _assign(game, args.manual)

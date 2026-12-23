@@ -80,6 +80,19 @@ CIVS = {
     "vietnamese": "越南", "vikings": "维京",
 }
 STRATEGIES = {"balanced": "均衡", "rush": "快攻", "boom": "经济发展"}
+CIVS.update({"danes": "丹麦", "indians": "印度", "jurchens": "女真", "khitans": "契丹",
+             "magyar": "马扎尔", "mapuche": "马普切", "muisca": "穆伊斯卡", "saxons": "萨克森",
+             "shu": "蜀", "tupi": "图皮", "varangians": "瓦良格", "wei": "魏", "wu": "吴"})
+def local_names(info, index):
+    """Fill unlabelled keys from the verified local conversion index."""
+    for category, section in (("units", "units"), ("techs", "research")):
+        names = {row["key"]: row["name_zh"] for row in index[section].values()
+                 if row.get("key") and row.get("name_zh")}
+        names.update({"upgrade_heavy_scorpion": "升级重型弩炮", "upgrade_onager": "升级中型投石车",
+                      "upgrade_siege_onager": "升级重型投石车"})
+        for item in info[category]:
+            if item["kind"] == item["label"]:
+                item["label"] = names.get(item["kind"], item["label"])
 
 
 def _named(kind, names):

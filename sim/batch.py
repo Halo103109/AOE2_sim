@@ -120,7 +120,9 @@ def _setup(job, profiles):
     if mode == "coastal":
         from dataclasses import replace
         from .coastal import check_limits, setup
-        cfg = check_limits(config, rules=rules)
+        coast = dict(config)
+        systems = coast.pop("systems", None)
+        cfg = check_limits(coast, rules=rules)
         changes = {}
         if seed is not None:
             changes["seed"] = seed
@@ -128,7 +130,7 @@ def _setup(job, profiles):
             changes["reverse"] = reverse
         if changes:
             cfg = replace(cfg, **changes)
-        w, controllers = setup(cfg, rules=rules, trace=True)
+        w, controllers = setup(cfg, rules=rules, trace=True, systems=systems)
         interval = cfg.interval_s
     elif mode == "armies":
         from .armies import setup
@@ -394,7 +396,12 @@ def main(argv=None):
             jobs = doc["jobs"]
             profiles = {k: args.file.parent/v if isinstance(v, str) else v
                         for k, v in doc.get("profiles", {}).items()}
-        options = dict(rules=args.rules, profiles=profiles)
+        from . import converted
+        pair = converted.configured("match", args)
+        if pair:
+            profiles = converted.named_profiles(profiles)
+            jobs = converted.bind_jobs(jobs, pair, converted.load("arena"))
+        options = dict(rules=pair.rules if pair else args.rules, profiles=profiles)
         results = run_batch(jobs, workers=args.workers, native_library=args.native_library, **options)
         serial = Context().run(run_batch, jobs, **options) if args.verify else None
         if serial:

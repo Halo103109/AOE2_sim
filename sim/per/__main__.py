@@ -127,6 +127,8 @@ def main(argv=None):
     cli = arguments()
     args = cli.parse_args(argv)
     try:
+        from ..converted import configured
+        configured("match", args)
         print(json.dumps(execute(args), ensure_ascii=False, indent=2, allow_nan=False))
     except (ValueError, KeyError, TypeError, OverflowError, OSError, BadZipFile, NotImplementedError) as error:
         cli.error(str(error))

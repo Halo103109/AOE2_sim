@@ -1820,6 +1820,26 @@ function spriteFor(name: ModelName, phase: number, active: boolean): Sprite {
   return sprite;
 }
 
+/** Bounds relative to the ground anchor in units of requested sprite width. */
+const bounds = new Map<ModelName, {left:number; right:number; top:number; bottom:number}>();
+export function inkBounds(kind:string, group:string) {
+  const name=resolveModel(kind,group);
+  const old=bounds.get(name);
+  if(old)return old;
+  const s=spriteFor(name,0,false);
+  let a=Infinity,b=Infinity,c=-Infinity,d=-Infinity;
+  for(const layer of s.layers) {
+    for(let i=0;i<layer.rects.length;i+=4){
+      const x=layer.rects[i]-s.anchorX, y=layer.rects[i+1]-s.anchorY;
+      a=Math.min(a,x); b=Math.min(b,y);
+      c=Math.max(c,x+layer.rects[i+2]); d=Math.max(d,y+layer.rects[i+3]);
+    }
+  }
+  const rect={left:a/s.width,right:c/s.width,top:b/s.width,bottom:d/s.width};
+  bounds.set(name,rect);
+  return rect;
+}
+
 /** Prefers whole device pixels per art pixel when that is within a tenth of `scale`. */
 function evenScale(scale: number): number {
   const whole = Math.round(scale);

@@ -1,0 +1,344 @@
+import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
+import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer2, Hand, Undo2, Redo2, CircleDashed} from 'lucide-react'
+import {drawUnit,inkBounds} from './art/units'
+import {drawResource,drawTerrain} from './art/terrain'
+import {Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
+
+type Props = {
+  rows:string[]; seed:number; colors:Record<string,string>; types:Map<string,Soldier>
+  frame:Frame; hz:number; speed:number; playing:boolean; fog:boolean; interactive:boolean
+  selection:string[]; brush:Soldier|null; mark:string|null; owner:number; count:number
+  select:(keys:string[])=>void; cancel:()=>void; place:(pieces:Piece[])=>void
+  move:(keys:string[],delta:Point)=>void; paint:(cells:Point[])=>void
+  undo?:()=>void; redo?:()=>void; error:(msg:string)=>void; resetId:string
+  label:string; status:string; inEditor:boolean; follow:boolean
+}
+type Drag = {origin:Point; start:Point; end:Point; keys:string[]; mode:'move'|'pan'|'box'|'stamp'|'paint'; path:Point[]}
+type Camera = {x:number;y:number;t:number;w:number;h:number}
+const project=([x,y]:Point,c:Camera):Point=>[x*c.t+c.x,y*c.t+c.y]
+const unproject=([x,y]:Point,c:Camera):Point=>[(x-c.x)/c.t,(y-c.y)/c.t]
+const clamp=(n:number,min:number,max:number)=>Math.max(min,Math.min(n,max))
+const diff=([a,b]:Point,[x,y]:Point):Point=>[a-x,b-y]
+const delta=(d:Drag)=>diff(d.end,d.start).map(p=>Math.round(p*4)/4) as Point
+const makePiece=(u:Fighter):Piece=>({kind:u.kind,owner:Number(u.owner),pos:u.pos})
+const hit=(p:Point,units:Fighter[],t:number)=>{
+  let best=Infinity, pick:Fighter|undefined
+  for(const u of units){
+    const [dx,dy]=diff(p,u.pos)
+    const offset=inkBounds(u.kind,u.group).top*spriteScale(u,t)*.45/t
+    const dist=Math.min(Math.hypot(dx,dy),Math.hypot(dx,dy-offset))
+    if(dist<best&&dist<=Math.max(u.size*.55||.65,7/t)){pick=u;best=dist}
+  }
+  return pick
+}
+function spriteScale(u:Fighter,t:number){
+  return u.size?Math.max(15,t*(u.size+.62)):clamp(t*1.29,7,86)
+}
+function preview(props:Props,p:Point|null,d:Drag|null){
+  let pieces:Piece[]=[],keys:string[]=[]
+  if(d?.mode==='move'){
+    keys=d.keys
+    const [dx,dy]=delta(d)
+    pieces=props.frame.units.filter(u=>keys.includes(uid(u))).map(u=>{
+      const item=makePiece(u)
+      item.pos=snap([item.pos[0]+dx,item.pos[1]+dy],props.types.get(item.kind)!)
+      return item
+    })
+  }else if(p&&props.brush&&!props.playing){
+    pieces=stamp(p,props.brush,props.count).map(pos=>({pos,kind:props.brush!.kind,owner:props.owner}))
+  }
+  const msg=pieces.length?valid(pieces,props.frame.units.filter(u=>!keys.includes(uid(u))).map(makePiece),props.rows,props.types):''
+  return {pieces,msg}
+}
+
+export function Portrait({unit,color,size=44}:{unit:Soldier;color:string;size?:number}){
+  const node=useRef<HTMLCanvasElement>(null)
+  useLayoutEffect(()=>{
+    const canvas=node.current!,ctx=canvas.getContext('2d')!
+    ctx.setTransform(2,0,0,2,0,0);ctx.clearRect(0,0,size,size)
+    const bounds=inkBounds(unit.kind,unit.group)
+    const scale=size*.84/Math.max(bounds.right-bounds.left,bounds.bottom-bounds.top)
+    drawUnit(ctx,unit.kind,unit.group,(size-(bounds.left+bounds.right)*scale)/2,
+      (size-(bounds.top+bounds.bottom)*scale)/2,scale,color,1,0,false)
+  },[unit,color,size])
+  return <canvas ref={node} width={size*2} height={size*2} style={{width:size,height:size}} aria-hidden="true"/>
+}
+
+export function Board(props:Props){
+  const node=useRef<HTMLCanvasElement>(null), box=useRef<HTMLDivElement>(null)
+  const drag=useRef<Drag|null>(null), cursor=useRef<Point|null>(null)
+  const camera=useRef<Camera>({x:0,y:0,t:1,w:0,h:0})
+  const pan=useRef<Point>([0,0]), scale=useRef(1)
+  const [grid,setGrid]=useState(false), [health,setHealth]=useState(true), [reach,setReach]=useState(false)
+  const [hand,setHand]=useState(false), [zoom,setZoom]=useState(1)
+  const [tip,setTip]=useState(''),[hover,setHover]=useState('')
+  const redraw=useRef(()=>{})
+  const cols=props.rows[0].length, rows=props.rows.length
+  const tile=Math.min(40,Math.floor(4096/Math.max(cols,rows)))
+  const map=useMemo(()=>{
+    const bitmap=document.createElement('canvas')
+    bitmap.width=tile*cols;bitmap.height=tile*rows
+    drawTerrain(bitmap.getContext('2d')!,props.rows,tile,props.seed)
+    return bitmap
+  },[tile,cols,rows,props.rows,props.seed])
+  const hide=useMemo(()=>document.createElement('canvas'),[])
+  const last=useRef<{data:Frame;from:Map<string,Fighter>;since:number}>({data:props.frame,from:new Map(),since:0})
+  useLayoutEffect(()=>{
+    if(last.current.data!==props.frame){
+      const old=last.current.data
+      last.current={data:props.frame,from:props.playing&&props.frame.tick>old.tick?new Map(old.units.map(u=>[uid(u),u])):new Map(),since:performance.now()}
+    }
+  },[props.frame,props.playing])
+  function fit(){
+    pan.current=[0,0];scale.current=1;setZoom(1);redraw.current()
+  }
+  useLayoutEffect(()=>{fit();cursor.current=null;drag.current=null},[props.resetId,cols,rows])
+  function zoomAt(factor:number, p?:Point){
+    const c=camera.current, next=clamp(scale.current*factor,1,7)
+    const center=[c.w/2,c.h/2] as Point
+    const anchor=diff(p||center,center)
+    pan.current=pan.current.map((v,i)=>anchor[i]-(anchor[i]-v)*next/scale.current) as Point
+    scale.current=next;setZoom(next);redraw.current()
+  }
+  useEffect(()=>{
+    const el=node.current!
+    function wheel(e:WheelEvent){
+      e.preventDefault()
+      const r=el.getBoundingClientRect()
+      zoomAt(e.deltaY<0?1.16:1/1.16,[e.clientX-r.left,e.clientY-r.top])
+    }
+    el.addEventListener('wheel',wheel,{passive:false})
+    const observer=new ResizeObserver(()=>redraw.current());observer.observe(box.current!)
+    return ()=>{observer.disconnect();el.removeEventListener('wheel',wheel)}
+  },[])
+  useLayoutEffect(()=>{
+    let next=0
+    function paint(){
+      cancelAnimationFrame(next)
+      const canvas=node.current!
+      if(!canvas)return
+      const w=canvas.clientWidth,h=canvas.clientHeight
+      if(!w||!h)return
+      const dpi=Math.min(2,window.devicePixelRatio||1)
+      if(canvas.width!==Math.round(w*dpi)||canvas.height!==Math.round(h*dpi)){
+        canvas.width=Math.round(w*dpi);canvas.height=Math.round(h*dpi)
+      }
+      const ctx=canvas.getContext('2d')!
+      ctx.setTransform(dpi,0,0,dpi,0,0);ctx.clearRect(0,0,w,h)
+      const t=Math.min((w-20)/cols,(h-20)/rows)*scale.current
+      const selected=new Set(props.selection)
+      if(props.follow&&selected.size){
+        const f=props.frame.units.find(u=>selected.has(uid(u)))
+        if(f)pan.current=[(cols/2-f.pos[0])*t,(rows/2-f.pos[1])*t]
+      }
+      const dx=Math.max(0,(cols*t-w+20)/2),dy=Math.max(0,(rows*t-h+20)/2)
+      const px=clamp(pan.current[0],-dx,dx),py=clamp(pan.current[1],-dy,dy)
+      pan.current=[px,py]
+      const cam=camera.current={t,x:(w-cols*t)/2+px,y:(h-rows*t)/2+py,w,h}
+      const at=(p:Point)=>project(p,cam)
+      ctx.save()
+      ctx.shadowColor='#020608cc';ctx.shadowBlur=22;ctx.fillStyle='#415335'
+      ctx.fillRect(cam.x,cam.y,t*cols,t*rows)
+      ctx.restore()
+      ctx.save()
+      ctx.beginPath();ctx.rect(cam.x,cam.y,t*cols,t*rows);ctx.clip()
+      ctx.imageSmoothingEnabled=t<tile
+      ctx.drawImage(map,cam.x,cam.y,t*cols,t*rows)
+      if(grid){
+        ctx.beginPath();ctx.lineWidth=.75;ctx.strokeStyle='#1c281c50'
+        for(let i=1;i<cols;i++){ctx.moveTo(cam.x+i*t,cam.y);ctx.lineTo(cam.x+i*t,cam.y+t*rows)}
+        for(let i=1;i<rows;i++){ctx.moveTo(cam.x,cam.y+i*t);ctx.lineTo(cam.x+t*cols,cam.y+i*t)}
+        ctx.stroke()
+      }
+      const frame=props.frame
+      for(const [i,p] of (frame.forest||[]).entries()){
+        drawResource(ctx,'wood',...at([p[0]+.5,p[1]+.5]),t*1.4,i+props.seed)
+      }
+      for(const [i,n] of frame.nodes.entries())if(n.amount){
+        const [x,y]=at(n.pos);drawResource(ctx,n.kind,x,y,t*1.5,i+props.seed)
+      }
+      if(props.fog){
+        hide.width=canvas.width; hide.height=canvas.height
+        const fog=hide.getContext('2d')!
+        fog.setTransform(dpi,0,0,dpi,0,0);fog.fillStyle='#0c1725da';fog.fillRect(0,0,w,h)
+        fog.globalCompositeOperation='destination-out'
+        for(const u of frame.units) if(u.sight!==undefined){
+          fog.beginPath();fog.arc(...at(u.pos),u.sight*t,0,2*Math.PI);fog.fill()
+        }
+        ctx.drawImage(hide,0,0,w,h)
+      }
+      const now=performance.now(), anim=props.playing?clamp((now-last.current.since)*props.hz*(props.speed||64)/1000,0,1):1
+      const positions=new Map<string,Point>()
+      for(const u of frame.units){
+        const name=uid(u),before=last.current.from.get(name)
+        const p=before?before.pos.map((v,i)=>v+(u.pos[i]-v)*anim) as Point:u.pos
+        const [x,y]=at(p)
+        positions.set(name,[x,y])
+        const target = u.aimPoint || u.destination
+        if(target&&selected.has(name)){
+          ctx.save();ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(...at(target))
+          ctx.strokeStyle=u.aimPoint?'#ffe7a4':'#d4eaf5';ctx.setLineDash([5,4]);ctx.lineWidth=1.4
+          ctx.stroke();ctx.beginPath();ctx.arc(...at(target),4,0,Math.PI*2);ctx.fillStyle=ctx.strokeStyle;ctx.fill()
+          ctx.restore()
+        }
+        if((selected.has(name)||reach&&u.size)&&u.range){
+          ctx.save();ctx.beginPath();ctx.arc(x,y,u.range*t,0,Math.PI*2)
+          ctx.fillStyle=props.colors[u.owner]+'19';ctx.fill();ctx.strokeStyle=props.colors[u.owner]
+          ctx.setLineDash([6,4]);ctx.lineWidth=1.4;ctx.stroke();ctx.restore()
+        }
+      }
+      const bars: (()=>void)[]=[]
+      for(const u of [...frame.units].sort((a,b)=>a.pos[1]-b.pos[1])){
+        const name=uid(u),selectedHere=selected.has(name), c=props.colors[u.owner]||'#eee'
+        const [x,y]=positions.get(name)!
+        const b=last.current.from.get(name),size=spriteScale(u,t)
+        if(x<-size||y<-size||x>w+size||y>h+size)continue
+        const facing=b&&Math.abs(u.pos[0]-b.pos[0])>.001?Math.sign(u.pos[0]-b.pos[0]):Number(u.owner)%2?1:-1
+        if(selectedHere||hover===name){
+          ctx.beginPath();ctx.ellipse(x,y+size*.04,size*.51,size*.23,0,0,Math.PI*2)
+          ctx.fillStyle='#fff6cd40';ctx.fill();ctx.strokeStyle=selectedHere?'#fff0ad':'#ffffffcc';ctx.lineWidth=1.75;ctx.stroke()
+        }
+        if(!u.finished)ctx.globalAlpha=.65
+        drawUnit(ctx,u.kind,u.group,x,y,size,c,facing,(now%700)/700,Boolean(props.playing&&u.order!=='idle'))
+        ctx.globalAlpha=1
+        if(u.maxHp&&(selectedHere||hover===name||health&&(!props.inEditor||u.hp<u.maxHp))){
+          const bounds=inkBounds(u.kind,u.group)
+          const a=clamp(size*.67,9,64),b=y+size*bounds.top-4
+          bars.push(()=>{
+            ctx.fillStyle='#152016dc';ctx.fillRect(x-a/2-1,b-1,a+2,4.5)
+            ctx.fillStyle=u.hp/u.maxHp!<.28?'#ff835b':c;ctx.fillRect(x-a/2,b,a*clamp(u.hp/u.maxHp!,0,1),2.5)
+          })
+        }
+      }
+      bars.forEach(f=>f())
+      for(const f of frame.flights||[]){
+        const [x,y]=at(f.pos),[ax,ay]=at(f.aim),l=Math.hypot(ax-x,ay-y)||1
+        ctx.beginPath();ctx.moveTo(x-(ax-x)*8/l,y-(ay-y)*8/l);ctx.lineTo(x,y)
+        ctx.strokeStyle='#f8e89c';ctx.lineWidth=1.8;ctx.stroke()
+      }
+      for(const f of frame.arrivals||[]){
+        ctx.beginPath();ctx.arc(...at(f.pos),3+anim*6,0,2*Math.PI)
+        ctx.strokeStyle='#fff4c999';ctx.stroke()
+      }
+      const current=drag.current
+      if(current?.mode==='box'){
+        const [x,y]=at(current.start),[a,b]=at(current.end)
+        ctx.fillStyle='#ffe9a22a';ctx.fillRect(x,y,a-x,b-y)
+        ctx.strokeStyle='#fff4bf';ctx.strokeRect(x,y,a-x,b-y)
+      }
+      if(props.interactive){
+        const {pieces,msg}=preview(props,cursor.current,current)
+        ctx.globalAlpha=.7
+        for(const u of pieces){
+          const spec=props.types.get(u.kind)!
+          const [x,y]=at(u.pos)
+          const size=t*(spec.footprint?spec.footprint+.62:1.29)
+          drawUnit(ctx,u.kind,spec.group,x,y,size,props.colors[u.owner],1,0,false)
+          ctx.strokeStyle=msg?'#ff6759':'#fff1b3';ctx.lineWidth=2;ctx.strokeRect(x-size/2,y-size/2,size,size)
+        }
+        if(props.mark&&cursor.current){
+          const path=current?.path||[cursor.current]
+          ctx.fillStyle=props.mark==='#'?'#4c4b45':props.mark==='~'?'#449fbf':'#8aab60'
+          for(const [x,y] of path)ctx.fillRect(...at([Math.floor(x),Math.floor(y)]),t,t)
+        }
+        ctx.globalAlpha=1
+      }
+      ctx.restore();ctx.strokeStyle='#cab89562';ctx.lineWidth=1;ctx.strokeRect(cam.x,cam.y,t*cols,t*rows)
+      if(props.playing)next=requestAnimationFrame(paint)
+    }
+    redraw.current=paint;paint()
+    return ()=>{cancelAnimationFrame(next)}
+  },[props,map,grid,health,reach,hover,hide,cols,rows,tile])
+
+  const loc=(e:React.PointerEvent):Point=>{
+    const r=e.currentTarget.getBoundingClientRect();return [e.clientX-r.left,e.clientY-r.top]
+  }
+  function down(e:React.PointerEvent<HTMLCanvasElement>){
+    e.preventDefault()
+    const c=camera.current,p=unproject(loc(e),c),piece=hit(p,props.frame.units,c.t)
+    e.currentTarget.setPointerCapture(e.pointerId)
+    let mode:Drag['mode']='box', keys=props.selection
+    if(e.button===1||hand||e.altKey)mode='pan'
+    else if(e.button===2){props.cancel();setHand(false);return}
+    else if(props.interactive&&props.mark)mode='paint'
+    else if(props.interactive&&props.brush)mode='stamp'
+    else if(piece){
+      const key=uid(piece)
+      if(e.shiftKey)keys=keys.includes(key)?keys.filter(k=>k!==key):[...keys,key]
+      else if(!keys.includes(key))keys=[key]
+      props.select(keys)
+      mode=props.interactive?'move':'pan'
+    }else if(!props.interactive&&scale.current>1)mode='pan'
+    cursor.current=p
+    drag.current={mode,keys,start:p,end:p,origin:loc(e),path:[p]}
+    redraw.current()
+  }
+  function move(e:React.PointerEvent<HTMLCanvasElement>){
+    const c=camera.current,p=unproject(loc(e),c),d=drag.current
+    cursor.current=p
+    if(d){
+      d.end=p
+      if(d.mode==='pan'){
+        const [dx,dy]=diff(loc(e),d.origin)
+        pan.current=[pan.current[0]+dx,pan.current[1]+dy];d.origin=loc(e)
+      } else if(d.mode==='paint'){
+        const [x,y]=d.path[d.path.length-1]
+        const steps=Math.ceil(Math.hypot(x-p[0],y-p[1])*1.5)
+        for(let i=1;i<=steps;i++)d.path.push([x+(p[0]-x)*i/steps,y+(p[1]-y)*i/steps])
+      }
+    }
+    const h=hit(p,props.frame.units,c.t)
+    setHover(!d&&h?uid(h):'')
+    setTip(props.interactive&&props.brush?preview(props,p,d).msg:'')
+    redraw.current()
+  }
+  function up(e:React.PointerEvent<HTMLCanvasElement>){
+    const d=drag.current
+    if(!d)return
+    drag.current=null
+    const p=unproject(loc(e),camera.current)
+    d.end=p
+    if(d.mode==='stamp'||d.mode==='move'){
+      if(d.mode==='move'&&delta(d).every(x=>!x))return redraw.current()
+      const {pieces,msg}=preview(props,p,d)
+      if(msg)props.error(msg)
+      else if(d.mode==='move')props.move(d.keys,delta(d))
+      else props.place(pieces)
+    }else if(d.mode==='paint')props.paint(d.path.map(([x,y])=>[Math.floor(x),Math.floor(y)]))
+    else if(d.mode==='box'){
+      const [a,b]=d.start
+      const picks=props.frame.units.filter(({pos:[x,y]})=>(x-a)*(x-p[0])<=0&&(y-b)*(y-p[1])<=0).map(uid)
+      props.select(e.shiftKey?[...new Set([...props.selection,...picks])]:picks)
+    }
+    redraw.current()
+  }
+  const hovered=props.frame.units.find(u=>uid(u)===hover)
+  return <div className="board" ref={box}>
+    <canvas aria-label="战场地图" data-testid="field" className={hand?'pan':props.brush||props.mark?'stamp':''} ref={node}
+      onPointerDown={down} onPointerMove={move} onPointerUp={up}
+      onPointerLeave={()=>{cursor.current=null;setHover('');setTip('');redraw.current()}}
+      onPointerCancel={()=>{drag.current=null;redraw.current()}} onContextMenu={e=>e.preventDefault()}/>
+    <div className="boardTop">
+      <span className="mapTitle"><i className={props.playing?'dot on':'dot'}/>{props.status}<b/>{props.label}</span>
+      <div className="tools">
+        <button title="选择单位 · Esc" className={!props.brush&&!hand&&!props.mark?'on':''} onClick={()=>{setHand(false);props.cancel()}}><MousePointer2/></button>
+        <button title="拖动地图 · Alt" className={hand?'on':''} onClick={()=>setHand(!hand)}><Hand/></button>
+        {props.inEditor&&<><i/><button title="撤销 · Ctrl Z" disabled={!props.undo} onClick={props.undo}><Undo2/></button>
+          <button title="重做 · Ctrl Y" disabled={!props.redo} onClick={props.redo}><Redo2/></button></>}
+      </div>
+    </div>
+    <div className="boardFoot">
+      <div className="tools">
+        <button title="网格" className={grid?'on':''} onClick={()=>setGrid(!grid)}><Grid2X2/></button>
+        <button title="血条" className={health?'on':''} onClick={()=>setHealth(!health)}>{health?<Eye/>:<EyeOff/>}</button>
+        <button title="建筑攻击范围" className={reach?'on':''} onClick={()=>setReach(!reach)}><CircleDashed/></button>
+      </div>
+      {(tip||hovered)&&<span className="hoverTag">{tip||<><Swords size={14}/>{props.types.get(hovered!.kind)?.label||hovered!.kind} · {Math.ceil(hovered!.hp)} HP</>}</span>}
+      <div className="tools">
+        <button title="缩小" onClick={()=>zoomAt(1/1.22)}><Minus/></button><button className="zoomLabel" title="重置缩放" onClick={fit}>{Math.round(zoom*100)}%</button>
+        <button title="放大" onClick={()=>zoomAt(1.22)}><Plus/></button><i/>
+        <button title="适应战场" onClick={fit}><Scan/></button>
+      </div>
+    </div>
+  </div>
+}

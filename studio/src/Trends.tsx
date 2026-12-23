@@ -86,7 +86,7 @@ function show(metric: Metric, value: number, stat?: TrendStat): string {
   if (!Number.isFinite(value)) return "—";
   if (metric.id === "age") return AGES[value] || `时代 ${value}`;
   const text = integer.format(value);
-  return metric.id === "pop" && stat && Number.isFinite(stat.cap) ? `${text}/${integer.format(stat.cap)}` : text;
+  return metric.id === "pop" && stat && Number.isFinite(stat.cap) && stat.cap > 0 ? `${text}/${integer.format(stat.cap)}` : text;
 }
 
 function clock(tick: number, hz: number, fine: boolean): string {
