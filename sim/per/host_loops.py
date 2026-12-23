@@ -113,6 +113,8 @@ def _run(f, start, end, count, objects):
     for pc in range(start, end+1):
         if pc in f.state.disabled:
             raise _Slow
+        # Attribute queries in speculative passes without changing the live PC.
+        f._rule = pc
         rule = f.script.rules[pc]
         if not all(test(row) for row in rule.facts):
             continue
