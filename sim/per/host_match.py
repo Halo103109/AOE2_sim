@@ -127,13 +127,16 @@ class _Policy:
 
     def report(self):
         state = self.ai.state
+        # A deep copy or a new interpreter can reorder the source set.
+        # The component digest preserves the report's insertion order.
+        tags = Counter(x.split(":", 1)[0] for x in state.approximations)
         return dict(scans=self.scans, manager_passes=self.manager_passes, steps=self.steps,
                     maximum_steps=self.maximum_steps, xs_calls=self.calls,
                     xs_default_reads=state.xs.default_reads, accepted=dict(self.accepted),
                     rejected=dict(self.rejected), blocked=dict(self.blocked),
                     first_blocked=deepcopy(self.first_blocked), worker_observations=dict(self.workers),
                     denied_requests=[[*key, count] for key, count in self.denied.most_common(32)],
-                    approximation_tags=dict(Counter(x.split(":")[0] for x in state.approximations)),
+                    approximation_tags=dict(sorted(tags.items())),
                     trace_digest=state.trace.chain.hex(), machine_digest=machine_digest(self.ai))
 
 

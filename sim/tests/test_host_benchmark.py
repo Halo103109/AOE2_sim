@@ -51,6 +51,24 @@ def on_fork(number, change):
 
 
 class BenchmarkTests(TestCase):
+    def test_approximation_summary_order_cannot_change_a_report_digest(self):
+        class Reverse(set):
+            def __iter__(self):
+                return iter(sorted(super().__iter__(), reverse=True))
+
+        game = factory()()
+        game.run(3)
+        other = game.fork()
+        tags = {"point:a", "point:b", "private:z", "action:1"}
+        game._policy(1).ai.state.approximations = Reverse(tags)
+        other._policy(1).ai.state.approximations = set(tags)
+        values = game.report()["scripts"]["1"]["approximation_tags"]
+        self.assertEqual(list(values.items()), [("action", 1), ("point", 2), ("private", 1)])
+        self.assertEqual(host_benchmark._snapshot(game), host_benchmark._snapshot(other))
+        other._policy(1).ai.state.approximations.add("point:c")
+        self.assertNotEqual(host_benchmark._snapshot(game)["1/report"],
+                            host_benchmark._snapshot(other)["1/report"])
+
     def diverged(self, result, branch, *parts):
         self.assertEqual((result["status"], result["consistent"]), ("diverged", False))
         for part in parts:
