@@ -7,7 +7,7 @@ from ..model import Order
 from ..posture import eligible
 from ..rules import producers
 from .host_catalog import RES
-from .host_objects import Node, owner
+from .host_objects import NODE_CODES, Node, owner
 from .language import ScriptError
 from .targeting import tile
 
@@ -23,12 +23,15 @@ class Orders:
     }
 
     def contains(self, f, pos, code):
+        # Tree and mine ids are defined by resource nodes. Do not attempt
+        # to resolve them as trainable units while walking the same tile.
+        resource_only = code in NODE_CODES and not self.catalog.object_ids(code)
         for handle, obj in self.objects.items():
             if isinstance(obj, Node):
                 if tile(obj.pos) == pos and (code == -1 or code in self.object_type(obj)):
                     return handle
                 continue
-            if not self.matches(f, obj, code):
+            if resource_only or not self.matches(f, obj, code):
                 continue
             spec = self.bank.public_types[obj.kind]
             if tile(obj.pos) == pos or (spec.footprint and pos in self.grid.footprint(obj.pos, spec.dimensions)):

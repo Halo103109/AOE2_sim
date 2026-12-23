@@ -6,13 +6,44 @@ object handles, or target identities cross the seat boundary.
 """
 
 
+from collections import deque
+
+
 class Incoming:
     def __init__(self, config):
-        if config:
-            raise ValueError("incoming takes no options")
+        if (not isinstance(config, dict) or config.keys() - {"threats"}
+                or "threats" in config and config["threats"] not in ("release", "damage")):
+            raise ValueError("incoming threats must be release or damage")
+        self.threat_mode = config.get("threats")
+        self.threats = {}
         self.history = {}
         self.moves = {}
         self.runs = {}
+
+    def _remember(self, w, victim, player, kind):
+        entries = self.threats.setdefault(victim.owner, deque())
+        while entries and entries[0][0] <= w.tick - 10*w.hz:
+            entries.popleft()
+        entries.append((w.tick, player, kind, victim.kind, victim.pos, victim.id))
+
+    def damage(self, w, hit, victim):
+        """Record own actual injuries, including fatal hits and area damage.
+
+        An unseen shooter cannot be identified from the referee's damage
+        record. The release variant only counts observed direct attempts.
+        """
+        if self.threat_mode == "damage":
+            known = hit.source in w.players[victim.owner].visible or hit.owner == victim.owner
+            self._remember(w, victim, hit.owner if known else -1, hit.kind if known else "")
+
+    def recent(self, w, owner):
+        entries = self.threats.get(owner, ())
+        if not entries:
+            return ()
+        cutoff = w.tick - 10*w.hz
+        if entries[0][0] > cutoff:
+            return tuple(entries)
+        return tuple(e for e in entries if e[0] > cutoff) or (entries[-1],)
 
     def focus(self, source, target):
         # A command to stop does not erase the last target's count. A new
@@ -23,6 +54,8 @@ class Incoming:
 
     def strike(self, w, source, target):
         """One committed attack per volley, independent of projectile or splash count."""
+        if self.threat_mode == "release" and source.id in w.players[target.owner].visible:
+            self._remember(w, target, source.owner, source.kind)
         for seat, player in w.players.items():
             if seat != source.owner and (source.id not in player.visible
                     or target.owner != seat and target.id not in player.visible):
@@ -76,6 +109,10 @@ class Incoming:
         return tuple(self.history.get(owner, {}).values())
 
     def state(self):
-        return {"launches": [[owner, list(self.public(owner))] for owner in sorted(self.history)],
+        extra = {}
+        if self.threat_mode:
+            extra = {"threat_mode": self.threat_mode,
+                     "threats": [[seat, list(rows)] for seat, rows in sorted(self.threats.items())]}
+        return {**extra, "launches": [[owner, list(self.public(owner))] for owner in sorted(self.history)],
                 "moves": [[*key, tick] for key, tick in sorted(self.moves.items())],
                 "runs": [[*key, *row] for key, row in sorted(self.runs.items())]}

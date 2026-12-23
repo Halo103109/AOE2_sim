@@ -225,6 +225,14 @@ Core 和 K 的开局命令摘要一致。XS 调用次数包含诊断函数，无
 
 本地目录可为各对象附加非负整数 `frame_delay` 和 `hero_flags`。字段 78 读取动画帧数，缺失时报告近似和未知值。字段 90 读取规则中的攻击前摇毫秒，54 读取攻击间隔。英雄属性缺失、敌方门锁不可见或没有活动记录时，诊断模式记录具体近似原因。严格模式不会默默采用该值。
 
+## 城镇告警和最近一次威胁
+
+将 `systems.incoming` 设成 `{"threats":"damage"}` 可观测本方受伤，含致死一击、波及伤害和攻击者已不在视野内的情况。设成 `{"threats":"release"}` 可单独检验可见敌人发起直接攻击的时刻，未命中也算。两者是互斥的实验假设，实机事件发生时间待校准。只配置 `{}` 沿用原观测结构，缺少事件时标记由幸存单位的血量变化推断。
+
+- [town-under-attack](https://airef.github.io/commands/commands-details.html#town-under-attack) 看受袭位置。按下一次扫描开始时的 `sn-maximum-town-size` 和本方起点判断。守军离开或阵亡后仍可告警，后来发生的城外事件不抹掉城内告警。动态城镇中心仍待校准。参考说明给出 1 至 10 秒的持续范围。未满 1 秒直接生效，满 10 秒不再生效，中间区间由严格模式报告 `threat:town-window`，诊断模式按上限处理。
+- [up-get-threat-data](https://airef.github.io/commands/commands-details.html#up-get-threat-data) 读取最近一条事件，跨越城镇范围。输出依次为[距今毫秒数](https://airef.github.io/parameters/parameters-details.html#ThreatTime)、攻击方玩家编号、攻击者类别、受击方类别。攻击者未被看到时隐藏其编号和类型，读取隐藏来源标记近似。无历史记录时诊断模式填 -1，并保留标记。
+- 只向受袭席位提供事件。无敌方坐标、对象编号或事件顺序之外的裁判信息。保留近 10 秒记录和最后一次事件。状态随快照和校验值保存。对照测试同时覆盖非连续席位号、改半径、开启牲畜系统与视野外命中。
+
 ## 只给裁判的对局统计
 
 `ScriptMatch.referee_battle()` 单独汇总各方实际产出、战损、剩余单位和弹丸轨迹，不改变 `report()`、存档或席位观测。先检查 `trajectories.enabled` 再看发射数量。区分瞄准是否带散布和最终是否打中主目标。穿透的多次碰撞仍只计一发，未飞完的弹丸留在未决项。资源价值不能直接解释为胜率或最终胜负。

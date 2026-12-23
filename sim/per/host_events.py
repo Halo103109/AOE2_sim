@@ -1,6 +1,8 @@
 """Scenario metadata, bounded diagnostics and explicit native-manager gaps."""
 from __future__ import annotations
 
+from math import dist
+
 from .host_map import test_map
 from .language import ScriptError
 
@@ -72,11 +74,68 @@ class Events:
             (u.id, u.order.target): previous.get((u.id, u.order.target), f.ms)
             for u in self.view.own if u.order.verb == "attack" and u.order.target in visible
         }
-        hp = self.mem.get("hp", {})
-        hurt = [u for u in self.view.own if u.hp < hp.get(u.id, u.hp)]
-        self.mem["hp"] = {u.id: u.hp for u in self.view.own}
-        if hurt:
-            self.mem["threat"] = (f.seconds, self.handle(hurt[0]))
+        self.threats = getattr(self.view, "threats", None)
+        if self.threats is None:
+            # Older profiles can only infer damage from surviving units.
+            # Keep that approximation explicit. Even here, a target class
+            # must not be replaced by a per-seat object handle.
+            hp = self.mem.get("hp", {})
+            hurt = [(self.view.tick, -1, "", u.kind, u.pos, u.id)
+                    for u in self.view.own if u.hp < hp.get(u.id, u.hp)]
+            self.mem["hp"] = {u.id: u.hp for u in self.view.own}
+            if hurt:
+                self.mem["threat"] = hurt[-1]
+            self.threats = hurt or ([self.mem["threat"]] if "threat" in self.mem else ())
+        if self.threats:
+            # Classify at the first scan following the event. Later movement,
+            # loss of the defender, or changing the town radius cannot undo it.
+            last = self.mem.get("threats_seen", -1)
+            radius = f.sn.get(74, self.bank.opts["danger"])
+            times = self.mem.get("last_threat_ticks", {})
+            for tick, _, _, _, pos, own_id in reversed(self.threats):
+                if tick <= last:
+                    break
+                times[own_id] = max(times.get(own_id, -1), tick)
+                if dist(pos, self.seat.home) <= radius:
+                    self.mem["town_threat_tick"] = max(tick, self.mem.get("town_threat_tick", -1))
+            self.mem["last_threat_ticks"] = {i: t for i, t in times.items() if i in self.own
+                                             and self.view.tick - t < 60*self.view.hz}
+            self.mem["threats_seen"] = self.threats[-1][0]
+
+    def threat(self, f, op, slots):
+        events = self.threats
+        if op == "town-under-attack":
+            tick = self.mem.get("town_threat_tick")
+            if tick is None:
+                return False
+            elapsed = self.view.tick-tick
+            if elapsed >= 10*self.view.hz:
+                return False
+            if elapsed >= self.view.hz:
+                # Documented persistence is 1..10 seconds. Only the ends
+                # of that interval are unambiguous without game calibration.
+                f.approximate("threat:town-window")
+            return True
+        if not events:
+            f.approximate("threat:no-history")
+            values = (-1,)*4
+        else:
+            tick, sender, source, target, _, _ = events[-1]
+            source_class = self.catalog.classes.get(self.catalog.ids.get(source))
+            target_class = self.catalog.classes.get(self.catalog.ids.get(target))
+            if sender == -1 and (f.num(slots[1]) or f.num(slots[2])):
+                f.approximate("threat:unseen-source")
+            elif f.num(slots[2]) and source_class is None:
+                f.approximate("threat:unmapped-source")
+            if f.num(slots[3]) and target_class is None:
+                f.approximate("threat:unmapped-target")
+            values = (f.ms - tick*1000//self.view.hz, self.seat.ids.get(sender, -1),
+                      source_class if source_class is not None else -1,
+                      target_class if target_class is not None else -1)
+        for slot, value in zip(slots, values):
+            if f.num(slot):
+                f.put(f.key(slot), value)
+        return True
 
     def incoming(self, f, op, a):
         category = f.num(a[0])
@@ -163,14 +222,9 @@ class Events:
         if op == "up-find-player-flare":
             self.write(f, a[1], (-1, -1))
         elif op in ("up-get-threat-data", "town-under-attack"):
-            f.approximate("threat:observed-damage-only")
-            t, handle = self.mem.get("threat", (-1, -1))
-            if op == "town-under-attack":
-                return (t >= 0 and f.seconds-t <= 10 and handle in self.objects
-                        and self.in_town(f, self.objects[handle]))
-            for slot, value in zip(a, (f.seconds-t if t >= 0 else -1, -1, -1, handle)):
-                if f.num(slot):
-                    f.put(f.key(slot), value)
+            if not hasattr(self.view, "threats"):
+                f.approximate("threat:observed-damage-only")
+            return self.threat(f, op, a)
         elif op == "up-get-victory-data":
             f.approximate("victory:no-special-countdown")
             for slot in a:

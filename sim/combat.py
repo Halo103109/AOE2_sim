@@ -496,6 +496,8 @@ def resolve(w):
         for hit in hits:
             actual = min(victim.hp, hit.damage)
             victim.hp -= actual
+            if actual and systems and systems.incoming and systems.incoming.threat_mode:
+                systems.incoming.damage(w, hit, victim)
             w.event("damage", hit.source, target=key, damage=actual, weapon=hit.kind,
                     overkill=hit.damage-actual, hp=victim.hp)
             if actual and victim.hp == 0:

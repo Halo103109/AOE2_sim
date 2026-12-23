@@ -240,6 +240,21 @@ class LivestockIncomingView(LivestockView):
     activity: tuple[Activity, ...] = ()
 
 
+# (tick, attacker seat or -1, visible attacker kind or "", own kind, own position, own id).
+# No attacker position or object id. The last row can predate the alert horizon.
+Threat = tuple[int, int, str, str, Point, int]
+
+
+@dataclass(frozen=True, slots=True)
+class ThreatView(IncomingView):
+    threats: tuple[Threat, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LivestockThreatView(LivestockIncomingView):
+    threats: tuple[Threat, ...] = ()
+
+
 @dataclass(slots=True)
 class Player:
     slot: Slot

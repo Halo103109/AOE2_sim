@@ -14,6 +14,7 @@ from random import Random
 from . import combat, economy, posture
 from .map import Grid, accelerator
 from .model import IncomingView, LivestockIncomingView, ProjectileOwn, StanceOwn, StanceProjectileOwn
+from .model import LivestockThreatView, ThreatView
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
@@ -404,10 +405,14 @@ class World:
         if self.systems.incoming:
             launches = self.systems.incoming.public(owner)
             extra["activity"] = self.systems.incoming.activity(self, owner)
+            alerts = self.systems.incoming.threat_mode
+            if alerts:
+                extra["threats"] = self.systems.incoming.recent(self, owner)
             if self.livestock:
-                return LivestockIncomingView(**base, **extra, incoming=launches,
-                                              livestock=self.livestock.public(self, owner))
-            return IncomingView(**base, **extra, incoming=launches)
+                cls = LivestockThreatView if alerts else LivestockIncomingView
+                return cls(**base, **extra, incoming=launches, livestock=self.livestock.public(self, owner))
+            cls = ThreatView if alerts else IncomingView
+            return cls(**base, **extra, incoming=launches)
         if self.livestock:
             return LivestockView(**base, **extra, livestock=self.livestock.public(self, owner))
         return SystemsView(**base, **extra)

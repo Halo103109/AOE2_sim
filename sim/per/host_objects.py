@@ -21,6 +21,7 @@ _NODE = {"food": (59, 907), "wood": (349, 915), "stone": (102, 908), "gold": (66
 _SOURCE = {"berry": (59, 907), "herd": (594, 958), "sheep": (594, 958),
            "deer": (65, 909), "boar": (48, 910), "farm": (50, 949),
            "fish_trap": (199, 933)}
+NODE_CODES = frozenset(code for item in (*_NODE.values(), *_SOURCE.values()) for code in item)
 _FOOD = {973: (958,), 974: (907,), 975: (949,), 976: (909, 910), 977: (933, 905)}
 _ACT = {"attack": 600, "finish": 602, "build": 602, "gather": 609, "move": 610,
         "repair": 618, "train": 619}
@@ -319,14 +320,18 @@ class Objects:
                     f.approximate("object:gate-lock-unknown")
                     return -1
                 return -2
+            if field == 36 and not spec.footprint:
+                return 0
             if field in (32, 33, 34, 36):
                 f.approximate("contact:tasks-or-attacker-unknown")
                 if field == 33:
                     return sum(o.order.verb == "attack" and o.order.target == u.id
                                for o in self.view.own) if public else 0
                 if field == 36:
-                    t, handle = self.mem.get("threat", (-1, -1))
-                    return f.seconds-t if handle == self.handle(u) else -1
+                    if public:
+                        return -1
+                    tick = self.mem.get("last_threat_ticks", {}).get(u.id)
+                    return max(0, 60 - (self.view.tick-tick)//self.view.hz) if tick is not None else 0
                 return -1
             if field == 61:
                 if public or not u.finished or (u.queue and not hasattr(self.view, "activity")):
@@ -429,7 +434,11 @@ class Objects:
                     return 0
                 return max(0, (u.ready-self.view.tick)*1000 // self.view.hz)
             if field == 35:
-                return int(self.mem.get("threat") == (f.seconds, self.handle(u)))
+                if spec.gathers:
+                    return 0
+                f.approximate("contact:under-attack-window")
+                tick = None if public else self.mem.get("last_threat_ticks", {}).get(u.id)
+                return int(tick is not None and self.view.tick-tick < 30*self.view.hz)
             if field in (50, 51, 52, 53):
                 f.approximate("movement:destination")
                 point = order.point if order and order.point else u.pos
