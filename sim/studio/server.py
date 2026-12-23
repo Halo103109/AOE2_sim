@@ -53,7 +53,22 @@ async def serve_channel(req, room):
         raise web.HTTPConflict(text="已有一个控制端")
     ws = web.WebSocketResponse(max_msg_size=1024**2, heartbeat=30, compress=False)
     room.attached = True
-    received = None
+    received = worker = None
+
+    async def step(method, *args):
+        nonlocal worker
+        # The HTTP handler may be cancelled when its peer disconnects. A Python
+        # worker cannot be cancelled mid-step: retain the lease until it finishes.
+        worker = asyncio.create_task(asyncio.to_thread(method, *args))
+        return await asyncio.shield(worker)
+
+    def release(done=None):
+        if room.battle:
+            room.battle.pause()
+        room.attached = False
+        if done is not None and not done.cancelled() and done.exception() is not None:
+            LOG.warning("Disconnected Studio command failed: %s", type(done.exception()).__name__)
+
     try:
         await ws.prepare(req)
         await ws.send_str(encoded(room.message(meta=True)).decode())
@@ -64,7 +79,7 @@ async def serve_channel(req, room):
             timeout = None if not running else .001 if not b.speed else min(.03, .5 / b.speed / b.world.hz)
             ready, _ = await asyncio.wait({received}, timeout=timeout)
             if not ready:
-                result = await asyncio.to_thread(room.pulse)
+                result = await step(room.pulse)
                 if result is not None:
                     await ws.send_str(encoded(result).decode())
                 continue
@@ -74,7 +89,7 @@ async def serve_channel(req, room):
             payload = None
             try:
                 payload = json.loads(msg.data)
-                result = await asyncio.to_thread(room.command, payload)
+                result = await step(room.command, payload)
             except (KeyError, ValueError, TypeError, ArithmeticError, OSError, RecursionError) as exc:
                 result = dict(type="error", message=str(exc)[:600] or "无效操作",
                               ack=payload.get("id") if isinstance(payload, dict) else None)
@@ -88,12 +103,15 @@ async def serve_channel(req, room):
         # A closing browser can disappear between frame generation and the socket write.
         pass
     finally:
-        if received:
+        # Do this before any await: cancellation during socket cleanup must
+        # never leave an unowned room permanently locked against reconnects.
+        if worker is not None and not worker.done():
+            worker.add_done_callback(release)
+        else:
+            release()
+        if received is not None:
             received.cancel()
             await asyncio.gather(received, return_exceptions=True)
-        if room.battle:
-            room.battle.pause()
-        room.attached = False
     return ws
 
 

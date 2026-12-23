@@ -59,6 +59,64 @@ class Transport(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(page.status, 200)
             self.assertEqual(len((await page.json())["spawns"]), 2)
 
+    async def test_disconnect_during_worker_pauses_before_next_controller(self):
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from aiohttp import WSMsgType
+        from sim.studio.server import serve_channel
+
+        started, finish = threading.Event(), threading.Event()
+        released = asyncio.Event()
+
+        class Socket:
+            closed = False
+
+            async def prepare(self, request):
+                pass
+
+            async def send_str(self, text):
+                pass
+
+            async def receive(self):
+                return SimpleNamespace(type=WSMsgType.TEXT, data='{"op":"play","id":1}')
+
+        class Running:
+            running = False
+
+            def pause(self):
+                self.running = False
+                released.set()
+
+        class InFlight:
+            attached = False
+            battle = Running()
+
+            def message(self, **kwargs):
+                return {"type": "ready"}
+
+            def command(self, payload):
+                started.set()
+                if not finish.wait(5):
+                    raise AssertionError("worker did not settle")
+                self.battle.running = True
+                return {"type": "ready"}
+
+        room = InFlight()
+        with patch("sim.studio.server.web.WebSocketResponse", return_value=Socket()):
+            task = asyncio.create_task(serve_channel(None, room))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertTrue(room.attached)
+            finally:
+                finish.set()
+            await asyncio.wait_for(released.wait(), timeout=3)
+            self.assertFalse(room.attached)
+            self.assertFalse(room.battle.running)
+
     async def test_detach_stops_clock_and_reconnect_restores_live_state(self):
         from aiohttp import WSServerHandshakeError
 
@@ -75,8 +133,17 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         await ws.send_json(dict(id=3, op="play"))
         self.assertTrue((await ws.receive_json())["status"]["running"])
         await ws.close()
-        await asyncio.sleep(.05)
-        ws = await self.connect()
+        # A completed client close does not imply that the server has released
+        # the exclusive control lease. Retry 409 only, as the UI does on reload.
+        async with asyncio.timeout(5):
+            while True:
+                try:
+                    ws = await self.connect()
+                    break
+                except WSServerHandshakeError as exc:
+                    if exc.status != 409:
+                        raise
+                    await asyncio.sleep(.05)
         state = await ws.receive_json()
         self.assertFalse(state["status"]["running"])
         self.assertEqual(state["meta"]["initial"], initial["meta"]["initial"])
