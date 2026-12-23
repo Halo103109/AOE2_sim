@@ -6,14 +6,18 @@ seat 2 wall that has to be seen, or flooded on the public map. Seat 2 issues
 nothing except the removal of its own wall. Scans are strict unless stated.
 """
 from copy import deepcopy
+from dataclasses import replace
 from math import dist
 from unittest import TestCase
+from unittest.mock import patch
 
 from sim import Grid, Order, Slot, World
 from sim.combat import damage
 from sim.per import Seat
 from sim.per.host_controller import HostController
+from sim.per.host_path import KnownRoutes
 from sim.per.language import ScriptError
+from sim.rules import Rules
 from sim.tests.test_host_vm import script
 
 
@@ -328,3 +332,216 @@ class RouteFlowTests(TestCase):
         self.assertLess(dist(path[-1], (23, 11)), 1)
         self.assertGreater(opened.ai.goals[70], 3*dist(path[0], (23, 11)))
         self.assertAlmostEqual(opened.ai.goals[70], sum(map(dist, path, path[1:])), delta=2)
+
+
+NONE = 65535
+
+
+def query(find, goal, *, build=""):
+    """The four path answers for the first object found: action 0 and 1, fact 0 and 1."""
+    x, y = goal
+    facts = "".join(f"(defrule (up-path-distance 60 {i} c:== {NONE}) => (set-goal {72+i} 1))"
+                    for i in (0, 1))
+    return f"""
+        (defrule (true) =>
+          (set-goal 60 {x}) (set-goal 61 {y}) (set-goal 72 0) (set-goal 73 0)
+          (up-full-reset-search) {find} (up-set-target-object 1 c: 0)
+          (up-get-path-distance 60 0 70) (up-get-path-distance 60 1 71))
+        {facts} {build}"""
+
+
+MILITIA = "(up-find-local c: militia c: 1)"
+
+
+class PathQueryTests(TestCase):
+    """The query must agree with this seat's movement layer and know nothing more."""
+
+    def world(self, *, ford=(FORD,), systems=None, slots=None):
+        rows = ["."*RIVER + ("." if y in ford else "~") + "."*19 for y in range(30)]
+        types = {name: dict(footprint=a, footprint_height=b, hp=250, sight=5, cost=[0, 25, 0, 0], seconds=6)
+                 for name, a, b in (("gate", 1, 4), ("beam", 4, 1))}
+        rules = Rules.from_dict({"schema": "sim.rules.v1", "label": "path-practice",
+                                 "extends": "reference", "types": types})
+        w = World(Grid(rows), slots or [Slot(i, age=2, stock=(500,)*4) for i in STARTS],
+                  rules=rules, hz=2, limit_s=300, systems=systems)
+        for owner, pos in STARTS.items():
+            w.spawn(owner, "town_center", pos)
+        self.soldier = w.spawn(1, "militia", (15.5, 11.5))
+        return w
+
+    def ai(self, w, src, loose=True):
+        return HostController(script(src), Seat(1, w.grid.rows, STARTS), rules=w.rules,
+                              allow_approximate=loose)
+
+    def ask(self, w, goal=(23, 11), find=MILITIA, view=None):
+        ai = self.ai(w, query(find, goal))
+        self.assertEqual(ai(view or w.observe(1)), ())
+        near, exact, *closed = (ai.goals[i] for i in range(70, 74))
+        self.assertEqual(closed, [near == NONE, exact == NONE])
+        self.assertEqual(ai.state.approximations, {"point:public-path"})
+        self.assertFalse(ai.seat.grid.solid)
+        return near, exact
+
+    def assertMovementLayer(self, w):
+        view = w.observe(1)
+        mine, real = KnownRoutes(view, w.rules, Grid(w.grid.rows)).grid, w.routes[1]
+        for medium in ("land", "water"):
+            self.assertEqual(mine.navigation_mask(medium), real.navigation_mask(medium))
+        self.assertEqual(mine.solid.keys(), real.solid.keys())
+
+    def test_known_walls_of_either_side_close_the_ford_like_water(self):
+        w = self.world()
+        w.spawn(1, "scout", (14.5, 26.5))
+        opened = self.ask(w)
+        self.assertTrue(30 < opened[0] < opened[1] < 40)
+        self.assertEqual(self.ask(self.world(ford=())), (NONE, NONE))
+        for owner in (1, 2):
+            with self.subTest(owner=owner):
+                walled = w.fork()
+                walled.spawn(owner, "wall", WALL)
+                self.assertEqual(self.ask(walled), (NONE, NONE))
+                self.assertMovementLayer(walled)
+                # The near bank stays reachable. An exact visit to the wall does not.
+                self.assertLess(self.ask(walled, (19, FORD))[1], 20)
+                near, exact = self.ask(walled, (RIVER, FORD))
+                self.assertTrue(near < 20 and exact == NONE)
+
+    def test_strict_mode_still_names_the_service_for_fact_and_action(self):
+        w = self.world()
+        for body in ("(true) => (up-get-path-distance 60 1 70)",
+                     "(up-path-distance 60 1 c:< 9) => (set-goal 70 1)"):
+            ai = self.ai(w, f"""(defrule (true) => (set-goal 60 23) (set-goal 61 11)
+                (up-full-reset-search) {MILITIA} (up-set-target-object 1 c: 0))
+                (defrule {body})""", loose=False)
+            with self.assertRaisesRegex(ScriptError, "point:public-path"):
+                ai(w.observe(1))
+
+    def test_unseen_wall_and_mobile_units_do_not_change_the_answer(self):
+        w = self.world()
+        opened = self.ask(w)
+        hidden = w.fork()
+        hidden.spawn(2, "wall", WALL)
+        self.assertEqual(hidden.observe(1), w.observe(1))
+        self.assertEqual(self.ask(hidden), opened)
+        # Soldiers of both sides standing in the ford are not a wall.
+        for owner, x in ((1, 20.3), (2, 20.7)):
+            w.spawn(owner, "militia", (x, FORD+.5))
+        self.assertTrue(any(c.kind == "militia" for c in w.observe(1).visible))
+        self.assertEqual(self.ask(w), opened)
+
+    def test_demolition_out_of_sight_stays_remembered_until_scouted(self):
+        g = Game(PATH.replace(" (disable-self)", "")+WATCH, ford="wall", watcher=True, foe=None, loose=True)
+        g.to(30)
+        self.assertFalse(g.sees("wall"))
+        g.step([Order(g.wall, "retire")])
+        self.assertNotIn(g.wall, g.w.units)
+        answers = {}
+        while g.w.tick < 90 and False not in answers:
+            g.step()
+            view = g.views[-1]
+            known = any(c.kind == "wall" for c in (*view.visible, *view.memory))
+            answers.setdefault(known, set()).add(g.ai.goals[70])
+        self.assertGreater(g.w.tick, 60)
+        self.assertEqual(answers[True], {NONE})
+        self.assertTrue(all(30 < v < 40 for v in answers[False]))
+
+    def test_option_zero_reaches_the_edge_of_a_building_unless_it_is_enclosed(self):
+        w = self.world()
+        w.spawn(1, "scout", (30.5, 6.5))
+        near, exact = self.ask(w, STARTS[2])
+        self.assertTrue(near < 60 and exact == NONE)
+        for x in range(32, 38):
+            for y in range(3, 9):
+                if x in (32, 37) or y in (3, 8):
+                    w.spawn(2, "wall", (x+.5, y+.5))
+        self.assertEqual(self.ask(w, STARTS[2]), (NONE, NONE))
+        self.assertMovementLayer(w)
+
+    def test_a_building_or_its_passenger_can_be_the_origin(self):
+        w = self.world()
+        home = "(up-find-local c: town-center c: 1)"
+        passenger = "(fe-filter-garrisoned c: 2) "+MILITIA
+
+        def inside():
+            view = w.observe(1)
+            center = next(u for u in view.own if u.kind == "town_center")
+            return replace(view, own=tuple(replace(u, pos=center.pos, inside=center.id)
+                                           if u.id == self.soldier else u for u in view.own))
+
+        out = self.ask(w, (12, 6), home)
+        self.assertTrue(4 < out[0] < out[1] < 9)
+        self.assertEqual(self.ask(w, (12, 6), passenger, inside()), out)
+        for x in range(2, 8):
+            for y in range(3, 9):
+                if x in (2, 7) or y in (3, 8):
+                    w.spawn(1, "wall", (x+.5, y+.5))
+        self.assertEqual(self.ask(w, (12, 6), home), (NONE, NONE))
+        self.assertEqual(self.ask(w, (12, 6), passenger, inside()), (NONE, NONE))
+
+    def test_gates_follow_the_public_part_of_the_movement_rules(self):
+        span, relations = range(24, 28), {"relations": {}}
+        for name, owner, systems, foundation, locked, free in (
+                ("own", 1, relations, False, False, True),
+                ("locked", 1, relations, False, True, False),
+                ("unfinished", 1, relations, True, False, False),
+                ("no gate rules", 1, None, False, False, False),
+                ("enemy", 2, relations, False, False, False)):
+            with self.subTest(name):
+                w = self.world(ford=span, systems=systems)
+                w.spawn(1, "scout", (14.5, 26.5))
+                gate = w.spawn(owner, "gate", (20.5, 26), foundation=foundation)
+                if locked:
+                    # There is no script command for a lock. Set it up as the referee.
+                    self.assertEqual(w.issue({1: [Order(gate, "gate_lock")]})[0][2], "")
+                w.step()
+                self.assertMovementLayer(w)
+                near, exact = self.ask(w)
+                self.assertEqual((near < NONE, exact < NONE), (free, free))
+
+    def test_staggered_rectangles_fields_and_foundations_match_the_movement_layer(self):
+        w = self.world(systems={"relations": {}, "construction": {}})
+        for owner, kind, pos, foundation in (
+                (1, "beam", (12, 14.5), False), (1, "beam", (15, 15.5), False),
+                (1, "gate", (17.5, 18), False), (1, "farm", (10, 20), False),
+                (1, "house", (13, 20), True), (2, "beam", (16, 21.5), False),
+                (2, "gate", (13.5, 25), False), (2, "farm", (17, 25), False)):
+            w.spawn(owner, kind, pos, foundation=foundation)
+        w.spawn(1, "scout", (15.5, 23.5))
+        w.step()
+        kinds = [c.kind for c in w.observe(1).visible]
+        self.assertIn("beam", kinds)
+        self.assertIn("farm", kinds)
+        self.assertMovementLayer(w)
+        grid = KnownRoutes(w.observe(1), w.rules, Grid(w.grid.rows)).grid
+        # The two offset beams share a two-tile overlap, not a bounding box.
+        self.assertEqual([x for x in range(8, 20) if not grid.open(x, 14, "land")], [10, 11, 12, 13])
+        self.assertEqual([x for x in range(8, 20) if not grid.open(x, 15, "land")], [13, 14, 15, 16])
+        self.assertTrue(grid.open(10, 20, "land"))
+        # A diagonal step between touching corners is refused in both layers.
+        for goal in ((12, 17), (13, 16), (16, 13)):
+            route = w.routes[1].route((15.5, 11.5), goal, "land", 0)
+            length = sum(map(dist, [(15.5, 11.5), *route[:-1]], route))
+            self.assertEqual(self.ask(w, goal)[1], int(length+.5))
+
+    def test_queries_share_one_overlay_and_leave_site_selection_alone(self):
+        w = self.world(systems={"construction": {}})
+        w.spawn(1, "villager", (10.5, 10.5))
+        build = "(defrule (true) => (up-build place-normal 0 c: house) (disable-self))"
+        built = []
+
+        class Counted(KnownRoutes):
+            def __init__(self, *args):
+                built.append(args[0].tick)
+                super().__init__(*args)
+
+        with patch("sim.per.host_points.KnownRoutes", Counted):
+            plain, asked = self.ai(w, build), self.ai(w, query(MILITIA, (23, 11), build=build))
+            orders = plain(w.observe(1))
+            self.assertEqual(built, [])
+            self.assertEqual([o.verb for o in orders], ["build"])
+            self.assertEqual(asked(w.observe(1)), orders)
+            # Two actions and two facts, then a new scan with a new View.
+            self.assertEqual(built, [0])
+            w.step()
+            asked(w.observe(1))
+            self.assertEqual(built, [0, 1])
