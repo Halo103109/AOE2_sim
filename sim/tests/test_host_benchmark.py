@@ -117,23 +117,35 @@ class BenchmarkTests(TestCase):
         with self.assertRaisesRegex(ValueError, "fresh"):
             measure(lambda: used, split_tick=3, end_tick=4)
 
-    def test_natural_end_after_or_before_the_split(self):
+    def test_timeout_is_an_end_but_not_a_natural_end(self):
         make = factory({1: simple(), 2: simple()}, config=Match(limit_s=3))
         r = measure(make, split_tick=2, end_tick=50)
         self.assertTrue(r["consistent"])
-        self.assertEqual(r["final"], dict(tick=6, status="timeout", winners=[], natural_end=True))
+        self.assertEqual(r["final"], dict(tick=6, status="timeout", winners=[], natural_end=False))
         for split in (6, 20):
             r = measure(make, split_tick=split, end_tick=50)
             self.assertEqual((r["status"], r["reason"], r["consistent"]),
                              ("inconclusive", "ended_by_split", False))
             self.assertEqual((r["split"]["tick"], r["window"]["split_tick"]), (6, split))
+            self.assertEqual((r["split"]["status"], r["final"]["natural_end"]), ("timeout", False))
             self.assertFalse(any(r["differences"].values()))
+
+    def test_resignation_is_a_natural_win_or_draw(self):
         book = openings()
         book["systems"] = {"endgame": {}}
-        r = measure(factory({1: local("(defrule (game-time >= 2) => (resign))"), 2: simple()}, book=book),
-                    split_tick=2, end_tick=50)
-        self.assertTrue(r["consistent"])
-        self.assertEqual(r["final"]["winners"], [2])
+        quits = local("(defrule (game-time >= 2) => (resign))")
+        for other, status, winners in ((simple(), "win", [2]), (quits, "draw", [])):
+            make = factory({1: quits, 2: other}, book=book)
+            r = measure(make, split_tick=2, end_tick=50)
+            self.assertTrue(r["consistent"])
+            end = r["final"]["tick"]
+            self.assertTrue(2 < end < 50)
+            self.assertEqual(r["final"], dict(tick=end, status=status, winners=winners, natural_end=True))
+            r = measure(make, split_tick=end, end_tick=50)
+            self.assertEqual((r["status"], r["reason"], r["consistent"]),
+                             ("inconclusive", "ended_by_split", False))
+            self.assertEqual((r["split"]["status"], r["final"]["natural_end"]), (status, True))
+            self.assertFalse(any(r["differences"].values()))
 
     def test_window_without_a_scan_is_not_a_pass(self):
         make = factory(schedule=Schedule(every=10))

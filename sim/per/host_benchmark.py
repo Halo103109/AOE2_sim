@@ -65,7 +65,8 @@ def measure(factory, *, split_tick, end_tick):
     factory() returns a new ScriptMatch at tick 0 without manual seats. Status is
     "consistent" only if all branches agree and some script scanned after the
     split. "inconclusive" means that the window tested no continuation, for
-    example after an early natural end. "diverged" lists the differing parts.
+    example after an early end. "diverged" lists the differing parts. A timeout
+    ends the match but is not a natural end, only a win or a draw is.
     A failure of the original match itself is raised, not reported.
     """
     if not callable(factory):
@@ -130,7 +131,7 @@ def measure(factory, *, split_tick, end_tick):
         window=dict(split_tick=split_tick, end_tick=end_tick),
         split=dict(tick=split.tick, status=split.status),
         final=dict(tick=final.tick, status=final.status, winners=list(final.winners),
-                   natural_end=original.done),
+                   natural_end=final.status in ("win", "draw")),
         restart_bytes=len(raw), timings_ns=times,
         scans={seat: dict(prefix=count, **{name: scans[name][seat] if name in scans else None
                                            for name in BRANCHES}) for seat, count in prefix.items()},
