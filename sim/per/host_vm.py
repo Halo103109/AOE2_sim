@@ -155,6 +155,7 @@ class Machine:
             if left < 0:
                 raise ScriptError(f"{row.location} #{pc}: PER scan budget exceeded")
             frame.pc, frame.next = pc, pc + 1
+            frame._rule = pc
             if pc not in frame.state.disabled:
                 try:
                     if (matches(frame, plans[pc]) if plans is not None else
@@ -174,10 +175,16 @@ class Machine:
             if fast and frame.next < pc:
                 loops[pc] += 1
                 if loops[pc] % 4 == 0:
-                    skipped = advance(frame, frame.next, pc, left, service.objects)
+                    # The dry pass may query services without moving frame.pc.
+                    frame.script = _Located(frame)
+                    try:
+                        skipped = advance(frame, frame.next, pc, left, service.objects)
+                    finally:
+                        frame.script = self.script
                     left -= skipped
                     frame.batched += skipped
             pc = frame.next
+        frame._rule = None
         if until is not None and pc != until:
             raise ScriptError(f"missing return to rule {until}")
         if service is not None:
@@ -186,6 +193,24 @@ class Machine:
         frame.steps = self.budget - left
         self.state = frame.state
         return frame
+
+
+class _Located:
+    """Read-only script view recording which rule a batched dry pass evaluates."""
+
+    def __init__(self, frame):
+        self._frame, self._script = frame, frame.script
+
+    def __getattr__(self, name):
+        return getattr(self._script, name)
+
+    @property
+    def rules(self):
+        return self
+
+    def __getitem__(self, pc):
+        self._frame._rule = pc
+        return self._script.rules[pc]
 
 
 class Frame:
@@ -206,6 +231,12 @@ class Frame:
         self.jumped = False
         self.xs_calls = 0
         self.batched = 0
+        # Diagnostics of this scan only, never part of the persistent State.
+        # Count real approximate() calls, without extrapolating batched loops.
+        # A first occurrence outside rule execution (begin, finish) is None.
+        self.approximation_counts = Counter()
+        self.first_approximation = {}
+        self._rule = None
 
     def event(self, name, **fields):
         self.state.trace.add(self.ms, self.seat, self.pc, name, **fields)
@@ -214,6 +245,8 @@ class Frame:
         if self.service is None or not self.service.allow_approximate:
             raise ScriptError(f"approximate service required: {reason}")
         self.state.approximations.add(reason)
+        self.approximation_counts[reason] += 1
+        self.first_approximation.setdefault(reason, self._rule)
 
     def resolve(self, token):
         return self.symbols.get(token, token)
