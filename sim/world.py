@@ -11,7 +11,7 @@ from dataclasses import asdict, fields
 from math import ceil, floor
 from random import Random
 
-from . import combat, economy, posture
+from . import combat, contention, economy, posture
 from .map import Grid, accelerator
 from .model import IncomingView, LivestockIncomingView, ProjectileOwn, StanceOwn, StanceProjectileOwn
 from .model import LivestockThreatView, ThreatView
@@ -23,7 +23,7 @@ from .passage import Passage
 
 class World:
     def __init__(self, grid: Grid, slots, *, seed=0, rules=None, hz=4,
-                 victory="sandbox", limit_s=300, trace=True, systems=None):
+                 victory="sandbox", limit_s=300, trace=True, systems=None, order_origins=None):
         self.grid = deepcopy(grid)
         self.passage = Passage(self.grid)
         self.rules = rules or Rules.load()
@@ -96,6 +96,10 @@ class World:
                     raise ValueError("set starting age on slot and specify unique known upgrades")
                 p.techs.append(name)
             self._configure(p)
+        # None resolves simultaneous commands by seat id. Otherwise a start index per
+        # seat, ranked anew for every tick by sim.contention.
+        self.order_origins = (None if order_origins is None
+                              else contention.check(order_origins, self.players))
         if not self.players or (victory != "sandbox" and
                 len({p.slot.side for p in self.players.values()}) < 2):
             raise ValueError("competitive modes require at least two different sides")
@@ -464,7 +468,11 @@ class World:
         return ""
 
     def issue(self, intents):
-        """Freeze sight before resolving conflicting orders; tuple order breaks own budget ties."""
+        """Freeze sight before resolving conflicting orders; tuple order breaks own budget ties.
+
+        Seats settle by id, or by this tick's arrangement when order origins are
+        set. Receipts always return by seat id, then in each seat's tuple order.
+        """
         if self.outcome is not None:
             raise ValueError("closed world")
         self._refresh()
@@ -501,7 +509,9 @@ class World:
 
         counts = Counter(channel(owner, o) for owner, o in pending if not isinstance(o, Tribute))
         result, retired = [], []
-        for owner, o in sorted(pending, key=lambda pair: pair[0]):
+        rank = (None if self.order_origins is None
+                else contention.ranks(self.order_origins, self.seed, self.tick))
+        for owner, o in sorted(pending, key=lambda pair: pair[0] if rank is None else rank[pair[0]]):
             conflict = not isinstance(o, Tribute) and counts[channel(owner, o)] > 1
             reason = "conflict" if conflict else self._install(owner, o)
             result.append((owner, o.actor, reason))
@@ -515,6 +525,8 @@ class World:
                 self.kill(self.units[actor], 0, reason="retired")
         if self._auras:
             self._aura_specs = None
+        if rank is not None:
+            result.sort(key=lambda row: row[0])
         return tuple(result)
 
     def kill(self, unit, source, reason="combat"):
@@ -658,4 +670,6 @@ class World:
                            peak=self.peak_pop, next_node=self._next_node,
                            rng={k: v.getstate() for k, v in self.streams.items()}, outcome=self.outcome,
                            **self.passage.state(self),
+                           **({} if self.order_origins is None else {"order_priority": {
+                               "scheme": contention.SCHEME, "origins": sorted(self.order_origins.items())}}),
                            **({} if self.systems is None else {"systems": self.systems.state()})))

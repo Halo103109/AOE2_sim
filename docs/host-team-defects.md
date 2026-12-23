@@ -1,70 +1,34 @@
-# 多人同局验收发现的缺陷
+# 同 tick 跨席争用的可选公平次序
 
-基线 `e163d666af3afa3671dd2c32c096844e6abec25f`。只使用合成 PER 包和模拟器自带规则，没有对照实机。运行时代码未改动，等待主控决定处理方式。
+各席基于同一时刻的视图提交命令，但世界逐条结算。默认按席位编号结算，因此同一 tick 抢同一块工地或按同一市场报价买入时，编号较小的席位总是优先。左右换边不能抵消这一偏差。
 
-## 同一 tick 的跨席争用总由编号较小的席位获胜
+## 开启方式
 
-各席基于同一时刻的视图提交命令，但 `World.issue` 按席位编号逐条执行并立即改变世界（`sim/world.py` 中 `sorted(pending, key=lambda pair: pair[0])` 之后的 `_install`）。后处理的席位会遇到前一席刚造成的结果。已确认两处受影响：
-
-| 争用 | 实际结果 | 影响 |
-| --- | --- | --- |
-| 敌对两席在同一 tick 对同一块空地下达 `build` | 编号小的席位扣费并得到地基，另一席收到 `rejected`，不扣费 | 抢占工地、封堵和前置建筑 |
-| 多席在同一 tick 按同一公开报价 `buy` | 编号小的席位按原价成交并抬价，其余席位按新价结算。金额刚好等于报价时收到 `resources` | 共享市场的成交价和能否成交 |
-
-2v2 场景里，交换席位编号而保持出生点、队友、脚本玩家号和脚本不变，赢家从脚本 4 号变成 7 号。只做左右镜像不会改变赢家的席位编号。因此常规换边对局如果不同时轮换席位编号，无法抵消这项偏差。
-
-这不涉及信息泄露。败方回执不说明对手或阻挡物，其资源也没有损失。同 tick 的移动和近战不受影响：换号和镜像后，46 tick 内各席的位置、生命、命令和回执逐项一致。`sim/exchange.md` 说明了价格阶梯，但没有说明同 tick 的席位次序。
-
-### 独立复现
-
-在仓库根目录运行，不依赖测试文件。四席都站在相同位置下达相同命令，只轮换席位编号。
+在开局 `book` 中显式设置布尔值 `rotate_orders`：
 
 ```python
-from sim import Order
-from sim.match import Match, openings
-from sim.per.host_match import Package, ScriptMatch
-from sim.per.sources import MappingSource
+from sim.match import openings
 
-idle = Package(MappingSource({"idle.per": b"(defrule (true) => (do-nothing))"}), "idle.per")
-book = openings()
-book["systems"] = {"exchange": {}}
-book["start"] = [*book["start"], ["market", 6, 6]]
-for teams, rotation, west, south in (((1, 2, 1, 2), 0, 1, 2), ((2, 1, 2, 1), 1, 4, 1)):
-    people = (west, south)
-    game = ScriptMatch(Match(teams=teams, spacing=25, rotation=rotation),
-                       {p: idle for p in range(1, 5) if p not in people}, humans=people, book=book)
-    pick = lambda p, kind: next(u.id for u in game.observe(p).own if u.kind == kind)
-    # 市场：两席都恰好持有 100 金，公开报价也是 100。
-    game.step({p: [Order(pick(p, "market"), "buy", item="food")] for p in people})
-    print("market", {n: game.frame(p).receipts[0].accepted for n, p in (("west", west), ("south", south))})
-    # 工地：两名村民分别停在 (28, 44) 两侧，再同时下达建造命令。
-    game.step({west: [Order(pick(west, "villager"), "move", point=(24, 44))],
-               south: [Order(pick(south, "villager"), "move", point=(32, 44))]})
-    while game.turn.tick < 40:
-        game.step({p: [] for p in people})
-    game.step({p: [Order(pick(p, "villager"), "build", point=(28, 44), item="house")] for p in people})
-    print("site  ", {n: game.frame(p).receipts[0].accepted for n, p in (("west", west), ("south", south))})
+book = openings() | {"rotate_orders": True}
+# ScriptMatch(cfg, packages, book=book, ...) 或 Session.match(cfg, book=book, ...)
 ```
 
-当前输出：
+- 缺省时为关闭，保持原有结算顺序。不写该键的对局，其世界、会话与重启校验值均不变。显式写 `False` 也不改变世界状态，但 `book` 内容不同，会话和输入摘要会随之不同。非布尔值会被拒绝。
+- 开启后，每席对应一个物理起点序号 `(席位 - 1 + rotation) % 席位数`。`sim/contention.py` 用 `seed`、`tick` 和起点序号的 SHA-256 摘要排出当前 tick 的优先次序。换席位编号但保持起点不变时，优先者不变。
+- 次序总是对全部席位排列，与谁提交、提交多少或命令内容无关，也不消耗世界随机流。
+- 每席内部仍按提交顺序结算。各席共用同一份冻结视野，主动退役在全部命令检查后生效。回执仍按席位编号返回。
+- 世界校验值包含排列方案名和各席起点序号。重启或回放必须使用相同开关、种子和起点，否则会被拒绝。
 
-```text
-market {'west': True, 'south': False}
-site   {'west': True, 'south': False}
-market {'west': False, 'south': True}
-site   {'west': False, 'south': True}
-```
+直接构造 `World` 时可传 `order_origins={席位: 起点序号}`，序号须恰好覆盖 `0` 到 `席位数 - 1`。
 
-### 预期
+## 剩余局限
 
-前两行与后两行应相同，即结果不随席位编号改变。具体规则由主控选择，例如同 tick 冲突全部拒绝、按与编号无关的几何条件裁决，或用对局种子抽签并写入回放。市场也可以让同一 tick 的订单共用起始报价，再统一更新价格。
+- 这是模拟器的裁决假设，没有对照实机。默认仍关闭，已有对局结果不会自动得到修正。
+- 每个 tick 独立洗牌，只保证长期均匀。短时间内同一起点可能连续优先，或一直没有轮到首位。没有采用逐 tick 循环，因为扫描周期与席位数有公因数时，循环会让同一席始终优先。
+- 争用仍只有一个先结算者。市场仍按次序逐手抬价，没有改为共用起始报价。败方收到原有的公开拒绝原因。
+- 次序可由种子和 tick 推算。种子应视为裁判配置，不应告知策略。
+- 左右镜像（`reverse`）沿用同一起点序号，优先者随起点一起镜像。改变 `rotation` 会让同一席位换到另一个起点，次序也随之改变。
+- 开关只影响命令受理的次序。推进世界时按单位编号遍历的环节不在范围内，例如采集最后一份资源、单位出生格和圣物拾取。这些环节尚未逐一验证。
+- `arena`、`scenario` 等其他开局方式没有接入该开关。
 
-修改时注意：`Session.step` 按席位升序逐条核对 `World.issue` 的回执。若只改变执行次序而不恢复回执次序，会报 `inconsistent engine receipt`。改动裁决还会使既有回放的校验值变化。
-
-### 对应测试
-
-`sim.tests.test_host_team_flow.ContentionTests` 中有两个 `expectedFailure` 用例，分别覆盖工地和市场。修复后它们会变成意外成功，使测试运行失败，届时去掉标记即可。同类的两个普通用例检查当前结算的完整性：只有一个赢家，败方不扣费，回执不泄露对手。它们不要求赢家是哪一席。若选择“全部拒绝”或“共用报价”，需要同步修改这两个用例中“只有一个赢家”的断言，以及 `decided` 辅助函数。
-
-## 未覆盖
-
-同类争用还可能出现在最后一份资源的采集、单位出生格和圣物拾取。本次没有逐一验证，不能视为正常，也不能视为缺陷。
+相关测试见 `sim.tests.test_host_team_flow` 的 `ContentionTests` 与 `ArrangementTests`。

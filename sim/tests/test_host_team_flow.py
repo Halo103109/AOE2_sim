@@ -8,15 +8,16 @@ and are never handed to a package or used to choose a script's input.
 from collections import Counter
 from dataclasses import asdict
 import json
-from unittest import TestCase, expectedFailure
+from unittest import TestCase
 
-from sim import Order
-from sim.match import Match, openings
+from sim import Grid, Order, Slot, World, contention
+from sim.economy import audit
+from sim.match import Match, openings, setup
 from sim.per import host_restart
 from sim.per.host_controller import for_match
 from sim.per.host_match import Schedule, ScriptMatch
 from sim.per.host_scenario import load_for_match
-from sim.session import Limits, ReplayError, codec
+from sim.session import Limits, ReplayError, Session, codec
 from sim.tests.test_host_match import local, simple
 
 # PER number -> simulation seat. Numbers 2 and 4 are also valid seat ids that
@@ -73,14 +74,14 @@ def patrol(prey="enemy"):
     return local("".join(rules), COUNTER)
 
 
-def team_match(package, *, numbers=NUMBERS, moved=False, cadence=None, **options):
+def team_match(package, *, numbers=NUMBERS, moved=False, cadence=None, seed=5, stock=None, **options):
     """One package object on every seat. ``moved`` renames seats, not positions."""
     if moved:
         numbers = {n: MOVED[p] for n, p in numbers.items()}
     cadence = cadence or dict.fromkeys(numbers, 4)
     game = ScriptMatch(
-        Match(teams=(2, 1, 2, 1) if moved else TEAMS, spacing=25, rotation=int(moved)),
-        {p: package for p in range(1, 5)}, numbers=numbers, seed=5,
+        Match(teams=(2, 1, 2, 1) if moved else TEAMS, spacing=25, rotation=int(moved), stock=stock),
+        {p: package for p in range(1, 5)}, numbers=numbers, seed=seed,
         schedules={numbers[n]: Schedule(every=k) for n, k in cadence.items()}, **options)
     return game, numbers
 
@@ -303,21 +304,31 @@ def claim_site():
 """)
 
 
-def contested_site(moved):
+def rotating(book=None):
+    return dict(book or openings(), rotate_orders=True)
+
+
+def contested_site(moved, *, rotate=False, seed=5):
     """Return the match just after the tie, and each claimant's own evidence."""
-    game, numbers = team_match(claim_site(), moved=moved)
+    game, numbers = team_match(claim_site(), moved=moved, seed=seed,
+                               book=rotating() if rotate else None)
     game.run(32)
     before = {n: game.observe(numbers[n]) for n in (4, 7)}
     game.step()
     return game, numbers, before
 
 
-def contested_market(moved):
+def market_book():
     book = openings()
     book["systems"] = {"exchange": {}}
     book["start"] = [*book["start"], ["market", 6, 6]]
+    return book
+
+
+def contested_market(moved, *, rotate=False, seed=5):
+    book = rotating(market_book()) if rotate else market_book()
     game, numbers = team_match(local("(defrule (true) => (buy-commodity food) (disable-self))"),
-                               moved=moved, book=book)
+                               moved=moved, book=book, seed=seed)
     game.step()
     return game, numbers
 
@@ -331,11 +342,15 @@ def decided(game, numbers, claimants):
     return winners[0]
 
 
+# With seed 0, 1 and 2 these ties fall on both claimants of the plot.
+SEEDS = (0, 1, 2)
+
+
 class ContentionTests(TestCase):
     def test_contested_site_has_one_paid_owner_and_a_clean_refusal(self):
-        for moved in (False, True):
-            with self.subTest(moved=moved):
-                game, numbers, before = contested_site(moved)
+        for moved, rotate in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(moved=moved, rotate=rotate):
+                game, numbers, before = contested_site(moved, rotate=rotate, seed=1)
                 rows = {n: game.frame(numbers[n]) for n in (4, 7)}
                 for n, frame in rows.items():
                     self.assertEqual([(o.verb, o.item, o.point) for o in frame.orders],
@@ -344,9 +359,11 @@ class ContentionTests(TestCase):
                     self.assertFalse([u for u in (*before[n].own, *before[n].visible) if u.kind == "house"])
                     worker = next(u for u in before[n].own if u.id == frame.orders[0].actor)
                     self.assertAlmostEqual(abs(worker.pos[0]-SITE[0]), 4, delta=1)
-                winners = [n for n, f in rows.items() if f.receipts[0].accepted]
-                self.assertEqual(len(winners), 1)
-                win, lose = winners[0], 11-winners[0]
+                win = decided(game, numbers, (4, 7))
+                lose = 11-win
+                if not rotate:
+                    # The default keeps the earlier order: the lower seat id settles first.
+                    self.assertLess(numbers[win], numbers[lose])
                 self.assertEqual(rows[win].view.stock[1], before[win].stock[1]-25)
                 self.assertEqual(rows[lose].view.stock, before[lose].stock)
                 # The public reason does not name the rival or the blocker.
@@ -357,10 +374,12 @@ class ContentionTests(TestCase):
                                  [(numbers[win], False)])
 
     def test_simultaneous_buyers_saw_one_price_but_only_one_could_pay_it(self):
-        for moved in (False, True):
-            with self.subTest(moved=moved):
-                game, numbers = contested_market(moved)
+        for moved, rotate in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(moved=moved, rotate=rotate):
+                game, numbers = contested_market(moved, rotate=rotate)
                 winner = decided(game, numbers, NUMBERS)
+                if not rotate:
+                    self.assertEqual(numbers[winner], 1)
                 for n, p in numbers.items():
                     frame = game.frame(p)
                     self.assertEqual([(o.verb, o.item) for o in frame.orders], [("buy", "food")])
@@ -369,17 +388,178 @@ class ContentionTests(TestCase):
                                      ("", (300, 200, 0, 150)) if n == winner
                                      else ("resources", (200, 200, 100, 150)))
 
-    # Open defects, see docs/host-team-defects.md. expectedFailure would also
-    # hide a broken setup, so the two tests above check the same setups normally.
-    @expectedFailure
     def test_contested_site_winner_does_not_depend_on_seat_ids(self):
-        first, second = (decided(*contested_site(moved)[:2], (4, 7)) for moved in (False, True))
-        self.assertEqual(first, second)
+        winners = []
+        for seed in SEEDS:
+            first, second = (decided(*contested_site(moved, rotate=True, seed=seed)[:2], (4, 7))
+                             for moved in (False, True))
+            self.assertEqual(first, second)
+            winners.append(first)
+        self.assertEqual(set(winners), {4, 7})
 
-    @expectedFailure
     def test_simultaneous_market_orders_do_not_depend_on_seat_ids(self):
-        first, second = (decided(*contested_market(moved), NUMBERS) for moved in (False, True))
-        self.assertEqual(first, second)
+        winners = []
+        for seed in SEEDS:
+            first, second = (decided(*contested_market(moved, rotate=True, seed=seed), NUMBERS)
+                             for moved in (False, True))
+            self.assertEqual(first, second)
+            winners.append(first)
+        self.assertGreater(len(set(winners)), 1)
+
+    def test_every_start_gets_first_turn_even_when_scans_match_the_player_count(self):
+        """Four seats scan every four ticks, where a cyclic order would never change."""
+        def ladder(moved):
+            game, numbers = team_match(local("(defrule (true) => (buy-commodity food))"), moved=moved,
+                                       book=rotating(market_book()), stock=(200, 200, 9000, 150))
+            queue, gold = [], dict.fromkeys(numbers, 9000)
+            rows = film(game, numbers, 96)
+            for _, row in rows:
+                # Each lot raises the shared price, so own spending reveals the settling order.
+                paid = {n: gold[n]-row[n]["stock"][2] for n in numbers}
+                gold = {n: row[n]["stock"][2] for n in numbers}
+                self.assertEqual(len(set(paid.values())), 4)
+                self.assertTrue(all(r[2] for n in numbers for r in row[n]["receipts"]))
+                queue.append(tuple(sorted(numbers, key=paid.get)))
+            return rows, queue
+        rows, queue = ladder(False)
+        self.assertEqual([tick for tick, _ in rows], list(range(4, 97, 4)))
+        self.assertEqual({order[0] for order in queue}, set(NUMBERS))
+        self.assertEqual({order[-1] for order in queue}, set(NUMBERS))
+        self.assertEqual((rows, queue), ladder(True))
+
+
+class ArrangementTests(TestCase):
+    def world(self, seed=0, *, turned=False, stock=(200, 200, 100, 150), **options):
+        grid = Grid.plain(40, 30)
+        origins = {1: 1, 2: 0, 3: 2} if turned else {1: 0, 2: 1, 3: 2}
+        w = World(grid, [Slot(k, stock=stock) for k in (1, 2, 3)], seed=seed, hz=2,
+                  **{"order_origins": origins, **options})
+        self.addCleanup(audit, w)
+        workers = {k: w.spawn(k, "villager", pos) for k, pos in
+                   ((1, (17.5, 12.5)), (2, (23.5, 12.5)), (3, (20.5, 16.5)))}
+        return w, workers
+
+    def test_shuffles_are_pinned_uniform_and_not_periodic(self):
+        # Literal values protect recorded matches from a silent change of scheme.
+        self.assertEqual([contention.arrangement(4, 5, t) for t in range(4)],
+                         [(1, 0, 2, 3), (3, 0, 2, 1), (3, 1, 2, 0), (1, 3, 0, 2)])
+        for count in (2, 3, 4, 8):
+            for step in (1, count):
+                rows = [contention.arrangement(count, seed, tick*step)
+                        for seed in range(10) for tick in range(200)]
+                self.assertTrue(all(sorted(r) == list(range(count)) for r in rows))
+                for place in (0, count-1):
+                    share = Counter(r[place] for r in rows)
+                    for origin in range(count):
+                        self.assertAlmostEqual(share[origin]/len(rows), 1/count, delta=.05)
+        for args in ((0, 0, 0), (2, -1, 0), (2, 0, True), (2, 0, 1.0)):
+            with self.assertRaises(ValueError):
+                contention.arrangement(*args)
+
+    def test_origins_name_the_same_ground_under_every_rotation(self):
+        for terrain in ("open", "coast"):
+            ground = {}
+            for rotation in range(6):
+                world, _ = setup(Match(teams=TEAMS, terrain=terrain, spacing=25, rotation=rotation),
+                                 book=rotating())
+                homes = {u.owner: u.pos for u in world.units.values() if u.kind == "town_center"}
+                for seat, origin in world.order_origins.items():
+                    self.assertEqual(ground.setdefault(origin, homes[seat]), homes[seat])
+            self.assertEqual(len(set(ground.values())), 4)
+
+    def test_receipts_return_by_seat_and_keep_each_seats_own_order(self):
+        first = set()
+        for seed in range(6):
+            for turned in (False, True):
+                w, workers = self.world(seed, turned=turned, stock=(0, 30, 0, 0))
+                extra = {k: w.spawn(k, "villager", (x, 6.5)) for k, x in ((1, 5.5), (2, 33.5))}
+                w._refresh()
+                ranks = contention.ranks(w.order_origins, seed, 0)
+                # Wood for one house. The first command in each tuple must get it.
+                orders = {k: [Order(extra[k], "build", point=(x, 8), item="house"),
+                              Order(workers[k], "build", point=(20, 12), item="house")]
+                          for k, x in ((2, 32), (1, 6))}
+                receipts = w.issue(orders)
+                self.assertEqual(receipts, ((1, extra[1], ""), (1, workers[1], "resources"),
+                                            (2, extra[2], ""), (2, workers[2], "resources")))
+                settled = [e["owner"] for e in w.events if e["event"] in ("accepted", "rejected")]
+                self.assertEqual(settled, sorted([1, 1, 2, 2], key=ranks.get))
+                first.add(settled[0])
+        self.assertEqual(first, {1, 2})
+
+    def test_a_silent_or_busy_third_seat_cannot_change_a_tie(self):
+        winners = set()
+        for seed in range(6):
+            results = []
+            for busy in (False, True):
+                w, workers = self.world(seed)
+                orders = {k: [Order(workers[k], "build", point=(20, 12), item="house")] for k in (1, 2)}
+                if busy:
+                    orders[3] = [Order(workers[3], "move", point=(30, 20))]
+                results.append([owner for owner, _, reason in w.issue(orders) if owner < 3 and not reason])
+            self.assertEqual(len(results[0]), 1)
+            self.assertEqual(*results)
+            winners.update(results[0])
+        self.assertEqual(winners, {1, 2})
+
+    def test_retirement_still_waits_for_every_seat(self):
+        first = set()
+        for seed in range(6):
+            w, workers = self.world(seed)
+            blocker = w.spawn(1, "villager", (20.5, 12.5))
+            receipts = w.issue({1: [Order(blocker, "retire")],
+                                2: [Order(workers[2], "build", point=(20, 12), item="house")]})
+            # The plot is still occupied for seat 2, even if seat 1 settled first.
+            self.assertEqual(receipts, ((1, blocker, ""), (2, workers[2], "occupied")))
+            self.assertNotIn(blocker, w.units)
+            first.add(next(e["owner"] for e in w.events if e["event"] in ("accepted", "rejected")))
+        self.assertEqual(first, {1, 2})
+
+    def test_state_digest_names_the_switch_and_its_origins_without_using_rng(self):
+        plain, _ = self.world(order_origins=None)
+        on, workers = self.world()
+        turned, _ = self.world(turned=True)
+        self.assertEqual(len({w.checksum() for w in (plain, on, turned)}), 3)
+        self.assertEqual(on.checksum(), self.world()[0].checksum())
+        on.order_origins = turned.order_origins = None
+        self.assertEqual({w.checksum() for w in (on, turned)}, {plain.checksum()})
+        on, workers = self.world()
+        on.step({k: [Order(workers[k], "build", point=(20, 12), item="house")] for k in (1, 2)})
+        self.assertEqual(on.streams, {})
+        for bad in ({}, {1: 0, 2: 1}, {1: 0, 2: 1, 3: 1}, {1: 1, 2: 2, 3: 3}, {1: 0, 2: True, 3: 2}, (0, 1, 2)):
+            with self.assertRaisesRegex(ValueError, "order origins"):
+                self.world(order_origins=bad)
+
+    def test_switch_is_strict_optional_and_survives_replay_and_restart(self):
+        for value in (1, 0, None, "true"):
+            with self.assertRaisesRegex(ValueError, "rotate_orders"):
+                setup(Match(), book=openings() | {"rotate_orders": value})
+        off = openings() | {"rotate_orders": False}
+        self.assertEqual(setup(Match(), book=off)[0].checksum(), setup(Match())[0].checksum())
+
+        package = local("(defrule (true) => (buy-commodity food))", COUNTER)
+
+        def start(rotate, **options):
+            book = market_book() | ({"rotate_orders": True} if rotate else {})
+            return team_match(package, book=book, stock=(200, 200, 9000, 150), cadence=CADENCE, **options)[0]
+        root = start(True)
+        straight = root.fork()
+        straight.run(31)
+        game = root.fork()
+        game.run(14)
+        raw, branch = host_restart.dumps(game), game.fork()
+        restored = host_restart.loads(root, raw)
+        for copy in (game, branch, restored):
+            copy.run(31)
+            self.assertEqual(copy.report(), straight.report())
+        self.assertEqual(Session.loads(game._game.dumps()).checksum, game._game.checksum)
+        for other in (start(False), start(True, seed=6), start(True, moved=True)):
+            with self.assertRaisesRegex(ReplayError, "does not match"):
+                host_restart.loads(other, raw)
+        legacy = start(False)
+        legacy.run(31)
+        self.assertNotEqual([legacy.observe(p).stock for p in range(1, 5)],
+                            [straight.observe(p).stock for p in range(1, 5)])
 
 
 class TwoHumansTests(TestCase):
