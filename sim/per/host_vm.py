@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from random import Random
 import re
 
+from .host_actions import decode_actions
 from .host_loader import Script
 from .host_trace import Trace
 from .host_loops import advance
@@ -124,7 +125,7 @@ class Machine:
             service.begin(frame)
         left = self.budget
         fast = bool(until is None and not detail and getattr(service, "batch_misses", False))
-        plans = None
+        plans = actions = None
         indexed = {}
         if fast and getattr(service, "static_constants", False):
             # The seat and the optional binding table are part of decoding.
@@ -133,8 +134,9 @@ class Machine:
             if self._predicates is None or self._predicates[0] != identity:
                 decoded = tuple(decode(frame, r, _CORE) for r in rules)
                 self._predicates = ((frame.seat, dict(service.constants)), decoded,
-                                    tables(rules, decoded))
-            _, plans, indexed = self._predicates
+                                    tables(rules, decoded),
+                                    decode_actions(frame, rules, _CORE))
+            _, plans, indexed, actions = self._predicates
             disabled = {indexed[p][0] for p in frame.state.disabled if p in indexed}
         loops = Counter()
         while pc != stop and pc != until:
@@ -165,8 +167,13 @@ class Machine:
                             frame.event("fire")
                         # A jump selects the next rule. The current
                         # action list, including disable-self, finishes.
-                        for command in row.actions:
-                            frame.dispatch(command, False)
+                        steps = actions[pc] if actions is not None else None
+                        if steps is None:
+                            for command in row.actions:
+                                frame.dispatch(command, False)
+                        else:
+                            for step in steps:
+                                step[0](frame, step)
                     if frame.jumped and not 0 <= frame.next < len(rules):
                         raise ScriptError(f"invalid jump to {frame.next}")
                     frame.jumped = False
