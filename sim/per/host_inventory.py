@@ -9,6 +9,35 @@ from types import MappingProxyType
 from .language import ScriptError
 
 
+def reference_fields(index):
+    """Optional observation metadata. No strategy or extra unit definitions."""
+    resources = {}
+    for key, row in index.get("inventory_resources", {}).items():
+        if (not isinstance(key, str) or not key.isdecimal() or str(int(key)) != key
+                or not isinstance(row, dict)):
+            raise ScriptError("invalid resource reference")
+        base = {"class_id", "category", "speed100"}
+        weapon = {"reach100", "blast_radius100", "blast_level"}
+        if (row.keys() != (base | weapon if row.get("category") == 70 else base)
+                or any(type(v) is not int or not 0 <= v < 2**31 for v in row.values())
+                or row["category"] not in (10, 30, 70) or row["class_id"] >= 70
+                or row.get("blast_level", 0) > 255):
+            raise ScriptError("invalid resource attributes")
+        resources[int(key)] = dict(row)
+    ages = {}
+    for key, age in index.get("inventory_research", {}).items():
+        item = index.get("research", {}).get(key)
+        if (not isinstance(key, str) or not key.isdecimal() or str(int(key)) != key
+                or type(age) is not int or age not in (2, 3, 4)
+                or not item or item.get("key") or item.get("producer_id", -1) <= 0
+                or item.get("seconds", 0) <= 0 or not item.get("required")
+                or len(item["required"]) != item["required_count"]
+                or (99+age) not in item["required"]):
+            raise ScriptError("invalid age-gated research reference")
+        ages[int(key)] = age
+    return resources, ages
+
+
 class QueryRoster:
     __slots__ = ("_gates", "_trees")
 
@@ -69,6 +98,17 @@ class QueryRoster:
                 requirements.add((min(row["age"], parent["age"]), root))
             else:
                 gates[token] = tuple(sorted(requirements))
+        # Some live actors only appear when one of several producible forms
+        # changes state (e.g. dismounting). All possible origins must be
+        # excluded. Never infer the converse, or create a trainable alias.
+        for key, roots in index.get("inventory_children", {}).items():
+            if (not isinstance(key, str) or not key.isdecimal() or str(int(key)) != key
+                    or int(key) in known or int(key) in live or 900 <= int(key) < 1000
+                    or not isinstance(roots, list) or not roots
+                    or any(type(k) is not int or k not in units for k in roots)
+                    or len(set(roots)) != len(roots)):
+                raise ScriptError("invalid child inventory reference")
+            gates[int(key)] = tuple(sorted((units[k]["age"], k) for k in roots))
         self._trees = MappingProxyType(trees)
         self._gates = MappingProxyType(gates)
 

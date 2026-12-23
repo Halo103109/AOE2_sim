@@ -138,7 +138,9 @@ class Objects:
 
     def object_type(self, u):
         if isinstance(u, Node):
-            return u.shape
+            code, cls = u.shape
+            row = self.catalog.resources.get(code)
+            return (code, 900+row["class_id"]) if row else (code, cls)
         k = self.catalog.ids.get(u.kind, -1)
         return (621 if k == 109 and not u.finished else k), self.catalog.classes.get(k, -1)
 
@@ -166,6 +168,26 @@ class Objects:
         if order.verb == "drop":
             f.approximate("labor:drop-role-unavailable")
         return 5606
+
+    def resource_stat(self, f, u, field):
+        if field in (52, 53) and u.destination is not None:
+            return rounded(100*u.destination[field-52])
+        # An aggregate hunt site does not identify a deer or a boar.
+        # Only properties shared by every possible template are known.
+        codes = (48, 65) if u.source == "hunt" else (u.shape[0],)
+        key = {3: "category", 12: "reach100", 13: "speed100",
+               58: "blast_radius100", 59: "blast_level"}.get(field)
+        if key is None:
+            return None
+        rows = [self.catalog.resources.get(k, {}) for k in codes]
+        results = {r.get(key) for r in rows}
+        if results == {None}:
+            return None
+        if len(results) != 1:
+            f.approximate(f"node:ambiguous-field:{field}")
+            return -1
+        value = results.pop()
+        return rounded(value/100) if field == 12 else value
 
     def field(self, f, field, u=None, index=-1, *, code=None):
         if u is None and code is None:
@@ -221,6 +243,10 @@ class Objects:
                     return -1
                 return self.object_type(target)[1] if field == 7 else self.handle(target)
         if isinstance(u, Node):
+            if self.catalog.resources:
+                value = self.resource_stat(f, u, field)
+                if value is not None:
+                    return value
             if u.live is not None and field in (5, 6):
                 return (610 if field == 5 else 710) if u.destination is not None else -1
             if field == 3:

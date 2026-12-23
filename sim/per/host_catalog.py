@@ -179,7 +179,7 @@ CONSTANTS = {
     "class-scout": 947, "class-tower": 952, "class-monk": 918,
     "class-tree": 915, "class-gold-mine": 932, "class-stone-mine": 908,
     "amount-food": 0, "amount-wood": 1, "amount-stone": 2, "amount-gold": 3,
-    "amount-total-queued-count": 80, "explored-visible": 15, "explored-dark": 128,
+    "amount-relics": 7, "amount-total-queued-count": 80, "explored-visible": 15, "explored-dark": 128,
     "sn-target-point-adjustment": 292, "sn-placement-zone-size": 268,
     "sn-placement-fail-delta": 269, "sn-placement-to-center": 270,
     "projectile-town-center": 0, "projectile-castle": 1, "projectile-watch-tower": 2,
@@ -240,6 +240,7 @@ class Catalog:
                                   "my-second-unique-research": 3}}
         self.digest = None
         self.inventory = None
+        self.resources, self.research_gates = {}, {}
         if civilizations is not None or labels:
             from .host_civs import bind
             values = bind(index, civilizations, labels, CIVS)
@@ -306,7 +307,8 @@ class Catalog:
         self._class_ids = {g: tuple(ids) for g, ids in by_class.items()}
 
         if index is not None and "inventory_classes" in index:
-            from .host_inventory import QueryRoster
+            from .host_inventory import QueryRoster, reference_fields
+            self.resources, self.research_gates = reference_fields(index)
             live = {i for i, name in self.objects.items() if name in self.rules.types}
             for groups in (self.lines, self._class_ids):
                 live.update(k for k, ids in groups.items() if live.intersection(ids))

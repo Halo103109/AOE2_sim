@@ -206,6 +206,14 @@ class Facts:
             return self.view.limit - b.used
         if code == 6:
             return self.view.age - 1
+        if code == 7:
+            objectives = getattr(self.view, "objectives", None)
+            if objectives is None:
+                # No objective system means no relics in this simulation.
+                return 0
+            if objectives.own_carried:
+                f.approximate("resource:relic-in-transit")
+            return sum(len(ids) for _, ids in objectives.own_stored)
         if code == 11:
             return self.view.pop
         if code == 19:

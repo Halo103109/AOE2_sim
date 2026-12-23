@@ -95,6 +95,83 @@ class InventoryTests(TestCase):
             with self.assertRaises(ScriptError):
                 Catalog(self.w.rules, v)
 
+    def test_two_parent_forms_and_research_gates_are_not_enablers(self):
+        data = index()
+        data.update(inventory_children={"1252": [1132, 1134]},
+                    inventory_research={"19": 2},
+                    research={"19": {"required": [101], "required_count": 1, "seconds": 1,
+                                    "producer_id": 84, "key": None}})
+        catalog = Catalog(self.w.rules, data)
+        ai = self.run_ai("(up-find-local c: 1252 c: 240)", catalog=catalog)
+        self.assertEqual(ai.state.counters["inventory/off-tree/1252"], 1)
+        with self.assertRaisesRegex(ScriptError, "unavailable:object:1252"):
+            self.run_ai("(up-find-local c: 1252 c: 240)", catalog=catalog, civ="burmese", age=3)
+        for fact in ("research-completed 19", "research-available 19", "can-research 19"):
+            ai = HostController(script(f"(defrule ({fact}) => (set-goal 11 1))"), self.seat, catalog=catalog)
+            self.assertFalse(ai(self.view))
+            self.assertEqual(ai.state.counters["inventory/research-before-age/19"], 1)
+            self.assertFalse(ai.goals.get(11))
+            with self.assertRaisesRegex(ScriptError, "unavailable:tech:19"):
+                ai(replace(self.view, tick=2, age=2))
+        for changes in ({"inventory_children": {"1252": [1132, 999999]}},
+                        {"inventory_children": {"83": [1132]}},
+                        {"inventory_research": {"19": 3}},
+                        {"inventory_resources": {"48": {"class_id": 10, "category": 70, "speed100": 80}}}):
+            with self.assertRaises(ScriptError):
+                Catalog(self.w.rules, data | changes)
+
+    def test_herd_data_and_destination_are_distinct_from_noncombat_resources(self):
+        data = index()
+        animal = dict(class_id=58, category=70, speed100=70, reach100=0, blast_radius100=0, blast_level=0)
+        data["inventory_resources"] = {
+            "594": animal, "48": dict(animal, class_id=10, speed100=80),
+            "65": dict(animal, class_id=9, speed100=74),
+            "349": dict(class_id=15, category=10, speed100=0)}
+        # Use a real harvest scene. Never infer a noncombatant's blast
+        # level from the appearance of an adjacent animal.
+        w = World(Grid.plain(37, 30), [Slot(1), Slot(2)], rules=self.w.rules, systems={
+            "harvest": {}, "livestock": {"capture_radius": 3, "speed": .7}})
+        w.spawn(1, "town_center", (6, 6))
+        w.spawn(2, "town_center", (26, 20))
+        w.resource("food", (8.5, 6.5), 100, source="herd")
+        w.resource("wood", (9.5, 9.5), 100)
+        w.step()
+        cat = Catalog(w.rules, data)
+        ai = HostController(script("""(defrule (true) =>
+            (up-find-local c: 594 c: 1) (up-set-target-object 1 c: 0)
+            (up-get-object-data 3 40) (up-get-object-data 12 41)
+            (up-get-object-data 13 42) (up-get-object-data 59 43)
+            (set-goal 61 12) (set-goal 62 8) (up-target-point 61 action-move -1 -1)
+            (disable-self))
+            (defrule (game-time >= 1) => (up-get-object-data 52 44) (up-get-object-data 53 45))"""),
+                            self.seat, catalog=cat)
+        orders = ai(w.observe(1))
+        self.assertEqual([ai.goals[i] for i in range(40, 44)], [70, 0, 70, 0])
+        w.step({1: orders})
+        w.advance(until=w.hz)
+        ai(w.observe(1))
+        self.assertEqual([ai.goals[i] for i in (44, 45)], [1200, 800])
+        bad = HostController(script("""(defrule (true) =>
+            (set-strategic-number sn-focus-player-number 0) (up-find-remote c: 915 c: 1) (up-set-target-object 2 c: 0)
+            (up-get-object-data 59 41))"""), self.seat, catalog=cat)
+        with self.assertRaisesRegex(ScriptError, "node:field:59"):
+            bad(w.observe(1))
+
+    def test_own_deposits_are_not_relics_in_transit(self):
+        empty = self.run_ai("(up-get-fact 34 amount-relics 31)")
+        self.assertEqual(empty.goals[31], 0)
+        w = World(Grid.plain(37, 30), [Slot(1), Slot(2)], rules=self.w.rules,
+                  systems={"objectives": {}})
+        w.spawn(1, "town_center", (6, 6))
+        w.spawn(2, "town_center", (26, 20))
+        v = w.observe(1)
+        pending = replace(v.objectives, own_stored=((42, (1, 2)), (43, (4,))), own_carried=((51, 3),))
+        ai = HostController(script("(defrule (true) => (up-get-fact 34 7 31))"),
+                            self.seat, catalog=self.cat, allow_approximate=True)
+        ai(replace(v, objectives=pending))
+        self.assertEqual(ai.goals[31], 3)
+        self.assertIn("resource:relic-in-transit", ai.state.approximations)
+
     def test_partial_or_alias_lines_cannot_disappear(self):
         v = index()
         v["lines"].update({"-247": [{"id": 42}, {"id": 999999}], "-248": [{"id": 42}, {"id": 83}]})

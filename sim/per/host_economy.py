@@ -317,6 +317,12 @@ class Economy(Placement, Walls):
             return f.test(self.research_status(self.item_name(f, code, True)), *a[2:])
         tech = "research" in op
         code = self.unit_code(f, *(a[-2:] if op.startswith("up-") else ("c:", a[-1])), tech=tech)
+        if (tech and op in ("can-research", "can-research-with-escrow", "up-can-research",
+                            "research-available", "research-completed")
+                and self.catalog.techs.get(code) not in self.bank.techs
+                and self.view.age < self.catalog.research_gates.get(code, 0)):
+            f.state.counters[f"inventory/research-before-age/{code}"] += 1
+            return False
         if op.startswith("can-afford") or op.endswith(("-available", "-completed", "-site-ready")):
             name = self.item_name(f, code, tech)
             if not name:

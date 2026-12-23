@@ -25,7 +25,9 @@ class Orders:
     def contains(self, f, pos, code):
         # Tree and mine ids are defined by resource nodes. Do not attempt
         # to resolve them as trainable units while walking the same tile.
-        resource_only = code in NODE_CODES and not self.catalog.object_ids(code)
+        resource_only = (not self.catalog.object_ids(code) and
+                         (code in NODE_CODES or any(900+row["class_id"] == code
+                                                    for row in self.catalog.resources.values())))
         for handle, obj in self.objects.items():
             if isinstance(obj, Node):
                 if tile(obj.pos) == pos and (code == -1 or code in self.object_type(obj)):
