@@ -148,6 +148,7 @@ class Walls:
                 if not check:
                     b.ranked_sites[spec.name] = builder, "build", site
                     b.request("build", spec.name)
+                    self.book_purchase(builder.id, spec, False)
                     self.scheduled_cells.update(self.grid.footprint(site, spec.dimensions))
             else:
                 builder = self.approach_site(f, spec, site, False, check=check)

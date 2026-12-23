@@ -6,6 +6,7 @@ import json
 from math import cos, sin, tau, ceil, dist
 from pathlib import Path
 
+from .contention import origins
 from .map import Grid
 from .model import Slot
 from .progression import prepare
@@ -81,6 +82,8 @@ def _validate(book, rules, plans):
     names.update(name for row in book["develop"] for name in row)
     if number(book.get("site_variation", 0)) >= 1:
         raise ValueError("site variation must be a fraction in [0,1)")
+    if type(book.get("rotate_orders", False)) is not bool:
+        raise ValueError("rotate_orders must be boolean")
     tactics = book["tactics"]
     for name in ("min_remaining", "shelter", "siege_cap"):
         integer(tactics[name])
@@ -199,6 +202,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         limit_s=cfg.limit_s,
         victory="conquest",
         systems=book.get("systems"),
+        order_origins=origins(len(cfg.teams), cfg.rotation) if book.get("rotate_orders", False) else None,
     )
     policy = Governor
     shift_water = 0
