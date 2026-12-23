@@ -14,8 +14,12 @@ from .language import ScriptError
 
 def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, every=1,
           reverse=False, humans=(), civ="", allow_approximate=False, auto_gather=False, budget=3_000_000,
-          batch_misses=True, book=None, between_scans=False):
-    """Execute a single active script. Only aggregate orders and completion events."""
+          batch_misses=True, book=None, between_scans=False, observer=None):
+    """Execute a single active script. Only aggregate orders and completion events.
+
+    An observer (see host_accept.Evidence) sees the same run in more detail. It must
+    not change an order, and the returned report does not depend on it.
+    """
     if type(seconds) is not int or not 0 <= seconds <= 300 or type(every) is not int or every < 1:
         raise ValueError("expected 0..300 seconds and a positive scan interval in ticks")
     if type(between_scans) is not bool or between_scans and (not auto_gather or every < 2):
@@ -60,35 +64,43 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
                                      catalog.rules.types[u.kind].gathers)
             except ScriptError as exc:
                 result.update(error=str(exc), failed_tick=tick)
+                if observer:
+                    observer.failed(tick, exc)
                 break
             if scan:
                 scans += 1
                 steps += ai.steps
                 blocked.update(reason for _, _, reason in ai.blocked)
+                if observer:
+                    observer.scanned(tick, ai)
             receipts = world.issue({seat: orders})
             if scan:
                 ai.acknowledge(tick, receipts)
             for order, (owner, actor, reason) in zip(orders, receipts, strict=True):
                 if (owner, actor) != (seat, order.actor):
                     raise AssertionError("inconsistent command receipt")
-                command = order.verb + ("/"+order.item if order.item else "")
+                command, source = order.verb + ("/"+order.item if order.item else ""), ""
                 # Host helper orders remain separate from script-authored orders.
                 if not scan:
-                    command = "manager/"+command
+                    source = "manager"
                 elif order.actor in ai.group_orders:
-                    command = "groups/"+ai.group_orders[order.actor]+"/"+command
+                    source = "groups/"+ai.group_orders[order.actor]
                 elif order.actor in ai.reaction_orders:
-                    command = "reaction/"+ai.reaction_orders[order.actor]+"/"+command
+                    source = "reaction/"+ai.reaction_orders[order.actor]
                 elif order.actor in ai.builder_orders:
-                    command = "builder/"+command
+                    source = "builder"
                 elif order.actor in ai.site_orders:
-                    command = "approach/"+command
+                    source = "approach"
                 elif order.actor in ai.retreat_orders:
-                    command = "retreat/"+command
+                    source = "retreat"
                 elif order.actor in ai.scout_orders:
-                    command = "scout/"+command
+                    source = "scout"
                 elif order.actor in ai.assisted:
-                    command = "helper/"+command
+                    source = "helper"
+                if observer:
+                    observer.receipt(tick, source, command, reason)
+                if source:
+                    command = source+"/"+command
                 if reason:
                     rejects[command+"/"+reason] += 1
                 else:
@@ -119,6 +131,8 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
         result["livestock_prepared"] = sum(e["event"] == "livestock_preparation"
                                           and e["owner"] == seat for e in world.events)
     last = world.observe(seat)
+    if observer:
+        observer.closed(last)
     flags = sorted(ai.state.approximations)
     result.update(ok="error" not in result, end_tick=world.tick, scans=scans, steps=steps,
                   accepted=dict(counts), rejected=dict(rejects), blocked=dict(blocked),

@@ -15,6 +15,33 @@ python -B -E -S -m sim.per.host isolated PACKAGE ai/start.per --per-root ai --xs
 - `inspect` 展开活动分支和依赖，报告摘要、操作频数、重定义次数、未绑定的操作和未解析的 XS 调用。规则编号从 0 开始，文件行号从 1 开始。它检查指令名、用途和部分参数数量，无法证明参数取值、执行顺序和引擎行为相同。
 - `isolated` 在游戏时间 0 执行寄存器、时钟和 XS。遇到外部服务、无效地址、无限跳转或未知操作时返回非零并定位首个失败点。加载器拒绝依赖逃逸、大小写重名、路径循环、损坏的条件分支和超过预算的输入。ZIP 只读取内存，不解压。
 
+## 验收入口
+
+`strict` 和 `diagnose` 用同一组参数各跑两遍全新的对局，输出 `sim.per.acceptance.v1`。两者复用下文 `probe` 的单席场景，其他席位没有策略。
+
+```sh
+python -B -E -S -m sim.per.host inspect PACKAGE ai/start.per --per-root ai --xs-root xs --roster --world
+python -B -E -S -m sim.per.host strict PACKAGE ai/start.per --per-root ai --xs-root xs --roster --rules RULES.json --catalog INDEX.json --terrain open --teams 1,2 --seat 1 --seed 11 --seconds 32 --every 2
+python -B -E -S -m sim.per.host diagnose PACKAGE ai/start.per --per-root ai --xs-root xs --roster --teams 1,2 --seat 1 --seed 11 --seconds 32 --every 2 --auto-gather
+```
+
+| 状态 | 退出码 | 含义 |
+| --- | ---: | --- |
+| `passed` | 0 | 仅限 `strict`。时窗内没有失败和未决项，且引擎至少接受了一条脚本直接发出的指令 |
+| `failed` | 1 | `first_failure` 给出首个失败的阶段、类别、tick、展开规则号和操作名 |
+| `diverged` | 1 | 相同配置的两遍摘要不同 |
+| `inconclusive` | 3 | `strict` 跑完，但 `open_points` 不为空 |
+| `diagnostic` | 3 | `diagnose` 跑完。无论是否用到辅助都不算通过 |
+
+- `strict` 拒绝 `--allow-approximate`、`--auto-gather` 和 `--between-scans`，退出码为 2。`diagnose` 始终允许已命名的近似，采集辅助仍需显式打开。`first_deviation` 是首个近似的位置。没有处理器的指令和缺失的 XS 在两种模式下都会失败。
+- `open_points` 可能包含：未执行到的静态缺项 `static-gaps`、XS 越界默认读取 `xs-default-reads`、引擎拒单 `rejected-orders`、没有脚本指令被接受 `no-accepted-script-order`、对局提前结束 `ended-early`。发令前拦截只记录在 `orders.blocked`，不影响状态。
+- `orders.sources` 按来源分列接单与拒单，`script` 是脚本直接指令，`helper` 和 `manager` 是采集辅助，其余名称与 `probe` 的前缀一致。`completion` 分列完工事件、未完工地基和仍在排队的项目。
+- `scans` 和 `xs.calls` 只计已提交的扫描。失败的扫描整体回滚，其中的 XS 调用次数单列在 `first_failure.xs_calls_in_scan`。
+- 标准输出不含包路径、入口名、XS 函数名和源码，但含条件名、操作名与内容摘要，分享前仍应检查。加载错误的原文只写到标准错误。定位源码行时在本机用相同参数运行 `probe` 或 `inspect`，它们的输出会包含路径。
+- `--terrain` 选择模拟器地形，不会生成同名游戏地图。`passed` 只对这份输入和时窗有效，不代表与实机一致，也不表示可用于训练。
+
+自写用例见 `sim.tests.test_host_accept`，覆盖 PER 调用 XS、XS 决定训练、引擎扣费到完工的整条路径，以及缺失 XS、未知指令和近似操作的反例。仓库没有外部脚本，因此尚无真实脚本的验收结论。
+
 ## 接入模拟器
 
 使用 `probe` 固定一席执行脚本。其他席位只保留开局对象和模拟器默认反应，没有对手策略。这是功能检查，输出始终标记 `training_eligible=false`。不存训练轨迹、不产生胜负结论。下例的 `PACKAGE` 可换为本机游戏的 `resources/_common`。使用自己的模组时调整包内路径。

@@ -86,7 +86,7 @@ class XS:
         try:
             value = call.function(name, ())
         except (ArithmeticError, TypeError, ValueError, RecursionError) as error:
-            raise ScriptError(f"XS {name}: {error}") from error
+            raise ScriptError(f"XS {name}: {error}", kind=getattr(error, "kind", "xs")) from error
         if call.open or call.context != -1:
             raise ScriptError(f"XS {name}: log or context left open")
         return value
@@ -117,7 +117,7 @@ class _Call:
         if name in _DEFAULT and len(args) == 1:
             return _convert(name, args[0])
         if _ARITY.get(name) != len(args):
-            raise ScriptError(f"unsupported XS function or arity: {name}")
+            raise ScriptError(f"unsupported XS function or arity: {name}", kind="missing-xs")
         s = self.state
         if name in ("xsGetGoal", "xsSetGoal", "xsGetStrategicNumber", "xsSetStrategicNumber"):
             goal = name.endswith("Goal")
@@ -184,7 +184,7 @@ class _Call:
             raise ScriptError("excess XS call depth")
         if name not in self.state.library.functions:
             if not self.depth:
-                raise ScriptError(f"undeclared function {name}")
+                raise ScriptError(f"undeclared function {name}", kind="missing-xs")
             return self.builtin(name, args)
         kind, parameters, block = self.state.library.functions[name]
         if len(args) > len(parameters):
