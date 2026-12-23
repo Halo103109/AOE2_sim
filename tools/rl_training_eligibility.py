@@ -1,704 +1,558 @@
-"""Fail-closed eligibility gate and repeatable export for policy, value and Q samples.
+"""Export replay-verified learning evidence with refusal reasons. Never a trainer.
 
-This is not a trainer: encoding, fitting and evaluation belong to AOE2_BOT. Nothing here
-runs the simulator or a GPU. A bundle holds recorded evidence, never labels: targets are derived only after every check passed. Samples of
-real games are always refused with ``provenance_unverified`` until a replay verifier
-exists, so a well-formed file cannot promote itself to training data.
+Every fact is recomputed from a ``sim.session`` archive: the seat's own view at each
+decision, orders, receipts, the debit the engine actually took, refunds, fork ancestry and
+the ending. Model inputs and referee evidence are separate documents. Nothing here issues
+labels, partitions or training permission: ``training_eligible`` is always false, and an
+empty refusal list only means this side found no defect. AOE2_BOT decides and fits.
 See docs/rl-training-eligibility.md.
 """
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from dataclasses import asdict, fields
+from dataclasses import asdict
+from hashlib import sha256
 import json
 from pathlib import Path
-from random import Random
 import sys
 
-from sim.model import Contact, Order, Own, View
-from sim.rules import RESOURCES
-from sim.session.codec import Limits, ReplayError, decode, digest, document, encode, read
-from sim.session.orders import Receipt
+import sim
+from sim import Order, accounting
+from sim.session import Limits, ReplayError, Session
+from sim.session.codec import decode, digest, document, encode, keys, read, require
+from sim.session.replay import reconstruct
 
-SCHEMA = "rl.samples.v1"
-REPORT = "rl.eligibility.v1"
+INPUTS, REFEREE = "sim.evidence.inputs.v1", "sim.evidence.referee.v1"
+FORK, SMOKE = "sim.evidence.fork.v1", "sim.evidence.smoke.v1"
 HEADS = ("policy", "value", "q")
-SPLITS = ("train", "dev", "calibration")
-UNDECIDED = {"timeout": "timeout", "running": "pending"}
-# Order verb -> the engine event written only after the price left the stock.
-PAYMENT_EVENT = {"train": "queued", "research": "queued", "build": "foundation",
-                 "renew": "reseeding"}
-EVENT_FIELDS = {
-    "queued": {"tick", "event", "actor", "item", "cost"},
-    "foundation": {"tick", "event", "actor", "builder", "cost"},
-    "reseeding": {"tick", "event", "actor", "owner", "builder", "cost"},
-    "cancelled": {"tick", "event", "actor", "item", "refund"},
-}
-LABEL_FIELDS = frozenset((
-    "label", "labels", "target_value", "reward", "return", "returns", "outcome", "result",
-    "winner", "winners", "won", "advantage", "value", "q", "q_value", "terminal", "status"))
-VIEW_FIELDS, OWN_FIELDS, CONTACT_FIELDS, ORDER_FIELDS, RECEIPT_FIELDS = (
-    frozenset(f.name for f in fields(cls)) for cls in (View, Own, Contact, Order, Receipt))
-GAME_FIELDS = frozenset((
-    "id", "pair", "side", "seed", "config", "origin", "sealed", "engine", "rules", "data",
-    "teams", "approximations", "assists", "terminal", "split"))
-SAMPLE_FIELDS = frozenset((
-    "id", "game", "seat", "tick", "source", "visible", "executor", "action", "receipt",
-    "payment", "fork"))
-BRANCH_FIELDS = frozenset((
-    "prefix", "seed", "continuation", "executor", "approximations", "assists", "action",
-    "receipt", "payment", "terminal"))
+# Verb -> the event the engine writes only after the price left the stock.
+PAYMENT = {"train": "queued", "research": "queued", "build": "foundation", "renew": "reseeding"}
+# Verbs known to move no resources when accepted. Any other verb stays unknown.
+FREE = frozenset(("attack", "assault", "board", "cancel", "cancel_build", "cancel_job", "drop",
+                  "finish", "gather", "guard", "idle", "move", "patrol", "rally", "retire",
+                  "stance", "unload"))
+UNDECIDED = {"timeout": "terminal_timeout", "running": "terminal_truncated"}
+ORIGIN = ("controller", "input", "assists", "approximations", "diagnostic")
 
 
-class Malformed(ValueError):
-    """A record without the exact expected shape. Never guess a default for it."""
+def engine_fingerprint():
+    """Content of the installed kernel, so a submodule pin and main are told apart."""
+    root = Path(sim.__file__).resolve().parent
+    names = sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
+                   if p.suffix in (".py", ".json"))
+    return digest([[n, sha256((root / n).read_bytes().replace(b"\r\n", b"\n")).hexdigest()]
+                   for n in names if n.split("/")[0] not in ("tests", "examples", "__pycache__")])
 
 
-def _want(condition, message):
-    if not condition:
-        raise Malformed(message)
+# --- one archive ---
 
-
-def _shape(row, names, what):
-    _want(type(row) is dict, f"{what} is not an object")
-    _want(set(row) == set(names), f"{what} fields differ: {sorted(set(row) ^ set(names))}")
-
-
-def _int(value, low=0):
-    _want(type(value) is int and value >= low, f"expected an integer >= {low}")
-    return value
-
-
-def _text(value):
-    _want(type(value) is str and value != "", "expected non-empty text")
-    return value
-
-
-def _hex(value):
-    _want(type(value) is str and len(value) == 64 and not set(value) - set("0123456789abcdef"),
-          "expected a SHA-256 digest")
-
-
-def _names(value):
-    _want(type(value) is list and all(type(v) is str and v for v in value), "expected a name list")
-
-
-def _price(value):
-    _want(type(value) is list and len(value) == len(RESOURCES), "expected one cost per resource")
-    for amount in value:
-        _int(amount)
-    return value
-
-
-def _scalar(value):
-    _want(value is None or type(value) in (int, float, str, bool), "expected a plain value")
-
-
-def _point(value):
-    _want(type(value) is list and len(value) == 2 and all(type(v) in (int, float) for v in value),
-          "expected a coordinate pair")
-
-
-def _order(row):
-    for name in ORDER_FIELDS - {"point"}:
-        _scalar(row[name])
-    if row["point"] is not None:
-        _point(row["point"])
-
-
-# --- evidence checks. Each returns a set of stable refusal codes. ---
-
-def _terminal(raw, teams):
-    """Return "win", "draw", "timeout" or "running". Raise on a contradictory ending."""
-    _shape(raw, ("status", "winners", "tick"), "terminal")
-    _int(raw["tick"])
-    status, winners = raw["status"], raw["winners"]
-    _want(status in ("win", "draw", *UNDECIDED), "unknown terminal status")
-    _want(type(winners) is list and all(type(k) is int for k in winners), "invalid winners")
-    if status == "win":
-        # The engine always lists every seat of the single surviving side.
-        sides = {teams.get(str(k)) for k in winners}
-        _want(len(sides) == 1 and None not in sides, "winners are not one side")
-        side = {int(k) for k, team in teams.items() if team in sides}
-        _want(len(winners) == len(side) and set(winners) == side, "winning side is incomplete")
-        _want(len(side) < len(teams), "every seat won")
-    else:
-        _want(not winners, f"{status} cannot have winners")
-    return status
-
-
-def _outcome(terminal, seat):
-    return 0.5 if terminal["status"] == "draw" else float(seat in terminal["winners"])
-
-
-def _game(raw):
-    _shape(raw, GAME_FIELDS, "game")
-    for name in ("id", "pair", "engine"):
-        _text(raw[name])
-    _want(type(raw["side"]) is int and raw["side"] in (0, 1), "side must be 0 or 1")
-    _int(raw["seed"])
-    for name in ("config", "rules", "data"):
-        _hex(raw[name])
-    _want(raw["origin"] in ("synthetic", "engine"), "unknown origin")
-    _want(type(raw["sealed"]) is bool, "sealed must be explicit")
-    teams = raw["teams"]
-    _want(type(teams) is dict and len(teams) >= 2, "expected a side for every seat")
-    for seat, team in teams.items():
-        _want(seat.isascii() and seat.isdigit() and str(int(seat)) == seat and int(seat) > 0,
-              "invalid seat")
-        _want(type(team) is int, "invalid side")
-    _names(raw["approximations"])
-    _names(raw["assists"])
-    _want(raw["split"] is None or raw["split"] in SPLITS, "unknown split")
-
-
-def _dispatch(executor, approximations, assists):
-    _text(executor)
-    _names(approximations)
-    _names(assists)
-    codes = set()
-    if approximations:
-        codes.add("simulation_approximate")
-    if assists or executor == "assist":
-        codes.add("assisted_dispatch")
-    if executor == "teacher":
-        codes.add("teacher_source")
-    elif executor not in ("policy", "assist"):
-        codes.add("executor_not_policy")
-    return codes
-
-
-def _observation(raw):
-    """Only one seat's plain engine View. Module views stay refused until reviewed."""
-    codes, view, seat = set(), raw["visible"], raw["seat"]
-    _shape(raw["source"], ("kind", "seat"), "source")
-    if raw["source"]["kind"] != "seat-view":
-        codes.add("observation_source")
-    if raw["source"]["seat"] != seat:
-        codes.add("observation_seat")
-    _want(type(view) is dict and VIEW_FIELDS <= set(view), "observation is incomplete")
-
-    def extra(row, allowed):
-        _want(type(row) is dict and allowed <= set(row), "observed object is incomplete")
-        for name in set(row) - allowed:
-            codes.add("label_leak" if name in LABEL_FIELDS else "observation_hidden_field")
-
-    extra(view, VIEW_FIELDS)
-    if view["owner"] != seat:
-        codes.add("observation_seat")
-    if _int(view["tick"]) > raw["tick"]:
-        codes.add("observation_future")
-    elif view["tick"] < raw["tick"]:
-        codes.add("observation_stale")
-    _int(view["hz"], 1)
-    _int(view["age"], 1)
-    _int(view["pop"])
-    _int(view["limit"])
-    _price(view["stock"])
-    # Nothing may hide inside an allowed field either.
-    lists = ("allies", "techs", "building_workers", "active_players", "disabled")
-    for name in (*lists, "own", "visible", "memory", "resources"):
-        _want(type(view[name]) is list, f"{name} is not a list")
-    for name in lists:
-        kind = str if name in ("techs", "disabled") else int
-        _want(all(type(v) is kind for v in view[name]), f"invalid {name}")
-    _int(view["pop_cap"])
-    _want(type(view["civ"]) is str, "invalid civilization")
-    for row in view["resources"]:
-        _want(type(row) is list and len(row) == 6, "invalid resource row")
-        _point(row[2])
-        for value in (*row[:2], *row[3:]):
-            _scalar(value)
-    for row in view["own"]:
-        extra(row, OWN_FIELDS)
-        _int(row["id"], 1)
-        extra(row["order"], ORDER_FIELDS)
-        _order(row["order"])
-        _point(row["pos"])
-        _want(type(row["queue"]) is list and all(type(v) is str for v in row["queue"]),
-              "invalid queue")
-        for name in OWN_FIELDS - {"order", "pos", "queue"}:
-            _scalar(row[name])
-    for row in (*view["visible"], *view["memory"]):
-        extra(row, CONTACT_FIELDS)
-        _point(row["pos"])
-        for name in CONTACT_FIELDS - {"pos"}:
-            _scalar(row[name])
-        if _int(row["owner"], 1) == seat:
-            codes.add("observation_seat")
-        if _int(row["tick"]) > view["tick"]:
-            codes.add("observation_future")
-    return codes
-
-
-def _payment(raw, action, seat, tick, stock):
-    """Exactly one engine debit for this command, on time, affordable and not refunded."""
-    if raw is None:
-        return {"payment_missing"}
-    _shape(raw, ("trace", "events"), "payment")
-    codes, paid = set(), []
-    if raw["trace"] != "complete":
-        codes.add("payment_incomplete")
-    _want(type(raw["events"]) is list, "payment events are not a list")
-    kind = PAYMENT_EVENT[action["verb"]]
-    for row in raw["events"]:
-        _want(type(row) is dict and type(row.get("event")) is str, "invalid payment event")
-        name = row["event"]
-        if name not in EVENT_FIELDS:
-            codes.add("payment_foreign")
-            continue
-        _shape(row, EVENT_FIELDS[name], name)
-        _int(row["tick"])
-        _int(row["actor"], 1)
-        _price(row["refund" if name == "cancelled" else "cost"])
-        own = (row.get("builder", row["actor"]) == action["actor"]
-               and row.get("item", action["item"]) == action["item"]
-               and row.get("owner", seat) == seat
-               and (name != "reseeding" or row["actor"] == action["target"]))
-        if own and name == "cancelled" and kind == "queued":
-            codes.add("payment_refunded")
-        elif own and name == kind:
-            paid.append(row)
-        else:
-            codes.add("payment_foreign")
-    if not paid:
-        codes.add("payment_missing")
-    if len(paid) > 1:
-        codes.add("payment_duplicate")
-    for row in paid:
-        if row["tick"] != tick:
-            codes.add("payment_mistimed")
-        if not any(row["cost"]):
-            codes.add("payment_empty")
-        if any(have < price for have, price in zip(stock, row["cost"], strict=True)):
-            codes.add("payment_unaffordable")
-    return codes
-
-
-def _executed(raw, sample, *, must_pay=False):
-    """An own command the engine accepted, with its debit when the verb has a price."""
-    action, receipt, codes = raw["action"], raw["receipt"], set()
-    _shape(action, ORDER_FIELDS, "action")
-    _int(action["actor"], 1)
-    _text(action["verb"])
-    _want(type(action["item"]) is str and type(action["target"]) is int, "invalid action")
-    _order(action)
-    if action["actor"] not in {row["id"] for row in sample["visible"]["own"]}:
-        codes.add("action_actor_unseen")
-    if receipt is None:
-        codes.add("receipt_missing")
-    else:
-        _shape(receipt, RECEIPT_FIELDS, "receipt")
-        _want(type(receipt["accepted"]) is bool and type(receipt["reason"]) is str,
-              "invalid receipt")
-        if (receipt["actor"], receipt["verb"]) != (action["actor"], action["verb"]):
-            codes.add("receipt_mismatch")
-        if not receipt["accepted"] or receipt["reason"]:
-            codes.add("receipt_rejected")
-    if action["verb"] in PAYMENT_EVENT:
-        if action["verb"] != "renew":
-            _text(action["item"])
-        codes |= _payment(raw["payment"], action, sample["seat"], sample["tick"],
-                          sample["visible"]["stock"])
-    else:
-        if raw["payment"] is not None:
-            codes.add("payment_foreign")
-        if must_pay:
-            codes.add("action_not_payable")
-    return codes
-
-
-def _fork(sample, game):
-    """Same prefix, seed and continuation; distinct paid actions; every branch decided."""
-    branches = sample["fork"]
-    if branches is None:
-        return {"fork_missing"}
-    _want(type(branches) is list, "fork is not a branch list")
-    codes, seen = set(), set()
-    if len(branches) < 2:
-        codes.add("fork_single")
-    for raw in branches:
-        _shape(raw, BRANCH_FIELDS, "branch")
-        _hex(raw["prefix"])
-        _hex(raw["continuation"])
-        codes |= _dispatch(raw["executor"], raw["approximations"], raw["assists"])
-        codes |= _executed(raw, sample, must_pay=True)
-        try:
-            if _terminal(raw["terminal"], game["teams"]) in UNDECIDED:
-                codes.add("fork_undecided")
-            if raw["terminal"]["tick"] < sample["tick"]:
-                codes.add("fork_incomparable")
-        except Malformed:
-            codes.add("terminal_invalid")
-        first = branches[0]
-        if ((raw["prefix"], raw["continuation"]) != (first["prefix"], first["continuation"])
-                or raw["seed"] != game["seed"]):
-            codes.add("fork_incomparable")
-        key = _action_key(raw["action"])
-        if key in seen:
-            codes.add("fork_duplicate_action")
-        seen.add(key)
-    # The first branch is the recorded game itself, never a relabelled substitute.
-    if not branches or any(encode(branches[0][k]) != encode(v) for k, v in (
-            ("action", sample["action"]), ("receipt", sample["receipt"]),
-            ("payment", sample["payment"]), ("terminal", game["terminal"]))):
-        codes.add("fork_unanchored")
-    return codes
-
-
-# --- whole-bundle checks: identity, side swaps and partitions. ---
-
-def _links(games):
-    """Refusals for each game index caused by other games in the bundle."""
-    codes = defaultdict(set)
-
-    def mark(rows, code):
-        for i, _ in rows:
-            codes[i].add(code)
-
-    def group(key):
-        result = defaultdict(list)
-        for i, game in games:
-            result[key(game)].append((i, game))
-        return result.values()
-
-    def identity(game):
-        return tuple(game[k] for k in ("engine", "rules", "data"))
-
-    for rows in group(lambda g: g["id"]):
-        if len(rows) > 1:
-            mark(rows, "game_duplicate")
-    for rows in group(lambda g: g["pair"]):
-        if sorted(g["side"] for _, g in rows) != [0, 1]:
-            mark(rows, "pair_duplicate" if len({g["side"] for _, g in rows}) < len(rows)
-                 else "pair_incomplete")
-        if len({(g["seed"], g["config"], *identity(g)) for _, g in rows}) > 1:
-            mark(rows, "pair_mismatch")
-        if len({g["split"] for _, g in rows}) > 1:
-            mark(rows, "split_leak_pair")
-    for rows in group(lambda g: (g["seed"], g["config"], *identity(g))):
-        if len({g["pair"] for _, g in rows}) > 1:
-            mark(rows, "pair_duplicate")
-    for rows in group(lambda g: g["seed"]):
-        if len({g["split"] for _, g in rows}) > 1:
-            mark(rows, "split_leak_seed")
-    if len({identity(g) for _, g in games}) > 1:
-        mark(games, "fingerprint_mixed")
-    for i, game in games:
-        if game["split"] is None:
-            codes[i].add("split_unassigned")
-        if game["sealed"]:
-            codes[i].add("source_sealed")
-        if game["origin"] != "synthetic":
-            codes[i].add("provenance_unverified")
-        if game["approximations"]:
-            codes[i].add("simulation_approximate")
-        if game["assists"]:
-            codes[i].add("assisted_dispatch")
-        try:
-            _terminal(game["terminal"], game["teams"])
-        except Malformed:
-            codes[i].add("terminal_invalid")
-    return codes
-
-
-def assign_splits(games, salt="rl-split-v1"):
-    """Assign whole components linked by swap pair or seed. Outcomes are never consulted."""
-    parent = {}
-
-    def root(node):
-        parent.setdefault(node, node)
-        while parent[node] != node:
-            node = parent[node]
-        return node
-
-    for game in games:
-        a, b = root(("pair", game["pair"])), root(("seed", game["seed"]))
-        parent[max(a, b)] = min(a, b)
-    members = defaultdict(set)
-    for game in games:
-        members[root(("pair", game["pair"]))].add(game["pair"])
-    for game in games:
-        pairs = sorted(members[root(("pair", game["pair"]))])
-        bucket = int(digest([salt, pairs])[:8], 16) % 10
-        game["split"] = "train" if bucket < 6 else "dev" if bucket < 8 else "calibration"
-    return games
-
-
-def _sample(raw, games, game_codes):
-    common = set()
-    _want(type(raw) is dict, "sample is not an object")
-    leaked = set(raw) & LABEL_FIELDS
-    if leaked:
-        common.add("label_leak")
-        raw = {k: v for k, v in raw.items() if k not in leaked}
-    _shape(raw, SAMPLE_FIELDS, "sample")
-    _text(raw["id"])
-    _int(raw["seat"], 1)
-    _int(raw["tick"])
-    index = games.get(_text(raw["game"]))
-    if index is None:
-        return {head: common | {"game_unknown"} for head in HEADS}
-    i, game = index
-    if game is None:
-        return {head: common | {"game_malformed"} for head in HEADS}
-    common |= game_codes[i]
-    if str(raw["seat"]) not in game["teams"]:
-        common.add("observation_seat")
-    common |= _observation(raw) | _dispatch(raw["executor"], [], [])
-    result = {head: set(common) for head in HEADS}
-    result["policy"] |= _executed(raw, raw)
-    if "terminal_invalid" not in common:
-        status = game["terminal"]["status"]
-        if raw["tick"] > game["terminal"]["tick"]:
-            for codes in result.values():
-                codes.add("sample_after_terminal")
-        if status in UNDECIDED:
-            result["value"].add("terminal_" + UNDECIDED[status])
-            result["q"].add("terminal_" + UNDECIDED[status])
-    result["q"] |= _fork(raw, game)
+def _origins(raw, seats):
+    """Who chose external commands cannot be replayed. The host has to declare it."""
+    raw = {} if raw is None else raw
+    require(type(raw) is dict, "origins must map seats to declarations")
+    result = {}
+    for seat, row in raw.items():
+        require(str(seat) in {str(k) for k in seats}, "origin for an unknown seat")
+        keys(row, *ORIGIN)
+        require(type(row["controller"]) is str and len(row["controller"]) == 64
+                and not set(row["controller"]) - set("0123456789abcdef"),
+                "a controller needs a SHA-256 identity")
+        require(row["input"] in ("seat-view", "referee"), "unknown controller input")
+        require(type(row["diagnostic"]) is bool, "diagnostic must be explicit")
+        for name in ("assists", "approximations"):
+            require(type(row[name]) in (list, tuple) and all(type(v) is str for v in row[name]),
+                    f"{name} must list names")
+        result[str(seat)] = {k: list(row[k]) if type(row[k]) is tuple else row[k] for k in ORIGIN}
     return result
 
 
-def check(bundle):
-    """One verdict per sample and head. An empty code list is the only way in."""
-    _shape(bundle, ("schema", "games", "samples"), "bundle")
-    _want(bundle["schema"] == SCHEMA, "unsupported sample schema")
-    _want(type(bundle["games"]) is list and type(bundle["samples"]) is list, "expected lists")
-    valid, by_id, broken = [], {}, {}
-    for i, raw in enumerate(bundle["games"]):
-        try:
-            _game(raw)
-            valid.append((i, raw))
-            by_id.setdefault(raw["id"], (i, raw))
-        except Malformed:
-            if type(raw) is dict and type(raw.get("id")) is str:
-                broken[raw["id"]] = (i, None)
-    by_id.update(broken)  # a malformed twin also poisons its valid copy
-    game_codes = _links(valid)
-    verdicts, ids, places, debits = [], defaultdict(list), defaultdict(list), defaultdict(list)
-    helped = defaultdict(set)
-    for n, raw in enumerate(bundle["samples"]):
-        detail = ""
-        try:
-            codes = _sample(raw, by_id, game_codes)
-        except Malformed as exc:
-            codes, detail = {head: {"malformed"} for head in HEADS}, str(exc)
-        verdicts.append((n, raw, codes, detail))
-        if codes["policy"] & {"malformed", "game_unknown", "game_malformed"}:
-            continue  # already refused, and its nested fields were not validated
-        # One helped decision taints the ending that every sample of the game would learn.
-        helped[raw["game"]] |= codes["policy"] & {"assisted_dispatch", "teacher_source"}
-        ids[raw["id"]].append(n)
-        places[raw["game"], raw["seat"], raw["tick"], raw["action"]["actor"]].append(n)
-        if raw["action"]["verb"] in PAYMENT_EVENT and raw["payment"] is not None:
-            for row in raw["payment"]["events"]:
-                debits[raw["game"], encode(row)].append(n)
-    for _, raw, codes, _ in verdicts:
-        if type(raw) is dict and type(raw.get("game")) is str:
-            for head in ("value", "q"):
-                codes[head] |= helped.get(raw["game"], set())
-    for table, code in ((ids, "sample_duplicate"), (places, "sample_duplicate"),
-                        (debits, "payment_reused")):
-        for rows in table.values():
-            if len(set(rows)) > 1:
-                for n in rows:
-                    for codes in verdicts[n][2].values():
-                        codes.add(code)
-    return [dict(index=n, id=raw["id"] if type(raw) is dict and type(raw.get("id")) is str else None,
-                 detail=detail, **{head: sorted(codes[head]) for head in HEADS})
-            for n, raw, codes, detail in verdicts]
+def _origin_codes(control, declared):
+    if "external" not in control:
+        return set()  # built-in controllers and held orders only ever receive the seat's View
+    if declared is None:
+        return {"origin_unknown"}
+    codes = set()
+    if declared["input"] != "seat-view":
+        codes.add("hidden_information")
+    if declared["assists"]:
+        codes.add("assisted_dispatch")
+    if declared["approximations"]:
+        codes.add("simulation_approximate")
+    if declared["diagnostic"]:
+        codes.add("script_diagnostic")
+    return codes
 
 
-# --- export: labels appear here for the first time. ---
+class _Jobs:
+    """Follow each debit through its producer queue or building site."""
 
-def _action_key(action):
-    return f"{action['verb']}:{action['item']}"
+    def __init__(self):
+        self.queues, self.sites = defaultdict(list), {}
+
+    def charge(self, event, owner):
+        job = dict(status="paid", event=event["event"], tick=event["tick"], cost=event["cost"],
+                   refund=None, completed=None, lost=None)
+        if event["event"] == "queued":
+            self.queues[event["actor"]].append((owner, event["item"], job))
+        else:
+            self.sites[event["actor"]] = job
+        return job
+
+    def follow(self, e):
+        kind, actor, tick = e["event"], e["actor"], e["tick"]
+        if kind in ("trained", "interrupted", "cancelled"):
+            index, queue = e.get("index", 0), self.queues[actor]
+            if 0 <= index < len(queue):
+                job = queue.pop(index)[2]
+                if kind == "cancelled":
+                    job["refund"] = dict(tick=tick, amount=e["refund"])
+                else:
+                    job["completed" if kind == "trained" else "lost"] = tick
+        elif kind == "researched":  # this event names no producer
+            heads = [q for q in self.queues.values() if q and q[0][:2] == (e["owner"], e["item"])]
+            if len(heads) == 1:
+                heads[0].pop(0)[2]["completed"] = tick
+        elif actor in self.sites:
+            if kind in ("constructed", "renewed"):
+                self.sites.pop(actor)["completed"] = tick
+            elif kind == "build_cancelled":
+                self.sites.pop(actor)["refund"] = dict(tick=tick, amount=e["refund"])
+            elif kind == "death":
+                self.sites.pop(actor)["lost"] = tick
 
 
-def export(bundle):
-    """Return (rows, audit) for eligible samples only."""
-    verdicts = check(bundle)
-    games = {g["id"]: g for g in bundle["games"] if type(g) is dict and type(g.get("id")) is str}
-    rows = {head: [] for head in HEADS}
-    for verdict, raw in zip(verdicts, bundle["samples"], strict=True):
-        for head in HEADS:
-            if verdict[head]:
-                continue
-            game = games[raw["game"]]
-            row = dict(id=raw["id"], split=game["split"], visible=raw["visible"])
-            if head == "policy":
-                row["y"] = _action_key(raw["action"])
-            elif head == "value":
-                row["y"] = _outcome(game["terminal"], raw["seat"])
+def _payments(events, turns):
+    """Attribute debits by the engine's own order: debit first, then its acceptance.
+
+    ``turns`` lists (tick, {seat: orders}). A quote, a receipt or a stock difference is
+    never used. Any count that does not line up leaves the payment unknown.
+    """
+    jobs, at = _Jobs(), defaultdict(list)
+    waiting = []
+    for e in events:
+        if e["event"] in PAYMENT.values():
+            waiting.append(e)
+        elif e["event"] in ("accepted", "rejected"):
+            verb, paid = e["verb"], waiting
+            waiting = []
+            if e["event"] == "rejected":
+                row = dict(status="unknown" if paid else "not_charged")
+            elif verb in PAYMENT:
+                ok = (len(paid) == 1 and paid[0]["event"] == PAYMENT[verb]
+                      and paid[0].get("builder", paid[0]["actor"]) == e["actor"]
+                      and paid[0].get("item", e["item"]) == e["item"])
+                row = jobs.charge(paid[0], e["owner"]) if ok else dict(status="unknown")
             else:
-                row["y"] = [[_action_key(b["action"]), _outcome(b["terminal"], raw["seat"])]
-                            for b in raw["fork"]]
-            rows[head].append(row)
-    heads = {}
-    for head in HEADS:
-        counts = Counter(row["split"] for row in rows[head])
-        empty = [split for split in SPLITS if not counts[split]]
-        heads[head] = dict(
-            status="BLOCKED" if empty else "READY", empty_splits=empty,
-            samples=len(verdicts), eligible=len(rows[head]),
-            coverage=round(len(rows[head]) / len(verdicts), 6) if verdicts else 0.0,
-            splits={split: counts[split] for split in SPLITS},
-            refusals=dict(sorted(Counter(c for v in verdicts for c in v[head]).items())))
-    origins = Counter(str(g.get("origin")) for g in bundle["games"] if type(g) is dict)
-    audit = dict(schema=REPORT, input_sha256=digest(bundle), export_sha256=digest(rows),
-                 games=len(bundle["games"]), origins=dict(sorted(origins.items())), heads=heads,
-                 refused=[v for v in verdicts if any(v[head] for head in HEADS)])
-    return rows, audit
+                row = dict(status="free" if verb in FREE and not paid else "unknown")
+            at[e["tick"], e["owner"]].append((e["actor"], verb, row))
+        else:
+            jobs.follow(e)
+    result = []
+    for tick, batches in turns:
+        seats = {}
+        for seat, orders in batches.items():
+            # A scenario may have issued opening orders at tick 0, before the first turn.
+            found = at[tick, seat][-len(orders):] if orders else []
+            same = [(a, v) for a, v, _ in found] == [(o["actor"], o["verb"]) for o in orders]
+            seats[seat] = ([row for _, _, row in found] if same
+                           else [dict(status="unknown") for _ in orders])
+        result.append(seats)
+    return result
 
 
-# --- synthetic evidence in the engine's own record shapes. Not simulated matches. ---
-
-ITEMS = {"knight": ("stable", 1, (60, 0, 75, 0)), "archer": ("range", 2, (0, 25, 45, 0))}
-
-
-def synthetic(seed=17, pairs=40):
-    """Public toy evidence. Pairs 5-9 of every ten carry one deliberate defect each."""
-    games, samples = [], []
-    for p in range(pairs):
-        rng, defect = Random(f"rl-eligibility/{seed}/{p}"), p % 10
-        stocks = {k: [200 + int(rng.random() * 600) for _ in RESOURCES] for k in (1, 2)}
-        choice = {k: "knight" if rng.random() < .5 else "archer" for k in (1, 2)}
-        luck = rng.random() * 200 - 100
-        for side in (0, 1):
-            # A swap exchanges the two openings between seats and keeps everything else.
-            held = {k: 3 - k if side else k for k in (1, 2)}
-            name = f"s{seed}-p{p}-{side}"
-            picks = {k: choice[held[k]] for k in held}
-
-            def ending(picks):
-                score = {k: _strength(stocks[held[k]], picks[k]) + (luck if held[k] == 1 else 0)
-                         for k in held}
-                return dict(status="win", winners=[1 if score[1] >= score[2] else 2], tick=4000)
-
-            terminal = ending(picks)
-            if defect == 9:
-                terminal = dict(status="timeout", winners=[], tick=4800)
-            games.append(dict(
-                id=name, pair=f"s{seed}-p{p}", side=side, seed=seed * 1000 + p,
-                config=digest(["toy-duel", p]), origin="synthetic", sealed=False,
-                engine="synthetic-toy-1", rules=digest("toy-rules"), data=digest("toy-data"),
-                teams={"1": 1, "2": 2}, assists=[], terminal=terminal, split=None,
-                approximations=["market:initial-quotes"] if defect == 6 else []))
-            for seat in (1, 2):
-                stock, tick = stocks[held[seat]], 400
-                # Engine unit ids are global, so the two seats never share a producer.
-                own = tuple(Own(uid + 10 * seat, kind, (float(uid), 8.0), 100.0,
-                                Order(uid + 10 * seat, "idle"), 0, 0, 0, True, (), 0, "")
-                            for kind, uid, _ in ITEMS.values())
-                foe = Contact(1, 3 - seat, "scout", (20.0, 20.0), 45.0, tick, True)
-                view = View(tick, 4, seat, (seat,), tuple(stock), 3, 30, 60, (), own, (foe,), (),
-                            (), active_players=(1, 2), pop_cap=200)
-                branches = []
-                for item in sorted(ITEMS, key=lambda name: name != picks[seat]):
-                    _, actor, price = ITEMS[item]
-                    actor += 10 * seat
-                    debit = dict(tick=tick, event="queued", actor=actor, item=item, cost=price)
-                    branches.append(dict(
-                        prefix=digest([name, tick]), seed=seed * 1000 + p,
-                        continuation=digest("toy-continuation"), executor="policy",
-                        approximations=[], assists=[], action=asdict(Order(actor, "train", item=item)),
-                        receipt=asdict(Receipt(actor, "train", True, "")),
-                        payment=dict(trace="complete", events=[] if defect == 7 else [debit]),
-                        terminal=terminal if item == picks[seat]
-                        else dict(status="running", winners=[], tick=4000) if defect == 8
-                        else ending({**picks, seat: item})))
-                first = branches[0]
-                samples.append(dict(
-                    id=f"{name}-seat{seat}", game=name, seat=seat, tick=tick,
-                    source=dict(kind="seat-view", seat=seat), visible=asdict(view),
-                    executor="assist" if defect == 5 else "policy", action=first["action"],
-                    receipt=first["receipt"], payment=first["payment"], fork=branches))
-    # One JSON round trip leaves the exact types a reader of the file would see.
-    return decode(encode(dict(schema=SCHEMA, games=assign_splits(games), samples=samples)), Limits())
+def _plain(value):
+    return decode(encode(value), Limits())
 
 
-def _strength(stock, item):
-    food, wood, gold, _ = stock
-    return gold + (food if item == "knight" else wood)
+def export(blob, *, family=None, origins=None, limits=Limits(), factories=None):
+    """Replay an archive completely and return its input and referee documents."""
+    envelope = decode(blob, limits)
+    require(type(envelope) is dict and "payload" in envelope, "expected a session archive")
+    try:
+        seats = [int(k) for k in envelope["payload"]["initial"]["observations"]]
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ReplayError("invalid session archive") from exc
+    require(seats, "archive has no seats")
+    frames = {}
+    for seat in seats:  # each pass verifies the whole recording before returning
+        frames[seat] = []
+        session = reconstruct(Session, envelope, limits, factories=factories,
+                              capture=(seat, frames[seat]))
+    require(family is None or type(family) is str and family.strip() and "\0" not in family,
+            "invalid family")
+    origins = _origins(origins, session.seats)
+    body, world, log = envelope["payload"], session._world, session._log
+    turn = session.turn
+
+    turns = [(frames[session.seats[0]][i].step.tick, {int(k): v for k, v in row["orders"].items()})
+             for i, row in enumerate(log)]
+    book = accounting.summarize(world, partial=True)["reconciliation"]
+    payments = _payments(world.events, turns)
+
+    # Equal states mean equal openings and equal joint histories, so ancestry needs no claim.
+    start = body["start"]
+    states = [digest([start, body["initial"]])]
+    for row in log:
+        states.append(digest([states[-1], row]))
+    control = {}
+    for seat in session.seats:
+        external = {seat in row["external"] for row in log}
+        built_in = "native" if seat in session._native else "hold"
+        control[seat] = sorted({"external" if e else built_in for e in external} or {built_in})
+
+    shared = set() if book["ok"] else {"accounting_mismatch"}
+    if family is None:
+        shared.add("family_missing")
+    source = {k: _origin_codes(control[k], origins.get(str(k))) for k in session.seats}
+    # Every seat shapes the ending, so one tainted seat taints everybody's outcome.
+    outcome = shared.union(*source.values())
+    if turn.status in UNDECIDED:
+        outcome.add(UNDECIDED[turn.status])
+
+    inputs = {k: [] for k in session.seats}
+    rows, refusals = [], {k: Counter() for k in session.seats}
+    clean = Counter()
+    for i, ((tick, batches), row) in enumerate(zip(turns, log, strict=True)):
+        seats = {}
+        for seat, orders in batches.items():
+            name = digest([states[i], seat])
+            view = asdict(frames[seat][i].view)
+            receipts = [asdict(r) for r in frames[seat][i + 1].receipts]
+            codes = set(shared)
+            if seat in row["external"]:
+                codes |= source[seat]
+            elif seat not in session._native:
+                codes.add("no_decision")  # standing orders continue; nobody chose anything
+            if not all(r["accepted"] for r in receipts):
+                codes.add("order_rejected")
+            if any(p["status"] == "unknown" for p in payments[i][seat]):
+                codes.add("payment_unknown")
+            inputs[seat].append(dict(decision=name, seat=seat, tick=tick, view=view))
+            seats[str(seat)] = dict(decision=name, view_sha256=digest(view), orders=orders,
+                                    receipts=receipts, payments=payments[i][seat],
+                                    refusals=sorted(codes))
+            refusals[seat].update(codes)
+            clean[seat] += not codes
+        rows.append(dict(turn=i, tick=tick, ticks=row["ticks"], state=states[i],
+                         external=row["external"], seats=seats))
+    identity = dict(match=envelope["sha256"], root=states[0], family=family, seed=start["seed"])
+    docs = {str(k): _plain(dict(schema=INPUTS, **identity, seat=k, hz=session.hz, rows=inputs[k]))
+            for k in session.seats}
+    audit = {str(k): dict(
+        policy=dict(decisions=len(inputs[k]), without_refusal=clean[k],
+                    refusals=dict(sorted(refusals[k].items()))),
+        value=sorted(outcome), q=sorted(outcome | {"fork_missing"})) for k in session.seats}
+    referee = dict(
+        schema=REFEREE, training_eligible=False, source="sim", **identity,
+        # Everything about the opening except which side it was mirrored to.
+        opening=digest({k: v for k, v in start.items() if k not in ("reverse", "interval")}),
+        mode=start["mode"], reverse=start["reverse"], engine=engine_fingerprint(),
+        rules=dict(fingerprint=world.rules.fingerprint, label=world.rules.label),
+        inputs={k: digest(doc) for k, doc in docs.items()},
+        origins={str(k): dict(control=control[k], declared=origins.get(str(k)))
+                 for k in session.seats},
+        legal_menu=None,  # the engine judges submitted orders; it does not enumerate a menu
+        reconciliation=dict(ok=book["ok"], checks=book["checks"]),
+        turns=rows, final_state=states[-1],
+        terminal=dict(status=turn.status, winners=turn.winners, tick=turn.tick,
+                      decided=turn.status not in UNDECIDED), audit=audit)
+    return dict(inputs=docs, referee=_plain(referee))
+
+
+def _differences(actual, expected, path=""):
+    if type(actual) is not type(expected):
+        yield path or "."
+    elif type(actual) is dict:
+        for key in sorted(actual.keys() | expected.keys()):
+            if key not in actual or key not in expected:
+                yield f"{path}.{key}"
+            else:
+                yield from _differences(actual[key], expected[key], f"{path}.{key}")
+    elif type(actual) is list:
+        if len(actual) != len(expected):
+            yield f"{path}[]"
+        for i, (a, b) in enumerate(zip(actual, expected)):
+            yield from _differences(a, b, f"{path}[{i}]")
+    elif actual != expected:
+        yield path
+
+
+def verify(evidence, blob, *, family=None, origins=None, **options):
+    """Paths where an export disagrees with its archive. Family and origins are declared,
+    not replayed, so the reader must supply the values it trusts."""
+    return list(_differences(evidence, export(blob, family=family, origins=origins, **options)))
+
+
+def script_evidence(match):
+    """Archive and origins of a ``ScriptMatch``. Its seats always stay diagnostic."""
+    report, origins = match.report(), {}
+    for seat, row in report["scripts"].items():
+        helped = set()
+        for name in (*row["accepted"], *row["rejected"]):
+            head = name.removeprefix("livestock/").split("/")[0]
+            if head in ("manager", "helper", "scout", "retreat", "builder", "approach",
+                        "reaction", "groups"):
+                helped.add(head)
+        origins[seat] = dict(controller=report["inputs"]["scripts"][seat]["script"],
+                             input="seat-view", assists=sorted(helped), diagnostic=True,
+                             approximations=sorted(match.approximation_counts(int(seat))))
+    for seat in report["inputs"]["idle"]:
+        origins[str(seat)] = dict(controller=digest("idle"), input="seat-view", assists=[],
+                                  approximations=[], diagnostic=False)
+    return match._game.dumps(), origins
+
+
+# --- several archives ---
+
+def compare_forks(referees):
+    """Judge one intervention: same parent, one seat, legal and really different execution.
+
+    The whole group is refused together. An unpaid control branch is legitimate; what
+    counts is that the debits differ, not that every branch buys something.
+    """
+    codes, rows = set(), list(referees)
+    if len(rows) < 2:
+        codes.add("fork_missing")
+    if len({r["match"] for r in rows}) < len(rows):
+        codes.add("match_duplicate")
+    result = dict(schema=FORK, training_eligible=False, parent=None, tick=None, seat=None,
+                  branches=[], refusals=[])
+    for name in ("engine", "rules", "root", "family", "seed", "origins"):
+        if len({digest(r[name]) for r in rows}) > 1:
+            codes.add("fork_incomparable")
+    for r in rows:
+        codes |= set(r["audit"][min(r["audit"])]["value"]) - set(UNDECIDED.values())
+    states = [[t["state"] for t in r["turns"]] + [r["final_state"]] for r in rows]
+    at = -1  # last state shared by every branch
+    while rows and all(len(s) > at + 1 for s in states) and len({s[at + 1] for s in states}) == 1:
+        at += 1
+    turns = [r["turns"][at] for r in rows if 0 <= at < len(r["turns"])]
+    if len(rows) > 1 and len(turns) < len(rows):
+        codes.add("fork_incomparable")
+    elif len(rows) > 1:
+        result.update(parent=turns[0]["state"], tick=turns[0]["tick"])
+        if len({s[at + 1] for s in states}) < len(rows):
+            codes.add("fork_duplicate_action")
+        seats = [k for k in turns[0]["seats"]
+                 if len({digest(t["seats"][k]["orders"]) for t in turns}) > 1]
+        if len(seats) != 1 or len({digest([t["ticks"], t["external"]]) for t in turns}) > 1:
+            codes.add("fork_incomparable")
+        # After the intervention the same seats must be controlled in the same way.
+        after = [sorted({tuple(t["external"]) for t in r["turns"][at + 1:]}) for r in rows]
+        if len({digest(a) for a in after if a}) > 1 or any(len(a) > 1 for a in after):
+            codes.add("fork_incomparable")
+        if len(seats) == 1:
+            seat = seats[0]
+            result["seat"] = int(seat)
+            debits = []
+            for r, t in zip(rows, turns, strict=True):
+                own = t["seats"][seat]
+                if not all(x["accepted"] for x in own["receipts"]):
+                    codes.add("order_rejected")
+                paid = [[o["item"], p["event"], p["cost"]]
+                        for o, p in zip(own["orders"], own["payments"], strict=True)
+                        if p["status"] == "paid"]
+                if any(p["status"] == "unknown" for p in own["payments"]):
+                    codes.add("payment_unknown")
+                if any(p.get("refund") for p in own["payments"]):
+                    codes.add("payment_refunded")
+                debits.append(digest(paid))
+                result["branches"].append(dict(match=r["match"], orders=own["orders"],
+                                               payments=own["payments"], terminal=r["terminal"]))
+            if len(set(debits)) < 2:
+                codes.add("fork_no_executed_difference")
+    if any(not r["terminal"]["decided"] for r in rows):
+        codes.add("fork_undecided")
+    result["refusals"] = sorted(codes)
+    return _plain(result)
+
+
+def audit_set(referees):
+    """Conflicts that would let one opening reach two partitions. Assigns no partition."""
+    rows, codes = list(referees), defaultdict(set)
+
+    def clash(key, value, code):
+        groups = defaultdict(list)
+        for i, r in enumerate(rows):
+            groups[key(r)].append(i)
+        for members in groups.values():
+            if len({value(i) for i in members}) > 1:
+                for i in members:
+                    codes[i].add(code)
+
+    clash(lambda r: r["match"], lambda i: i, "match_duplicate")
+    clash(lambda r: r["seed"], lambda i: rows[i]["family"], "opening_crosses_families")
+    clash(lambda r: r["opening"], lambda i: rows[i]["family"], "opening_crosses_families")
+    clash(lambda r: r["family"], lambda i: rows[i]["seed"], "family_mixes_seeds")
+    clash(lambda r: None, lambda i: rows[i]["engine"], "engine_mixed")
+    clash(lambda r: None, lambda i: rows[i]["rules"]["fingerprint"], "rules_mixed")
+    for i, r in enumerate(rows):
+        if r["family"] is None:
+            codes[i].add("family_missing")
+    return [dict(match=r["match"], refusals=sorted(codes[i])) for i, r in enumerate(rows)]
+
+
+# --- a public scene on the bundled reference rules. A real engine run, not a sample bank. ---
+
+def scene(foes=("ram", "scout"), *, seed=29, mirror=False):
+    """One barracks against a small raid. ``mirror`` gives each side the other seat."""
+    home, away = (2, 1) if mirror else (1, 2)
+    return {"schema": "sim.scenario.v1", "map": {"width": 32, "height": 20}, "seed": seed,
+            "victory": "conquest", "limit_s": 150,
+            "slots": [{"id": k, "age": 2, "stock": [200, 200, 100, 0]} if k == home
+                      else {"id": k, "age": 3} for k in (1, 2)],
+            "units": [{"label": "barracks", "owner": home, "kind": "barracks", "pos": [8.5, 10.5]},
+                      {"label": "house", "owner": home, "kind": "house", "pos": [4, 10]},
+                      *({"label": f"foe{i}", "owner": away, "kind": kind, "pos": [17.5, 9.5 + i]}
+                        for i, kind in enumerate(foes))]}
+
+
+def scene_branches(foes=("ram", "scout"), *, seed=29, mirror=False,
+                   choices=("militia", "spearman", None)):
+    """Archives of sibling decisions from one parent. Later turns hold standing orders."""
+    home, away = (2, 1) if mirror else (1, 2)
+    parent = Session.scenario(scene(foes, seed=seed, mirror=mirror), manual=(1, 2), interval=5)
+    raid = [Order(u.id, "assault", point=(8.5, 10.5)) for u in parent.observe(away).own]
+    parent.step({home: [], away: raid}, ticks=4)
+    barracks = next(u.id for u in parent.observe(home).own if u.kind == "barracks")
+    blobs = []
+    for item in choices:
+        branch = parent.fork(manual=(1, 2))
+        branch.step({home: [Order(barracks, "train", item=item)] if item else [], away: []})
+        branch.control()
+        while not branch.done:
+            branch.step()
+        blobs.append(branch.dumps())
+    return blobs
+
+
+def scene_origins():
+    row = dict(controller=digest("public-scene-script-v1"), input="seat-view", assists=[],
+               approximations=[], diagnostic=False)
+    return {"1": row, "2": row}
+
+
+def smoke():
+    """Run, export, replay-verify and compare. Reports evidence, never a learning result."""
+    groups, every, stable, checked = [], [], True, True
+    for foes, seed in ((("ram", "scout"), 29), (("ram",), 31)):
+        for mirror in (False, True):
+            options = dict(family=f"public-raid-{seed}", origins=scene_origins())
+            blobs = scene_branches(foes, seed=seed, mirror=mirror)
+            stable &= blobs == scene_branches(foes, seed=seed, mirror=mirror)
+            evidence = [export(blob, **options) for blob in blobs]
+            checked &= not any(verify(e, b, **options)
+                               for e, b in zip(evidence, blobs, strict=True))
+            referees = [e["referee"] for e in evidence]
+            every += referees
+            fork = compare_forks(referees)
+            groups.append(dict(
+                family=options["family"], mirror=mirror, seat=fork["seat"], tick=fork["tick"],
+                branches=[dict(orders=[f"{o['verb']}:{o['item']}" for o in b["orders"]],
+                               paid=[p["cost"] for p in b["payments"] if p["status"] == "paid"],
+                               terminal=b["terminal"]["status"]) for b in fork["branches"]],
+                refusals=fork["refusals"]))
+    policy, value = Counter(), Counter()
+    seats = [row for r in every for row in r["audit"].values()]
+    for row in seats:
+        policy.update(row["policy"]["refusals"])
+        value.update(row["value"])
+    links = [c for row in audit_set(every) for c in row["refusals"]]
+    expected = [[], [], ["fork_undecided"], ["fork_undecided"]]
+    passed = stable and checked and not links and [g["refusals"] for g in groups] == expected
+    return dict(
+        schema=SMOKE, status="PASS" if passed else "FAIL", training_eligible=False,
+        source="public scenario on bundled reference rules", engine=every[0]["engine"],
+        matches=len(every), repeat_stable=stable, replay_verified=checked, set_refusals=links,
+        policy=dict(decisions=sum(r["policy"]["decisions"] for r in seats),
+                    without_refusal=sum(r["policy"]["without_refusal"] for r in seats),
+                    refusals=dict(sorted(policy.items()))),
+        value=dict(trajectories=len(seats), without_refusal=sum(not r["value"] for r in seats),
+                   refusals=dict(sorted(value.items()))),
+        q=dict(groups=len(groups), without_refusal=sum(not g["refusals"] for g in groups),
+               refusals=dict(sorted(Counter(c for g in groups for c in g["refusals"]).items()))),
+        forks=groups, evidence_sha256=digest(every),
+        cross_repository=dict(status="BLOCKED", reason="bot_reader_and_fit_not_run_here"))
 
 
 # --- files and commands ---
 
-def dumps(bundle):
-    return document(bundle, Limits())
+def write(evidence, directory):
+    """Separate files: hand a model reader only the ``inputs-seat*`` ones."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=False)
+    for seat, doc in evidence["inputs"].items():
+        (directory / f"inputs-seat{seat}.json").write_bytes(document(doc, Limits()))
+    (directory / "referee.json").write_bytes(document(evidence["referee"], Limits()))
 
 
-def loads(raw):
-    envelope = decode(raw, Limits()) if type(raw) in (bytes, str) else raw
-    _shape(envelope, ("payload", "sha256"), "envelope")
-    _want(digest(envelope["payload"]) == envelope["sha256"], "bundle digest mismatch")
+def _load(path, schema):
+    envelope = read(path, Limits())
+    keys(envelope, "payload", "sha256")
+    require(digest(envelope["payload"]) == envelope["sha256"], "evidence digest mismatch")
+    require(type(envelope["payload"]) is dict and envelope["payload"].get("schema") == schema,
+            "unsupported evidence schema")
     return envelope["payload"]
 
 
-def smoke(seed=17, pairs=40):
-    """Synthetic evidence -> eligibility -> export, then replay from regenerated bytes."""
-    blob, again = dumps(synthetic(seed, pairs)), dumps(synthetic(seed, pairs))
-    rows, audit = export(loads(blob))
-    rows2, audit2 = export(loads(again))
-    replay = dict(bundle=blob == again, export=encode(rows) == encode(rows2),
-                  audit=encode(audit) == encode(audit2))
-    passed = all(replay.values()) and all(audit["heads"][h]["status"] == "READY" for h in HEADS)
-    codes = Counter(c for v in audit["refused"] for c in {c for h in HEADS for c in v[h]})
-    return dict(schema="rl.smoke.v1", status="PASS" if passed else "FAIL", seed=seed, pairs=pairs,
-                data="synthetic", bundle_sha256=audit["input_sha256"],
-                export_sha256=audit["export_sha256"], heads=audit["heads"],
-                refused_samples=len(audit["refused"]), refusals=dict(sorted(codes.items())),
-                replay=replay, real_data=dict(status="BLOCKED", reason="no_real_input"),
-                claim="synthetic export check only; nothing was trained or evaluated")
+def load(directory):
+    directory = Path(directory)
+    referee = _load(directory / "referee.json", REFEREE)
+    inputs = {seat: _load(directory / f"inputs-seat{int(seat)}.json", INPUTS)
+              for seat in referee["inputs"]}
+    require({k: digest(v) for k, v in inputs.items()} == referee["inputs"],
+            "inputs do not belong to this referee record")
+    return dict(inputs=inputs, referee=referee)
 
 
-def inspect(path):
-    """Audit a file. Real records remain BLOCKED: see provenance_unverified."""
-    if path is None:
-        return dict(schema=REPORT, status="BLOCKED", reason="no_real_input"), 3
-    if not Path(path).is_file():
-        return dict(schema=REPORT, status="BLOCKED", reason="input_not_found"), 3
-    try:
-        _, audit = export(loads(read(path, Limits())))
-    except (Malformed, ReplayError) as exc:
-        return dict(schema=REPORT, status="INVALID", reason="unreadable_bundle",
-                    detail=str(exc)), 2
-    ready = all(audit["heads"][head]["status"] == "READY" for head in HEADS)
-    real = audit["origins"].get("engine", 0)
-    audit.update(status="READY" if ready else "BLOCKED", real_data=dict(
-        status="BLOCKED", reason="provenance_unverified" if real else "no_real_input"))
-    return audit, 0 if ready else 3
+def _command(ns):
+    if ns.command == "smoke":
+        result = smoke()
+        return result, 0 if result["status"] == "PASS" else 1
+    if ns.command == "fork":
+        referees = [load(path)["referee"] for path in ns.evidence]
+        result = dict(compare_forks(referees), links=audit_set(referees))
+        refused = result["refusals"] or any(r["refusals"] for r in result["links"])
+        return result, 3 if refused else 0
+    if ns.archive is None or not Path(ns.archive).is_file():
+        reason = "no_archive" if ns.archive is None else "archive_not_found"
+        return dict(status="BLOCKED", reason=reason, training_eligible=False), 3
+    blob = Path(ns.archive).read_bytes()
+    origins = None if ns.origins is None else read(ns.origins, Limits())
+    options = dict(family=ns.family, origins=origins)
+    if ns.command == "verify":
+        paths = verify(load(ns.evidence), blob, **options)
+        return dict(status="MISMATCH" if paths else "MATCH", differences=paths[:50],
+                    count=len(paths)), 1 if paths else 0
+    evidence = export(blob, **options)
+    write(evidence, ns.output)
+    referee = evidence["referee"]
+    return dict(status="EXPORTED", training_eligible=False, match=referee["match"],
+                terminal=referee["terminal"], audit=referee["audit"]), 0
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="tools.rl_training_eligibility", description=__doc__)
+    parser = argparse.ArgumentParser(prog="tools.rl_training_eligibility",
+                                     description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("check", "synth", "smoke"):
+    for name in ("export", "verify"):
         command = sub.add_parser(name)
-        command.add_argument("--output", help="new file; existing files are never overwritten",
-                             required=name == "synth")
-        if name == "check":
-            command.add_argument("--input", help="rl.samples.v1 bundle")
+        command.add_argument("--archive", help="sim.session archive")
+        command.add_argument("--family", help="opening family shared by mirrors and forks")
+        command.add_argument("--origins", help="JSON declaration for externally driven seats")
+        if name == "export":
+            command.add_argument("--output", required=True, help="new directory")
         else:
-            command.add_argument("--seed", type=int, default=17)
-            command.add_argument("--pairs", type=int, default=40)
-    ns = parser.parse_args(argv)
-    if ns.command == "synth":
-        blob, code = dumps(synthetic(ns.seed, ns.pairs)), 0
-    else:
-        if ns.command == "check":
-            result, code = inspect(ns.input)
-        else:
-            result = smoke(ns.seed, ns.pairs)
-            code = 0 if result["status"] == "PASS" else 1
-        blob = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf8")
-    if ns.output:
-        with Path(ns.output).open("xb") as stream:
-            stream.write(blob)
-    else:
-        sys.stdout.write(blob.decode("utf8"))
+            command.add_argument("--evidence", required=True, help="exported directory")
+    command = sub.add_parser("fork")
+    command.add_argument("evidence", nargs="+", help="exported directories of sibling branches")
+    sub.add_parser("smoke")
+    try:
+        result, code = _command(parser.parse_args(argv))
+    except (ReplayError, OSError, KeyError, TypeError, ValueError) as exc:
+        result, code = dict(status="INVALID", training_eligible=False, detail=str(exc)), 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return code
 
 
