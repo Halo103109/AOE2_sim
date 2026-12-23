@@ -106,6 +106,30 @@ class ActivityTests(TestCase):
         self.assertFalse(any(r[-1] for r in w.observe(2).activity))
         self.assertNotIn(self.homes[1], [r[1] for r in w.observe(2).activity])
 
+    def test_blast_fields_are_paired_and_per_type(self):
+        w = self.w
+        w.spawn(1, "archer", (14.5, 12.5))
+        info = dict(id=4, blast_radius100=125, blast_level=2)
+        data = dict(schema="sim.catalog.index.v1", types={"archer": info,
+                    "town_center": dict(id=109, blast_radius100=0, blast_level=0)}, techs={}, lines={})
+        ai = self.ai(1, """(up-find-local c: archer c: 1) (up-set-target-object 1 c: 0)
+ (up-get-object-data object-data-blast-radius 51) (up-get-object-data object-data-blast-level 52)
+ (up-full-reset-search) (up-find-local c: town-center c: 1) (up-set-target-object 1 c: 0)
+ (up-get-object-data 58 53) (up-get-object-data 59 54)""", catalog=Catalog(w.rules, data))
+        ai(w.observe(1))
+        self.assertEqual([ai.goals[i] for i in range(51, 55)], [125, 2, 0, 0])
+        self.assertFalse(ai.state.approximations)
+        for key, value in (("blast_level", None), ("blast_radius100", None),
+                           ("blast_level", 256), ("blast_radius100", -1),
+                           ("blast_level", True), ("blast_radius100", 1.1)):
+            bad = deepcopy(data)
+            if value is None:
+                del bad["types"]["archer"][key]
+            else:
+                bad["types"]["archer"][key] = value
+            with self.assertRaisesRegex(ScriptError, "blast"):
+                Catalog(w.rules, bad)
+
     def test_graphic_frame_count_and_delay_are_not_reload(self):
         w = self.w
         w.spawn(1, "archer", (14.5, 12.5))

@@ -278,6 +278,10 @@ class Objects:
                             54: spec.reload*1000, 57: spec.seconds, 62: spec.minimum,
                             90: spec.windup*1000}[field])
         if field in (58, 59):
+            # The active rules profile has no dynamic radius or level
+            # modifiers. This pair is per form, including zero-radius actors.
+            if code in self.catalog.blast:
+                return self.catalog.blast[code][field-58]
             if hasattr(self.view, "partners"):
                 f.approximate("object:base-blast")
             return 0 if field == 58 else 3

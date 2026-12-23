@@ -190,6 +190,7 @@ CONSTANTS = {
     "object-data-ballistics": 70, "object-data-action": 5, "object-data-order": 6, "object-data-target": 7,
     "object-data-target-id": 23, "object-data-tasks-count": 32,
     "object-data-target-time": 63, "object-data-action-time": 22, "object-data-locked": 29,
+    "object-data-blast-radius": 58, "object-data-blast-level": 59,
     "object-data-attack-count": 79, "object-data-frame-delay": 78, "object-data-attack-delay": 90,
     "object-data-hero-flags": 74, "object-data-hero": 75, "object-data-auto-heal": 76,
     "object-data-no-convert": 77,
@@ -230,7 +231,7 @@ class Catalog:
         self.objects, self.techs = dict(OBJECTS), dict(TECHS)
         self.lines, self.classes = dict(LINES), dict(CLASSES)
         self.ids = dict(ID)
-        self.frame_delays, self.hero_flags = {}, {}
+        self.frame_delays, self.hero_flags, self.blast = {}, {}, {}
         self.constants = dict(CONSTANTS)
         self.civilizations = dict(CIVS)
         self.unique = {"briton": {"my-unique-unit": 8, "my-elite-unique-unit": 530,
@@ -265,6 +266,12 @@ class Catalog:
                         if type(data[key]) is not int or not 0 <= data[key] < 2**31:
                             raise ScriptError(f"invalid catalog {key} for {name}")
                         target[data["id"]] = data[key]
+                if "blast_radius100" in data or "blast_level" in data:
+                    radius, level = data.get("blast_radius100"), data.get("blast_level")
+                    if (type(radius) is not int or not 0 <= radius < 2**31
+                            or type(level) is not int or not 0 <= level <= 255):
+                        raise ScriptError(f"invalid catalog blast for {name}")
+                    self.blast[data["id"]] = (radius, level)
                 self.objects[data["id"]] = name
                 self.ids[name] = data["id"]
                 self.constants.setdefault(name.replace("_", "-"), data["id"])
