@@ -1,7 +1,7 @@
-"""Fail-closed eligibility gate for policy, value and Q samples, plus a synthetic smoke.
+"""Fail-closed eligibility gate and repeatable export for policy, value and Q samples.
 
-Nothing here runs the simulator, a GPU or a real training job. A bundle holds recorded
-evidence, never labels: targets are derived only after every check passed. Samples of
+This is not a trainer: encoding, fitting and evaluation belong to AOE2_BOT. Nothing here
+runs the simulator or a GPU. A bundle holds recorded evidence, never labels: targets are derived only after every check passed. Samples of
 real games are always refused with ``provenance_unverified`` until a replay verifier
 exists, so a well-formed file cannot promote itself to training data.
 See docs/rl-training-eligibility.md.
@@ -12,7 +12,6 @@ import argparse
 from collections import Counter, defaultdict
 from dataclasses import asdict, fields
 import json
-from math import exp, fsum
 from pathlib import Path
 from random import Random
 import sys
@@ -518,15 +517,6 @@ def _action_key(action):
     return f"{action['verb']}:{action['item']}"
 
 
-def features(view):
-    """Derived from the seat's own view alone; no game, pair, seed or split identity."""
-    allies = set(view["allies"]) | {view["owner"]}
-    foes = sum(row["owner"] not in allies for row in view["visible"])
-    return [1.0, *(v / 1000 for v in view["stock"]), view["age"] / 4,
-            view["pop"] / max(view["limit"], 1), len(view["own"]) / 50, foes / 50,
-            view["tick"] / (view["hz"] * 3600)]
-
-
 def export(bundle):
     """Return (rows, audit) for eligible samples only."""
     verdicts = check(bundle)
@@ -537,7 +527,7 @@ def export(bundle):
             if verdict[head]:
                 continue
             game = games[raw["game"]]
-            row = dict(id=raw["id"], split=game["split"], x=features(raw["visible"]))
+            row = dict(id=raw["id"], split=game["split"], visible=raw["visible"])
             if head == "policy":
                 row["y"] = _action_key(raw["action"])
             elif head == "value":
@@ -561,99 +551,6 @@ def export(bundle):
                  games=len(bundle["games"]), origins=dict(sorted(origins.items())), heads=heads,
                  refused=[v for v in verdicts if any(v[head] for head in HEADS)])
     return rows, audit
-
-
-# --- a tiny standard-library fit. It proves the chain runs, not that a network improves. ---
-
-def _dot(a, b):
-    return fsum(x * y for x, y in zip(a, b, strict=True))
-
-
-def _sigmoid(z):
-    return 1 / (1 + exp(-max(-60.0, min(60.0, z))))
-
-
-def _logistic(rows, steps=200, rate=1.0, decay=1e-3):
-    w = [0.0] * len(rows[0][0])
-    for _ in range(steps):
-        errors = [(_sigmoid(_dot(w, x)) - y, x) for x, y in rows]
-        w = [v - rate * (fsum(e * x[j] for e, x in errors) / len(rows) + decay * v)
-             for j, v in enumerate(w)]
-    return [round(v, 9) for v in w]
-
-
-def _brier(pairs):
-    return round(fsum((p - y) ** 2 for p, y in pairs) / len(pairs), 6)
-
-
-def _scaled(rows, weights, temperature):
-    return [(_sigmoid(_dot(weights[key], x) / temperature), y) for key, x, y in rows]
-
-
-def _flat(head, rows):
-    if head == "value":
-        return [("win", r["x"], r["y"]) for r in rows]
-    if head == "q":
-        return [(key, r["x"], y) for r in rows for key, y in r["y"]]
-    return [(r["y"], r["x"], 1.0) for r in rows]
-
-
-def fit(rows):
-    """Fit on train, choose a temperature on calibration. The dev split is not read."""
-    model = {}
-    for head in HEADS:
-        train = _flat(head, [r for r in rows[head] if r["split"] == "train"])
-        held = _flat(head, [r for r in rows[head] if r["split"] == "calibration"])
-        if not train or not held:
-            continue
-        keys = sorted({key for key, _, _ in train})
-        # Policy is one-vs-rest; value has one key; Q has one regression per action.
-        weights = {key: _logistic([(x, float(k == key)) for k, x, _ in train] if head == "policy"
-                                  else [(x, y) for k, x, y in train if k == key]) for key in keys}
-        known = [row for row in held if row[0] in weights]
-        temperature = 1.0
-        if head != "policy" and known:
-            temperature = min((0.25, 0.5, 1.0, 2.0, 4.0),
-                              key=lambda t: (_brier(_scaled(known, weights, t)), t))
-        mean = {key: round(fsum(y for k, _, y in train if k == key)
-                           / sum(k == key for k, _, _ in train), 9) for key in keys}
-        model[head] = dict(weights=weights, temperature=temperature, baseline=mean,
-                           majority=min(keys, key=lambda k: (-sum(r[0] == k for r in train), k)))
-    return model
-
-
-def evaluate(model, rows):
-    """Held-out dev metrics beside a constant baseline, with unseen actions counted."""
-    report = {}
-    for head in HEADS:
-        dev = [r for r in rows[head] if r["split"] == "dev"]
-        if head not in model or not dev:
-            report[head] = dict(status="BLOCKED", dev_samples=len(dev))
-            continue
-        m, flat = model[head], _flat(head, dev)
-        known = [row for row in flat if row[0] in m["weights"]]
-        entry = dict(status="EVALUATED", dev_samples=len(dev), rows=len(flat),
-                     unseen_actions=len(flat) - len(known))
-        if head == "policy":
-            picks = [min(m["weights"], key=lambda k: (-_dot(m["weights"][k], x), k))
-                     for _, x, _ in flat]
-            entry["accuracy"] = round(sum(p == r[0] for p, r in zip(picks, flat)) / len(flat), 6)
-            entry["baseline_accuracy"] = round(sum(r[0] == m["majority"] for r in flat)
-                                               / len(flat), 6)
-        elif known:
-            entry["brier"] = _brier(_scaled(known, m["weights"], m["temperature"]))
-            entry["baseline_brier"] = _brier([(m["baseline"][k], y) for k, _, y in known])
-        if head == "q":
-            # Only forks whose branches ended differently can rank actions.
-            ranked = [r for r in dev if len({y for _, y in r["y"]}) > 1
-                      and all(k in m["weights"] for k, _ in r["y"])]
-            hits = 0
-            for r in ranked:
-                best = min(r["y"], key=lambda b: (-_dot(m["weights"][b[0]], r["x"]), b[0]))
-                hits += best[1] == max(y for _, y in r["y"])
-            entry.update(ranked_forks=len(ranked), ranked_correct=hits)
-        report[head] = entry
-    return report
 
 
 # --- synthetic evidence in the engine's own record shapes. Not simulated matches. ---
@@ -741,28 +638,20 @@ def loads(raw):
 
 
 def smoke(seed=17, pairs=40):
-    """Synthetic export -> CPU fit -> held-out evaluation -> replay from the exported bytes."""
-    blob = dumps(synthetic(seed, pairs))
+    """Synthetic evidence -> eligibility -> export, then replay from regenerated bytes."""
+    blob, again = dumps(synthetic(seed, pairs)), dumps(synthetic(seed, pairs))
     rows, audit = export(loads(blob))
-    model = fit(rows)
-    metrics = evaluate(model, rows)
-    # Regenerate and recompute everything; compare content, not just counters.
-    again = dumps(synthetic(seed, pairs))
     rows2, audit2 = export(loads(again))
-    model2 = fit(rows2)
     replay = dict(bundle=blob == again, export=encode(rows) == encode(rows2),
-                  audit=encode(audit) == encode(audit2), model=encode(model) == encode(model2),
-                  metrics=encode(metrics) == encode(evaluate(model2, rows2)))
-    passed = (all(replay.values()) and all(audit["heads"][h]["status"] == "READY"
-              and metrics[h]["status"] == "EVALUATED" for h in HEADS))
+                  audit=encode(audit) == encode(audit2))
+    passed = all(replay.values()) and all(audit["heads"][h]["status"] == "READY" for h in HEADS)
     codes = Counter(c for v in audit["refused"] for c in {c for h in HEADS for c in v[h]})
     return dict(schema="rl.smoke.v1", status="PASS" if passed else "FAIL", seed=seed, pairs=pairs,
-                device="cpu", data="synthetic", bundle_sha256=digest(loads(blob)),
-                export_sha256=audit["export_sha256"], model_sha256=digest(model),
-                heads=audit["heads"], refused_samples=len(audit["refused"]),
-                refusals=dict(sorted(codes.items())), evaluation=metrics, replay=replay,
-                real_data=dict(status="BLOCKED", reason="no_real_input"),
-                claim="toy chain check only; no evidence of real network improvement")
+                data="synthetic", bundle_sha256=audit["input_sha256"],
+                export_sha256=audit["export_sha256"], heads=audit["heads"],
+                refused_samples=len(audit["refused"]), refusals=dict(sorted(codes.items())),
+                replay=replay, real_data=dict(status="BLOCKED", reason="no_real_input"),
+                claim="synthetic export check only; nothing was trained or evaluated")
 
 
 def inspect(path):

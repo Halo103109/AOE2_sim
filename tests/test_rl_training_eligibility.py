@@ -69,12 +69,12 @@ class LegalTests(Case):
         rows, _ = rl.export(self.bundle)
         self.assertEqual([r["y"] for r in rows["value"][:2]], [0.5, 0.5])
 
-    def test_features_ignore_identity_and_split(self):
-        before, _ = rl.export(self.bundle)
-        for game in self.games:
-            game["split"] = "dev"
-        after, _ = rl.export(self.bundle)
-        self.assertEqual([r["x"] for r in before["value"]], [r["x"] for r in after["value"]])
+    def test_export_carries_only_the_seat_view_and_derived_target(self):
+        rows, _ = rl.export(self.bundle)
+        for head in ALL:
+            for row, sample in zip(rows[head], self.samples, strict=True):
+                self.assertEqual(set(row), {"id", "split", "visible", "y"})
+                self.assertEqual(row["visible"], sample["visible"])
 
     def test_unpriced_command_is_policy_only(self):
         actor = self.sample["action"]["actor"]
@@ -413,15 +413,6 @@ class ChainTests(unittest.TestCase):
             cwd=ROOT, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr[-600:])
         self.assertEqual(json.loads(result.stdout), self.report)
-
-    def test_dev_split_never_reaches_the_model(self):
-        rows, _ = rl.export(rl.synthetic())
-        model = rl.fit(rows)
-        for row in rows["value"]:
-            if row["split"] == "dev":
-                row["y"] = 1 - row["y"]
-                row["x"] = [9.0] * len(row["x"])
-        self.assertEqual(rl.fit(rows), model)
 
     def test_empty_split_blocks_instead_of_passing(self):
         rows, audit = rl.export(fixture())

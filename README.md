@@ -42,7 +42,7 @@ python -E -S -B -m sim.viewer scenario sim/examples/shore.json --output data/vie
 | 查看 2D 战局与数据 | [离线查看器](sim/viewer.md) · [资源与战损](sim/accounting.md) |
 | 批量复现同一组实验 | [批处理](sim/batch.md) · [换边验收](sim/acceptance.md) · [规则预检](sim/preflight.md) |
 | 构建可选 Rust 后端 | [编译与接口](sim/native/abi.md) · [Python 绑定](sim/native/binding.md) |
-| 核验 π/V/Q 学习样本资格 | [资格门禁与合成链路](docs/rl-training-eligibility.md) |
+| 核验 π/V/Q 学习样本资格 | [资格门禁与可重复导出](docs/rl-training-eligibility.md) |
 | 回归测试和离线打包 | [发布检查与 Python 安装包](docs/verification.md) · [版本与子模块](docs/package.md) |
 
 ## 适用范围
