@@ -7,6 +7,7 @@ from .host_points import Points
 from .host_economy import Economy
 from .host_facts import Facts
 from .host_events import Events
+from .host_reactions import react
 from .host_objects import Objects
 from .host_search import Search
 from .host_orders import Orders
@@ -30,6 +31,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.scan, self.view, self.seat = scan, scan.view, scan.seat
         self.bank, self.grid = scan.frame, scan.seat.grid
         self.catalog = controller.catalog
+        self.seed = controller.seed
         self.taunts = controller.taunts
         self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
         self.allow_approximate = controller.allow_approximate
@@ -107,6 +109,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                 if sent[actor] is not None:
                     retained[actor] = sent[actor]
             self.mem["helper_orders"] = retained
+        self.reaction_orders = react(self, f)
 
     def unique(self, f, token):
         by_civ = self.catalog.unique.get(civ_name(self.scan.civ), {})

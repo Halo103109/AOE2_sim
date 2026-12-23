@@ -2,19 +2,24 @@
 
 The target owner may identify a shooter only if that object was visible at
 the action boundary. No projectile path, hidden firing coordinates, opponent
-object handles, or target identities cross the seat boundary.
+object handles, or opponent target identities cross the seat boundary.
 """
 
-
 from collections import deque
+
+from .projectiles import Flight
 
 
 class Incoming:
     def __init__(self, config):
-        if (not isinstance(config, dict) or config.keys() - {"threats"}
+        if (not isinstance(config, dict) or config.keys() - {"threats", "reactions"}
                 or "threats" in config and config["threats"] not in ("release", "damage")):
             raise ValueError("incoming threats must be release or damage")
         self.threat_mode = config.get("threats")
+        self.reactions = config.get("reactions", False)
+        if type(self.reactions) is not bool or self.reactions and self.threat_mode != "damage":
+            raise ValueError("incoming reactions require damage threats")
+        self.signals = {}
         self.threats = {}
         self.history = {}
         self.moves = {}
@@ -99,11 +104,29 @@ class Incoming:
         owner = victim.owner
         if w.allied(owner, source.owner) or source.id not in w.players[owner].visible:
             return
+        if self.reactions:
+            # Only the public contact as it appeared before the world step.
+            # Private source IDs join releases to active flights inside the referee.
+            contact = w.players[owner].memory[source.id]
+            key = (w.tick, source.id, victim.id)
+            self.signals[key] = (owner, contact.kind, contact.pos)
         # At most one entry per source type and victim seat. Re-insertion
         # retains release order for several launches in the same world step.
         records = self.history.setdefault(owner, {})
         records.pop(source.kind, None)
         records[source.kind] = (w.tick, source.owner, source.kind, victim.kind)
+
+    def settle(self, w):
+        if self.signals:
+            active = {(s.start, s.source, s.target) for s in w.shots
+                      if isinstance(s, Flight) and s.target not in s.struck}
+            self.signals = {k: row for k, row in self.signals.items() if k in active}
+
+    def warnings(self, owner):
+        """One cue per observed volley, without aim, outcome, target handle of another seat or ETA."""
+        return tuple(sorted({(tick, uid, kind, pos)
+                             for (tick, _, uid), (seat, kind, pos) in self.signals.items()
+                             if owner == seat}))
 
     def public(self, owner):
         return tuple(self.history.get(owner, {}).values())
@@ -113,6 +136,8 @@ class Incoming:
         if self.threat_mode:
             extra = {"threat_mode": self.threat_mode,
                      "threats": [[seat, list(rows)] for seat, rows in sorted(self.threats.items())]}
+        if self.reactions:
+            extra["signals"] = [[*k, *v] for k, v in sorted(self.signals.items())]
         return {**extra, "launches": [[owner, list(self.public(owner))] for owner in sorted(self.history)],
                 "moves": [[*key, tick] for key, tick in sorted(self.moves.items())],
                 "runs": [[*key, *row] for key, row in sorted(self.runs.items())]}

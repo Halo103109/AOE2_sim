@@ -79,6 +79,7 @@ class HostController:
         self.fired = self.blocked = self.orders = ()
         self.assisted = self.scout_orders = self.site_orders = frozenset()
         self.retreat_orders = self.builder_orders = frozenset()
+        self.reaction_orders = {}
         self.steps = self.xs_calls = self.batched = 0
 
     @property
@@ -153,6 +154,7 @@ class HostController:
         self.fired = tuple(result.fired)
         self.blocked = tuple(scan.frame.failures)
         self.assisted = service.assisted
+        self.reaction_orders = service.reaction_orders
         self.scout_orders = frozenset(service.scout_orders)
         self.retreat_orders = frozenset(service.retreat_orders)
         self.builder_orders = frozenset(service.builder_orders)

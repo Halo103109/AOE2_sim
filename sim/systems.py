@@ -113,6 +113,8 @@ class Systems:
         self.auras = self.modules.get("auras")
         self.projectiles = self.modules.get("projectiles")
         self.volley = self.modules.get("volley")
+        if self.incoming and self.incoming.reactions and not (self.posture and self.projectiles):
+            raise ValueError("incoming reactions require posture and projectiles")
         self.verbs = frozenset((RESIGN,) if self.endgame else ()) | frozenset(
             POSTURE_VERBS if self.posture else ()) | frozenset(
             SHELTER_VERBS if self.shelter else ()) | frozenset(
@@ -239,6 +241,8 @@ class Systems:
         """Before the outcome: release, harvest decay, objective timers. Once per tick."""
         if self.posture:
             self.posture.settle(w)
+        if self.incoming and self.incoming.reactions:
+            self.incoming.settle(w)
         if self.shelter:
             self.shelter.settle(w)
         if self.harvest:

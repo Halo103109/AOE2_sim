@@ -99,6 +99,7 @@ class _Policy:
         self.assisted.update({actor: "retreat/" for actor in self.ai.retreat_orders})
         self.assisted.update({actor: "builder/" for actor in self.ai.builder_orders})
         self.assisted.update({actor: "approach/" for actor in self.ai.site_orders})
+        self.assisted.update({actor: f"reaction/{kind}/" for actor, kind in self.ai.reaction_orders.items()})
         return orders
 
     def record(self, frame):

@@ -4,6 +4,7 @@ from __future__ import annotations
 from math import dist
 
 from .host_map import test_map
+from .host_reactions import configure
 from .language import ScriptError
 
 
@@ -259,6 +260,8 @@ class Events:
             self.set_builders(f, a)
         elif op == "enable-wall-placement":
             self.enable_layer(f, f.num(a[0]))
+        elif op == "set-difficulty-parameter" and hasattr(self.view, "warnings"):
+            configure(self, f, a)
         elif op in ("up-set-defense-priority", "up-set-offense-priority",
                     "set-difficulty-parameter"):
             f.approximate("manager:"+op)

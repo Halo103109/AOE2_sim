@@ -14,7 +14,7 @@ from random import Random
 from . import combat, economy, posture
 from .map import Grid, accelerator
 from .model import IncomingView, LivestockIncomingView, ProjectileOwn, StanceOwn, StanceProjectileOwn
-from .model import LivestockThreatView, ThreatView
+from .model import LivestockThreatView, ThreatView, LivestockReactionView, ReactionView
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
@@ -408,10 +408,14 @@ class World:
             alerts = self.systems.incoming.threat_mode
             if alerts:
                 extra["threats"] = self.systems.incoming.recent(self, owner)
+            if self.systems.incoming.reactions:
+                extra["warnings"] = self.systems.incoming.warnings(owner)
             if self.livestock:
-                cls = LivestockThreatView if alerts else LivestockIncomingView
+                cls = (LivestockReactionView if "warnings" in extra else
+                       LivestockThreatView if alerts else LivestockIncomingView)
                 return cls(**base, **extra, incoming=launches, livestock=self.livestock.public(self, owner))
-            cls = ThreatView if alerts else IncomingView
+            cls = (ReactionView if "warnings" in extra else
+                   ThreatView if alerts else IncomingView)
             return cls(**base, **extra, incoming=launches)
         if self.livestock:
             return LivestockView(**base, **extra, livestock=self.livestock.public(self, owner))

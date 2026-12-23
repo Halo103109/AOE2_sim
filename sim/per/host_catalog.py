@@ -84,6 +84,8 @@ CONSTANTS = {
     "actionid-explore": 605, "orderid-explore": 705,
     "scout-center": 0, "scout-opposite": 1, "scout-corner": 2,
     "scout-enemy": 3, "scout-border": 4, "scout-mirror": 5, "scout-flank": 6,
+    "ability-to-maintain-distance": 0, "ability-to-dodge-missiles": 1,
+    "sn-enable-patrol-attack": 247,
     "sn-target-player-number": 249, "sn-focus-player-number": 251,
     "find-attacker": 0, "find-random": 1, "find-closest": 2, "find-ordered": 3,
     **{f"player-{k}": k for k in range(1, 9)},

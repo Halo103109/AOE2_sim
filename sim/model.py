@@ -255,6 +255,20 @@ class LivestockThreatView(LivestockIncomingView):
     threats: tuple[Threat, ...] = ()
 
 
+# Release tick, addressed own unit, hostile type and last observed launch contact.
+WarningCue = tuple[int, int, str, Point]
+
+
+@dataclass(frozen=True, slots=True)
+class ReactionView(ThreatView):
+    warnings: tuple[WarningCue, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LivestockReactionView(LivestockThreatView):
+    warnings: tuple[WarningCue, ...] = ()
+
+
 @dataclass(slots=True)
 class Player:
     slot: Slot

@@ -327,6 +327,16 @@ Core 和 K 的开局命令摘要一致。XS 调用次数包含诊断函数，无
 - `Order(actor, "patrol", point=(x, y))` 记录起点，在起点和所给终点间往返。同目标重复命令不重置方向，接到新行军任务时结束。恢复时重建起点、方向和姿态。仅支持一段路线，编队只保留字段 24 和近似标记。没有模拟队形间距、转向耗时、多人整队、自动避箭塔或威胁评估。
 - 参考 [AIREF 的姿态定义](https://github.com/airef/airef.github.io/blob/master/js/commands.js#L21953)、[按兵种设置](https://github.com/airef/airef.github.io/blob/master/js/commands.js#L20004)及[对象字段](https://github.com/airef/airef.github.io/blob/master/js/commands.js#L24631)。防御半径默认为 5 格，是实验参数。威胁排序、反应时机、追击距离、回程和连续下令都还需要实机核对。用 `python -m unittest sim.tests.test_host_posture` 检查行为。
 
+## 躲弹和保持距离
+
+同时启用 `systems.posture`、`systems.projectiles` 和 `systems.incoming = {"threats":"damage","reactions":true}` 才开启此项。未启用时沿用原有诊断，不能靠写入难度参数通过严格检查。启用后 `set-difficulty-parameter` 接受 [脚本参考中的两个参数](https://airef.github.io/commands/commands-details.html#set-difficulty-parameter)，按席位保存。0 表示充分响应，100 关闭主动拉开或普通弹的提前闪避。未设置的参数不参与。**首次用到未校准的行为时，严格扫描仍失败并回滚。** 开启 `allow_approximate` 后才允许实验性响应。
+
+- 只有受击方会看到针对本方单位的预警。发射时必须看得见射手，且仍有对应的实际飞行物。只含发射时刻、自己的受击单位、射手类型和上次看见的位置。不含落点、命中结果、预计着弹时间或敌方内部编号。飞行中多发合并，每次齐射只给一轮躲避机会。
+- 在 PER 扫描时处理。无人指挥的机动军事单位可横移一格躲弹。913、954 类攻城武器优先，排除弩炮。普通弹即使关闭提前闪避，也可在同一单位最近十秒受到同型可见射手伤害后尝试躲下一轮。远程单位在自动开火的装填期可后退一步，启用 SN 247 时抑制后退。明确行军、巡逻、攻击、原地和禁止自动攻击均优先。该行为不向工人派单。
+- `reaction/dodge/move` 和 `reaction/maintain/move` 与脚本命令分别计数。触发概率使用单独的确定性抽样。距离、转向、时间窗、无效方向回退、受击对象范围和扫描间隔都有待校准。两次扫描间已落地的飞行物无法提前躲避。窗口较短时请对比不同扫描步长。
+
+运行 `python -m unittest sim.tests.test_host_reactions` 验证同一在途箭的命中差异、隐藏射手、晚响应、地形约束、命令优先级和事务回滚。
+
 ## 盟友与生产协作
 
 启用 `systems.aid`、`exchange` 和 `relations` 后，脚本可以使用定额和变量进贡。要求有已完工的市场与仍在场的正式队友。收款、税、托管余额与同轮生产共用一份预算。多笔不同资源可以通过同一市场发出，指令回执按提交顺序核对。接收方只看自己的收入，按实际出资席和资源分别累计。`clear-tribute-memory` 改变的是脚本自己的记忆起点，不改经济账和其他席位的记忆。没有账本时，严格执行遇到查询会停止。诊断模式会留下近似标记。
