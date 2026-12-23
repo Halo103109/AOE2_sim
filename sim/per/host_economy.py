@@ -84,6 +84,16 @@ class Economy(Placement, Walls):
             if code == 621:
                 code = 109
             choices = self.catalog.lines.get(code, (code,))
+            if code == -291:
+                # Counting a line uses all bound ranks. A purchase/quote uses
+                # only the highest rank available to this seat, before cost or
+                # producer checks. An expensive rank must not silently downgrade.
+                for rank in reversed(choices):
+                    key = self.catalog.objects.get(rank)
+                    current = self.bank.aliases.get(key, key)
+                    spec = self.bank.types.get(current)
+                    if spec is not None and self.available(spec):
+                        return current
             name = self.catalog.objects.get(choices[0])
             if name:
                 name = self.bank.aliases.get(name, name)

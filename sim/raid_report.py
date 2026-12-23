@@ -24,6 +24,7 @@ from math import isfinite
 import weakref
 
 from . import combat
+from .cadence import PERSISTENT_VERBS
 from .rules import integer, producers
 from .world import World
 
@@ -99,13 +100,20 @@ def _spec(world: World, owner: int | None, kind: str | None):
     return world.rules.types.get(kind)
 
 
-def _ram_kinds(world: World) -> frozenset[str]:
-    """Collect 'ram' plus any tech-upgrade descendants or seat aliases of 'ram'."""
-    kinds = {"ram"}
+def _ram_identity(world, catalog=None):
+    """Return identified rams and unresolved siege names, using no hidden state."""
+    if catalog is not None:
+        if world.rules.fingerprint != catalog.rules.fingerprint:
+            raise ValueError("ram catalog and world rules differ")
+        known = {k for k, code in catalog.ids.items() if catalog.objects.get(code) == k}
+        roots = {k for k in known if catalog.is_ram(catalog.ids[k])}
+    else:
+        roots = {"ram", "feudal_battering_ram", "battering_ram", "capped_ram", "siege_ram"}
+        known = roots | {"mangonel", "onager", "siege_onager", "scorpion", "heavy_scorpion",
+                         "bombard_cannon", "trebuchet", "siege_tower"}
+    kinds = roots.intersection(world.rules.types)
     for p in world.players.values():
-        aliased = p.aliases.get("ram")
-        if aliased:
-            kinds.add(aliased)
+        kinds.update(p.aliases[k] for k in roots if k in p.aliases)
     changed = True
     while changed:
         changed = False
@@ -114,7 +122,26 @@ def _ram_kinds(world: World) -> frozenset[str]:
                 if src in kinds and dst not in kinds:
                     kinds.add(dst)
                     changed = True
-    return frozenset(kinds)
+    unresolved = {n for n, spec in world.rules.types.items()
+                  if spec.group == "siege" and n not in kinds and n not in known}
+    return frozenset(kinds), unresolved
+
+
+def _ram_policy(catalog):
+    # A null index fingerprint alone cannot distinguish the fallback object table
+    # from canonical-name recognition, nor either from older sampler versions.
+    mode = "canonical_names" if catalog is None else (
+        "builtin_catalog" if catalog.digest is None else "indexed_catalog")
+    return {"version": 1, "mode": mode, "index": catalog.digest if catalog is not None else None}
+
+
+def _unknown_ram_section(section, kinds):
+    # Don't publish a numeric zero for an aggregate that might include an
+    # unresolved actor. The independent all-siege report remains available.
+    return {**dict.fromkeys(section), "trace_available": section["trace_available"],
+            "identity_status": "unknown", "unresolved_kinds": sorted(kinds),
+            "end_snapshot": dict.fromkeys(section["end_snapshot"])}
+
 
 
 def _initial_techs(world: World, slot) -> list[str]:
@@ -346,7 +373,8 @@ class RaidSampler:
     reject samples taken from a world with another layout, orders, rules or end.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, catalog=None) -> None:
+        self.catalog = catalog
         self.reset()
 
     def reset(self) -> None:
@@ -354,6 +382,7 @@ class RaidSampler:
         self._seed: int | None = None
         self._seats: tuple[int, ...] | None = None
         self._world = None
+        self._ram_policy = None
         self._config: str | None = None
         self._events = hashlib.sha256()
         self._cursor = 0
@@ -378,7 +407,10 @@ class RaidSampler:
                     f"got {world.tick} after {self._samples[-1]['tick']}"
                 )
 
-        ram_kinds = _ram_kinds(world)
+        policy = _ram_policy(self.catalog)
+        if not first and policy != self._ram_policy:
+            raise ValueError("RaidSampler cannot change ram classification while sampling")
+        ram_kinds, _ = _ram_identity(world, self.catalog)
         armed_buildings = []
         for u in world.units.values():
             if u.inside or u.builders_needed or u.owner not in world.players or world.players[u.owner].defeated:
@@ -462,6 +494,7 @@ class RaidSampler:
 
         if first:
             self._hz, self._seed, self._seats = world.hz, world.seed, tuple(sorted(world.players))
+            self._ram_policy = policy
             self._world = weakref.ref(world)
             self._config = _config_digest(world)
             self._history_ok = bool(world.trace)
@@ -505,13 +538,17 @@ class RaidSampler:
             world = self._world() if self._world is not None else None
             last = samples[-1]["tick"]
             end = _end_digest(world) if world is not None and world.tick == last else None
+            rows_digest = _digest(samples)
             binding = {
                 "config": self._config,
+                "ram_catalog": self._ram_policy["index"],
+                "ram_policy": dict(self._ram_policy),
+                "ram_policy_digest": _digest([self._ram_policy, rows_digest]),
                 "event_count": self._cursor if self._history_ok else None,
                 "event_digest": self._events.hexdigest() if self._history_ok else None,
                 "end_tick": last if end is not None else None,
                 "end_state": end,
-                "samples_digest": _digest(samples),
+                "samples_digest": rows_digest,
             }
         return {
             "schema": SAMPLE_SCHEMA,
@@ -574,7 +611,7 @@ def _check_sample_units(rows: list[dict], registry: dict[int, dict]) -> None:
                     raise ValueError(f"sample at tick {tick} does not match the world's unit history: {item!r}")
 
 
-def _normalize_samples(world: World, samples, *, trace_ok: bool) -> tuple[dict, list[dict]]:
+def _normalize_samples(world: World, samples, *, trace_ok: bool, catalog=None) -> tuple[dict, list[dict]]:
     if samples is None:
         return (
             {
@@ -599,6 +636,12 @@ def _normalize_samples(world: World, samples, *, trace_ok: bool) -> tuple[dict, 
     else:
         raise TypeError("samples must be a RaidSampler, exported sample dict, sequence of sample dicts, or None")
 
+    expected_catalog = catalog.digest if catalog is not None else None
+    binding = doc.get("binding")
+    if binding is not None and not isinstance(binding, dict):
+        raise ValueError("sample binding is malformed")
+    if doc.get("samples") and (binding or {}).get("ram_catalog") != expected_catalog:
+        raise ValueError("sample ram catalog differs from report")
     if doc.get("hz") is not None and doc["hz"] != world.hz:
         raise ValueError(f"sample hz {doc['hz']} != world.hz {world.hz}")
     if doc.get("seed") is not None and doc["seed"] != world.seed:
@@ -630,8 +673,15 @@ def _normalize_samples(world: World, samples, *, trace_ok: bool) -> tuple[dict, 
             for item in group:
                 if not isinstance(item, dict) or item.get("owner") not in valid_seats:
                     raise ValueError(f"sample entry references unknown seat: {item!r}")
-        rows.append({"tick": tick, "exposures": list(exposures), "rams": list(rams), "siege": list(siege)})
+        rows.append({"tick": tick, "exposures": list(exposures), "rams": list(rams),
+                     "siege": list(siege), "_has_siege": "siege" in row, "_has_rams": "rams" in row})
 
+    source = binding or {}
+    policy = source.get("ram_policy")
+    if "ram_policy" in source or "ram_policy_digest" in source:
+        if (not isinstance(policy, dict) or policy.get("index") != expected_catalog or
+                source.get("ram_policy_digest") != _digest([policy, source.get("samples_digest")])):
+            raise ValueError("sample ram classification does not match its binding")
     binding = _check_binding(world, doc, trace_ok=trace_ok) if rows else None
     ticks = [r["tick"] for r in rows]
     complete_cov = ticks == list(range(0, world.tick + 1))
@@ -641,6 +691,10 @@ def _normalize_samples(world: World, samples, *, trace_ok: bool) -> tuple[dict, 
     meta = {
         "provided": bool(ticks),
         "binding": binding,
+        "ram_classification": {"report": _ram_policy(catalog),
+                               "source": policy or (
+                                   "unbound" if not source else
+                                   "legacy_catalog_unspecified" if "ram_catalog" in source else "legacy_pre_catalog")},
         "sample_count": len(ticks),
         "ticks": ticks,
         "min_tick": ticks[0] if ticks else None,
@@ -1224,6 +1278,90 @@ def _replay_trace(world: World, classify, ram_kinds: frozenset[str], errors: lis
     }
 
 
+def _classify_sampled_rams(world, meta, rows, kinds, registry):
+    """Validate original rows first; re-filter the separate all-siege evidence only when complete."""
+    if not rows:
+        return
+    info, binding = meta["ram_classification"], meta["binding"]
+    recorded = info["source"] == info["report"]
+    manual = binding["status"] == "unbound"
+    types = [world.rules.types, *(p.types for p in world.players.values())]
+    siege_kinds = {n for pool in types for n, spec in pool.items()
+                   if spec.group == "siege" and not spec.footprint}
+
+    def valid(entry):
+        verb = entry.get("order_verb")
+        return (type(entry.get("id")) is int and type(entry.get("owner")) is int
+                and isinstance(entry.get("kind"), str) and isinstance(verb, str)
+                and verb in PERSISTENT_VERBS and type(entry.get("inside")) is bool
+                and type(entry.get("blocked")) is bool)
+
+    def covered(column, wanted, *, project=False):
+        # Check the full all-siege cohort independently of the ram projection. An
+        # invalid/missing mangonel must not invalidate a complete ram observation.
+        possible = [e for e in (registry or {}).values() if e["kinds_seen"] & wanted]
+        for row in rows:
+            if not row["_has_" + column]:
+                return False
+            t = row["tick"]
+            entries = row[column]
+            if project:
+                entries = [e for e in entries if e.get("kind") in wanted]
+            if any(not valid(e) or e["kind"] not in wanted for e in entries):
+                return False
+            ids = {e["id"] for e in entries}
+            if len(ids) != len(entries):
+                return False
+            if t == world.tick:
+                units = {u.id: u for u in world.units.values() if u.kind in wanted}
+                if ids != units.keys() or any(
+                        (e["owner"], e["kind"], e["order_verb"], e["inside"], e["blocked"]) !=
+                        (u.owner, u.kind, u.order.verb, bool(u.inside), bool(u.blocked))
+                        for e in entries for u in [units[e["id"]]]):
+                    return False
+            elif registry is not None:
+                # A manual sample can precede a same-tick spawn/removal. A current
+                # sampler records its policy; legacy migrations decline ambiguous gaps.
+                live = {e["id"] for e in possible if e["spawn_tick"] <= t and
+                        (e["end_tick"] is None or t <= e["end_tick"])}
+                certain = {e["id"] for e in possible if e["spawn_tick"] < t and
+                           (e["end_tick"] is None or t < e["end_tick"])}
+                if not ((certain if recorded else live) <= ids <= live):
+                    return False
+        return True
+
+    siege_ok = covered("siege", siege_kinds)
+    info["siege_coverage"] = "observed" if siege_ok else "incomplete"
+    if recorded:
+        ram_ok = covered("rams", kinds)
+        # When both independent collections cover a unit, incompatible verbs are
+        # not two valid observations. Do not select whichever favors the report.
+        if ram_ok and siege_ok and kinds <= siege_kinds:
+            if any(sorted(row["rams"], key=lambda e: e["id"]) !=
+                   sorted((e for e in row["siege"] if e["kind"] in kinds), key=lambda e: e["id"])
+                   for row in rows):
+                ram_ok = siege_ok = False
+                info["siege_coverage"] = "incomplete"
+        info["status"] = "recorded" if ram_ok else "unknown"
+    elif manual:
+        ram_ok = False
+        info["status"] = "unbound_observations"
+        for row in rows:
+            row["rams"] = [e for e in row["rams"] if valid(e) and e["kind"] in kinds]
+    else:
+        ram_ok = (binding["status"] == "verified" and registry is not None and kinds <= siege_kinds
+                  and covered("siege", kinds, project=True))
+        info["status"] = "reclassified_from_siege" if ram_ok else "unknown"
+        for row in rows:
+            row["rams"] = [e for e in row["siege"] if e.get("kind") in kinds] if ram_ok else []
+    if not manual and not (ram_ok and siege_ok):
+        binding["status"] = "unknown"
+        if not ram_ok:
+            binding["unverified"].append("ram_classification")
+        if not siege_ok:
+            binding["unverified"].append("siege_activity")
+
+
 def _aggregate_samples(world: World, sample_meta: dict, sample_rows: list[dict]) -> dict:
     """Aggregate explicit external samples per seat and separately per ram / siege unit."""
     if not sample_meta["provided"]:
@@ -1345,11 +1483,21 @@ def _build_siege_section(
     }
 
     prefix = "ram" if ram_only else "siege"
+    classification = sample_meta.get("ram_classification", {})
+    evidence = classification.get("status") if ram_only else (
+        "unknown" if classification.get("siege_coverage") == "incomplete" else None)
+    uncertain = evidence in ("unknown", "unbound_observations")
     if world.tick == 0:
         idle_duration = {
             "status": "zero_duration", "requires_external_sampling": False,
             "ticks": 0, "seconds": 0, "reason": "match has not advanced past tick 0",
         }
+    elif uncertain and (unit_ids or end_units or not trace_ok):
+        idle_duration = {"status": "unknown", "requires_external_sampling": True,
+                         "idle_unit_samples": None, "active_unit_samples": None,
+                         "blocked_unit_samples": None, "inside_unit_samples": None,
+                         "idle_unit_seconds": None,
+                         "reason": "sampler classification or coverage could not be verified"}
     elif sample_meta["provided"]:
         sp = sample_agg["players"][pid]
         idle_s, active_s = sp[f"{prefix}_idle_samples"], sp[f"{prefix}_active_samples"]
@@ -1456,6 +1604,11 @@ def _build_siege_section(
                 "samples": u_s["samples"], "idle_samples": u_s["idle"], "active_samples": u_s["active"],
                 "blocked_samples": u_s["blocked"], "inside_samples": u_s["inside"],
             }
+            if uncertain and (evidence == "unknown" or uid not in umap):
+                row["sampled_activity"] = dict.fromkeys(row["sampled_activity"])
+                row["sampled_activity"]["status"] = "unknown"
+            elif uncertain:
+                row["sampled_activity"]["status"] = "unbound_observations"
         units_out.append(row)
 
     with_dmg = status_counts["damaged_enemy_building"]
@@ -1809,7 +1962,7 @@ def _build_team(
     }
 
 
-def summarize(world: World, *, partial: bool = False, samples=None) -> dict:
+def summarize(world: World, *, partial: bool = False, samples=None, catalog=None) -> dict:
     """Return a read-only JSON-serializable raid and building-fire breakdown for ``world``.
 
     Raises ``ValueError`` when tracing is disabled or ``world.events`` is
@@ -1833,7 +1986,9 @@ def summarize(world: World, *, partial: bool = False, samples=None) -> dict:
             "enable trace=True without clearing events or pass partial=True"
         )
 
-    sample_meta, sample_rows = _normalize_samples(world, samples, trace_ok=trace_ok)
+    if catalog is None and isinstance(samples, RaidSampler):
+        catalog = samples.catalog
+    sample_meta, sample_rows = _normalize_samples(world, samples, trace_ok=trace_ok, catalog=catalog)
 
     errors: list[dict] = []
     unknowns: list[dict] = []
@@ -1844,10 +1999,12 @@ def summarize(world: World, *, partial: bool = False, samples=None) -> dict:
         unknowns.append({"kind": "ram_idle_duration", "requires_external_sampling": True, "reason": _RAM_IDLE_REASON})
 
     classify, global_roles, seat_roles = _build_classifier(world)
-    ram_kinds = _ram_kinds(world)
+    ram_kinds, unresolved = _ram_identity(world, catalog)
     replayed = _replay_trace(world, classify, ram_kinds, errors, unknowns) if trace_ok else None
     if replayed is not None:
         _check_sample_units(sample_rows, replayed["registry"])
+    _classify_sampled_rams(world, sample_meta, sample_rows, ram_kinds,
+                           None if replayed is None else replayed["registry"])
     binding = sample_meta["binding"]
     if binding is not None and binding["status"] != "verified":
         unknowns.append({"kind": "sample_binding", "status": binding["status"],
@@ -1880,6 +2037,23 @@ def summarize(world: World, *, partial: bool = False, samples=None) -> dict:
         for sk, (_, side_id, team_id) in sorted(side_meta.items(), key=lambda kv: kv[1][0])
     }
 
+    if unresolved:
+        affected = defaultdict(set)
+        for pid, actors in own_units.items():
+            affected[pid].update(u.kind for u in actors if u.kind in unresolved)
+        if replayed is not None:
+            for entry in replayed["registry"].values():
+                affected[entry["owner"]].update(entry["kinds_seen"] & unresolved)
+        for pid in player_ids:
+            if affected[pid]:
+                row = players_out[str(pid)]
+                row["rams"] = _unknown_ram_section(row["rams"], affected[pid])
+                unknowns.append(dict(kind="ram_identity", seat=pid, types=sorted(affected[pid])))
+        for side, members in side_members.items():
+            missing = set().union(*(affected[p] for p in members))
+            if missing:
+                team = teams_out[side]
+                team["rams"] = _unknown_ram_section(team["rams"], missing)
     seat_overrides = {
         str(pid): {k: v for k, v in sorted(roles.items()) if global_roles.get(k) != v}
         for pid, roles in sorted(seat_roles.items())

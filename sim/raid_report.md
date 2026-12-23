@@ -44,6 +44,7 @@ assert report == summarize(w, samples=sampler.export())
 ```
 
 - **逐拍采样（`0..world.tick` 全覆盖）**：`sampling.coverage == "every_tick"`，报告 `status: "sampled_every_tick"` 及精确的 `unit_seconds_in_enemy_building_range`、`idle_unit_seconds`、`active_unit_seconds`、`blocked_unit_seconds`。
+- **跨版本采样**：新采样记录分类版本、策略（名称、内置编号表或外部索引）和索引指纹。没有这些标记的旧采样不能凭相同的空指纹确认冲车分类。若世界、事件和终态校验通过，且独立的全攻城器采样覆盖相关单位，可按报告使用的分类重算（`sampling.ram_classification.status == "reclassified_from_siege"`）；无法确认则将冲车采样活动标为未知，而不清除可核对的终局和伤害。冲车与全攻城器的单位覆盖分别核对。缺少非冲车的采样只会使全攻城器的活动未知；缺失或不受支持的动作名不会算作活动。无绑定的手工记录只能证明列出的观察，不能以未列出证明零闲置。
 - **间隔采样（如搭配 `run(..., interval=2.0, sample=sampler)`）**：`sampling.coverage == "periodic"`，报告 `status: "sampled_periodic"`，仅统计已采样拍计数，`*_seconds` 保持 `null`（不外推采样间隙内未观测的切换）。
 - **采样归属绑定**：`RaidSampler` 首次调用时以弱引用绑定该 `World` 对象，之后传入其他 `World`（即使同种子、同席位）直接抛 `ValueError`，须先 `reset()`。首次调用只算一次静态配置摘要（`hz`、种子、时限、胜利条件、规则指纹、可选系统设置、各席 `Slot`、地图行与高程）；每拍只对新追加的事件做增量哈希，不做整局快照；`export()` 时才对当前拍读取一次只读终局状态摘要（单位、资源点、各席库存/人口/科技、终局与计数，不调用 `_refresh()`），并附带采样行摘要，写入 `binding`。
 - **复算时的核验**：`summarize(w, samples=...)` 对 `binding` 逐项核对。配置不符、事件前缀不符（布局或命令不同）、终局状态不符或采样行被改动时抛 `ValueError`。无法核对的部分不判为通过，而是在 `sampling.binding` 中标为 `status: "unknown"` 并列出 `unverified`（`event_history`：事件流关闭、截断或采样中途被改写；`end_state`：采样止于 `world.tick` 之前，或导出时世界已不在该拍），同时在 `unknowns` 中写入 `sample_binding`。不带 `binding` 的手工采样行记为 `status: "unbound"`。事件流完整时，每条采样项还须在事件注册表中找到同 ID、同席位、同种类且在存活期内的单位，否则拒绝。
@@ -63,7 +64,7 @@ assert report == summarize(w, samples=sampler.export())
 - **消失目标与死后弹道**：目标飞行中驻扎/阵亡导致的 `miss` 记入 `vanished_target_misses.miss_on_vanished_target`；地基被 `cancel_build`（`build_cancelled`）或玩家投降清理（`removed`）不会产生幽灵报错；发射者在弹道飞行中阵亡后落地的命中与击杀仍通过事件注册表归属原席位，不退化为未知来源。
 - **非连续席位与非 1v1 聚合**：`players` 使用字符串席位 ID 为键；`teams` 按 `team:<id>` 与独立席位 `solo:<id>` 聚合，支持 2v1、混战 FFA 与 8 人 4v4。多名同队盟友的建筑共同协助击杀同一敌方单位时，队伍层的 `assisted_enemy` 按受害者 ID 去重，不重复计数。
 - **起始科技**：`_initial_techs` 与 `World.__init__` 一致：只计入有效果或被文明 `on_research` 触发的升代科技，再加 `Slot.techs`。回放结束时把重演出的科技序列与各席 `Player.techs` 逐一比对，不一致记为 `errors` 中的 `techs_mismatch`。
-- **冲车兵线升级**：统一收集 `"ram"` 及其科技 `convert`/`upgrades` 派生种类与席位 `aliases`，确保升级后的冲车在事件回放、`RaidSampler` 与 `end_snapshot` 中口径一致。
+- **冲车兵线升级**：统一收集本档存在的 `ram`、`feudal_battering_ram`、`battering_ram`、`capped_ram`、`siege_ram` 及其科技 `convert`/`upgrades` 派生种类与席位 `aliases`，确保升级后的冲车在事件回放、`RaidSampler` 与 `end_snapshot` 中口径一致。对带本地目录的规则使用 `summarize(world, catalog=catalog)` 与 `RaidSampler(catalog=catalog)`，由实际绑定的编号识别自定义类型名。只有已知类型时也可不传目录；如已观察到无法分类的自定义攻城器械，则受影响席位和队伍的冲车总数与存活数返回 `null`，而非 0；所有攻城器械的总数仍可读取。
 
 ## 离线验证与微场景对照
 

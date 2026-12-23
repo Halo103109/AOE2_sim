@@ -114,7 +114,7 @@ def _select(service, actor, rows, previous):
     spec = service.bank.types[actor.kind]
     handle = previous.target if previous and previous.verb == "attack" else None
     code = service.catalog.ids.get(actor.kind)
-    stationary = service.catalog.base.get(code, code) in (35, 420)
+    stationary = service.catalog.is_ram(code) or service.catalog.base.get(code, code) == 420
     best = None
     for contact, enemy, visible, score in rows:
         if not can_target(spec, enemy):

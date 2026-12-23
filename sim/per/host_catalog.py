@@ -36,6 +36,8 @@ LINES = {-299: (4, 24), -297: (7, 6), -295: (93, 358), -287: (38, 283), -286: (4
 # Sets are predicates, not trainable objects. A local profile may contain
 # barracks and Donjon variants, or only a subset of the ranks.
 SETS = {991: (93, 358, 359, 1786, 1787, 1788)}
+# Different DE ranks, not alternate names for one simulation actor.
+RAM_RANKS = (1258, 35, 422, 548)
 BASE = {u: ids[0] for ids in LINES.values() for u in ids}
 ID = {v: k for k, v in OBJECTS.items()}
 TECH_ID = {v: k for k, v in TECHS.items()}
@@ -60,7 +62,7 @@ RESEARCH.update({"ri-feudal-age": 101, "ri-castle-age": 102, "ri-imperial-age": 
 NAMES.update({"town-center-foundation": 621, "archer-line": -299, "skirmisher-line": -297,
               "spearman-set": 991, "spearman-line": -295, "knight-line": -287, "scout-cavalry-line": -286,
               "militia-line": -296, "militiaman-line": -296, "watch-tower-line": -398,
-              "battering-ram-line": -291, "villager-food": 978, "villager-wood": 979,
+              "battering-ram-line": -291, "feudal-battering-ram": 1258, "villager-food": 978, "villager-wood": 979,
               "villager-stone": 980, "villager-gold": 981})
 CIVS = {name: i+1 for i, name in enumerate((
     "briton", "frankish", "gothic", "teutonic", "japanese", "chinese", "byzantine",
@@ -256,9 +258,24 @@ class Catalog:
                 raise ScriptError("unknown simulation catalog")
             identity = index if civilizations is None else [index, values]
             self.digest = sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            for name, data in index["types"].items():
-                if name not in self.rules.types or type(data["id"]) is not int:
+            # Install ram identities independently of input order. If the
+            # profile uses "ram" for 1258, the old 35 -> "ram" would count
+            # or train the same actor twice. A real 35 can still bind below.
+            types = index["types"]
+            if (("ram" in types and types["ram"]["id"] != 35)
+                    or any(name != "ram" and row["id"] == 35 for name, row in types.items())):
+                del self.objects[35], self.ids["ram"], self.classes[35], self.lines[-291]
+                self.constants.pop("ram", None)
+            bound_ranks = set()
+            for name, data in types.items():
+                code = data["id"]
+                if name not in self.rules.types or type(code) is not int:
                     raise ScriptError(f"unknown catalog object {name}")
+                if code in RAM_RANKS:
+                    if code in bound_ranks:
+                        raise ScriptError(f"duplicate catalog object id {code}")
+                    bound_ranks.add(code)
+                    self.classes.setdefault(code, 913)
                 if "class_id" in data:
                     raw = data["class_id"]
                     if type(raw) is not int or not 0 <= raw < 70:
@@ -283,9 +300,16 @@ class Catalog:
                     raise ScriptError(f"unknown catalog research {name}")
                 self.techs[data["id"]] = name
                 self.constants.setdefault("ri-"+name.replace("_", "-"), data["id"])
+            ranks = tuple(i for i in RAM_RANKS if self.objects.get(i) in self.rules.types)
+            if ranks:
+                self.lines[-291] = ranks
             for key, raw in index["lines"].items():
                 ids = tuple(x["id"] for x in raw if x.get("key") in self.rules.types
                             and self.objects.get(x["id"]) == x["key"])
+                if int(key) == -291:
+                    # The supplied line has priority, even if no rank is bound.
+                    self.lines.pop(-291, None)
+                    ids = tuple(dict.fromkeys(ids))
                 if ids:
                     self.lines[int(key)] = ids
         for code, name in ((72, "palisade"), (155, "fortified_wall"), (487, "gate"), (792, "palisade_gate")):
@@ -315,6 +339,10 @@ class Catalog:
             for groups in (self.lines, self._class_ids):
                 live.update(k for k, ids in groups.items() if live.intersection(ids))
             self.inventory = QueryRoster(index, live)
+
+    def is_ram(self, code):
+        """Rank identity for combat/reporting, independent of the current upgrade."""
+        return code in RAM_RANKS or code in self.lines.get(-291, ())
 
     def object_ids(self, token):
         if token in SETS:
