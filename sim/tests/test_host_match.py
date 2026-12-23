@@ -46,6 +46,29 @@ void Count() {
 
 
 class MatchTests(TestCase):
+    def test_referee_battle_is_opt_in_grouped_and_detached(self):
+        for active in (False, True):
+            book = openings()
+            if active:
+                book.setdefault("systems", {})["projectiles"] = {}
+            host = ScriptMatch(Match(), {1: simple(), 2: simple()}, book=book)
+            host.run(4)
+            before = host.report()
+            first = host.referee_battle()
+            self.assertEqual(set(first["players"]), {"1", "2"})
+            self.assertEqual(first["trajectories"]["enabled"], active)
+            self.assertEqual(first["trajectories"]["global"]["launched"], 0)
+            self.assertEqual(first["trajectories"]["owners"], {})
+            self.assertNotIn("missiles", first["trajectories"])
+            first["players"]["1"]["alive"].clear()
+            first["trajectories"]["global"]["launched"] = 1
+            self.assertNotEqual(first, host.referee_battle())
+            self.assertEqual(host.report(), before)
+            self.assertFalse(hasattr(host.observe(1), "trajectories"))
+            host._game._world.events.pop()
+            with self.assertRaisesRegex(ValueError, "trace"):
+                host.referee_battle()
+
     def test_preflight_is_for_the_compiled_seat_and_does_not_execute(self):
         pkg = local("""
 #load-if-defined UP-PLAYER-2

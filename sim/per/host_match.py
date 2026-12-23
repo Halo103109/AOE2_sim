@@ -375,6 +375,29 @@ class ScriptMatch:
             raise ValueError("expected a script-controlled seat")
         return dict(self._policy(seat).ai.state.counters)
 
+    def referee_battle(self):
+        """World accounting and grouped projectile diagnostics, never a seat input.
+
+        The ordinary script report remains stable. A piercing missile may
+        generate several impacts. Shots still in flight at a cutoff stay
+        unfinished. Loss values are unit costs, not a score.
+        """
+        from ..trajectory_report import report
+
+        result = self._game.referee_report()
+        # Session tracing is mandatory here. Do not present a truncated
+        # recording as a zero-launch game.
+        world = self._game._world
+        if not world.trace or len(world.events) != sum(world.counts.values()):
+            raise ValueError("incomplete match trace")
+        data = report(world.events)
+        result["trajectories"] = {
+            "enabled": bool(world.systems and world.systems.projectiles),
+            "global": data["global"], "owners": data["owners"], "complete": data["complete"],
+            "issues": {k: len(v) if isinstance(v, list) else v for k, v in data["incomplete"].items()},
+        }
+        return result
+
     def report(self):
         """Aggregate, referee-only diagnostics. Never feed this to a seat."""
         game = self._game
