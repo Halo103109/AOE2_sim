@@ -175,12 +175,7 @@ class Machine:
             if fast and frame.next < pc:
                 loops[pc] += 1
                 if loops[pc] % 4 == 0:
-                    # The dry pass may query services without moving frame.pc.
-                    frame.script = _Located(frame)
-                    try:
-                        skipped = advance(frame, frame.next, pc, left, service.objects)
-                    finally:
-                        frame.script = self.script
+                    skipped = advance(frame, frame.next, pc, left, service.objects)
                     left -= skipped
                     frame.batched += skipped
             pc = frame.next
@@ -193,24 +188,6 @@ class Machine:
         frame.steps = self.budget - left
         self.state = frame.state
         return frame
-
-
-class _Located:
-    """Read-only script view recording which rule a batched dry pass evaluates."""
-
-    def __init__(self, frame):
-        self._frame, self._script = frame, frame.script
-
-    def __getattr__(self, name):
-        return getattr(self._script, name)
-
-    @property
-    def rules(self):
-        return self
-
-    def __getitem__(self, pc):
-        self._frame._rule = pc
-        return self._script.rules[pc]
 
 
 class Frame:

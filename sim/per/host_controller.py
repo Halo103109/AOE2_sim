@@ -84,6 +84,7 @@ class HostController:
                                budget=self.budget, trace=self.trace)
         self._profile, self.last_view = None, None
         self._pending = None
+        self.approximation_counts, self.first_approximation = {}, {}
         self.fired = self.blocked = self.orders = ()
         self.assisted = self.scout_orders = self.site_orders = frozenset()
         self.retreat_orders = self.builder_orders = frozenset()
@@ -172,6 +173,8 @@ class HostController:
         self._profile, self.last_view = scan.profile, view
         self.steps, self.xs_calls = result.steps, result.xs_calls
         self.batched = result.batched
+        self.approximation_counts = dict(result.approximation_counts)
+        self.first_approximation = result.first_approximation
         self.fired = tuple(result.fired)
         self.blocked = tuple(scan.frame.failures)
         self.assisted = service.assisted

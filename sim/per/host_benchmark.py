@@ -36,6 +36,7 @@ def _snapshot(match):
         key = str(seat)
         parts[key+"/machine"] = host_restart.machine_digest(match._policy(seat).ai)
         parts[key+"/report"] = _digest(rows[key])
+        parts[key+"/approximations"] = _digest(match.approximation_counts(seat))
         parts[key+"/receipts"] = _digest((
             [[f["ticks"], f["orders"].get(key), [r for r in f["receipts"] if r[0] == seat]]
              for f in game._log], game._batches.get(seat), game._last.get(seat)))

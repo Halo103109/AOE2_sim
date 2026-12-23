@@ -69,6 +69,7 @@ class _Policy:
         self.workers = Counter()
         self.first_blocked = None
         self.denied = Counter()
+        self.approximations = {}
 
     def __call__(self, view):
         self.assisted = {}
@@ -87,6 +88,13 @@ class _Policy:
         self.steps += self.ai.steps
         self.maximum_steps = max(self.maximum_steps, self.ai.steps)
         self.calls += self.ai.xs_calls
+        for key, count in self.ai.approximation_counts.items():
+            if key not in self.approximations:
+                self.approximations[key] = dict(calls=0, scans=0, first_tick=view.tick,
+                                                first_rule=self.ai.first_approximation[key])
+            row = self.approximations[key]
+            row["calls"] += count
+            row["scans"] += 1
         self.workers.update(u.order.verb for u in view.own
                             if u.finished and self.ai.rules.types[u.kind].gathers)
         self.blocked.update(reason for _, _, reason in self.ai.blocked)
@@ -378,6 +386,17 @@ class ScriptMatch:
         if type(seat) is not int or seat not in self._scripts:
             raise ValueError("expected a script-controlled seat")
         return dict(self._policy(seat).ai.state.counters)
+
+    def approximation_counts(self, seat):
+        """Detached diagnostics for the referee, outside the machine and report.
+
+        Count actual approximation calls in committed scans, including loop
+        probes. Do not extrapolate skipped passes or count preview scans.
+        A first rule of None means a service before or after rule execution.
+        """
+        if type(seat) is not int or seat not in self._scripts:
+            raise ValueError("expected a script-controlled seat")
+        return deepcopy(self._policy(seat).approximations)
 
     def referee_battle(self):
         """World accounting and grouped projectile diagnostics, never a seat input.

@@ -1,6 +1,7 @@
 """Points and distances in the space visible to a single script seat."""
 from math import dist, floor, hypot
 
+from .host_path import KnownRoutes
 from .language import ScriptError
 from .targeting import tile
 
@@ -19,6 +20,7 @@ class Points:
              "up-point-terrain": 3, "up-point-zone": 3, "up-point-elevation": 3}
 
     def prepare_points(self, f):
+        self.known_routes = None    # built by the first path query of this scan
         self.center = self.grid.width // 2, self.grid.height // 2
         self.extent = self.grid.width, self.grid.height
         tc = min((u for u in self.view.own if u.kind == "town_center" and u.finished),
@@ -145,10 +147,12 @@ class Points:
             medium = "water" if obj.kind == "fish" else "land"
         else:
             medium = self.bank.public_types[obj.kind].medium
-        path = self.bank.gov.grid.route(obj.pos, point, medium, 0 if option else 2, self.seat.facing)
-        if not path:
-            return 65535
-        return rounded(sum(map(dist, [obj.pos, *path[:-1]], path)))
+        if self.known_routes is None:
+            self.known_routes = KnownRoutes(self.view, self.catalog.rules, self.grid)
+        length = self.known_routes.distance(
+            obj.pos, point, medium, exact=bool(option), facing=self.seat.facing,
+            indoors=bool(getattr(obj, "inside", 0) or obj.id > 0 and self.bank.public_types[obj.kind].footprint))
+        return 65535 if length is None else rounded(length)
 
     def execute(self, f, op, a):
         if op == "up-get-point":
