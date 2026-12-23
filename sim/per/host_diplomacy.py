@@ -2,6 +2,7 @@
 from ..aid import AidView, quote
 from ..model import Tribute
 from .host_catalog import RES, STOCK
+from .host_accounting import debit
 from .language import ScriptError
 
 
@@ -54,6 +55,7 @@ class Diplomacy:
                 # during another seat's turn cannot enlarge this transaction.
                 b.budget[index] -= net + fee
                 self.transfers.append(Tribute(market.id, "tribute", peer, item=RES[code], amount=net))
+                self.journal.purchase(self.transfers[-1], debit(index, net + fee))
                 f.event("tribute", peer=self.seat.ids[peer], resource=code, amount=net, fee=fee)
                 return
         b.failures.append(("tribute", RES[code], reason))

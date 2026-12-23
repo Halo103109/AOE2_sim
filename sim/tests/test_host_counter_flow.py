@@ -112,6 +112,7 @@ class Game:
         before = tuple(w.players[1].stock)
         orders = self.ai(w.observe(1))
         receipts = w.issue({1: orders, 2: enemy})
+        self.ai.acknowledge(tick, [row for row in receipts if row[0] == 1])
         self.log.append((tick, before, orders, tuple(r for k, _, r in receipts if k == 1)))
         w.step()
         audit(w)

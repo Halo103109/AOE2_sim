@@ -12,6 +12,7 @@ from .host_loader import Script
 from .host_catalog import Catalog, LABOR
 from .host_services import Services
 from .host_groups import GROUP_CONSTANTS
+from .host_accounting import decisions
 from .host_scenario import symbols
 from .host_vm import Machine
 
@@ -82,6 +83,7 @@ class HostController:
         self.machine = Machine(self.script, seat=self.seat.ids[self.seat.owner], seed=self.seed,
                                budget=self.budget, trace=self.trace)
         self._profile, self.last_view = None, None
+        self._pending = None
         self.fired = self.blocked = self.orders = ()
         self.assisted = self.scout_orders = self.site_orders = frozenset()
         self.retreat_orders = self.builder_orders = frozenset()
@@ -108,6 +110,18 @@ class HostController:
     @property
     def disabled(self):
         return self.state.disabled
+
+    def acknowledge(self, tick, receipts):
+        """Apply this scan's own receipts once, before the next scan.
+
+        ScriptMatch and probe call this automatically. Direct callers pass
+        the rows for this seat from World.issue in the same order as the batch.
+        """
+        if (self._pending is None or type(tick) is not int or tick != self.last_view.tick):
+            raise ValueError("expected receipts for the pending scan")
+        accepted = decisions(self.seat.owner, self.orders, receipts)
+        self._pending.settle(self.state.memory, accepted)
+        self._pending = None
 
     def allocate_idle(self, view: View):
         """Optional labor pass between scans. No PER execution or strategic decisions.
@@ -170,6 +184,7 @@ class HostController:
         self.orders = (tuple(o for o in scan.frame.sent.values() if o is not None)
                        + tuple(service.transfers) + tuple(service.hold_updates.values())
                        + tuple(service.rally_updates.values()) + tuple(service.stance_updates.values()))
+        self._pending = service.journal.bind(self.orders)
         return self.orders
 
 

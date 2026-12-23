@@ -6,6 +6,7 @@ from math import dist, floor
 from ..rules import prerequisites, producers
 from .budget import queue_limit
 from .host_catalog import RESEARCH, RES, STOCK
+from .host_accounting import Journal, debit
 from .host_placement import Placement
 from .host_walls import Walls, GATES, SEGMENTS
 from .language import ScriptError
@@ -54,6 +55,14 @@ class Economy(Placement, Walls):
             if gained and self.rates[i]:
                 f.approximate("escrow:net-receipts")
             self.escrow[i] = min(amount, self.escrow[i] + gained*self.rates[i]//100)
+
+        self.journal = Journal(self.escrow)
+
+    def book_purchase(self, actor, spec, use):
+        b = self.bank
+        self.journal.purchase(b.sent[actor], spec.cost, b.budget if use else None)
+        if use:
+            self.escrow[:] = [min(v, e) for v, e in zip(b.budget, self.escrow)]
 
     def free(self):
         return [max(0, v - e) for v, e in zip(self.bank.budget, self.escrow)]
@@ -119,6 +128,8 @@ class Economy(Placement, Walls):
 
     def escrow_op(self, f, op, a):
         if op == "up-release-escrow":
+            for i in range(4):
+                self.journal.change(i, "=", 0, self.bank.budget[i])
             self.escrow[:] = [0]*4
             return True
         index = f.num(a[0])
@@ -130,9 +141,12 @@ class Economy(Placement, Walls):
         if op == "set-escrow-percentage":
             self.rates[i] = max(0, min(100, f.num(a[1])))
         elif op == "release-escrow":
+            self.journal.change(i, "=", 0, self.bank.budget[i])
             self.escrow[i] = 0
         else:
-            value = math32(self.escrow[i], a[1].split(":")[-1], f.value(*a[1:]))
+            sign, amount = a[1].split(":")[-1], f.value(*a[1:])
+            value = math32(self.escrow[i], sign, amount)
+            self.journal.change(i, sign, amount, self.bank.budget[i])
             self.escrow[i] = max(0, min(self.bank.budget[i], value))
         return True
 
@@ -261,8 +275,8 @@ class Economy(Placement, Walls):
             if not success:
                 reason = self.denied(item, name, verb, actor, point, affordable)
                 b.failures.append((verb, name or str(code), reason))
-            elif use:
-                self.escrow[:] = [min(v, e) for v, e in zip(b.budget, self.escrow)]
+            else:
+                self.book_purchase(who.id, item, use)
             f.event("order", verb=verb, item=code, reserved=success,
                     actor=self.handle(who) if who else -1)
         return success
@@ -295,6 +309,7 @@ class Economy(Placement, Walls):
                 raise ScriptError("only single-lot trades are supported")
             if b.send(market, "buy" if buy else "sell", item=q.item):
                 b.budget[resource] -= cost
+                self.journal.purchase(b.sent[market.id], debit(resource, cost))
         return True
 
     def execute(self, f, op, a):

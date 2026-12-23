@@ -1,6 +1,6 @@
 # 托管与世界拒单的对账缺陷
 
-HOST-04 整体验证 `sim/tests/test_host_counter_flow.py` 时发现，基线 `46a1668`。两项都来自同一处：宿主在扫描内先按“会成交”改写托管和余额，世界拒单后没有依据回执或下一次 `View` 撤销。世界账本本身正确，拒单不扣费，`audit` 通过。未修改运行时代码。
+HOST-04 整体验证 `sim/tests/test_host_counter_flow.py` 时发现，基线 `46a1668`。两项都来自同一处：宿主在扫描内先按“会成交”改写托管和余额，世界拒单后没有依据回执或下一次 `View` 撤销。世界账本本身正确，拒单不扣费，`audit` 通过。下表记录原有行为。修复后的验收结果见下文。
 
 ## 复现
 
@@ -28,6 +28,7 @@ def run(rules, blocked, scans=4):
     for _ in range(scans):
         orders = ai(w.observe(1))
         receipts = w.issue({1: orders})
+        ai.acknowledge(w.tick, receipts)  # 在基线版本删去本行
         print(w.tick, [(o.verb, o.item, r[2]) for o, r in zip(orders, receipts)],
               "wood", w.players[1].stock[1], "escrow", ai.goals[60], "free", ai.goals[61],
               "spent", w.players[1].totals.get("spent", (0,)*4)[1])
@@ -78,15 +79,19 @@ for name, rules in (("A", A), ("B", B)):
 - 实际：`sim/per/host_services.py` 的 `finish` 把预扣后的余额存入 `remaining`。`sim/per/host_economy.py:49-56` 在下一次扫描用当前库存减去它，得到 175 的假收入，再按比例转入托管。
 - 影响：诊断模式下可用木材被错误锁死，后续不带托管的耗木请求会失败。严格模式会因 `escrow:net-receipts` 停止扫描，尽管此时没有收入。
 
-## 修复验收建议
+## 修复后复测
+
+宿主按本席回执结算，`sim/tests/test_host_accounting.py` 复测上述四个分支。地基可建时只扣一次 175 木材。拒单时 A 仍有 175 托管，后续长矛兵没有偷用这笔钱。B 仍有 175 可用，严格模式没有虚假的净收入近似。以 50% 比例重做 B，另一名工人在两次扫描间真实交付 10 木材，下一次只预留 5，可用 180。每步通过世界账本审计。
+
+## 验收范围
 
 1. 上述两组拒单结果与预期一致，可建对照不变。
 2. 同时发生拒单和真实交付时，只有交付量按比例进入托管。
 3. 训练、研究、远处施工到场后的拒单使用同一套对账。
 
-整体测试没有把错误现状写成断言，修复后无需改动其中的用例。
+整体场景的直接调用者也逐次传回本席回执。
 
-## 需要主控确定的语义
+## 保留的近似
 
 以下两点没有依据判定对错，不列为缺陷。
 

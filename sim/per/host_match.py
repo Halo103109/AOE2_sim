@@ -104,6 +104,8 @@ class _Policy:
         return orders
 
     def record(self, frame):
+        if self.ai._pending is not None:
+            self.ai.acknowledge(self.ai.last_view.tick, frame.receipts)
         for order, receipt in zip(frame.orders, frame.receipts, strict=True):
             name = self.assisted.get(order.actor, "") + order.verb
             if order.item:

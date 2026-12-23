@@ -66,6 +66,8 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
                 steps += ai.steps
                 blocked.update(reason for _, _, reason in ai.blocked)
             receipts = world.issue({seat: orders})
+            if scan:
+                ai.acknowledge(tick, receipts)
             for order, (owner, actor, reason) in zip(orders, receipts, strict=True):
                 if (owner, actor) != (seat, order.actor):
                     raise AssertionError("inconsistent command receipt")

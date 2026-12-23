@@ -220,8 +220,7 @@ class Placement:
             elif dist(worker.pos, site) <= b.types[worker.kind].sight:
                 b.ranked_sites[name] = worker, "build", site
                 b.request("build", name)
-                if escrow:
-                    self.escrow[:] = [min(v, e) for v, e in zip(b.budget, self.escrow)]
+                self.book_purchase(uid, spec, escrow)
                 self.approaches.add(uid)
                 self.scheduled_cells.update(self.grid.footprint(site, spec.dimensions))
                 f.event("arrived-at-site", actor=self.handle(worker), item=name)
