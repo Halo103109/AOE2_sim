@@ -41,6 +41,9 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.batch_misses = controller.batch_misses
         self.own = {u.id: u for u in self.view.own}
         self.town_targets = None
+        # Only the observer's public scoreboard. Never inspect another seat's View.
+        self.public_roster = {k: (civ, age, entered) for k, civ, age, entered
+                              in getattr(self.view, "public_roster", ())}
         self.transfers = []
         self.hold_updates = {}
         self.stance_updates = {}

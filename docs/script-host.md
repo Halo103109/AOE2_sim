@@ -372,6 +372,10 @@ Core 和 K 的开局命令摘要一致。XS 调用次数包含诊断函数，无
 
 `up-jump-rule` 和 `up-jump-direct` 在执行到该动作时确定下一条规则的地址。当前规则剩余动作仍按顺序执行，包括禁用自身、修改目标寄存器、设置战略数。一次动作列表内的多个跳转目前没有可靠依据，遇到会报告错误。跳转后有动作的循环使用逐条解释。跳转越界、尾部动作失败或达到预算均不提交本轮状态。参见 [AI Scripting Reference](https://airef.github.io/) 的跳转及 `disable-self` 条目。同轮回跳的行为由合成规则和本机原始脚本切片验证，仍需实机语义对照。
 
+## 公开文明和时代
+
+开局参数 `public_roster=true` 时，脚本按当前席位的公开表读取文明、时代及进入本时代后的整秒数。先把 PER 玩家编号、焦点、目标或通配符映射到实际席位。时代按 PER 从 0 起算，计时从世界确认升级完成时开始。参考 [players-civ 与 players-current-age](https://github.com/airef/airef.github.io/blob/master/js/commands.js#L12675-L12766) 和 [players-current-age-time](https://airef.github.io/commands/commands-details.html#players-current-age-time)。不对未声明的文明猜测编号，不允许查询对方库存、队列或私有寄存器。该表不增加真人玩家或揭示未见对象。默认关闭，保留旧环境的诊断基线。
+
 ## 近似调用统计
 
 `ScriptMatch.approximation_counts(seat)` 返回该脚本席已提交扫描的独立副本。每个近似原因分别记录实际调用次数 `calls`、涉及的扫描数 `scans`、首次出现的 tick 和从 0 起算的展开规则号。扫描前后服务没有规则号，保留空值。失败事务、预览和两次扫描之间的辅助派工不计入。循环加速的试探调用会计入，跳过的迭代不补估。调用多只代表运行中常遇到该项，不能等同于错误次数或战力影响。旧报表的 `approximation_tags` 仍然统计不同原因的种类数。

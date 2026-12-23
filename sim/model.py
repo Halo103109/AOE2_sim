@@ -1,7 +1,7 @@
 """State and command protocol. State is private to each world. Views are immutable."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from .rules import Cost, FREE, Spec, Tech, integer, cost
 
 Point = tuple[float, float]
@@ -267,6 +267,24 @@ class ReactionView(ThreatView):
 @dataclass(frozen=True, slots=True)
 class LivestockReactionView(LivestockThreatView):
     warnings: tuple[WarningCue, ...] = ()
+
+
+# Public scoreboard row: seat, civilization, current age, world tick it was entered.
+RosterRow = tuple[int, str, int, int]
+
+
+def _with_roster(base):
+    cls = make_dataclass("Roster" + base.__name__, [("public_roster", tuple[RosterRow, ...], ())],
+                         bases=(base,), frozen=True, slots=True)
+    cls.__module__ = __name__  # importable by name, so views still pickle on Python 3.11
+    return cls
+
+
+# One subclass per observation schema. Used only by worlds with ``public_roster``.
+ROSTER_VIEWS = {base: _with_roster(base) for base in (
+    View, SystemsView, LivestockView, IncomingView, LivestockIncomingView, ThreatView,
+    LivestockThreatView, ReactionView, LivestockReactionView)}
+globals().update({cls.__name__: cls for cls in ROSTER_VIEWS.values()})
 
 
 @dataclass(slots=True)

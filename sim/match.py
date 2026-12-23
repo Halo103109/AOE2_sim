@@ -84,6 +84,8 @@ def _validate(book, rules, plans):
         raise ValueError("site variation must be a fraction in [0,1)")
     if type(book.get("rotate_orders", False)) is not bool:
         raise ValueError("rotate_orders must be boolean")
+    if type(book.get("public_roster", False)) is not bool:
+        raise ValueError("public_roster must be boolean")
     tactics = book["tactics"]
     for name in ("min_remaining", "shelter", "siege_cap"):
         integer(tactics[name])
@@ -203,6 +205,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         victory="conquest",
         systems=book.get("systems"),
         order_origins=origins(len(cfg.teams), cfg.rotation) if book.get("rotate_orders", False) else None,
+        public_roster=book.get("public_roster", False),
     )
     policy = Governor
     shift_water = 0
