@@ -1,0 +1,505 @@
+"""Replay-derived evidence, its refusals and an optional check against AOE2_BOT's own code.
+
+Set AOE2_BOT_ROOT to a checkout to run the handoff tests. They are skipped otherwise.
+"""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from sim import Order
+from sim.match import Match
+from sim.session import ReplayError, Session
+from tools import rl_training_eligibility as rl
+
+ROOT = Path(__file__).resolve().parents[1]
+BOT = os.environ.get("AOE2_BOT_ROOT")
+OPTIONS = dict(family="public-raid-29", origins=rl.scene_origins())
+_CACHE = {}
+
+
+def group(foes=("ram", "scout"), seed=29, mirror=False):
+    """Three sibling archives and exports. Shared read-only across tests."""
+    key = foes, seed, mirror
+    if key not in _CACHE:
+        blobs = rl.scene_branches(foes, seed=seed, mirror=mirror)
+        options = dict(OPTIONS, family=f"public-raid-{seed}")
+        _CACHE[key] = blobs, [rl.export(b, **options) for b in blobs]
+    return _CACHE[key]
+
+
+def referees(**kwargs):
+    return deepcopy([e["referee"] for e in group(**kwargs)[1]])
+
+
+def yard():
+    """A worker, a barracks and stock: enough to exercise every debit event."""
+    config = {"schema": "sim.scenario.v1", "map": {"width": 32, "height": 20}, "seed": 5,
+              "limit_s": 60, "slots": [{"id": 1, "age": 2, "stock": [130, 200, 45, 0]},
+                                       {"id": 2}],
+              "units": [{"label": "b", "owner": 1, "kind": "barracks", "pos": [8.5, 10.5]},
+                        {"label": "h", "owner": 1, "kind": "house", "pos": [4, 10]},
+                        {"label": "v", "owner": 1, "kind": "villager", "pos": [12, 10]},
+                        {"label": "e", "owner": 2, "kind": "villager", "pos": [28, 10]}]}
+    game = Session.scenario(config, manual=(1, 2))
+    ids = {u.kind: u.id for u in game.observe(1).own}
+    return game, ids["barracks"], ids["villager"]
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_documents_separate_inputs_from_referee_facts(self):
+        blobs, exports = group()
+        evidence = exports[0]
+        self.assertEqual(set(evidence["inputs"]), {"1", "2"})
+        for seat, doc in evidence["inputs"].items():
+            self.assertEqual(set(doc), {"schema", "match", "root", "family", "seed", "seat", "hz",
+                                        "rows"})
+            for row in doc["rows"]:
+                self.assertEqual(set(row), {"decision", "seat", "tick", "view"})
+                self.assertEqual((row["view"]["owner"], row["view"]["tick"]),
+                                 (int(seat), row["tick"]))
+        # The seat view, not the referee's knowledge: the other side's stock is nowhere in it.
+        self.assertNotIn("terminal", json.dumps(evidence["inputs"]))
+        archive = Session.loads(blobs[0])
+        self.assertEqual(evidence["referee"]["match"], archive.checksum)
+        for i, turn in enumerate(evidence["referee"]["turns"][1:]):
+            for seat, row in turn["seats"].items():
+                self.assertEqual(row["view_sha256"],
+                                 archive._log[i]["checkpoint"]["observations"][seat])
+
+    def test_no_label_split_or_permission_is_issued(self):
+        referee = group()[1][0]["referee"]
+        self.assertIs(referee["training_eligible"], False)
+        self.assertIsNone(referee["legal_menu"])
+        text = json.dumps(group()[1][0])
+        for word in ("split", "label", "reward", "score"):
+            self.assertNotIn(f'"{word}"', text.replace('"label": "research-1', ""))
+
+    def test_debit_is_tied_to_the_order_and_followed_to_completion(self):
+        militia, _, hold = referees()
+        row = militia["turns"][1]["seats"]["1"]
+        self.assertEqual(row["orders"][0]["item"], "militia")
+        payment = row["payments"][0]
+        self.assertEqual((payment["status"], payment["tick"], payment["cost"]),
+                         ("paid", 4, [60, 0, 20, 0]))
+        self.assertGreater(payment["completed"], 4)
+        self.assertEqual(hold["turns"][1]["seats"]["1"]["payments"], [])
+
+    def test_held_turns_are_not_demonstrations(self):
+        referee = referees()[0]
+        self.assertEqual(referee["turns"][1]["seats"]["1"]["refusals"], [])
+        self.assertEqual(referee["turns"][2]["seats"]["1"]["refusals"], ["no_decision"])
+        self.assertEqual(referee["audit"]["1"]["policy"]["without_refusal"], 2)
+
+    def test_every_document_edit_is_found_by_replay(self):
+        blobs, exports = group()
+
+        def view(e):
+            return e["inputs"]["1"]["rows"][1]["view"]
+
+        def paid(e):
+            return e["referee"]["turns"][1]["seats"]["1"]["payments"]
+
+        cases = {
+            "hidden field": lambda e: view(e).update(opponent_stock=[1, 2, 3, 4]),
+            "nested hidden field": lambda e: view(e)["own"][0].update(enemy_order="attack"),
+            "other seat's view": lambda e: e["inputs"]["1"]["rows"][1].update(
+                view=e["inputs"]["2"]["rows"][1]["view"]),
+            "payment removed": lambda e: paid(e).clear(),
+            "payment repeated": lambda e: paid(e).append(deepcopy(paid(e)[0])),
+            "cheaper payment": lambda e: paid(e)[0]["cost"].__setitem__(0, 1),
+            "changed winner": lambda e: e["referee"]["terminal"].update(winners=[1]),
+            "eligible": lambda e: e["referee"].update(training_eligible=True),
+            "new family": lambda e: e["referee"].update(family="another"),
+            "refusal dropped": lambda e: e["referee"]["turns"][2]["seats"]["1"].update(refusals=[]),
+        }
+        self.assertEqual(rl.verify(exports[0], blobs[0], **OPTIONS), [])
+        for name, change in cases.items():
+            with self.subTest(name):
+                evidence = deepcopy(exports[0])
+                change(evidence)
+                self.assertTrue(list(rl._differences(evidence, exports[0])))
+        self.assertTrue(rl.verify(evidence, blobs[0], **OPTIONS))
+
+    def test_damaged_or_divergent_archive_is_rejected(self):
+        blob = group()[0][0]
+        with self.assertRaises(ReplayError):
+            rl.export(blob.replace(b'"militia"', b'"spearman"', 1), **OPTIONS)
+        # A recomputed digest does not help: the world has to replay to the same state.
+        body = json.loads(blob)
+        body["payload"]["frames"][1]["orders"]["1"] = []
+        body["sha256"] = rl.digest(body["payload"])
+        with self.assertRaises(ReplayError):
+            rl.export(rl.encode(body), **OPTIONS)
+
+
+class RefusalTests(unittest.TestCase):
+    def audit(self, game, **options):
+        referee = rl.export(game.dumps(), **{**OPTIONS, **options})["referee"]
+        return referee, referee["turns"][-1]["seats"]["1"], referee["audit"]["1"]
+
+    def test_undecided_endings_never_reach_value_or_q(self):
+        timeout = referees(foes=("ram",), seed=31)[0]
+        self.assertEqual(timeout["terminal"]["decided"], False)
+        self.assertEqual(timeout["audit"]["1"]["value"], ["terminal_timeout"])
+        self.assertIn("terminal_timeout", timeout["audit"]["1"]["q"])
+        self.assertEqual(timeout["turns"][1]["seats"]["1"]["refusals"], [])
+        game, barracks, _ = yard()
+        game.step({1: [Order(barracks, "train", item="militia")], 2: []})
+        referee, row, audit = self.audit(game)
+        self.assertEqual(audit["value"], ["terminal_truncated"])
+        self.assertEqual(row["refusals"], [])
+
+    def test_rejected_orders_are_never_charged(self):
+        game, barracks, _ = yard()
+        order = Order(barracks, "train", item="militia")
+        for orders, reason in (([order, order], "conflict"),
+                               ([Order(barracks, "train", item="knight")], "locked")):
+            with self.subTest(reason):
+                trial = game.fork(manual=(1, 2))
+                trial.step({1: orders, 2: []})
+                _, row, _ = self.audit(trial)
+                self.assertEqual({r["reason"] for r in row["receipts"]}, {reason})
+                self.assertEqual({p["status"] for p in row["payments"]}, {"not_charged"})
+                self.assertEqual(row["refusals"], ["order_rejected"])
+
+    def test_refund_build_and_two_debits_in_one_turn(self):
+        game, barracks, worker = yard()
+        game.step({1: [Order(barracks, "train", item="militia"),
+                       Order(worker, "build", point=(14, 12), item="house")], 2: []})
+        game.step({1: [Order(barracks, "cancel")], 2: []})
+        referee, row, _ = self.audit(game)
+        train, build = referee["turns"][0]["seats"]["1"]["payments"]
+        self.assertEqual((train["event"], train["refund"]),
+                         ("queued", {"tick": 4, "amount": [60, 0, 20, 0]}))
+        self.assertEqual((build["event"], build["cost"], build["refund"]),
+                         ("foundation", [0, 25, 0, 0], None))
+        self.assertEqual(row["payments"], [{"status": "free"}])
+
+    def test_verb_with_unmodelled_price_stays_unknown(self):
+        for verb, status in (("repair", "unknown"), ("sell", "unknown"), ("move", "free")):
+            order = dict(actor=7, verb=verb, target=0, point=None, item="")
+            event = dict(tick=4, event="accepted", actor=7, owner=1, verb=verb, item="")
+            self.assertEqual(rl._payments([event], [(4, {1: [order]})])[0][1], [{"status": status}])
+
+    def test_debit_attribution_fails_closed(self):
+        orders = [dict(actor=7, verb="train", target=0, point=None, item="militia")]
+        debit = dict(tick=4, event="queued", actor=7, item="militia", cost=(60, 0, 20, 0))
+        accepted = dict(tick=4, event="accepted", actor=7, owner=1, verb="train", item="militia")
+
+        def status(*events):
+            return rl._payments(events, [(4, {1: orders})])[0][1][0]["status"]
+
+        self.assertEqual(status(debit, accepted), "paid")
+        for name, events in {
+                "no debit": (accepted,), "two debits": (debit, debit, accepted),
+                "late debit": (accepted, debit), "no receipt": (debit,),
+                "other producer": (dict(debit, actor=8), accepted),
+                "other item": (dict(debit, item="spearman"), accepted),
+                "other kind": (dict(debit, event="foundation", builder=7), accepted),
+                "charged rejection": (debit, dict(accepted, event="rejected"))}.items():
+            with self.subTest(name):
+                self.assertEqual(status(*events), "unknown")
+
+    def test_failed_reconciliation_refuses_every_use(self):
+        game, _, _ = yard()
+        game.step({1: [], 2: []})
+        broken = dict(reconciliation=dict(ok=False, checks={"economy": "error"}))
+        with patch.object(rl.accounting, "summarize", return_value=broken):
+            _, row, audit = self.audit(game)
+        self.assertEqual(row["refusals"], ["accounting_mismatch"])
+        self.assertIn("accounting_mismatch", audit["value"])
+
+    def test_undeclared_or_tainted_sources(self):
+        blob, row = group()[0][0], rl.scene_origins()["1"]
+        cases = (({}, "origin_unknown"),
+                 (dict(row, input="referee"), "hidden_information"),
+                 (dict(row, assists=["manager"]), "assisted_dispatch"),
+                 (dict(row, approximations=["market"]), "simulation_approximate"),
+                 (dict(row, diagnostic=True), "script_diagnostic"))
+        for change, code in cases:
+            with self.subTest(code):
+                origins = {"1": row, "2": change} if change else {"1": row}
+                referee = rl.export(blob, family="f", origins=origins)["referee"]
+                self.assertEqual(referee["turns"][1]["seats"]["2"]["refusals"], [code])
+                self.assertEqual(referee["turns"][1]["seats"]["1"]["refusals"], [])
+                # One tainted seat taints the ending for both.
+                self.assertEqual([a["value"] for a in referee["audit"].values()], [[code]] * 2)
+        with self.assertRaises(ReplayError):
+            rl.export(blob, origins={"1": dict(row, controller="me")})
+        self.assertEqual(rl.export(blob, origins=rl.scene_origins())["referee"]["audit"]["1"]
+                         ["value"], ["family_missing"])
+
+    def test_script_match_is_diagnostic_and_reports_approximation(self):
+        from sim.per.host_match import Package, ScriptMatch
+        from sim.per.sources import MappingSource
+        source = b"(defrule (true) => (train villager) (disable-self))"
+        match = ScriptMatch(Match(), {1: Package(MappingSource({"a.per": source}), "a.per")},
+                            idle=(2,))
+        match.run(4)
+        blob, origins = rl.script_evidence(match)
+        self.assertEqual(set(origins), {"1", "2"})
+        referee = rl.export(blob, family="script", origins=origins)["referee"]
+        self.assertIn("script_diagnostic", referee["audit"]["1"]["value"])
+        self.assertIn("script_diagnostic", referee["turns"][0]["seats"]["1"]["refusals"])
+        self.assertEqual(origins["1"]["approximations"], sorted(match.approximation_counts(1)))
+        self.assertIs(match.report()["training_eligible"], False)
+
+
+class ForkTests(unittest.TestCase):
+    def refused(self, code, rows):
+        result = rl.compare_forks(rows)
+        self.assertIn(code, result["refusals"])
+        self.assertIs(result["training_eligible"], False)
+
+    def test_decided_siblings_with_an_unpaid_control(self):
+        for mirror, seat in ((False, 1), (True, 2)):
+            result = rl.compare_forks(referees(mirror=mirror))
+            self.assertEqual((result["refusals"], result["seat"], result["tick"]), ([], seat, 4))
+            self.assertEqual([[p["cost"] for p in b["payments"]] for b in result["branches"]],
+                             [[[60, 0, 20, 0]], [[35, 25, 0, 0]], []])
+
+    def test_one_undecided_branch_refuses_the_whole_group(self):
+        rows = referees(foes=("ram",), seed=31)
+        self.assertEqual([r["terminal"]["status"] for r in rows], ["timeout", "timeout", "win"])
+        self.assertEqual(rl.compare_forks(rows)["refusals"], ["fork_undecided"])
+
+    def test_missing_repeated_and_unrelated_branches(self):
+        rows = referees()
+        self.refused("fork_missing", rows[:1])
+        self.refused("fork_missing", [])
+        self.refused("match_duplicate", [rows[0], rows[0]])
+        self.refused("fork_incomparable", [rows[0], referees(mirror=True)[1]])
+
+    def test_changed_conditions(self):
+        for name in ("engine", "rules", "origins", "family", "seed"):
+            with self.subTest(name):
+                rows = referees()
+                rows[1][name] = None
+                self.refused("fork_incomparable", rows)
+
+    def test_same_execution_is_not_a_contrast(self):
+        parent, _, worker = yard()
+        rows = []
+        for orders in ([], [Order(worker, "move", point=(14, 10))]):
+            branch = parent.fork(manual=(1, 2))
+            branch.step({1: orders, 2: []})
+            rows.append(rl.export(branch.dumps(), **OPTIONS)["referee"])
+        self.assertEqual(rl.compare_forks(rows)["refusals"],
+                         ["fork_no_executed_difference", "fork_undecided"])
+
+    def test_same_action_twice_in_a_group(self):
+        parent, barracks, _ = yard()
+        rows = []
+        for item, turns in (("militia", 1), ("militia", 2), (None, 1)):
+            branch = parent.fork(manual=(1, 2))
+            branch.step({1: [Order(barracks, "train", item=item)] if item else [], 2: []})
+            branch.control()
+            for _ in range(turns):
+                branch.step(ticks=turns)
+            rows.append(rl.export(branch.dumps(), **OPTIONS)["referee"])
+        self.refused("fork_duplicate_action", rows)
+
+    def test_refund_rejection_and_unknown_payment(self):
+        for code, change in (
+                ("payment_refunded", lambda r: r["payments"][0].update(refund={"tick": 8})),
+                ("payment_unknown", lambda r: r["payments"][0].update(status="unknown")),
+                ("order_rejected", lambda r: r["receipts"][0].update(accepted=False))):
+            with self.subTest(code):
+                rows = referees()
+                change(rows[0]["turns"][1]["seats"]["1"])
+                self.refused(code, rows)
+
+    def test_two_seats_or_a_different_continuation(self):
+        parent, barracks, worker = yard()
+        blobs = []
+        for mine, other, keep in (("militia", [], ()), (None, [], (1,))):
+            branch = parent.fork(manual=(1, 2))
+            branch.step({1: [Order(barracks, "train", item=mine)] if mine else [], 2: other})
+            branch.control(manual=keep)
+            branch.step({k: [] for k in keep})
+            blobs.append(branch.dumps())
+        foe = parent.fork(manual=(1, 2))
+        foe.step({1: [Order(barracks, "train", item="militia")],
+                  2: [Order(foe.observe(2).own[0].id, "move", point=(20, 10))]})
+        foe.control()
+        foe.step()
+        base, continued, both = (rl.export(b, **OPTIONS)["referee"]
+                                 for b in (*blobs, foe.dumps()))
+        self.refused("fork_incomparable", [base, continued])  # seat 1 stays external in one arm
+        self.refused("fork_incomparable", [continued, both])  # two seats changed at once
+
+    def test_families_keep_seats_mirrors_and_descendants_together(self):
+        rows = referees() + referees(mirror=True)
+        self.assertEqual({c for r in rl.audit_set(rows) for c in r["refusals"]}, set())
+        self.assertEqual({r["family"] for r in rows}, {"public-raid-29"})
+        for change, code in ((lambda r: r.update(family="other"), "opening_crosses_families"),
+                             (lambda r: r.update(seed=30), "family_mixes_seeds"),
+                             (lambda r: r.update(engine="x"), "engine_mixed"),
+                             (lambda r: r["rules"].update(fingerprint="x"), "rules_mixed"),
+                             (lambda r: r.update(match=rows[1]["match"]), "match_duplicate"),
+                             (lambda r: r.update(family=None), "family_missing")):
+            with self.subTest(code):
+                changed = deepcopy(rows)
+                change(changed[0])
+                self.assertIn(code, rl.audit_set(changed)[0]["refusals"])
+
+
+class CommandTests(unittest.TestCase):
+    def run_main(self, *args):
+        out = StringIO()
+        with redirect_stdout(out):
+            code = rl.main([str(a) for a in args])
+        return code, json.loads(out.getvalue())
+
+    def test_no_archive_is_blocked(self):
+        self.assertEqual(self.run_main("export", "--output", "unused"), (3, {
+            "status": "BLOCKED", "reason": "no_archive", "training_eligible": False}))
+        self.assertFalse(Path("unused").exists())
+        self.assertEqual(self.run_main("verify", "--evidence", "x", "--archive", "missing")[0], 3)
+
+    def test_export_verify_and_fork_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "origins.json").write_text(json.dumps(rl.scene_origins()), encoding="utf8")
+            options = ["--family", "public-raid-29", "--origins", tmp / "origins.json"]
+            for i, blob in enumerate(group()[0][:2]):
+                (tmp / f"{i}.json").write_bytes(blob)
+                code, _ = self.run_main("export", "--archive", tmp / f"{i}.json", *options,
+                                        "--output", tmp / f"e{i}")
+                self.assertEqual(code, 0)
+            self.assertEqual(sorted(p.name for p in (tmp / "e0").iterdir()),
+                             ["inputs-seat1.json", "inputs-seat2.json", "referee.json"])
+            check = ("verify", "--archive", tmp / "0.json", *options, "--evidence")
+            self.assertEqual(self.run_main(*check, tmp / "e0")[1]["status"], "MATCH")
+            self.assertEqual(self.run_main(*check, tmp / "e1")[0], 1)
+            self.assertEqual(self.run_main("fork", tmp / "e0", tmp / "e1")[0], 0)
+            self.assertEqual(self.run_main("fork", tmp / "e0")[0], 3)
+            code, result = self.run_main("export", "--archive", tmp / "0.json", "--output", tmp / "e0")
+            self.assertEqual((code, result["status"]), (2, "INVALID"))
+            # Inputs of another match cannot be slipped under a referee record.
+            (tmp / "e0" / "inputs-seat1.json").write_bytes(
+                (tmp / "e1" / "inputs-seat1.json").read_bytes())
+            self.assertEqual(self.run_main(*check, tmp / "e0")[0], 2)
+
+    def test_smoke_in_a_new_process(self):
+        result = subprocess.run(
+            [sys.executable, "-E", "-S", "-B", "-m", "tools.rl_training_eligibility", "smoke"],
+            cwd=ROOT, capture_output=True, timeout=110)
+        self.assertEqual(result.returncode, 0, result.stderr[-600:])
+        report = json.loads(result.stdout)
+        self.assertEqual((report["status"], report["repeat_stable"], report["replay_verified"]),
+                         ("PASS", True, True))
+        self.assertEqual(report["cross_repository"]["status"], "BLOCKED")
+        exports = [r for foes, seed in ((("ram", "scout"), 29), (("ram",), 31))
+                   for mirror in (False, True)
+                   for r in referees(foes=foes, seed=seed, mirror=mirror)]
+        self.assertEqual(report["evidence_sha256"], rl.digest(exports))  # same in both processes
+
+
+@unittest.skipUnless(BOT, "set AOE2_BOT_ROOT to check the AOE2_BOT contract")
+class HandoffTests(unittest.TestCase):
+    """AOE2_BOT's own functions must read these facts and refuse the same defects."""
+    @classmethod
+    def setUpClass(cls):
+        sys.path.append(str(Path(BOT).resolve()))
+        from training.loop import branches, protocol, splits, trace
+        cls.bot = dict(branches=branches, protocol=protocol, splits=splits, trace=trace)
+
+    def manifest(self, rows, salt="public-handoff"):
+        return [dict(family=r["family"], seed=r["seed"], match=r["match"], source="sim-branch",
+                     split=self.bot["splits"].partition(r["family"], salt)) for r in rows
+                for _ in r["audit"]]
+
+    def test_partitions(self):
+        check = self.bot["splits"].check
+        rows = [r for foes, seed in ((("ram", "scout"), 29), (("ram",), 31))
+                for mirror in (False, True) for r in referees(foes=foes, seed=seed, mirror=mirror)]
+        report = check(self.manifest(rows), salt="public-handoff")
+        self.assertEqual((report["families"], report["matches"]), (2, 12))
+        for field, value in (("family", "other"), ("seed", 30)):
+            with self.subTest(field):
+                changed = deepcopy(rows)
+                changed[0][field] = value
+                self.assertTrue(rl.audit_set(changed)[0]["refusals"])
+                with self.assertRaises(ValueError):
+                    check(self.manifest(changed), salt="public-handoff")
+
+    def test_endings(self):
+        outcome = self.bot["protocol"].outcome
+        for rows in (referees(), referees(foes=("ram",), seed=31)):
+            for r in rows:
+                end = r["terminal"]
+                self.assertEqual(outcome(end["status"], end["winners"], 1) == "unresolved",
+                                 not end["decided"])
+        with self.assertRaises(ValueError):
+            outcome("running", [], 1)  # terminal_truncated here
+
+    def test_payments_match_the_bot_ledger(self):
+        for blob, evidence in zip(*group(), strict=True):
+            game = Session.loads(blob)
+            views = {k: seat_frames(blob, k) for k in game.seats}
+            ledger = self.bot["trace"].Ledger([views[k][0].view for k in game.seats])
+            for turn in evidence["referee"]["turns"]:
+                i, mark = turn["turn"], len(ledger.rows)
+                for seat, row in turn["seats"].items():
+                    trace = dict(issued=row["orders"], overridden=[], override_causes=[],
+                                 rally=None)
+                    ledger.submit(int(seat), row["decision"], views[int(seat)][i].view, trace,
+                                  views[int(seat)][i + 1].receipts)
+                last = i + 1 == len(evidence["referee"]["turns"])
+                stop = turn["tick"] + turn["ticks"]
+                events = [e for e in game.referee_events() if turn["tick"] <= e["tick"]
+                          and (last or e["tick"] < stop) and e["event"] != "spawn"]
+                ledger.observe(ledger.rows[mark:], events, [])
+            mine = [(row["decision"], p["tick"], p["cost"], p["completed"])
+                    for t in evidence["referee"]["turns"] for row in t["seats"].values()
+                    for p in row["payments"] if p["status"] == "paid"]
+            self.assertEqual(mine, [(j["decision"], j["paid"], j["cost"], j["completed"])
+                                    for j in ledger.jobs])
+
+    def test_sibling_groups(self):
+        pair, outcome = self.bot["branches"].paired_labels, self.bot["protocol"].outcome
+        score = self.bot["branches"].terminal
+
+        def rows(fork):
+            out = []
+            for i, b in enumerate(fork["branches"]):
+                target = outcome(b["terminal"]["status"], b["terminal"]["winners"], fork["seat"])
+                # x, state and mask are BOT encodings. Constants only satisfy the group check.
+                out.append(dict(start=fork["parent"], parent=fork["parent"], seat=fork["seat"],
+                                tick=fork["tick"], family="f", seed=1, split="train", x=[], state={},
+                                mask=[True] * 3, continuation="c", source="sim-branch", expert=0,
+                                suggested=0, action=i, match=b["match"], target=target,
+                                score=score(target), order_digest=rl.digest(b["orders"])))
+            return out
+
+        good = rl.compare_forks(referees())
+        labels, reports = pair(rows(good))
+        self.assertEqual((len(labels), reports[0]["censored"], good["refusals"]), (3, False, []))
+        open_group = rl.compare_forks(referees(foes=("ram",), seed=31))
+        labels, reports = pair(rows(open_group))
+        self.assertEqual((labels, reports[0]["censored"]), ([], True))
+        self.assertEqual(open_group["refusals"], ["fork_undecided"])
+        with self.assertRaises(ValueError):
+            pair(rows(good)[:1])
+        self.assertIn("fork_missing", rl.compare_forks(referees()[:1])["refusals"])
+
+
+def seat_frames(blob, seat):
+    frames = []
+    rl.reconstruct(Session, json.loads(blob), rl.Limits(), capture=(seat, frames))
+    return frames
+
+
+if __name__ == "__main__":
+    unittest.main()
