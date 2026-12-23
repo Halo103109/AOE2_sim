@@ -337,6 +337,15 @@ Core 和 K 的开局命令摘要一致。XS 调用次数包含诊断函数，无
 
 运行 `python -m unittest sim.tests.test_host_reactions` 验证同一在途箭的命中差异、隐藏射手、晚响应、地形约束、命令优先级和事务回滚。
 
+## 原生攻击编组与目标设置
+
+在开局配置最外层设 `book["script_groups"] = True`。对已有脚本和基准默认关闭。它与 DUC 搜寻组分开，不能改变另一席的任务。参考 [进攻权重](https://airef.github.io/commands/commands-details.html#up-set-offense-priority)、[防御权重](https://airef.github.io/commands/commands-details.html#up-set-defense-priority) 和 [立即进攻](https://airef.github.io/commands/commands-details.html#attack-now)。
+
+- 读取常量、目标寄存器和战略编号传入的对象与数值。正的基础型号覆盖类别，负的升级线编号无效。进攻权重范围为 -1 到 11，SN 254 为 1 才启用。防御权重只用于城镇周围的可见建筑，允许 3000 等较大值。可分别复位两套设置。内置权重表未知，实验默认权重为零。
+- `attack-now` 按陆海各自比例调出当前预备队，后续补出的单位不自动加入。重置指令停止循环选敌。常规编组按陆海组数和人数上下限调度，SN 271 可禁用主动派出。启用防御优先级时允许空闲兵力处理城镇内建筑。保持独立的姿态、斥候和已有显式命令。优先级为 -1 的目标在有更好选项时让位。
+- 只点杀可见敌人，已知但消失的建筑只能对旧位置附近下达进攻移动。敌方移动单位的一次历史观测不能变成全图追踪。未发现敌人时不读敌人出生点。对战回执分别用 `groups/now`、`groups/group` 和 `groups/town` 标识来源。士兵分工读取上次已提交的分配，不把脚本直接点杀当作原生攻击编组。
+- 设置可以严格写入，实际派兵、选敌和部分分工时序需要 `allow_approximate`。分组仅处理人数与任务分配，未复刻实体阵形。攻击份额取整、困难度修正、城镇范围、目标黏着、协助盟友和复杂地形仍有偏差。用 `python -m unittest sim.tests.test_host_groups` 验证。
+
 ## 盟友与生产协作
 
 启用 `systems.aid`、`exchange` 和 `relations` 后，脚本可以使用定额和变量进贡。要求有已完工的市场与仍在场的正式队友。收款、税、托管余额与同轮生产共用一份预算。多笔不同资源可以通过同一市场发出，指令回执按提交顺序核对。接收方只看自己的收入，按实际出资席和资源分别累计。`clear-tribute-memory` 改变的是脚本自己的记忆起点，不改经济账和其他席位的记忆。没有账本时，严格执行遇到查询会停止。诊断模式会留下近似标记。

@@ -261,7 +261,10 @@ class Facts:
             if key == 30 and local:
                 return v.pop
             if key in (14, 15, 17, 18):
-                f.approximate("military:orders-as-roles")
+                if not local or not self.script_groups:
+                    f.approximate("military:orders-as-roles")
+                elif self.mobilize or (key in (17, 18) and self.mem.get("mobilized")):
+                    f.approximate("groups:role-clock")
             count = 0
             for u in self.units(owner):
                 t = b.public_types[u.kind]
@@ -271,7 +274,19 @@ class Facts:
                     if key == 30 or (key == 32) == bool(t.gathers):
                         count += t.pop
                 elif not t.gathers and (key >= 16) == (t.medium == "water"):
-                    attack = getattr(getattr(u, "order", None), "verb", "") in ("attack", "raid")
+                    if self.script_groups:
+                        # No transport, trade cart or other unarmed civilian
+                        # is a soldier. Monks are part of the land force.
+                        if not t.attack and self.catalog.classes.get(self.catalog.ids.get(u.kind)) != 918:
+                            continue
+                    if self.script_groups and local:
+                        # The latest committed assignment, not any DUC attack.
+                        role, expected = self.mem.get("group_tasks", {}).get(u.id, (None, None))
+                        attack = u.id in self.mem.get("mobilized", ())
+                        if t.medium != "water" and role == "group" and u.order == expected:
+                            attack = True
+                    else:
+                        attack = getattr(getattr(u, "order", None), "verb", "") in ("attack", "raid")
                     count += key in (13, 16) or attack == (key in (14, 17))
             return count
         if not local:

@@ -11,6 +11,7 @@ from .controller import Scan, public_seat
 from .host_loader import Script
 from .host_catalog import Catalog, LABOR
 from .host_services import Services
+from .host_groups import GROUP_CONSTANTS
 from .host_scenario import symbols
 from .host_vm import Machine
 
@@ -50,6 +51,11 @@ class HostController:
             raise ValueError("controller and catalog must use the same rules")
         self.rules = self.catalog.rules
         config = deepcopy(openings(book))
+        self.script_groups = config.get("script_groups", False)
+        if type(self.script_groups) is not bool:
+            raise ValueError("expected boolean script_groups")
+        if self.script_groups:
+            self.constants = GROUP_CONSTANTS | self.constants
         construction = (config.get("systems") or {}).get("construction") or {}
         self.independent_rally = construction.get("independent_rally") is True
         config.setdefault("economy", {})["siege_reserve"] = False
@@ -79,6 +85,7 @@ class HostController:
         self.fired = self.blocked = self.orders = ()
         self.assisted = self.scout_orders = self.site_orders = frozenset()
         self.retreat_orders = self.builder_orders = frozenset()
+        self.group_orders = {}
         self.reaction_orders = {}
         self.steps = self.xs_calls = self.batched = 0
 
@@ -154,6 +161,7 @@ class HostController:
         self.fired = tuple(result.fired)
         self.blocked = tuple(scan.frame.failures)
         self.assisted = service.assisted
+        self.group_orders = service.group_orders
         self.reaction_orders = service.reaction_orders
         self.scout_orders = frozenset(service.scout_orders)
         self.retreat_orders = frozenset(service.retreat_orders)

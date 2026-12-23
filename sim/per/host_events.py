@@ -19,7 +19,6 @@ class Events:
         "up-allied-resource-percent": 4,
     }
     actions = {
-        "up-set-defense-priority": 4, "up-set-offense-priority": 4,
         "set-difficulty-parameter": 2, "enable-wall-placement": 1, "up-assign-builders": 4,
         "up-set-placement-data": 4, "up-reset-placement": 2,
         "fe-cc-effect-amount": 4, "acknowledge-taunt": 2, "up-send-flare": 1,
@@ -262,12 +261,10 @@ class Events:
             self.enable_layer(f, f.num(a[0]))
         elif op == "set-difficulty-parameter" and hasattr(self.view, "warnings"):
             configure(self, f, a)
-        elif op in ("up-set-defense-priority", "up-set-offense-priority",
-                    "set-difficulty-parameter"):
+        elif op == "set-difficulty-parameter":
             f.approximate("manager:"+op)
             key = tuple(f.resolve(t) for t in a[:-1])
-            self.mem.setdefault("settings", {})[op, key] = (f.value(*a[-2:]) if len(a) == 4
-                                                           else f.num(a[-1]))
+            self.mem.setdefault("settings", {})[op, key] = f.num(a[-1])
         else:
             # Output does not change other players or reach a user interface.
             f.event("diagnostic", kind=op)
