@@ -58,11 +58,15 @@ class Economy(Placement, Walls):
 
         self.journal = Journal(self.escrow)
 
+    def quoted_stock(self):
+        """Stock after purchases. A builder on the road only limits free spending."""
+        return tuple(v+c for v, c in zip(self.bank.budget, self.held_cost))
+
     def book_purchase(self, actor, spec, use):
-        b = self.bank
-        self.journal.purchase(b.sent[actor], spec.cost, b.budget if use else None)
+        cap = self.quoted_stock() if use else None
+        self.journal.purchase(self.bank.sent[actor], spec.cost, cap)
         if use:
-            self.escrow[:] = [min(v, e) for v, e in zip(b.budget, self.escrow)]
+            self.escrow[:] = [min(v, e) for v, e in zip(cap, self.escrow)]
 
     def free(self):
         return [max(0, v - e) for v, e in zip(self.bank.budget, self.escrow)]
@@ -146,8 +150,9 @@ class Economy(Placement, Walls):
         else:
             sign, amount = a[1].split(":")[-1], f.value(*a[1:])
             value = math32(self.escrow[i], sign, amount)
-            self.journal.change(i, sign, amount, self.bank.budget[i])
-            self.escrow[i] = max(0, min(self.bank.budget[i], value))
+            limit = self.quoted_stock()[i]
+            self.journal.change(i, sign, amount, limit)
+            self.escrow[i] = max(0, min(limit, value))
         return True
 
     def producer(self, spec, tech, actor=None):

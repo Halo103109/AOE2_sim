@@ -105,6 +105,48 @@ BUY_TWICE = "(up-buy-commodity c: wood c: 100) (up-buy-commodity c: wood c: 100)
 
 
 class DeferredReceiptTests(TestCase):
+    def test_holds_cannot_erase_a_later_reserve_change_or_payment(self):
+        # At issue time 175 wood is held for the walk. No receipt has paid it.
+        for middle, left, kept in (("", 225, 225), ("(up-train 51 c: spearman)", 200, 200),
+                                   ("(up-modify-escrow wood c:- 25)", 225, 200),
+                                   ("(release-escrow wood)", 225, 0), ("(up-release-escrow)", 225, 0)):
+            for blocked in (True, False):
+                with self.subTest(action=middle, blocked=blocked):
+                    body = SITES + """
+(defrule (true) => (up-modify-escrow wood c:= 225)
+  (up-set-target-point 43) (up-build place-point 51 c: archery-range)
+  """ + middle + """ (disable-self))""" + READ
+                    t = crossing(body, blocked=blocked, stock=(200, 225, 0, 0))
+                    t.step()
+                    self.assertEqual(len(t.sent("move")), 1)
+                    self.assertFalse(t.sent("build"))
+                    self.assertEqual((t.books()[0][1], t.books()[1][1]), (left, kept))
+                    self.assertLessEqual(t.ai[1].goals[61], left-175)
+                    t.until(lambda: t.sent("build"))
+                    self.assertEqual([why for _, _, why in t.sent("build")], ["occupied" if blocked else ""])
+                    final = left if blocked else left-175
+                    self.assertEqual((t.books()[0][1], t.books()[1][1]), (final, min(kept, final)))
+                    t.step()
+                    self.assertEqual((t.ai[1].goals[60], t.ai[1].goals[61]),
+                                     (min(kept, final), max(final-kept, 0)))
+                    self.assertEqual(t.stock()[1], final)
+
+    def test_builder_reassigned_while_escrow_is_in_use(self):
+        body = SITES + """
+(defrule (true) => (up-modify-escrow wood c:= 225)
+  (up-set-target-point 43) (up-build place-point 51 c: archery-range)
+  (up-train 51 c: spearman) (disable-self))""" + READ
+        t = crossing(body, blocked=False, stock=(200, 225, 0, 0))
+        t.step()
+        _, move, _ = t.sent("move")[0]
+        self.assertEqual(t.w.issue({1: [Order(move.actor, "move", point=(9.5, 14.5))]}),
+                         ((1, move.actor, ""),))
+        t.w.step()
+        t.step()
+        self.assertNotIn("approaches", t.ai[1].state.memory)
+        self.assertFalse(t.sent("build"))
+        self.assertEqual((t.ai[1].goals[60], t.ai[1].goals[61], t.stock()[1]), (200, 0, 200))
+
     def test_two_arrivals_in_one_batch_settle_separately_and_the_refused_one_can_retry(self):
         # Unescrowed spearmen compete for the wood on every scan.
         body = SITES + """

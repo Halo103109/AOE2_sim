@@ -526,7 +526,8 @@ class ArrangementTests(TestCase):
         on, workers = self.world()
         on.step({k: [Order(workers[k], "build", point=(20, 12), item="house")] for k in (1, 2)})
         self.assertEqual(on.streams, {})
-        for bad in ({}, {1: 0, 2: 1}, {1: 0, 2: 1, 3: 1}, {1: 1, 2: 2, 3: 3}, {1: 0, 2: True, 3: 2}, (0, 1, 2)):
+        for bad in ({}, {1: 0, 2: 1}, {True: 0, 2: 1, 3: 2}, {1.0: 0, 2: 1, 3: 2},
+                    {1: 0, 2: 1, 3: 1}, {1: 1, 2: 2, 3: 3}, {1: 0, 2: True, 3: 2}, (0, 1, 2)):
             with self.assertRaisesRegex(ValueError, "order origins"):
                 self.world(order_origins=bad)
 

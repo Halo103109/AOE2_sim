@@ -23,7 +23,7 @@ def origins(count, rotation=0):
 def check(mapping, seats):
     """Return a private copy after requiring one distinct start per seat."""
     seats = tuple(seats)
-    if (not isinstance(mapping, dict) or set(mapping) != set(seats)
+    if (not isinstance(mapping, dict) or any(type(k) is not int for k in mapping) or set(mapping) != set(seats)
             or any(type(v) is not int for v in mapping.values())
             or sorted(mapping.values()) != list(range(len(seats)))):
         raise ValueError("order origins must assign each seat one start index from 0")
