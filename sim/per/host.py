@@ -9,7 +9,7 @@ from zipfile import BadZipFile
 
 from .host_loader import load
 from .host_vm import ACTIONS, FACTS, WIDTH, Machine
-from .language import ScriptError
+from .language import ScriptError, public_operation
 from .sources import Archive, Directory
 
 
@@ -43,10 +43,14 @@ def inspect(program, *, service=None):
     """Static gaps. Matching names alone cannot establish semantic coverage."""
     state = Machine(program).state
     handlers = {"action": ACTIONS, "fact": FACTS}
+    from .xs_host import reachable_call_gaps
+    roots = {program.resolve(row[1]).strip('"') for _, _, row in program.operations()
+             if row[0] == "xs-script-call" and len(row) == 2}
+    nested = reachable_call_gaps(state.xs.library, roots)
     gaps, calls = {}, set()
     for pc, side, row in program.operations():
         op = row[0]
-        reason = None
+        reason, additional = None, ()
         if op in handlers[side]:
             if len(row) - 1 != WIDTH[op]:
                 reason = "operand count"
@@ -55,6 +59,8 @@ def inspect(program, *, service=None):
                 calls.add(func)
                 if func not in state.xs.library.functions:
                     reason = "unresolved XS " + func
+                else:
+                    additional = nested.get(func, ())
             elif op == "up-get-fact" and row[1] not in ("0", "game-time", "random-number"):
                 if not service or not service.supports(side, row):
                     reason = "needs world"
@@ -62,7 +68,8 @@ def inspect(program, *, service=None):
             reason = "missing handler"
         elif hasattr(service, "operand_count") and service.operand_count(side, row) != len(row) - 1:
             reason = "operand count"
-        if reason:
+        for reason in (reason,) if reason else additional:
+            op = public_operation(op)
             key = side, op, reason
             if key not in gaps:
                 gaps[key] = dict(side=side, operation=op, reason=reason, count=0,
@@ -77,6 +84,7 @@ def public_gaps(gaps):
     rows = []
     for item in gaps:
         row = {k: item[k] for k in ("side", "operation", "reason", "count", "first_rule")}
+        row["operation"] = public_operation(row["operation"])
         if row["reason"].startswith("unresolved XS "):
             row["reason"] = "unresolved XS"
         rows.append(row)

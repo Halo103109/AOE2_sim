@@ -7,6 +7,15 @@ from pathlib import Path
 import re
 
 
+def public_operation(token):
+    """Only an ASCII PER operation identifier may appear in a public diagnosis."""
+    if token == "":
+        return ""
+    if isinstance(token, str) and len(token) <= 128 and re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", token):
+        return token
+    return "invalid-operation"
+
+
 class ScriptError(ValueError):
     """Rejected source or unsupported operation. No partial execution on load failure.
 

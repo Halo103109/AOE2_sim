@@ -5,6 +5,7 @@ failed call raises ScriptError. The PER scan owns commit/rollback.
 """
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from math import acos, cos, sin, sqrt, isfinite
 import operator
@@ -29,6 +30,67 @@ _ARITY = {
 }
 MAX_ARRAY = 65536
 MAX_LOG = 4 * 1024 * 1024
+
+
+def _builtin_arity(name):
+    return 1 if name in _MATH or name in _DEFAULT else _ARITY.get(name)
+
+
+def _ast_calls(tree):
+    """Parsed AST only: instructions in string literals and comments are not calls."""
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if not node:
+            continue
+        if node[0] == "call":
+            yield node[1], len(node[2])
+        pending.extend(x for x in node if isinstance(x, tuple))
+
+
+def reachable_call_gaps(library, roots):
+    """Conservatively visit both branches, omitted defaults and transitive callees.
+
+    Arity is part of a call site: a supplied default is not evaluated. No XS
+    expression is executed. Reverse propagation handles recursive graphs without
+    imposing an artificial nesting limit or re-walking each root's entire tree.
+    """
+    start = {(root, 0) for root in roots if root in library.functions}
+    pending, visited = list(start), set()
+    callers, reasons, blocks = defaultdict(set), defaultdict(set), {}
+    while pending:
+        site = pending.pop()
+        if site in visited:
+            continue
+        visited.add(site)
+        name, argc = site
+        if name not in library.functions:
+            arity = _builtin_arity(name)
+            if arity is None:
+                reasons[site].add("unsupported XS call")
+            elif arity != argc:
+                reasons[site].add("XS operand count")
+            continue
+        _, params, body = library.functions[name]
+        defaults = [p[3] for p in params[argc:]]
+        if argc > len(params) or any(term is None for term in defaults):
+            reasons[site].add("XS operand count")
+            continue
+        if name not in blocks:
+            blocks[name] = set(_ast_calls(body))
+        children = blocks[name].union(_ast_calls(tuple(defaults)))
+        for child in children:
+            callers[child].add(site)
+            if child not in visited:
+                pending.append(child)
+    queue = deque(reasons)
+    while queue:
+        site = queue.popleft()
+        for parent in callers[site]:
+            if reasons[site] - reasons[parent]:
+                reasons[parent].update(reasons[site])
+                queue.append(parent)
+    return {root: sorted(reasons[root, 0]) for root, _ in start}
 
 
 def _convert(kind, value):
@@ -116,7 +178,7 @@ class _Call:
             return _convert("float", _MATH[name](args[0]))
         if name in _DEFAULT and len(args) == 1:
             return _convert(name, args[0])
-        if _ARITY.get(name) != len(args):
+        if _builtin_arity(name) != len(args):
             raise ScriptError(f"unsupported XS function or arity: {name}", kind="missing-xs")
         s = self.state
         if name in ("xsGetGoal", "xsSetGoal", "xsGetStrategicNumber", "xsSetStrategicNumber"):

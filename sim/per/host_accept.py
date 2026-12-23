@@ -15,7 +15,7 @@ from ..match import Match, openings
 from ..rules import digest
 from .host_catalog import Catalog
 from .host_probe import probe
-from .language import ScriptError
+from .language import ScriptError, public_operation
 
 SCHEMA = "sim.per.acceptance.v1"
 MODES = ("strict", "diagnose")
@@ -33,7 +33,7 @@ def public_reason(reason):
 def failure(error, tick=None, *, stage="scan"):
     """The diagnosis attached to a ScriptError, without its message."""
     return dict(stage=stage, kind=error.kind, tick=tick, rule=error.rule,
-                operation=error.operation, reason=public_reason(error.reason),
+                operation=public_operation(error.operation), reason=public_reason(error.reason),
                 xs_calls_in_scan=error.xs_calls)
 
 

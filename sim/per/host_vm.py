@@ -11,7 +11,7 @@ from .host_loader import Script
 from .host_trace import Trace
 from .host_loops import advance
 from .host_predicates import decode, matches, next_match, tables
-from .language import ScriptError
+from .language import ScriptError, public_operation
 from .register_ops import compare, flag32, flag_test, math32, signed
 from .xs_host import XS
 from .xs_syntax import compile_xs
@@ -176,7 +176,7 @@ class Machine:
                     error = ScriptError(f"{row.location} #{pc} {frame.op}: {exc}",
                                         kind=getattr(exc, "kind", "runtime"),
                                         reason=getattr(exc, "reason", ""))
-                    error.rule, error.operation, error.xs_calls = pc, frame.op, frame.xs_calls
+                    error.rule, error.operation, error.xs_calls = pc, public_operation(frame.op), frame.xs_calls
                     raise error from exc
             if fast and frame.next < pc:
                 loops[pc] += 1

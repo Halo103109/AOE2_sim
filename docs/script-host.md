@@ -34,6 +34,7 @@ python -B -E -S -m sim.per.host diagnose PACKAGE ai/start.per --per-root ai --xs
 | `diagnostic` | 3 | `diagnose` 跑完。无论是否用到辅助都不算通过 |
 
 - `strict` 拒绝 `--allow-approximate`、`--auto-gather` 和 `--between-scans`，退出码为 2。`diagnose` 始终允许已命名的近似，采集辅助仍需显式打开。`first_deviation` 是首个近似的位置。没有处理器的指令和缺失的 XS 在两种模式下都会失败。
+- 静态检查从 PER 中出现的 XS 调用出发，检查可达函数体、条件两侧、实际省略的默认参数中的调用名和参数数目。它不执行 XS，不把不可达的独立函数算成缺项，也不证明参数值或运行效果正确。公开报告只给出 PER 操作标识和规则号；放在操作位置的引号字面量显示为 `invalid-operation`。
 - `open_points` 可能包含：未执行到的静态缺项 `static-gaps`、XS 越界默认读取 `xs-default-reads`、引擎拒单 `rejected-orders`、没有脚本指令被接受 `no-accepted-script-order`、对局提前结束 `ended-early`。发令前拦截只记录在 `orders.blocked`，不影响状态。
 - `orders.sources` 按来源分列接单与拒单，`script` 是脚本直接指令，`helper` 和 `manager` 是采集辅助，其余名称与 `probe` 的前缀一致。`completion` 分列完工事件、未完工地基和仍在排队的项目。
 - `scans` 和 `xs.calls` 只计已提交的扫描。失败的扫描整体回滚，其中的 XS 调用次数单列在 `first_failure.xs_calls_in_scan`。

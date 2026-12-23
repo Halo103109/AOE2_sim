@@ -218,3 +218,62 @@ class EntryTests(TestCase):
             self.assertEqual(done.returncode, 3, done.stderr)
             outputs.append(done.stdout)
         self.assertEqual(outputs[0], outputs[1])
+
+    def test_strict_cli_reachable_but_unexecuted_xs_gap_and_runtime_location(self):
+        per = '(defrule (true) => (set-goal 7 VALUE) (xs-script-call "Gate") (train villager) (disable-self))'
+        xs = ('void Leaf(){xsEffectAmount(0,0,0,0);} '
+              'void Gate(){if(xsGetGoal(7)==1){Leaf();}}')
+        (self.root / "xs" / "seat.xs").write_text(xs, encoding="utf8")
+        for value, code, status in ((0, 3, "inconclusive"), (1, 1, "failed")):
+            self.write(per.replace("VALUE", str(value)))
+            done = subprocess.run([sys.executable, "-B", "-m", "sim.per.host", *self.args("strict")],
+                                  cwd=ROOT, capture_output=True, text=True, timeout=20)
+            r = json.loads(done.stdout)
+            self.assertEqual((done.returncode, r["status"]), (code, status))
+            self.assertTrue(r["repeat"]["identical"])
+            self.assertEqual(r["static_gaps"], [dict(side="action", operation="xs-script-call",
+                                                      reason="unsupported XS call", first_rule=0, count=1)])
+            for name in ("Leaf", "Gate", "xsEffectAmount"):
+                self.assertNotIn(name, done.stdout)
+            if value:
+                self.assertEqual((r["first_failure"]["kind"], r["first_failure"]["tick"],
+                                  r["first_failure"]["rule"], r["first_failure"]["operation"]),
+                                 ("missing-xs", 0, 0, "xs-script-call"))
+            else:
+                self.assertEqual((r["xs"]["calls"], r["orders"]["sources"]["script"]["accepted"]),
+                                 (1, {"train/villager": 1}))
+                self.assertIsNone(r["first_failure"])
+
+    def test_reachable_xs_arity_defaults_cycles_and_unreachable_helpers(self):
+        per = '(defrule (true) => (xs-script-call "Gate") (train villager) (disable-self))'
+        cases = [
+            ('void Unused(){notHere();} void Gate(){}', "passed", []),
+            ('void Gate(int required){ }', "failed", ["XS operand count"]),
+            ('void Leaf(int a){} void Gate(){if(false){Leaf();}}', "inconclusive", ["XS operand count"]),
+            ('void Gate(){if(false){xsSetGoal(1);}}', "inconclusive", ["XS operand count"]),
+            ('void Gate(){if(false){sqrt(1,2);}}', "inconclusive", ["XS operand count"]),
+            ('void Gate(){if(false){int n=int();}}', "inconclusive", ["XS operand count"]),
+            ('void Leaf(int a=missing()){} void Gate(){Leaf(1);}', "passed", []),
+            ('void Leaf(int a=missing()){} void Gate(){if(false){Leaf();}}', "inconclusive", ["unsupported XS call"]),
+            ('void Gate(){if(false){Hop();}} void Hop(){Gate(); notHere();}', "inconclusive", ["unsupported XS call"]),
+        ]
+        for xs, status, reasons in cases:
+            with self.subTest(xs=xs):
+                r = accept(script(per, xs))
+                self.assertEqual(r["status"], status)
+                self.assertEqual([g["reason"] for g in r["static_gaps"]], reasons)
+
+    def test_cli_does_not_echo_literal_misplaced_in_an_operation(self):
+        for fact, code, status in (("false", 3, "inconclusive"), ("true", 1, "failed")):
+            self.write('(defrule (true) => (train villager) (disable-self))'
+                       + f'(defrule ({fact}) => ("TEST LABEL"))')
+            done = subprocess.run([sys.executable, "-B", "-m", "sim.per.host", *self.args("strict")],
+                                  cwd=ROOT, capture_output=True, text=True, timeout=20)
+            self.assertNotIn("TEST LABEL", done.stdout)
+            r = json.loads(done.stdout)
+            self.assertEqual((done.returncode, r["status"]), (code, status))
+            self.assertEqual((r["static_gaps"][0]["operation"], r["static_gaps"][0]["first_rule"]),
+                             ("invalid-operation", 1))
+            if fact == "true":
+                self.assertEqual((r["first_failure"]["operation"], r["first_failure"]["rule"],
+                                  r["first_failure"]["tick"]), ("invalid-operation", 1, 0))
