@@ -57,6 +57,14 @@ def _hold(view):
     return ()
 
 
+def _seat_error(exc, seat, tick=None):
+    """Keep the existing local message; reports can use the trusted numeric fields instead."""
+    where = f"seat {seat} before first scan" if tick is None else f"seat {seat}, tick {tick}"
+    error = ScriptError(f"{where}: {exc}")
+    error.seat, error.tick = seat, tick
+    return error
+
+
 class _Policy:
     """Session deep-copies this callable before each simultaneous step."""
     def __init__(self, controller, schedule):
@@ -83,7 +91,7 @@ class _Policy:
                 return orders
             orders = self.ai(view)
         except ScriptError as exc:
-            raise ScriptError(f"seat {view.owner}, tick {view.tick}: {exc}") from exc
+            raise _seat_error(exc, view.owner, view.tick) from exc
         self.scans += 1
         self.steps += self.ai.steps
         self.maximum_steps = max(self.maximum_steps, self.ai.steps)
@@ -182,7 +190,7 @@ class ScriptMatch:
                                auto_gather=spec.auto_gather, batch_misses=spec.batch_misses,
                                taunts=taunts.get(owner, ()), **scenario)
             except ScriptError as exc:
-                raise ScriptError(f"seat {owner} before first scan: {exc}") from exc
+                raise _seat_error(exc, owner) from exc
             policies[owner] = _Policy(ai, spec)
             identities[str(owner)] = dict(script=program.digest, files=len(program.files),
                                           defines=sorted(program.defines), rules=len(program.rules),

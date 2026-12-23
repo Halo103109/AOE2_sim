@@ -42,6 +42,8 @@ python -E -S -B -m sim.viewer scenario sim/examples/shore.json --output data/vie
 | 查看 2D 战局与数据 | [离线查看器](sim/viewer.md) · [资源与战损](sim/accounting.md) |
 | 批量复现同一组实验 | [批处理](sim/batch.md) · [换边验收](sim/acceptance.md) · [规则预检](sim/preflight.md) |
 | 构建可选 Rust 后端 | [编译与接口](sim/native/abi.md) · [Python 绑定](sim/native/binding.md) |
+| 导出可重放核验的学习证据 | [证据与拒绝原因](docs/rl-training-eligibility.md) |
+| 区分长局的真实终局、未决、超时和脚本错误 | [常规陆图长窗口诊断](docs/host-long-window-diagnostics.md) |
 | 回归测试和离线打包 | [发布检查与 Python 安装包](docs/verification.md) · [版本与子模块](docs/package.md) |
 
 ## 适用范围
