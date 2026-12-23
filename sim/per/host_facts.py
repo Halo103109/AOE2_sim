@@ -289,6 +289,14 @@ class Facts:
                         attack = getattr(getattr(u, "order", None), "verb", "") in ("attack", "raid")
                     count += key in (13, 16) or attack == (key in (14, 17))
             return count
+        if key in (19, 21, 50) and owner in self.public_roster:
+            civ, age, entered = self.public_roster[owner]
+            if key == 19:
+                return age-1
+            if key == 50:
+                return (v.tick-entered)//v.hz
+            if not local:
+                return self.civilization_id(f, civ)
         if not local:
             f.approximate(f"private:unknown:{key}")
             return -1
@@ -324,10 +332,7 @@ class Facts:
         if key == 19:
             return v.age-1
         if key == 21:
-            label = civ_name(self.scan.civ)
-            if label not in self.catalog.civilizations:
-                f.approximate("civilization:unknown")
-            return self.catalog.civilizations.get(label, -1)
+            return self.civilization_id(f, self.scan.civ)
         if key == 33:
             return f.state.roll
         if key in (34, 38):
@@ -353,6 +358,12 @@ class Facts:
             f.approximate("events:no-tribute-or-special-mode")
             return 0
         raise ScriptError(f"unimplemented fact {key} ({param})")
+
+    def civilization_id(self, f, civ):
+        label = civ_name(civ)
+        if label not in self.catalog.civilizations:
+            f.approximate("civilization:unknown")
+        return self.catalog.civilizations.get(label, -1)
 
     def get_fact(self, f, op, a):
         raw, param, out = a[-3:]

@@ -16,6 +16,7 @@ from .map import Grid, accelerator
 from .model import IncomingView, LivestockIncomingView, ProjectileOwn, StanceOwn, StanceProjectileOwn
 from .model import LivestockThreatView, ThreatView, LivestockReactionView, ReactionView
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
+from .model import ROSTER_VIEWS
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
 from .passage import Passage
@@ -23,7 +24,11 @@ from .passage import Passage
 
 class World:
     def __init__(self, grid: Grid, slots, *, seed=0, rules=None, hz=4,
-                 victory="sandbox", limit_s=300, trace=True, systems=None, order_origins=None):
+                 victory="sandbox", limit_s=300, trace=True, systems=None, order_origins=None,
+                 public_roster=False):
+        if type(public_roster) is not bool:
+            raise ValueError("public_roster must be boolean")
+        self.public_roster = public_roster
         self.grid = deepcopy(grid)
         self.passage = Passage(self.grid)
         self.rules = rules or Rules.load()
@@ -361,6 +366,14 @@ class World:
         return cur.pos
 
     def observe(self, owner):
+        view = self._observe(owner)
+        if not self.public_roster:
+            return view
+        # Scoreboard facts only. Pending research and other seats' stock stay private.
+        rows = tuple((k, p.slot.civ, p.age, self.ages[k][p.age]) for k, p in self.players.items())
+        return ROSTER_VIEWS[type(view)](*(getattr(view, f.name) for f in fields(view)), rows)
+
+    def _observe(self, owner):
         self._refresh()
         p = self.players[owner]
         # The insertion order of known nodes is append-only. A hidden prefix
@@ -676,4 +689,5 @@ class World:
                            **self.passage.state(self),
                            **({} if self.order_origins is None else {"order_priority": {
                                "scheme": contention.SCHEME, "origins": sorted(self.order_origins.items())}}),
+                           **({"public_roster": True} if self.public_roster else {}),
                            **({} if self.systems is None else {"systems": self.systems.state()})))
