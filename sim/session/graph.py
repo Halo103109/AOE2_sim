@@ -1,9 +1,10 @@
-"""Plain-data encoding of live simulator state. The data can never select code.
+"""Internal plain-data encoding for trusted referee snapshots.
 
 The result is a table of JSON rows in dependency order. A row may only refer
 to earlier rows, so shared references survive and cycles are refused. Classes
 come from a closed registry owned by the caller. Restoring fills attributes
-without running a constructor, a state hook or any name found in the data.
+without importing classes named by the file. This codec does not validate every
+class invariant or field type and is not an entry point for untrusted files.
 
 Trusted inputs such as rules or compiled scripts are written as names. The
 reader supplies its own objects for those names. Anything not covered here is
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from fractions import Fraction
+from gc import get_referents
 from math import isfinite
 from random import Random
 from types import MappingProxyType, MemberDescriptorType
@@ -22,7 +24,7 @@ from .codec import require
 _SCALARS = (int, str, bool, type(None))
 _SEQUENCES = {list: "list", tuple: "tuple"}
 _SETS = {set: "set", frozenset: "frozenset"}
-_MAPS = {dict: "dict", Counter: "counter", MappingProxyType: "proxy"}
+_MAPS = {dict: "dict", Counter: "counter"}
 _KINDS = {name: cls for table in (_SEQUENCES, _SETS, _MAPS) for cls, name in table.items()}
 
 
@@ -81,6 +83,14 @@ class _Writer:
         if cls in _SEQUENCES:
             row = [_SEQUENCES[cls], [self.value(v) for v in value]]
             return self.append(row, share=cls is tuple)
+        if cls is MappingProxyType:
+            # A proxy is a live view, not an immutable copy. No public mappingproxy
+            # method gives the backing object; on interpreters that do not expose
+            # one supported mapping to GC, refuse instead of silently flattening it.
+            refs = get_referents(value)
+            require(len(refs) == 1 and type(refs[0]) in (dict, Counter, MappingProxyType),
+                    "cannot preserve state mapping view")
+            return self.append(["mappingview", self.value(refs[0])])
         if cls in _MAPS:
             items = []
             for key, item in value.items():
@@ -163,6 +173,11 @@ class _Reader:
             pairs = dict(zip(items[::2], items[1::2]))
             require(len(pairs) * 2 == len(items), "duplicate state key")
             return pairs if cls is dict else cls(pairs)
+        if kind == "mappingview":
+            require(len(rest) == 1, "invalid state mapping view")
+            backing = self.value(rest[0])
+            require(type(backing) in (dict, Counter, MappingProxyType), "invalid state mapping view")
+            return MappingProxyType(backing)
         if kind == "input":
             require(len(rest) == 1 and type(rest[0]) is str and rest[0] in self.inputs,
                     "unknown trusted input")

@@ -14,6 +14,7 @@ from __future__ import annotations
 from functools import lru_cache
 from hashlib import sha256
 from importlib.resources import files
+import os
 from pathlib import Path
 
 from .. import (aid, arrival, attack_clock, auras, battlefield, civilizations, construction, endgame,
@@ -104,10 +105,15 @@ def dumps(match):
 
 
 def save(match, path):
-    """Create a local snapshot, refusing to overwrite any existing file."""
+    """Create a new trusted-referee file. POSIX grants at most owner read/write.
+
+    Windows access is governed by ACLs on the destination directory.
+    """
     body = payload(match)
     raw = codec.document(body, match._limits)
-    with Path(path).open("xb") as stream:
+    # Set creation mode atomically. chmod after open would expose hidden state
+    # during the write; "xb" also supplies exclusive create/no overwrite.
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
         stream.write(raw)
     return codec.digest(body)
 

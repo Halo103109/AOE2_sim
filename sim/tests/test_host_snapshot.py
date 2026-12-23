@@ -16,10 +16,12 @@ import os
 from pathlib import Path
 from random import Random
 import subprocess
+import stat
+from types import MappingProxyType
 import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from sim.match import Match, openings
@@ -327,6 +329,22 @@ class SnapshotTests(TestCase):
             with self.subTest(reason=reason):
                 self.refuse(edit(change), reason)
 
+    @skipUnless(os.name == "posix", "POSIX file mode")
+    def test_referee_snapshot_is_private_at_creation_and_exclusive(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "both-seats.json"
+            prev = os.umask(0o022)
+            try:
+                host_snapshot.save(self.match, path)
+            finally:
+                os.umask(prev)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            original = path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                host_snapshot.save(self.match, path)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_files_are_created_once_and_have_no_script_source(self):
         for private in (b"defrule", b"xsArray", b"self.per", b"seat.xs", str(ROOT).encode()):
             self.assertNotIn(private, self.raw)
@@ -356,6 +374,28 @@ class GraphTests(TestCase):
     def copy(self, value, **options):
         options = dict(classes=self.classes, inputs={}) | options
         return graph.load(json.loads(codec.encode(graph.dump(value, **options))), **options)
+
+    def test_mapping_views_follow_only_their_own_backing_after_restore(self):
+        a, b = {"x": 1}, {"x": 1}
+        av, av2, bv = MappingProxyType(a), MappingProxyType(a), MappingProxyType(b)
+        options = dict(classes=self.classes, inputs={})
+        raw = graph.dump([av, b, bv, a, av2, av], **options)
+        one, b2, other, a2, two, same = graph.load(json.loads(codec.encode(raw)), **options)
+        self.assertIs(one, same)
+        a2["x"] = 2
+        self.assertEqual((one["x"], two["x"], other["x"], av["x"]), (2, 2, 1, 1))
+        b2["y"] = 3
+        self.assertEqual(other["y"], 3)
+        self.assertNotIn("y", one)
+        with self.assertRaises(TypeError):
+            one["x"] = 4
+        # Named immutable operator input remains an input, not a copied map.
+        opts = dict(classes=self.classes, inputs={"trusted": av})
+        self.assertIs(graph.load(graph.dump(av, **opts), **opts), av)
+        # Never flatten a supported proxy when its backing cannot be established.
+        with patch.object(graph, "get_referents", return_value=[]):
+            with self.assertRaisesRegex(ReplayError, "cannot preserve state mapping view"):
+                graph.dump(av, **options)
 
     def test_values_keep_type_order_and_sharing(self):
         random = Random(5)
