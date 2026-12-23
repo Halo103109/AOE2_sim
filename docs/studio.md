@@ -79,3 +79,20 @@ npm run test:e2e
 ```
 
 界面美术由本项目用代码绘制。前端包的许可说明包含在 `sim/studio/static/notices.txt` 内。
+
+### 比较 Studio 与批处理的终态
+
+在模拟器根目录运行。公开回归使用随仓库发布的规则，不读游戏数据：
+```sh
+python -B -m unittest -v sim.tests.test_studio_parity.Portable
+```
+这会通过真正的 `sim.batch` 命令行，比较固定种子 37、三席 2 对 1 的常规局与自由布兵，各跑正向和镜像；用 Studio 的逐拍驱动组件独立推进，逐场对照最终世界摘要。另查缺档和错误规则时 Studio 进程在公布地址前退出。公开回归不认定联合转换档可用。
+
+有合法本机联合档时增加以下验收。需要安装 Studio 可选依赖，环境变量取 `live-v1` 的**父目录**：
+
+```powershell
+$env:AOE2_TEST_PROFILES=(Resolve-Path data/profiles).Path
+python -B -m unittest -v sim.tests.test_studio_parity.Joint
+```
+
+它启动与 `Studio.cmd` 相同的 Python 入口，读取首页和目录，用控制页面的 WebSocket 协议逐拍推进四场，再经 HTTP 读回保存的回放。常规局对照批处理的 `match`，自由布兵对照 `armies`（不是采用另一套默认部署的 `arena`）。在全图视角下逐字段比较回放首末帧与相应的 WebSocket 实时帧，不只比较拍号；另核对规则、两套配套机制、队伍、胜负、玩家统计及终态摘要。新进程和回放使用临时目录。这是服务协议验收，不替代浏览器点击测试、完整对局、可恢复的进程存档或游戏内标定。输出 `skipped` 表示未验，不能记作通过。

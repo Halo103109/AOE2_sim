@@ -57,9 +57,8 @@ def _profile(value):
         value = _read(value)
     if not isinstance(value, dict):
         raise ValueError("expected a rules document, Rules or file path")
-    unknown = value.keys() - {"schema", "label", "types", "techs", "rates", "supplies"}
-    if unknown:
-        raise ValueError(f"unsupported rules fields: {sorted(unknown)}")
+    # Use the same strict schema as a direct Rules.load(), including
+    # civilizations and the built-in (not path-based) reference inheritance.
     return Rules.from_dict(value)
 
 
