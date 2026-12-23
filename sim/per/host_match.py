@@ -267,21 +267,15 @@ class ScriptMatch:
         Omit paths, literal operands, XS function names and file contents from
         the local sources. A clean result does not imply runtime equivalence.
         """
-        from .host import inspect
+        from .host import inspect, public_gaps
         from .host_services import Services
 
         if type(seat) is not int or seat not in self._scripts:
             raise ValueError("expected a script-controlled seat")
         program = self._policy(seat).ai.script
         data = inspect(program, service=Services)
-        gaps = []
-        for item in data["gaps"]:
-            row = {k: item[k] for k in ("side", "operation", "reason", "count", "first_rule")}
-            if row["reason"].startswith("unresolved XS "):
-                row["reason"] = "unresolved XS"
-            gaps.append(row)
         return dict(script=data["digest"], rules=data["rules"], operations=data["operations"],
-                    xs_targets=len(data["xs_calls"]), gaps=gaps,
+                    xs_targets=len(data["xs_calls"]), gaps=public_gaps(data["gaps"]),
                     denied_resource_actions=data["operations"].get("action:up-cc-add-resource", 0))
 
     def object_fields(self, seat):

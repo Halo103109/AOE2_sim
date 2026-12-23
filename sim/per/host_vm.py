@@ -139,7 +139,7 @@ class Machine:
         loops = Counter()
         while pc != stop and pc != until:
             if not 0 <= pc < stop:
-                raise ScriptError(f"jump outside active rules to {pc}")
+                raise ScriptError(f"jump outside active rules to {pc}", kind="control-flow")
             table = indexed.get(pc)
             if table and table[0] not in disabled:
                 dest = next_match(frame, table, pc, stop)
@@ -153,7 +153,9 @@ class Machine:
             row = rules[pc]
             left -= 1
             if left < 0:
-                raise ScriptError(f"{row.location} #{pc}: PER scan budget exceeded")
+                error = ScriptError(f"{row.location} #{pc}: PER scan budget exceeded", kind="budget")
+                error.rule, error.xs_calls = pc, frame.xs_calls
+                raise error
             frame.pc, frame.next = pc, pc + 1
             frame._rule = pc
             if pc not in frame.state.disabled:
@@ -168,10 +170,14 @@ class Machine:
                         for command in row.actions:
                             frame.dispatch(command, False)
                     if frame.jumped and not 0 <= frame.next < len(rules):
-                        raise ScriptError(f"invalid jump to {frame.next}")
+                        raise ScriptError(f"invalid jump to {frame.next}", kind="control-flow")
                     frame.jumped = False
                 except (ValueError, ArithmeticError, IndexError, KeyError, TypeError) as exc:
-                    raise ScriptError(f"{row.location} #{pc} {frame.op}: {exc}") from exc
+                    error = ScriptError(f"{row.location} #{pc} {frame.op}: {exc}",
+                                        kind=getattr(exc, "kind", "runtime"),
+                                        reason=getattr(exc, "reason", ""))
+                    error.rule, error.operation, error.xs_calls = pc, frame.op, frame.xs_calls
+                    raise error from exc
             if fast and frame.next < pc:
                 loops[pc] += 1
                 if loops[pc] % 4 == 0:
@@ -220,7 +226,8 @@ class Frame:
 
     def approximate(self, reason):
         if self.service is None or not self.service.allow_approximate:
-            raise ScriptError(f"approximate service required: {reason}")
+            raise ScriptError(f"approximate service required: {reason}",
+                              kind="approximate", reason=reason)
         self.state.approximations.add(reason)
         self.approximation_counts[reason] += 1
         self.first_approximation.setdefault(reason, self._rule)
@@ -316,7 +323,7 @@ class Frame:
         self.state.counters[op] += 1
         if op not in (FACTS if fact else ACTIONS):
             if self.service is None:
-                raise ScriptError("unknown operation or unsupported position")
+                raise ScriptError("unknown operation or unsupported position", kind="missing-handler")
             return self.service.invoke(self, row, fact)
         if len(a) != WIDTH[op]:
             raise ScriptError(f"expected {WIDTH[op]} operands, received {len(a)}")

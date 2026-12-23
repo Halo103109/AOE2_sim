@@ -8,7 +8,16 @@ import re
 
 
 class ScriptError(ValueError):
-    """Rejected source or unsupported operation. No partial execution on load failure."""
+    """Rejected source or unsupported operation. No partial execution on load failure.
+
+    The attributes repeat the diagnosis without source text or paths. The VM
+    fills in the expanded rule, the operation and the XS calls of a lost scan.
+    """
+
+    def __init__(self, message="", *, kind="runtime", reason=""):
+        super().__init__(message)
+        self.kind, self.reason = kind, reason
+        self.rule, self.operation, self.xs_calls = None, "", 0
 
 
 @dataclass(frozen=True, slots=True)

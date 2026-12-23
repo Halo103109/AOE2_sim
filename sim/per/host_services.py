@@ -135,7 +135,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         op, *a = row
         handler = _DISPATCH.get((fact, op))
         if handler is None:
-            raise ScriptError("unknown operation or unsupported position")
+            raise ScriptError("unknown operation or unsupported position", kind="missing-handler")
         module, width = handler
         if len(a) != width:
             raise ScriptError(f"expected {width} operands, received {len(a)}")
