@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
-from math import isfinite
+from math import ceil, isfinite, sin, tau
 import re
 
 from .. import armies, match
@@ -88,9 +88,13 @@ def _seats(config, rules, book, scripts):
         else:
             choice(seat.setdefault("ai", "builtin"), ["builtin", *scripts], "控制器")
             if seat["ai"] != "builtin":
-                valid = getattr(scripts[seat["ai"]], "playable", ())
-                if valid and seat["civ"] not in valid:
-                    raise ValueError(f"席位 {index + 1} · 请选择已核验特色单位和科技编号的文明")
+                # Before any world exists: preview, world, script and report share this one value.
+                check = getattr(scripts[seat["ai"]], "check_civ", None)
+                try:
+                    if check:
+                        check(seat["civ"])
+                except ValueError as exc:
+                    raise ValueError(f"席位 {index + 1} · {exc}") from exc
             choice(seat.setdefault("difficulty", "moderate"), DIFFICULTIES, "难度")
             choice(seat.setdefault("strategy", book["default"]), book["plans"], "策略")
     if len({s["team"] if s["team"] else -i for i, s in enumerate(seats, 1)}) < 2:
@@ -135,6 +139,19 @@ def _arena(cfg, seats, rules, seed, rev, duration, systems):
                     {i: world.hz for i in world.players}, {}, settings)
 
 
+def extent(cfg, book):
+    """Map size of sim.match._layout without allocating a grid. Landscapes keep this size."""
+    n = len(cfg.teams)
+    if cfg.terrain == "islands":
+        sea = book.get("islands", {})
+        width = 2 * (sea.get("half_width", 11) + sea.get("edge_water", 5)) + (n - 1) * cfg.spacing
+        return width, sea.get("north_water", 2) + sea.get("depth", 18) + sea.get("south_water", 16)
+    if cfg.terrain == "coast":
+        return 32 + (n - 1) * cfg.spacing, 36
+    size = 2 * (ceil(cfg.spacing / (2 * sin(tau / (2 * n)))) + 16)
+    return size, size
+
+
 def build(config, profile: Converted, *, scripts=None, preview=False):
     """Create a complete candidate before replacing the current local battle."""
     fields(config, "version mode seed reverse limit_s seats rows units victory terrain spacing cap stock")
@@ -170,6 +187,10 @@ def build(config, profile: Converted, *, scripts=None, preview=False):
                            spacing=integer(cfg.get("spacing", 36), 25, 80, "出生间距"),
                            cap=integer(cfg.get("cap", 100), 5, 500, "人口上限"),
                            interval=3, hz=2)
+    width, height = extent(settings, book)
+    if width * height > BUDGET.cells:
+        raise ValueError(f"地图 {width}×{height} 共 {width * height} 格，超过上限 {BUDGET.cells} 格。"
+                         "请减少席位或缩小出生间距")
     world, controllers = match.setup(settings, seed=seed, rules=rules, book=book, reverse=reverse)
     BUDGET.grid(world.grid.width, world.grid.height)
     if preview:
@@ -178,6 +199,7 @@ def build(config, profile: Converted, *, scripts=None, preview=False):
         view = frame(world, None)["views"]["ref"]
         return dict(rows=list(world.grid.rows), forest=view.get("forest", []),
                     resources=[(n["kind"], n["pos"]) for n in view["nodes"]],
+                    civs=[world.players[k].slot.civ for k in sorted(world.players)],
                     spawns=[(u["owner"], u["pos"]) for u in view["units"] if u["kind"] == book["base"]],
                     rules=rules.fingerprint)
     periods, identities = {}, {}
