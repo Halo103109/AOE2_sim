@@ -1,12 +1,13 @@
 """Synthetic fixtures only. No game files, private scripts, network or GPU are required."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -15,9 +16,9 @@ from zipfile import ZipFile
 
 from sim import Order
 from sim.match import openings
-from sim.per.host_match import Package
+from sim.per.host_match import Package, ScriptMatch
 from sim.per.language import ScriptError
-from sim.per.sources import MappingSource
+from sim.per.sources import Directory, MappingSource
 from sim.rules import Rules, digest
 from sim.session import Session
 from tools import host_long_window_diagnostics as lw
@@ -59,7 +60,111 @@ def vanish(view):
     os._exit(7)
 
 
+def dismiss(view):
+    """Give up one villager. Nobody attacks anybody."""
+    if view.tick != 60:
+        return ()
+    return (Order(next(u.id for u in view.own if u.kind == "villager"), "retire"),)
+
+
+def march(view):
+    """Send the scout to the middle of the board."""
+    if view.tick:
+        return ()
+    return (Order(next(u.id for u in view.own if u.kind == "scout"), "move", point=(34, 34)),)
+
+
+def refused_then_hangs(view):
+    if view.tick >= 60:
+        time.sleep(600)
+    return refused(view)
+
+
+def exits(view):
+    raise SystemExit("PRIVATE exit text")
+
+
+def interrupts(view):
+    raise KeyboardInterrupt("PRIVATE interrupt text")
+
+
+def lingers(view):
+    if view.tick == 0:
+        threading.Thread(target=time.sleep, args=(600,)).start()
+    return ()
+
+
+def orphans(view):
+    """Die while a descendant still holds every inherited descriptor."""
+    child = os.fork()
+    if not child:
+        time.sleep(600)
+        os._exit(0)
+    Path(os.environ["LW_TEST_PID"]).write_text(str(child))
+    os._exit(7)
+
+
+class BrokenSource:
+    def resolve(self, key):
+        return key
+
+    def read(self, key):
+        raise RuntimeError("PRIVATE source text")
+
+
 IDLE = Contender("idle")
+CIV_PER = """#load-if-defined briton-civ
+(defrule (true) => (train villager) (disable-self))
+#else
+(defrule (true) => (resign))
+#end-if
+"""
+
+
+def civ_rules():
+    """Public synthetic rules: britons double villager HP and halve their food cost."""
+    data = json.loads((lw.ROOT / "sim/reference.json").read_text(encoding="utf-8"))
+    data["label"] = "synthetic-civilization"
+    data["civilizations"] = {"britons": {"effects": [
+        dict(targets=["villager"], multiply=dict(hp=2), cost=dict(food=.5))]}}
+    return Rules.from_dict(data)
+
+
+def supervised(a, b, plan):
+    """One game in its own process, with everything it wrote to stderr."""
+    job = lw._Job(17, "original", (a, b), plan, Rules.load().export(),
+                  dict(openings(), systems={"endgame": {}}))
+    with TemporaryFile() as log:
+        saved = os.dup(2)
+        os.dup2(log.fileno(), 2)
+        try:
+            row = lw.supervise(job)
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+        log.seek(0)
+        return row, log.read().decode()
+
+
+@contextmanager
+def timed_stops():
+    """Time the real cleanup from outside, and note whether the worker was really reaped."""
+    stops, real = [], lw._stop
+
+    def stop(worker):
+        pid, begin = worker.pid, time.monotonic()
+        code = real(worker)
+        took = time.monotonic() - begin
+        try:
+            os.kill(pid, 0)  # an unreaped worker, even a dead one, still accepts this
+            gone = False
+        except OSError:
+            gone = True
+        stops.append(SimpleNamespace(code=code, seconds=took, gone=gone))
+        return code
+
+    with mock.patch.object(lw, "_stop", stop):
+        yield stops
 
 
 def script(name, per):
@@ -80,6 +185,18 @@ class RowCase(unittest.TestCase):
         self.assertIsNone(row["result"])
         self.assertIsNone(row["training_label"])
         self.assertNotIn("winner", json.dumps(row))
+
+    def assertWall(self, row, stop, outside):
+        """The reported cleanup matches the measured one, and the total covers everything."""
+        wall = row["wall"]
+        self.assertTrue(stop.gone)
+        self.assertGreaterEqual(wall["cleanup_elapsed_s"], stop.seconds - .002)
+        self.assertLess(wall["cleanup_elapsed_s"], stop.seconds + .5)
+        self.assertGreaterEqual(wall["total_elapsed_s"],
+                                wall["elapsed_s"] + wall["cleanup_elapsed_s"] - .002)
+        self.assertLessEqual(wall["total_elapsed_s"], outside + .002)
+        self.assertEqual(row["digest"], digest({k: v for k, v in row.items()
+                                                if k not in ("digest", "wall")}))
 
 
 class SettlementTests(RowCase):
@@ -238,6 +355,290 @@ class ErrorTests(RowCase):
         self.assertEqual(row["progress"]["state"], "unknown")
 
 
+class CivilizationTests(RowCase):
+    def test_a_script_civilization_reaches_the_engine_in_both_seats(self):
+        rules = civ_rules()
+        a = Contender("a", civ="britons", package=Package(
+            MappingSource({"ai.per": CIV_PER.encode()}), "ai.per"))
+        report = lw.diagnose(a, IDLE, Plan(window_s=5), rules=rules)
+        self.assertEqual([c["civ"] for c in report["config"]["contenders"]], ["britons", ""])
+        self.assertEqual(report["config"]["match"]["civs"], ("britons", ""))
+        book = dict(openings(), systems={"endgame": {}})
+        for row, leg, seat in zip(report["games"], lw.LEGS, (1, 2), strict=True):
+            with self.subTest(leg=leg):
+                self.assertNoResult(row, "unresolved", "diagnostic_window")
+                self.assertEqual(row["civs"], {str(seat): "britons", str(3-seat): ""})
+                seats = (a, IDLE) if seat == 1 else (IDLE, a)
+                game = lw._start(lw._Job(17, leg, seats, Plan(), rules.export(), book))
+                world = lw._world(game)
+                self.assertEqual(world.checksum(), row["fingerprints"]["initial"])
+                for owner, hp in ((seat, 50), (3-seat, 25)):
+                    self.assertEqual({u.hp for u in world.units.values()
+                                      if u.owner == owner and u.kind == "villager"}, {hp})
+                before = {k: list(p.stock) for k, p in world.players.items()}
+                game.step()
+                world = lw._world(game)
+                paid = {k: [x - y for x, y in zip(before[k], p.stock)]
+                        for k, p in world.players.items()}
+                self.assertEqual(paid, {seat: [25, 0, 0, 0], 3-seat: [0, 0, 0, 0]})
+
+    def test_two_civilizations_keep_their_own_hp_and_price_in_both_seats(self):
+        data = civ_rules().export()
+        data["civilizations"]["franks"] = {"effects": [
+            dict(targets=["villager"], multiply=dict(hp=1.6), cost=dict(food=.6))]}
+        rules = Rules.from_dict(data)
+        # Each script trains only under its own symbol, so a mix-up would resign instead.
+        a, b = (Contender(name, civ=civ, package=Package(MappingSource(
+                    {"ai.per": CIV_PER.replace("briton-civ", symbol).encode()}), "ai.per"))
+                for name, civ, symbol in (("a", "britons", "briton-civ"), ("b", "franks", "frankish-civ")))
+        report = lw.diagnose(a, b, Plan(window_s=5), rules=rules)
+        self.assertTrue(report["summary"]["pairs"][0]["same_map"])
+        book = dict(openings(), systems={"endgame": {}})
+        for row, leg, seats in zip(report["games"], lw.LEGS, ((a, b), (b, a)), strict=True):
+            with self.subTest(leg=leg):
+                self.assertNoResult(row, "unresolved", "diagnostic_window")
+                self.assertEqual(row["civs"], {str(i): c.civ for i, c in enumerate(seats, 1)})
+                game = lw._start(lw._Job(17, leg, seats, Plan(), rules.export(), book))
+                world = lw._world(game)
+                self.assertEqual(world.checksum(), row["fingerprints"]["initial"])
+                hp = {i: {u.hp for u in world.units.values() if u.owner == i and u.kind == "villager"}
+                      for i in (1, 2)}
+                before = {k: list(p.stock) for k, p in world.players.items()}
+                game.step()
+                paid = {k: [x - y for x, y in zip(before[k], p.stock)]
+                        for k, p in lw._world(game).players.items()}
+                own = {i: dict(a=(50, 25), b=(40, 30))[c.name] for i, c in enumerate(seats, 1)}
+                self.assertEqual(hp, {i: {v} for i, (v, _) in own.items()})
+                self.assertEqual(paid, {i: [food, 0, 0, 0] for i, (_, food) in own.items()})
+
+    def test_package_and_contender_share_one_civilization(self):
+        source = MappingSource({"ai.per": CIV_PER.encode()})
+        bound = Contender("a", package=Package(source, "ai.per", civ="britons"))
+        self.assertEqual((bound.civ, bound.package.civ), ("britons", "britons"))
+        # The PER label of the same civilization gives way to the engine's name.
+        bound = Contender("a", package=Package(source, "ai.per", civ="briton"), civ="britons")
+        self.assertEqual((bound.civ, bound.package.civ), ("britons", "britons"))
+        with self.assertRaisesRegex(ValueError, "different civilizations"):
+            Contender("a", package=Package(source, "ai.per", civ="franks"), civ="britons")
+        with self.assertRaisesRegex(ValueError, "defining its symbol"):
+            Contender("a", package=Package(source, "ai.per", defines=("Briton-civ",)))
+        with mock.patch.object(lw, "supervise") as run:
+            for a, rules in ((bound, None), (Contender("n", strategy="rush", civ="x"), civ_rules())):
+                with self.assertRaisesRegex(ValueError, "not defined by the rules"):
+                    lw.diagnose(a, IDLE, rules=rules)
+            run.assert_not_called()
+
+    def test_the_general_host_still_accepts_a_script_only_label(self):
+        config = lw._Job(17, "original", (IDLE, IDLE), Plan(), {}, openings()).config
+        game = ScriptMatch(config, {1: Package(MappingSource({"ai.per": CIV_PER.encode()}),
+                                               "ai.per", civ="britons")}, idle=(2,))
+        self.assertEqual(game.report()["inputs"]["scripts"]["1"]["civ"], "britons")
+        self.assertEqual(lw._world(game).players[1].slot.civ, "")
+
+
+class ProgressCauseTests(RowCase):
+    def test_dismissing_a_unit_does_not_hide_a_stall(self):
+        for leg in lw.LEGS:
+            with self.subTest(leg=leg):
+                row = play(Contender("a", policy=dismiss), IDLE, Plan(window_s=60, stall_s=35), leg=leg)
+                self.assertNoResult(row, "unresolved", "diagnostic_window")
+                self.assertEqual(row["progress"]["state"], "stalled")
+                self.assertEqual(row["progress"]["channels"]["combat"]["count"], 0)
+                self.assertEqual(row["first_block"]["detected_tick"], 70)
+                self.assertIsNone(row["first_block"]["resumed_tick"])
+
+    def test_clearing_a_resigned_seat_is_settlement_not_combat(self):
+        row = play(Contender("a", policy=resign_late), IDLE, Plan(window_s=60, stall_s=20),
+                   systems={"endgame": {"resign": {"mode": "kill"}}})
+        self.assertEqual((row["status"], row["cause"], row["result"]["winner"]),
+                         ("finished", "resign", "idle"))
+        channels = row["progress"]["channels"]
+        self.assertEqual((channels["combat"]["count"], channels["settlement"]["count"]), (0, 2))
+        self.assertEqual(row["first_block"]["resumed_tick"], row["tick"])
+
+    def test_only_losses_with_an_attacker_are_combat(self):
+        def death(reason, source):
+            return lw._progress(dict(event="death", reason=reason, source=source))
+
+        self.assertEqual(death("combat", 9), "combat")
+        self.assertEqual(death("carrier_lost", 9), "combat")
+        for reason in ("carrier_lost", "retired", "resigned"):
+            self.assertIsNone(death(reason, 0))
+        self.assertEqual(lw._progress(dict(event="damage")), "combat")
+
+    def test_real_battle_deaths_are_still_counted(self):
+        seen = []
+        real = lw._settlement
+        with mock.patch.object(lw, "_settlement", lambda w: (seen.extend(w.events), real(w))[1]):
+            row = play(Contender("rush", strategy="rush"), IDLE, Plan(window_s=1800))
+        self.assertEqual((row["status"], row["cause"]), ("finished", "conquest"))
+        deaths = [e for e in seen if e["event"] == "death"]
+        self.assertTrue(deaths and all(e["reason"] == "combat" for e in deaths))
+        self.assertEqual(row["progress"]["channels"]["combat"]["count"],
+                         len(deaths) + sum(e["event"] == "damage" for e in seen))
+
+    def test_wonder_and_captured_site_settle_for_the_contender_in_both_seats(self):
+        wonder = {"endgame": {"wonder": {"kinds": ["house"], "hold_s": 20}}}
+        site = {"endgame": {}, "objectives": {
+            "sites": [dict(id=1, pos=[34, 34], radius=3, capture_s=1)],
+            "site_rules": dict(required=1, hold_s=5)}}
+        for cause, systems, a in (("wonder", wonder, Contender("a", strategy="balanced")),
+                                  ("objective", site, Contender("a", policy=march))):
+            for leg, seat in zip(lw.LEGS, (1, 2)):
+                with self.subTest(cause=cause, leg=leg):
+                    row = play(a, IDLE, leg=leg, systems=systems)
+                    self.assertEqual((row["status"], row["cause"]), ("finished", cause))
+                    self.assertEqual(row["result"], dict(outcome="win", winner="a", winner_seats=[seat]))
+                    self.assertGreater(row["progress"]["channels"]["settlement"]["count"], 0)
+
+
+class SupervisionTests(RowCase):
+    def test_a_timeout_keeps_the_evidence_received_so_far(self):
+        begin = time.monotonic()
+        with timed_stops() as stops:
+            row, _ = supervised(Contender("a", policy=refused_then_hangs), IDLE,
+                                Plan(window_s=300, wall_s=6, sample_s=10, stall_s=20))
+        self.assertWall(row, stops[0], time.monotonic() - begin)
+        self.assertGreaterEqual(row["wall"]["elapsed_s"], 6)
+        self.assertLess(stops[0].seconds, lw.JOIN_S)  # killed first, so no grace period
+        self.assertNoResult(row, "engine_timeout", "wall_clock")
+        self.assertEqual((row["first_rejection"]["tick"], row["first_rejection"]["item"]), (0, "knight"))
+        self.assertEqual((row["first_block"]["detected_tick"], row["first_block"]["resumed_tick"]),
+                         (40, None))
+        self.assertEqual([s["tick"] for s in row["progress"]["samples"]], [0, 24, 48])
+        self.assertEqual((row["progress"]["state"], row["wall"]["phase"], row["wall"]["worker_killed"]),
+                         ("unknown", "play", True))
+
+    def test_startup_expiry_has_its_own_cause(self):
+        def late(pipe, inbox):
+            with pipe:
+                inbox.put(("ready", None, time.monotonic() + 1000))
+
+        plan = Plan(window_s=30)
+        begin = time.monotonic()
+        with mock.patch.object(lw, "STARTUP_S", .01), timed_stops() as stops:
+            rows = [supervised(IDLE, Contender("a", policy=resign_late), plan)[0]]
+        self.assertWall(rows[0], stops[0], time.monotonic() - begin)
+        with mock.patch.object(lw, "_receive", late):
+            rows.append(supervised(IDLE, Contender("a", policy=resign_late), plan)[0])
+        for row in rows:
+            self.assertNoResult(row, "engine_error", "startup_timeout")
+            self.assertEqual((row["error"]["code"], row["error"]["phase"], row["error"]["exit_code"]),
+                             ("startup_timeout", "startup", None))
+            self.assertEqual(row["wall"]["phase"], "startup")
+
+    def test_a_worker_that_will_not_exit_cannot_hold_up_its_result(self):
+        rows = []
+        for grace in (.75, .1):
+            with self.subTest(grace=grace):
+                begin = time.monotonic()
+                with mock.patch.object(lw, "JOIN_S", grace), timed_stops() as stops:
+                    row, _ = supervised(Contender("a", policy=lingers), IDLE, Plan(window_s=5))
+                outside = time.monotonic() - begin
+                self.assertLess(outside, 60)
+                self.assertNoResult(row, "unresolved", "diagnostic_window")
+                self.assertTrue(row["reproducible"] and row["wall"]["worker_killed"])
+                self.assertIsNone(stops[0].code)
+                self.assertGreaterEqual(stops[0].seconds, grace)
+                self.assertGreaterEqual(row["wall"]["cleanup_elapsed_s"], grace)
+                self.assertWall(row, stops[0], outside)
+                rows.append(row)
+        self.assertNotEqual(rows[0]["wall"], rows[1]["wall"])
+        self.assertEqual(rows[0]["digest"], rows[1]["digest"])
+
+    def test_an_orderly_exit_is_timed_without_a_kill(self):
+        begin = time.monotonic()
+        with timed_stops() as stops:
+            row, _ = supervised(Contender("a", policy=resign_late), IDLE, Plan(window_s=60))
+        self.assertEqual((row["status"], row["cause"]), ("finished", "resign"))
+        self.assertEqual((stops[0].code, row["wall"]["worker_killed"]), (0, False))
+        self.assertLess(stops[0].seconds, lw.JOIN_S)
+        self.assertGreater(row["wall"]["cleanup_elapsed_s"], 0)
+        self.assertWall(row, stops[0], time.monotonic() - begin)
+
+    def test_a_lost_worker_keeps_its_exit_code_and_its_cleanup_time(self):
+        begin = time.monotonic()
+        with timed_stops() as stops:
+            row, _ = supervised(Contender("a", policy=vanish), IDLE, Plan(window_s=5))
+        self.assertNoResult(row, "engine_error", "worker_lost")
+        self.assertEqual((stops[0].code, row["error"]["exit_code"], row["wall"]["worker_killed"]),
+                         (7, 7, False))
+        self.assertWall(row, stops[0], time.monotonic() - begin)
+
+    def test_a_worker_keeps_its_own_exit_code_and_its_text_to_itself(self):
+        row, log = supervised(Contender("a", policy=interrupts), IDLE, Plan(window_s=5))
+        self.assertNoResult(row, "engine_error", "worker_lost")
+        self.assertEqual((row["error"]["exit_code"], row["wall"]["worker_killed"], log), (1, False, ""))
+        row, log = supervised(IDLE, Contender("a", policy=exits), Plan(window_s=5))
+        self.assertNoResult(row, "script_error", "scan")
+        self.assertEqual((row["error"]["kind"], row["error"]["seat"], log), ("PolicyError", 2, ""))
+
+    @unittest.skipUnless(hasattr(os, "fork") and Path("/proc/self/stat").exists(), "needs fork and /proc")
+    def test_descendants_of_a_lost_worker_are_stopped(self):
+        with TemporaryDirectory() as temp:
+            note = Path(temp) / "pid"
+            with mock.patch.dict(os.environ, LW_TEST_PID=str(note)), mock.patch.object(lw, "JOIN_S", 1):
+                row, _ = supervised(Contender("a", policy=orphans), IDLE, Plan(window_s=5, wall_s=60))
+            self.assertNoResult(row, "engine_error", "worker_lost")
+            self.assertEqual(row["error"]["exit_code"], 7)
+            stat = Path("/proc") / note.read_text() / "stat"
+            for _ in range(100):
+                try:
+                    if stat.read_text().rpartition(")")[2].split()[0] == "Z":
+                        break  # killed, only waiting for init to collect it
+                except OSError:
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("a descendant is still running")
+
+
+class PinnedInputTests(RowCase):
+    def test_editing_a_dependency_between_the_legs_changes_nothing(self):
+        real = lw.supervise
+        with TemporaryDirectory(prefix="PRIVATE_DIR") as temp:
+            root = Path(temp)
+            (root / "PRIVATE_entry.per").write_text('(load "PRIVATE_part")')
+            part = root / "PRIVATE_part.per"
+
+            def run(text, edit=None):
+                part.write_text(text)
+
+                def leg(job):
+                    row = real(job)
+                    if edit is not None:
+                        part.write_text(edit)
+                    return row
+                with mock.patch.object(lw, "supervise", leg):
+                    return lw.diagnose(Contender("a", package=Package(
+                        Directory(root), "PRIVATE_entry.per")), IDLE, Plan(window_s=2))
+
+            resign, wait = "(defrule (true) => (resign))", "(defrule (true) => (disable-self))"
+            edited, steady, other = run(resign, wait), run(resign), run(wait)
+        self.assertEqual([r["status"] for r in edited["games"]], ["finished"] * 2)
+        self.assertEqual(edited["digest"], steady["digest"])
+        self.assertEqual(edited["config_digest"], steady["config_digest"])
+        self.assertEqual([r["status"] for r in other["games"]], ["unresolved"] * 2)
+        self.assertNotEqual(other["config_digest"], steady["config_digest"])
+        self.assertNotIn("PRIVATE", json.dumps([edited, steady, other]))
+
+    def test_scripts_that_fail_to_load_remain_distinguishable(self):
+        reports = [lw.diagnose(script("a", text), IDLE, Plan(window_s=2))
+                   for text in ("(defrule (true) => ", "(defrule (false) => ")]
+        for report in reports:
+            for row in report["games"]:
+                self.assertNoResult(row, "script_error", "load")
+        self.assertNotEqual(*(r["config_digest"] for r in reports))
+
+    def test_a_source_that_raises_is_a_load_error_of_its_seat(self):
+        report = lw.diagnose(Contender("a", package=Package(BrokenSource(), "ai.per")), IDLE,
+                             Plan(window_s=2))
+        for row, seat in zip(report["games"], (1, 2), strict=True):
+            self.assertNoResult(row, "script_error", "load")
+            self.assertEqual((row["error"]["seat"], row["error"]["code"]), (seat, "package_read_failed"))
+        self.assertNotIn("PRIVATE", json.dumps(report))
+
+
 class ReportTests(unittest.TestCase):
     def test_statuses_are_exclusive_and_only_settlements_are_counted(self):
         rows = []
@@ -347,6 +748,30 @@ class InputCliTests(RowCase):
                         self.assertEqual(row["error"], dict(kind="ScriptError",
                                          code=f"script_{phase}_failed", phase=phase,
                                          seat=seat, tick=tick, rule=rule))
+
+    def test_rejected_arguments_quote_no_input(self):
+        def reject(*args):
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                lw.main(["--window-s", "3", *args])
+            self.assertEqual((stop.exception.code, out.getvalue()), (2, ""))
+            self.assertNotIn("PRIVATE", err.getvalue())
+            return err.getvalue()
+
+        with TemporaryDirectory(prefix="PRIVATE_DIR") as temp, \
+                mock.patch.object(lw, "supervise") as run:
+            path = Path(temp) / "PRIVATE.json"
+            path.write_text(json.dumps(dict(openings(), base="PRIVATE_BUILDING")))
+            self.assertIn("output file already exists", reject("--output", str(path)))
+            self.assertIn("openings or match settings", reject("--openings", str(path)))
+            self.assertIn("the rules", reject("--rules", str(path)))
+            self.assertIn("not defined by the rules", reject("--civ-a", "PRIVATE_CIV"))
+            self.assertIn("invalid use of --wall-s", reject("--wall-s", "PRIVATE"))
+            self.assertIn("integer seeds", reject("--seeds", "PRIVATE"))
+            reject(str(path))
+            path.write_text("PRIVATE")
+            self.assertIn("readable JSON", reject("--rules", str(path)))
+            run.assert_not_called()
 
     def test_existing_zip_missing_entry_follows_the_contender(self):
         with TemporaryDirectory() as temp:
