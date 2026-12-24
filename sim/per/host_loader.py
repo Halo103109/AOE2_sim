@@ -23,6 +23,9 @@ MAX_DEPTH = 48
 MAX_RULES = 10_000
 
 _TOKEN = re.compile(r'[^\S\n]+|;[^\n]*|"(?:[^"\n])*"|[()]|[^"\s;()]+')
+# Physical lines only. str.splitlines() also breaks at form feeds, U+2028 and
+# others, which would end a comment early and run the text after it.
+_LINE = re.compile(r"\r\n|\r|\n")
 _PATH = re.compile(r'^[^/\\:\x00-\x1f]+$')
 _IF = {"#load-if-defined", "#load-if-not-defined"}
 _LOGIC = {"and", "or", "not", "nand", "nor", "xor", "xnor"}
@@ -168,7 +171,7 @@ class _Loader:
         self.chain.append(path)
         stack, directives = [], []
         active = True
-        for number, line in enumerate(self.read(path).splitlines(), 1):
+        for number, line in enumerate(_LINE.split(self.read(path)), 1):
             where = Location(path, number)
             # A disabled branch can contain broken sample rules and unloaded files.
             # Its nested directives must still balance.

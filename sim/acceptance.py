@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -234,6 +235,23 @@ def validate(seed, seconds, mirror, workers, *, options=None, strict_mirror=Fals
                 ok=required_equal and not errors and comparison["all_match"] and (not full or all(observed.values())))
 
 
+def writable(path):
+    """Refuse an obviously unusable destination before any match. Creates nothing."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise FileExistsError("choose a new output path")
+    for parent in path.parents:
+        if parent.exists():
+            if not parent.is_dir():
+                raise NotADirectoryError(f"output parent is not a directory: {parent}")
+            if not os.access(parent, os.W_OK | os.X_OK):
+                raise PermissionError(f"output directory is not writable: {parent}")
+            return
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=17)
@@ -246,8 +264,12 @@ def main(argv=None):
     parser.add_argument("--openings", type=Path, help="a compatible combined match book")
     cli_output.options(parser)
     args = parser.parse_args(argv)
-    if args.output and args.output.exists():
-        parser.error("choose a new output path")
+    try:
+        target = cli_output.destination(args, "acceptance")
+        if target is not None:
+            writable(target)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     if args.seed < 0 or args.seconds < 1 or args.workers < 2:
         parser.error("use a nonnegative seed, a positive duration and two or more workers")
     if bool(args.rules) != bool(args.openings):
@@ -263,6 +285,8 @@ def main(argv=None):
     try:
         cli_output.emit(args, "acceptance", data)
     except (ValueError, OSError) as exc:
+        # The path can still fail after the matches. Do not lose their result.
+        print(data, flush=True)
         parser.error(str(exc))
     return 0 if result["ok"] else 1
 

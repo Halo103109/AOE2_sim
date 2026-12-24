@@ -18,6 +18,8 @@ from sim.per import host_accept
 from sim.per.host import main
 from sim.per.host_accept import accept
 from sim.per.host_probe import probe
+from sim.per.language import ScriptError, parse
+from sim.per.xs_host import _Call
 from sim.tests.test_host_vm import script
 
 # XS decides: goal 11 is written by Decide only, and only it releases the order.
@@ -27,6 +29,12 @@ PER = """
 """
 XS = "void Decide() { xsSetGoal(11, xsGetGoal(10) * 2 + 1); }"
 ROOT = Path(__file__).resolve().parents[2]
+TRAIN = "(defrule (true) => (train villager) (disable-self))"
+# str.splitlines() breaks at these as well. None of them ends a physical line.
+SEPARATORS = ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+# Expected faults of a constant initializer: division, types and float range.
+BAD_GLOBALS = ("int a = 1/0;", "int a = 1%0;", 'bool a = "x" < 1;', 'int a = -"x";',
+               "float a = 9999999999999999999999999.0*9999999999999999999999999.0;")
 
 
 class AcceptTests(TestCase):
@@ -150,6 +158,120 @@ class AcceptTests(TestCase):
         self.assertEqual((report["status"], report["ok"]), ("diverged", False))
         self.assertFalse(report["repeat"]["identical"])
 
+    def test_unlogged_register_drift_diverges_and_equal_seeds_do_not(self):
+        p = script("(defrule (true) => (generate-random-number 9999) (up-get-fact random-number 0 1))"
+                   + TRAIN)
+        same = accept(p, seconds=1, seed=5)
+        self.assertEqual((same["status"], same["repeat"]["identical"]), ("passed", True))
+        self.assertEqual(same["state"], accept(p, seconds=1, seed=5)["state"])
+        seeds = iter((1, 2))
+        with patch.object(host_accept, "probe",
+                          lambda program, **o: probe(program, **dict(o, seed=next(seeds)))):
+            report = accept(p, seconds=1)
+        self.assertEqual((report["status"], report["ok"], report["repeat"]["identical"]),
+                         ("diverged", False, False))
+
+    def test_a_transient_or_xs_only_difference_is_seen_without_quoting_state(self):
+        # The second run gets one altered private value after its first scan.
+        # The next scan overwrites goal 77, so only the chain can tell.
+        p = script("(defrule (true) => (set-goal 77 1234567)) " + PER, "int hidden = 7654321; " + XS)
+
+        def goal(state):
+            state.goals[77] = 42
+
+        def variable(state):
+            state.xs.values["hidden"] = ("int", 42, False)
+
+        for change, final_equal in ((goal, True), (variable, False)):
+            with self.subTest(change=change.__name__):
+                runs, reports = [], []
+
+                class Altered(host_accept.Evidence):
+                    def __init__(self):
+                        super().__init__()
+                        runs.append(self)
+
+                    def settled(self, tick, ai):
+                        if len(runs) == 2 and tick == 0:
+                            change(ai.state)
+                        super().settled(tick, ai)
+
+                with patch.object(host_accept, "Evidence", Altered):
+                    reports.append(accept(p, seconds=1))
+                self.assertEqual((reports[0]["status"], reports[0]["repeat"]["identical"]),
+                                 ("diverged", False))
+                self.assertNotEqual(runs[0].state_chain, runs[1].state_chain)
+                self.assertEqual(runs[0].state_final == runs[1].state_final, final_equal)
+                self.assertEqual(set(reports[0]["state"]), {"chain", "final"})
+                for value in reports[0]["state"].values():
+                    self.assertRegex(value, r"\A[0-9a-f]{64}\Z")
+                for text in ("1234567", "7654321", "hidden"):
+                    self.assertNotIn(text, json.dumps(reports[0]))
+
+    def test_expected_global_initializer_faults_are_setup_cases(self):
+        for xs in BAD_GLOBALS:
+            with self.subTest(xs=xs):
+                report = accept(script(PER, xs + XS), seed=11)
+                self.assertEqual((report["status"], report["ok"]), ("failed", False))
+                self.assertEqual(report["first_failure"], dict(
+                    stage="setup", kind="xs", tick=None, rule=None, operation="", reason="",
+                    xs_calls_in_scan=0))
+                self.assertEqual((report["inputs"]["seed"], len(report["input_digest"])), (11, 64))
+                self.assertEqual(report["scans"]["committed"], 0)
+                self.assertTrue(report["repeat"]["identical"])
+        good = accept(script(PER, "int half = 9/2; float f = 1.0/4.0; bool b = 1 < 2;"
+                             + XS.replace("* 2 + 1", "* 2 + half - 3")))
+        self.assertEqual(good["status"], "passed")
+
+    def test_unexpected_engine_errors_in_setup_stay_visible(self):
+        p = script(PER, "int a = 1; " + XS)
+        for error in (TypeError, ZeroDivisionError, RuntimeError):
+            with self.subTest(error=error.__name__), patch.object(_Call, "execute", side_effect=error("engine")):
+                with self.assertRaisesRegex(error, "engine"):
+                    accept(p)
+
+    def test_only_standard_newlines_end_a_comment(self):
+        for sep in (*SEPARATORS, " "):
+            with self.subTest(sep=ascii(sep)):
+                p = script("(defrule (true) => (do-nothing))\n; note" + sep + TRAIN + "\n")
+                report = accept(p)
+                self.assertEqual((report["inputs"]["rules"], report["status"], report["open_points"]),
+                                 (1, "inconclusive", ["no-accepted-script-order"]))
+        for end in ("\n", "\r", "\r\n"):
+            with self.subTest(end=ascii(end)):
+                report = accept(script("(defrule (true) => (do-nothing))" + end + "; note" + end + TRAIN))
+                self.assertEqual((report["inputs"]["rules"], report["status"]), (2, "passed"))
+
+    def test_errors_and_rules_keep_their_physical_line(self):
+        for end in ("\n", "\r", "\r\n"):
+            for sep in SEPARATORS:
+                with self.subTest(end=ascii(end), sep=ascii(sep)):
+                    head = "; a" + sep + "b" + end + end + "; c" + sep + "#end-if" + end
+                    self.assertEqual(script(head + TRAIN).rules[0].location.line, 4)
+                    with self.assertRaisesRegex(ScriptError, r"start:4: unexpected bare token"):
+                        script(head + "stray" + end + TRAIN)
+
+    def test_the_older_per_subset_already_reads_comments_this_way(self):
+        rule = "(defrule (true) => (train villager))"
+        for sep in (*SEPARATORS, " "):
+            self.assertEqual(len(parse(rule + "\n; note" + sep + rule + "\n").rules), 1)
+        for end in ("\n", "\r", "\r\n"):
+            self.assertEqual(len(parse(rule + end + "; note" + end + rule).rules), 2)
+
+    def test_skipped_goal_divisions_are_counted_but_keep_the_verdict(self):
+        report = accept(script("(defrule (true) => (set-goal 1 5) (up-modify-goal 1 c:/ 0))" + TRAIN),
+                        seconds=1, every=1)
+        self.assertEqual((report["status"], report["open_points"]), ("passed", []))
+        self.assertEqual((report["scans"]["committed"], report["skipped"]), (3, {"goal_divisions": 3}))
+        self.assertEqual(accept(script(PER, XS))["skipped"], {"goal_divisions": 0})
+
+    def test_a_zero_second_window_is_one_scan_and_no_teacher_evidence(self):
+        report = accept(script(PER, XS), seconds=0)
+        self.assertEqual((report["status"], report["scans"]["committed"], report["end_tick"]),
+                         ("passed", 1, 0))
+        self.assertEqual(report["completion"]["events"], [])
+        self.assertFalse(report["training_eligible"])
+
     def test_observer_leaves_the_probe_report_unchanged(self):
         options = dict(seconds=3, every=2, auto_gather=True, allow_approximate=True, between_scans=True)
         for code in (PER, PER + "(defrule (game-time >= 1) => (made-up-action))"):
@@ -207,6 +329,15 @@ class EntryTests(TestCase):
         self.assertEqual((code, report["status"], report["first_failure"]["stage"]), (1, "failed", "load"))
         self.assertIn("seat.xs", err)
         self.assertNotIn("seat.xs", json.dumps(report))
+
+    def test_global_initializer_fault_prints_a_report_with_inputs(self):
+        for xs in BAD_GLOBALS:
+            with self.subTest(xs=xs):
+                (self.root / "xs" / "seat.xs").write_text(xs + XS, encoding="utf-8")
+                code, report, err = self.call("strict")
+                self.assertEqual((code, report["status"], report["first_failure"]["stage"], err),
+                                 (1, "failed", "setup", ""))
+                self.assertEqual(report["inputs"]["seed"], 11)
 
     def test_separate_interpreters_print_the_same_report(self):
         outputs = []

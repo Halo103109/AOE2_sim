@@ -14,6 +14,7 @@ python -B -E -S -m sim.per.host isolated PACKAGE ai/start.per --per-root ai --xs
 
 - `inspect` 展开活动分支和依赖，报告摘要、操作频数、重定义次数、未绑定的操作和未解析的 XS 调用。规则编号从 0 开始，文件行号从 1 开始。它检查指令名、用途和部分参数数量，无法证明参数取值、执行顺序和引擎行为相同。
 - `isolated` 在游戏时间 0 执行寄存器、时钟和 XS。遇到外部服务、无效地址、无限跳转或未知操作时返回非零并定位首个失败点。加载器拒绝依赖逃逸、大小写重名、路径循环、损坏的条件分支和超过预算的输入。ZIP 只读取内存，不解压。
+- PER 物理行只以 CR、LF 或 CRLF 结束，`;` 注释到此为止。注释里的 `U+000B`、`U+000C`、`U+001C` 至 `U+001E`、`U+0085`、`U+2028`、`U+2029` 不换行，其后的文字仍是注释，也不影响报告的行号。真实游戏如何处理这些字符尚未标定。
 
 ## 验收入口
 
@@ -37,11 +38,18 @@ python -B -E -S -m sim.per.host diagnose PACKAGE ai/start.per --per-root ai --xs
 - 静态检查从 PER 中出现的 XS 调用出发，检查可达函数体、条件两侧、实际省略的默认参数中的调用名和参数数目。它不执行 XS，不把不可达的独立函数算成缺项，也不证明参数值或运行效果正确。公开报告只给出 PER 操作标识和规则号；放在操作位置的引号字面量显示为 `invalid-operation`。
 - `open_points` 可能包含：未执行到的静态缺项 `static-gaps`、XS 越界默认读取 `xs-default-reads`、引擎拒单 `rejected-orders`、没有脚本指令被接受 `no-accepted-script-order`、对局提前结束 `ended-early`。发令前拦截只记录在 `orders.blocked`，不影响状态。
 - `orders.sources` 按来源分列接单与拒单，`script` 是脚本直接指令，`helper` 和 `manager` 是采集辅助，其余名称与 `probe` 的前缀一致。`completion` 分列完工事件、未完工地基和仍在排队的项目。
+- XS 全局变量初始化时的除零、类型错误和浮点溢出记为 `failed`，`first_failure.stage` 为 `setup`，`kind` 为 `xs`，报告仍含 `inputs` 与 `input_digest`。解释器自身的意外异常不会改写成这类脚本失败。
+- 两遍比较包含脚本内部状态。每次扫描或采集辅助的回执入账后计算 `machine_digest`，`state.chain` 是逐次摘要链，`state.final` 是最后一次的摘要。寄存器、定时器、随机数状态或 XS 变量中途不同、随后又恢复一致，也会得到 `diverged`。报告只含摘要，不含状态原文。
+- `skipped.goal_divisions` 是已提交扫描中普通目标除零被跳过的次数。该语义见下文“除数为零”一节，不影响状态，也不列入 `open_points`。
+- `--seconds` 默认为 0，只在 tick 0 扫描一次，不推进时间，因此不会有完工。此时的 `passed` 只说明首次扫描没有已知缺项且有指令被接受。验证生产应给出足够时长并检查 `completion`。任何时长的 `training_eligible` 都是 `false`，都不构成教师资格。
+- XS 的 `%` 目前沿用 Python 的负数取余，`(0-7) % 3` 得 2，而 PER 的 `mod` 向零截断，对应结果为 -1。真实游戏的结果待标定，确认前不要依赖负操作数。
 - `scans` 和 `xs.calls` 只计已提交的扫描。失败的扫描整体回滚，其中的 XS 调用次数单列在 `first_failure.xs_calls_in_scan`。
 - 标准输出不含包路径、入口名、XS 函数名和源码，但含条件名、操作名与内容摘要，分享前仍应检查。加载错误的原文只写到标准错误。定位源码行时在本机用相同参数运行 `probe` 或 `inspect`，它们的输出会包含路径。
 - `--terrain` 选择模拟器地形，不会生成同名游戏地图。`passed` 只对这份输入和时窗有效，不代表与实机一致，也不表示可用于训练。
 
 自写用例见 `sim.tests.test_host_accept`，覆盖 PER 调用 XS、XS 决定训练、引擎扣费到完工的整条路径，以及缺失 XS、未知指令和近似操作的反例。仓库没有外部脚本，因此尚无真实脚本的验收结论。
+
+`python -m sim.acceptance` 是另一项检查，使用旧 PER 子集，不执行 XS，两者的通过不能互相替代。它在开局前拒绝已存在的输出文件、父路径不是目录或目录不可写的情况，退出码为 2。跑完后才出现的写入失败会把结果打印到标准输出，仍以 2 退出，不覆盖已有文件。
 
 ## 接入模拟器
 

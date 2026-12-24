@@ -15,6 +15,7 @@ from ..match import Match, openings
 from ..rules import digest
 from .host_catalog import Catalog
 from .host_probe import probe
+from .host_restart import machine_digest
 from .language import ScriptError, public_operation
 
 SCHEMA = "sim.per.acceptance.v1"
@@ -53,6 +54,8 @@ class Evidence:
         self.first_accepted = self.first_rejected = None
         self.scans = self.steps = self.fired = self.xs_calls = 0
         self.scan_chain = ""
+        self.state_chain, self.state_final = "", None
+        self.skipped_divisions = 0
         self.sources = {}
         self.approximations = {}
         self.foundations, self.queued = Counter(), Counter()
@@ -88,6 +91,15 @@ class Evidence:
             if source == "script":
                 self.first_accepted = self.first_accepted or first
 
+    def settled(self, tick, ai):
+        """Private script state once the receipts of a scan or labor pass are applied.
+
+        Chained, so a difference that disappears again before the end still counts.
+        """
+        self.state_final = machine_digest(ai)
+        self.state_chain = digest((self.state_chain, tick, self.state_final))
+        self.skipped_divisions = ai.state.counters["skipped-goal-division"]
+
     def closed(self, view):
         self.foundations.update(u.kind for u in view.own if not u.finished)
         self.queued.update(item for u in view.own for item in u.queue)
@@ -108,6 +120,8 @@ def _run(program, options):
         end_tick=data.get("end_tick"),
         scans=dict(committed=seen.scans, steps=seen.steps, fired=seen.fired,
                    digest=seen.scan_chain),
+        state=dict(chain=seen.state_chain, final=seen.state_final),
+        skipped=dict(goal_divisions=seen.skipped_divisions),
         xs=dict(calls=seen.xs_calls, first_tick=seen.first_xs,
                 default_reads=data.get("xs_default_reads", 0)),
         orders=dict(sources={name: {k: dict(v) for k, v in row.items()}

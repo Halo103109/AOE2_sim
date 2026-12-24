@@ -115,7 +115,8 @@ def main(args=None):
     p.add_argument("--world", action="store_true", help="include seat handlers in static inspection")
     p.add_argument("--roster", action="store_true", help="derive DE team, seat, age and cap defines")
     p.add_argument("--humans", default="", help="comma separated human seat numbers")
-    p.add_argument("--seconds", type=int, default=0)
+    p.add_argument("--seconds", type=int, default=0,
+                   help="simulated window, 0 runs the opening scan only")
     p.add_argument("--every", type=int, default=1, help="number of simulator ticks per scan")
     p.add_argument("--teams", default="1,2", help="team ids in seat order")
     p.add_argument("--terrain", default="open", help="simulator map: open, coast or islands")

@@ -1,9 +1,11 @@
 """Small portable checks. The 70-minute experiment is a separate explicit command."""
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from sim import acceptance as ac
 
@@ -52,6 +54,43 @@ class TestAcceptance(unittest.TestCase):
                     self.assertEqual(stop.exception.code, 2)
             self.assertEqual(path.read_text(encoding="utf8"), "retained")
 
+    def test_unusable_output_is_refused_before_any_match(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            plain = root / "plain"
+            plain.write_text("retained", encoding="utf8")
+            cases = [["--output", str(p)] for p in (plain, root, plain / "x.json", plain / "a" / "x.json",
+                                                   root / ("n" * 5000), root / "nul\0.json")]
+            cases.append(["--data-dir", str(plain)])
+            for flags in cases:
+                with self.subTest(args=[f[-20:] for f in flags]), redirect_stderr(StringIO()), \
+                        patch.object(ac, "validate", side_effect=AssertionError("matches started")):
+                    with self.assertRaises(SystemExit) as stop:
+                        ac.main(flags)
+                    self.assertEqual(stop.exception.code, 2)
+            with redirect_stderr(StringIO()), patch.object(ac.os, "access", return_value=False), \
+                    patch.object(ac, "validate", side_effect=AssertionError("matches started")):
+                with self.assertRaises(SystemExit):
+                    ac.main(["--output", str(root / "new" / "x.json")])
+            self.assertEqual([p.name for p in root.iterdir()], ["plain"])
+            self.assertEqual(plain.read_text(encoding="utf8"), "retained")
+
+    def test_a_late_write_failure_prints_the_result_and_overwrites_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "result.json"
+
+            def meanwhile(*args, **options):
+                target.write_text("someone else", encoding="utf8")
+                return {"ok": True, "rows": []}
+
+            out = StringIO()
+            with redirect_stdout(out), redirect_stderr(StringIO()), patch.object(ac, "validate", meanwhile):
+                with self.assertRaises(SystemExit) as stop:
+                    ac.main(["--output", str(target)])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertEqual(json.loads(out.getvalue()), {"ok": True, "rows": []})
+            self.assertEqual(target.read_text(encoding="utf8"), "someone else")
+
     def test_mirror_summary_detects_actual_account_changes(self):
         from copy import deepcopy
         rows = list(ac.matches(17, 3, False, ac.inputs()))
@@ -71,7 +110,6 @@ class TestAcceptance(unittest.TestCase):
             list(ac.pairs(rows + other[::-1]))
 
     def test_end_to_end_cli_writes_a_compact_report(self):
-        import json
         with tempfile.TemporaryDirectory() as tmp, redirect_stderr(StringIO()):
             target = Path(tmp)/"result.json"
             code = ac.main(["--summary", "--seconds", "3", "--strict-mirror", "--output", str(target)])

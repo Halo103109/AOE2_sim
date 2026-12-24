@@ -111,6 +111,8 @@ def probe(program, *, config=None, catalog=None, seat=1, seed=0, seconds=0, ever
                 # A newly born worker may not have a PER handle until the next scan.
                 actor = ai.state.memory["handles"][actor_key] if scan else actor_key
                 requests.append((tick, command, actor, order.target, order.point, reason))
+            if observer:
+                observer.settled(tick, ai)
         if tick < seconds*cfg.hz:
             world.step()
     audit(world)

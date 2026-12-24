@@ -104,13 +104,25 @@ def _convert(kind, value):
             return n
         raise ScriptError("XS integer overflow")
     if kind == "float":
-        x = unpack("<f", pack("<f", value))[0]
+        x = unpack("<f", _operate(pack, "<f", value))[0]
         if isfinite(x):
             return x
         raise ScriptError("nonfinite XS value")
     if kind == "bool":
         return bool(value)
     raise ScriptError("XS type mismatch")
+
+
+def _operate(function, *values):
+    """Apply one operator or float packing to script values. Its faults belong to the script.
+
+    Only this call is guarded. The same exception types raised anywhere else in
+    the interpreter during global setup are engine errors and must stay visible.
+    """
+    try:
+        return function(*values)
+    except (ArithmeticError, TypeError) as error:
+        raise ScriptError(str(error), kind="xs") from error
 
 
 def _index(value, low, high):
@@ -287,18 +299,18 @@ class _Call:
         if tag == "unary":
             if a == "!":
                 return not left
-            return -left if a == "-" else +left
+            return _operate(operator.neg if a == "-" else operator.pos, left)
         if a == "&&":
             return bool(left and self.expr(rest[1], local))
         if a == "||":
             return bool(left or self.expr(rest[1], local))
         right = self.expr(rest[1], local)
         if a in _TEST:
-            return _TEST[a](left, right)
+            return _operate(_TEST[a], left, right)
         if not isinstance(left, (int, float)) or not isinstance(right, (int, float)):
             raise ScriptError("non-numeric XS arithmetic")
         real = type(left) is float or type(right) is float
-        return _convert("float" if real else "int", _CALC[a](left, right))
+        return _convert("float" if real else "int", _operate(_CALC[a], left, right))
 
     def execute(self, node, local):
         self.charge()
