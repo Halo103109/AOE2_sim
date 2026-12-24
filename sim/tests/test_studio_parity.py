@@ -149,11 +149,11 @@ class Portable(unittest.TestCase):
 
 
 @asynccontextmanager
-async def server(folder, profiles):
+async def server(folder, profiles, *, module="sim.studio", scripts=()):
     # Use the same module Studio.cmd launches. An ephemeral loopback port and
     # --builtin-only keep unrelated sessions and private AI packages out of the test.
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-B", "-m", "sim.studio", "--builtin-only", "--no-browser",
+        sys.executable, "-B", "-m", module, *(scripts or ("--builtin-only",)), "--no-browser",
         "--profiles", str(profiles), "--data-dir", str(folder), cwd=folder,
         env=environment(profiles), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
@@ -169,6 +169,66 @@ async def server(folder, profiles):
                 await process.wait()
 
 
+async def compare_service(test, http, url, pairs, rows, *, rules, mechanics):
+    """Drive every form tick by tick over the page's WebSocket and compare the saved replay."""
+    async with http.get(url + "/") as r:
+        r.raise_for_status()
+        test.assertIn("studio.js", await r.text())
+    async with http.get(url + "/api/catalog") as r:
+        r.raise_for_status()
+        catalog = await r.json()
+    for mode, expected in mechanics.items():
+        test.assertEqual((catalog[mode]["rules"], catalog[mode]["mechanics"]),
+                         (rules, expected))
+    async with http.ws_connect(url + "/control", origin=url) as ws:
+        test.assertEqual((await ws.receive_json())["type"], "ready")
+        seq = 0
+
+        async def send(op, **extra):
+            nonlocal seq
+            seq += 1
+            await ws.send_json(dict(id=seq, op=op, **extra))
+            state = await ws.receive_json()
+            test.assertEqual(state.get("ack"), seq, state.get("message"))
+            test.assertNotEqual(state["type"], "error", state.get("message"))
+            return state
+
+        for cfg, job in pairs:
+            with test.subTest(case=job["id"]):
+                state = await send("load", config=cfg)
+                expected = rows[job["id"]]
+                test.assertEqual(state["meta"]["rules"], expected["result"]["fingerprint"])
+                test.assertEqual(state["meta"]["mechanics"], catalog[cfg["mode"]]["mechanics"])
+                test.assertEqual(state["meta"]["config"]["reverse"], cfg["reverse"])
+                test.assertEqual([s["team"] for s in state["frame"]["stats"]],
+                                 [s["team"] for s in cfg["seats"]])
+                state_initial = state["meta"]["initial"]
+                test.assertIsNone(state["seat"])
+                opening_frame = state["frame"]
+                limit = state["meta"]["limit"]
+                for _ in range(limit):
+                    state = await send("tick")
+                    test.assertFalse(state["status"]["error"])
+                    if state["status"]["result"]:
+                        break
+                test.assertTrue(state["status"]["result"])
+                test.assertTrue(state["saved"])
+                async with http.get(url + "/api/replays/" + state["saved"]) as r:
+                    r.raise_for_status()
+                    replay = await r.json()
+                test.assertEqual(replay["meta"]["initial"], state_initial)
+                test.assertTrue(state_initial)
+                # Compare equally scoped referee frames, not only their ticks.
+                test.assertIsNone(state["seat"])
+                test.assertEqual(replay["frames"][0], opening_frame)
+                test.assertEqual(replay["frames"][-1], state["frame"])
+                test.assertEqual(replay["frames"][0]["tick"], 0)
+                test.assertEqual(replay["frames"][-1]["tick"], expected["result"]["tick"])
+                test.assertEqual(replay["summary"]["checksum"], expected["state"])
+                for key in ("status", "winners", "players"):
+                    test.assertEqual(replay["summary"]["result"][key], expected["result"][key])
+
+
 @unittest.skipUnless(PROFILE_DIR and EXTRA, "positive parity requires verified live-v1 parent and aiohttp")
 class Joint(unittest.IsolatedAsyncioTestCase):
     async def test_real_service_batch_and_saved_replays(self):
@@ -181,58 +241,5 @@ class Joint(unittest.IsolatedAsyncioTestCase):
             rows = {r["id"]: r for r in json.loads(batch.stdout)["rows"]}
             self.assertEqual(len(rows), 4)
             async with server(d, profiles) as url, ClientSession() as http, asyncio.timeout(120):
-                async with http.get(url + "/") as r:
-                    r.raise_for_status()
-                    self.assertIn("studio.js", await r.text())
-                async with http.get(url + "/api/catalog") as r:
-                    r.raise_for_status()
-                    catalog = await r.json()
-                for mode, expected in (("match", converted.BOOK), ("arena", converted.WEAPONS)):
-                    self.assertEqual((catalog[mode]["rules"], catalog[mode]["mechanics"]),
-                                     (converted.LIVE, expected))
-                async with http.ws_connect(url + "/control", origin=url) as ws:
-                    self.assertEqual((await ws.receive_json())["type"], "ready")
-                    seq = 0
-
-                    async def send(op, **extra):
-                        nonlocal seq
-                        seq += 1
-                        await ws.send_json(dict(id=seq, op=op, **extra))
-                        state = await ws.receive_json()
-                        self.assertEqual(state.get("ack"), seq, state.get("message"))
-                        self.assertNotEqual(state["type"], "error", state.get("message"))
-                        return state
-
-                    for cfg, job in scenario_pairs():
-                        with self.subTest(case=job["id"]):
-                            state = await send("load", config=cfg)
-                            expected = rows[job["id"]]
-                            self.assertEqual(state["meta"]["rules"], expected["result"]["fingerprint"])
-                            self.assertEqual(state["meta"]["mechanics"], catalog[cfg["mode"]]["mechanics"])
-                            self.assertEqual(state["meta"]["config"]["reverse"], cfg["reverse"])
-                            self.assertEqual([s["team"] for s in state["frame"]["stats"]], [1, 1, 2])
-                            state_initial = state["meta"]["initial"]
-                            self.assertIsNone(state["seat"])
-                            opening_frame = state["frame"]
-                            limit = state["meta"]["limit"]
-                            for _ in range(limit):
-                                state = await send("tick")
-                                self.assertFalse(state["status"]["error"])
-                                if state["status"]["result"]:
-                                    break
-                            self.assertTrue(state["status"]["result"])
-                            self.assertTrue(state["saved"])
-                            async with http.get(url + "/api/replays/" + state["saved"]) as r:
-                                r.raise_for_status()
-                                replay = await r.json()
-                            self.assertEqual(replay["meta"]["initial"], state_initial)
-                            self.assertTrue(state_initial)
-                            # Compare equally scoped referee frames, not only their ticks.
-                            self.assertIsNone(state["seat"])
-                            self.assertEqual(replay["frames"][0], opening_frame)
-                            self.assertEqual(replay["frames"][-1], state["frame"])
-                            self.assertEqual(replay["frames"][0]["tick"], 0)
-                            self.assertEqual(replay["frames"][-1]["tick"], expected["result"]["tick"])
-                            self.assertEqual(replay["summary"]["checksum"], expected["state"])
-                            for key in ("status", "winners", "players"):
-                                self.assertEqual(replay["summary"]["result"][key], expected["result"][key])
+                await compare_service(self, http, url, scenario_pairs(), rows, rules=converted.LIVE,
+                                      mechanics=dict(match=converted.BOOK, arena=converted.WEAPONS))

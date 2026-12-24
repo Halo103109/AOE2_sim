@@ -131,7 +131,7 @@ def metadata_for(mode, pair, scripts):
                 provenance=TITLES[rules.fingerprint],
                 levels=[dict(kind=k, label=name, seconds=t) for k, (name, t) in DIFFICULTIES.items()],
                 scripts=[dict(kind=k, label=ai.label, approximate=ai.approximate,
-                                   gather=ai.gather, playable=ai.playable)
+                                   gather=ai.gather, playable=ai.choices(rules))
                          for k, ai in scripts.items()])
     return info
 

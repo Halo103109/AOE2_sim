@@ -9,9 +9,16 @@ import re
 from ..per.host_catalog import Catalog
 from ..per.host_controller import for_match
 from ..per.host_map import SIZES, TYPE_TAGS
-from ..per.host_scenario import load_for_match
+from ..per.host_scenario import civ_name, load_for_match
 from ..per.sources import Archive, Directory
 from .scenes import fields
+
+# Load-time symbols of the six lobby levels. The game's Standard level is named EASY in
+# scripts, at load time and in (difficulty == easy). See the table in docs/studio.md.
+DIFFICULTY_SYMBOLS = {
+    "easiest": "difficulty-easiest", "standard": "difficulty-easy", "moderate": "difficulty-moderate",
+    "hard": "difficulty-hard", "hardest": "difficulty-hardest", "extreme": "difficulty-extreme",
+}
 
 
 @dataclass(frozen=True)
@@ -28,12 +35,36 @@ class LocalAI:
     civ: str = ""
     playable: tuple = ()
 
+    @property
+    def required(self):
+        """Civilization fixed by the manifest, as a script name. Empty when the seat decides."""
+        names = {civ_name(self.civ)} if self.civ else set()
+        names.update(d.lower()[:-4] for d in self.defines if d.lower().endswith("-civ"))
+        if len(names) > 1:
+            raise ValueError(f"{self.label} 的清单指定了互相矛盾的文明：{'、'.join(sorted(names))}")
+        return next(iter(names), "")
+
+    def choices(self, rules):
+        """Civilizations a seat may use with this package. Empty means no restriction."""
+        need = self.required
+        if not need:
+            return tuple(self.playable)
+        return tuple(c for c in self.playable or sorted(rules.civilizations)
+                     if c in rules.civilizations and civ_name(c) == need)
+
+    def check_civ(self, civ):
+        """The seat is the only source of the actual civilization. Never fill it in here."""
+        need = self.required
+        if need and (not civ or civ_name(civ) != need):
+            raise ValueError(f"脚本「{self.label}」指定文明 {need}，当前席位为{civ or '通用'}。"
+                             "请在席位中明确选择该文明，不会自动代选")
+        if self.playable and civ not in self.playable:
+            raise ValueError(f"脚本「{self.label}」需要明确文明，请选择已核验特色单位和科技编号的文明")
+
     def bind(self, cfg, owner, difficulty, rules, **settings):
-        selected = (cfg.civs[owner-1] if cfg.civs else "") or self.civ
-        if self.playable and selected not in self.playable:
-            raise ValueError(f"{self.label} 需要已核验特色单位和科技编号的文明")
-        name = "standard-difficulty" if difficulty == "standard" else difficulty
-        defines = [*self.defines, "difficulty-" + name]
+        civ = cfg.civs[owner-1] if cfg.civs else ""
+        self.check_civ(civ)
+        defines = [*self.defines, DIFFICULTY_SYMBOLS[difficulty]]
         # These are declared compatibility presets. The actual map is always sim.match's.
         if not TYPE_TAGS.keys() & set(defines):
             defines.append({"open": "arabia-map", "coast": "coastal-map", "islands": "islands-map"}[cfg.terrain])
@@ -44,11 +75,11 @@ class LocalAI:
         if not any(d.endswith("-resources-start") for d in defines):
             defines.append("low-resources-start")
         script = load_for_match(self.source, self.entry, cfg, owner, defines=defines,
-                                per_root=self.per_root, xs_root=self.xs_root, civ=self.civ)
+                                per_root=self.per_root, xs_root=self.xs_root, civ=civ)
         ai = for_match(script, cfg, owner, catalog=self.catalog or Catalog(rules=rules),
                        allow_approximate=self.approximate, auto_gather=self.gather,
-                       civ=self.civ, **settings)
-        identity = dict(label=self.label, digest=script.digest, defines=sorted(script.defines),
+                       civ=civ, **settings)
+        identity = dict(label=self.label, civ=civ, digest=script.digest, defines=sorted(script.defines),
                         rules=len(script.rules), approximate=self.approximate, gather=self.gather)
         return ai, cfg.hz, identity
 
@@ -92,5 +123,8 @@ def registry(path, catalog=None, labels=()):
                     d.lower().startswith("difficulty-") for d in defs)):
                 raise ValueError("select difficulty in the lobby")
             spec["defines"] = tuple(defs)
-        scripts[key] = LocalAI(source=source, catalog=catalog, **spec)
+        script = LocalAI(source=source, catalog=catalog, **spec)
+        if script.required and not script.choices(catalog.rules):
+            raise ValueError(f"脚本「{script.label}」指定的文明 {script.required} 不在当前转换档的可用文明内")
+        scripts[key] = script
     return scripts
