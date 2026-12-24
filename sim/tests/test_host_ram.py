@@ -1,4 +1,5 @@
 """Targeted ram regression. Different fixture stats prove identity, not DAT fidelity."""
+from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from sim import Grid, Order, Rules, Slot, World
+from sim.accounting import summarize as account
 from sim.combat import damage
 from sim.economy import audit
 from sim.per import Seat
@@ -161,6 +163,46 @@ class RamTests(TestCase):
                 self.assertEqual(report["enemy_building_damage"]["actual"], hit)
                 self.assertFalse(ai.state.approximations)
                 audit(w)
+
+    def test_upgrade_moves_live_and_queued_rank_but_refunds_the_price_paid_once(self):
+        raw = profile().rules.export()
+        raw["techs"]["castle_ram"] = dict(producer="range", age=3, seconds=1, cost=[0, 0, 0, 0],
+                                          convert=["ram", "battering_ram"])
+        raw["types"]["ram"]["seconds"] = raw["types"]["battering_ram"]["seconds"] = 20
+        c = Catalog(Rules.from_dict(raw), index([("ram", 1258), ("battering_ram", 35)]))
+        ids = {k: c.ids[k] for k in ("ram", "battering_ram")}
+        self.assertEqual(ids, {"ram": 1258, "battering_ram": 35})
+        w = game(c)
+        lab, live = w.spawn(1, "range", (18.5, 12.5)), w.spawn(1, "ram", (6.5, 8.5))
+        shop, = [u.id for u in w.units.values() if u.kind == "workshop"]
+        w.observe(1)
+
+        def ranks():
+            own = [u for u in w.units.values() if u.owner == 1]
+            return (Counter(ids[u.kind] for u in own if u.kind in ids),
+                    Counter(ids[j.item] for u in own for j in u.queue if j.item in ids))
+
+        def order(*orders):
+            return [r[-1] for r in w.issue({1: orders})]
+
+        stock = w.observe(1).stock
+        self.assertEqual(order(Order(shop, "train", item="ram"), Order(lab, "research", item="castle_ram")), ["", ""])
+        paid = tuple(a - b for a, b in zip(stock, w.observe(1).stock))
+        self.assertEqual(paid, (0, 160, 75, 0))
+        self.assertEqual(ranks(), ({1258: 1}, {1258: 1}))
+        w.advance(until=2)
+        self.assertEqual(w.units[live].kind, "battering_ram")
+        self.assertEqual(ranks(), ({35: 1}, {35: 1}))
+        self.assertEqual(order(Order(shop, "cancel")), [""])
+        self.assertEqual(w.observe(1).stock, stock)
+        self.assertEqual(order(Order(shop, "cancel")), ["empty"])
+        self.assertEqual(w.observe(1).stock, stock)
+        self.assertEqual(ranks(), ({35: 1}, {}))
+        report = account(w)
+        self.assertTrue(report["reconciliation"]["ok"], report["reconciliation"]["errors"])
+        books = report["players"]["1"]["economy"]
+        self.assertEqual([(books[k]["wood"], books[k]["gold"]) for k in ("spent", "refund")], [(160, 75)] * 2)
+        self.assertEqual(books["cancellations"]["count"], 1)
 
     def test_strict_cli_per_xs_train_to_completion(self):
         # Shorten/relocate training just for a portable three-second CLI fixture.

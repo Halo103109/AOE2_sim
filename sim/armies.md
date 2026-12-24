@@ -114,7 +114,7 @@ python3 -E -S -B -m sim.armies sim/examples/armies_fortress.json --seed 5 --outp
 - `tactic`：内置战术，可选 `"charge"`、`"focus"`、`"kite"`、`"guard"`（默认 `"charge"`）。
 - `formation`：可选行军编队配置。省略或 `null` 时完全沿用默认非编队行为；支持直接写阵型名（`"line"`、`"box"`、`"column"`、`"staggered"`、`"spread"`、`"flank"`）或对象 `{"shape": "line", "spacing": 1.3}`（`shape` 默认 `"line"`，`spacing` 默认 `1.0`，须为有限正数）。启用后该席内置 `_ArmyController` 会按陆/海介质分别调用 `sim.formations.Formation` 协同行军，在抵达、接敌或需要追击交战时自动切回真实战术动作；不会覆盖手动或外接控制器。
 - `pos`：可选起始锚点，支持 `[x, y]` 或 `{"land": [x, y], "water": [x, y]}`。
-- `roster`：自动排阵的机动兵种编成，支持 `"knight:4,archer:6"`、`{"knight": 4, "archer": 6}` 或 `[["knight", 4], ["archer", 6]]`。默认自动排布保证在合法地形且互不重叠。
+- `roster`：自动排阵的机动兵种编成，支持 `"knight:4,archer:6"`、`{"knight": 4, "archer": 6}` 或 `[["knight", 4], ["archer", 6]]`。默认自动排布保证在合法地形且互不重叠，间距与自动地图尺寸按本席起始时代、文明和科技生效后的兵种半径计算；空间不足时报错。
 - `units`：显式单位/阵地列表，支持固定坐标受损军队和防御建筑：
   - `kind`：兵种或建筑名（须存在于当前规则）。
   - `pos`：固定世界坐标 `[x, y]`（随 `reverse=True` 水平镜像；包含固定世界坐标时禁止非零 `rotation`）。

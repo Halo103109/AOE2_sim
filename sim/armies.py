@@ -502,23 +502,36 @@ def _formation_metrics_from_stats(count, max_r, jitter):
     return max(half_x, half_y), step, files, depths
 
 
-def _formation_metrics(entries, rules, jitter):
+def _formation_metrics(entries, spec_of, jitter):
     if not entries:
         return 0.0, 1.1, 1, 0
-    max_r = max(rules.types[k].radius for k, _, _ in entries)
+    max_r = max(spec_of(k).radius for k, _, _ in entries)
     return _formation_metrics_from_stats(len(entries), max_r, jitter)
 
 
+def _starting_specs(seat, rules):
+    """Resolve kinds as ``World`` will spawn them, before the map (and World) exist."""
+    faction = rules.civilizations.get(seat["civ"])
+    triggers = dict(faction.on_research) if faction else {}
+    ages = sorted((t for t in rules.techs.values() if 0 < t.new_age <= seat["age"]),
+                  key=lambda t: (t.new_age, t.name))
+    techs = [t.name for t in ages if t.upgrades or t.changes or t.effects or t.rates
+             or t.supplies or t.name in triggers]
+    types, _, _, _, aliases, _ = rules.profile(seat["civ"], (*techs, *seat["techs"]))
+    return lambda kind: types[aliases.get(kind, kind)]
+
+
 def _seat_medium_stats(seat, rules):
+    spec_of = _starting_specs(seat, rules)
     counts = {"land": 0, "water": 0}
     max_r = {"land": 0.0, "water": 0.0}
     for kind, count in seat["roster"]:
-        spec = rules.types[kind]
+        spec = spec_of(kind)
         counts[spec.medium] += count
         max_r[spec.medium] = max(max_r[spec.medium], spec.radius)
     for u in seat["units"]:
         if u["pos"] is None and u["offset"] is None:
-            spec = rules.types[u["kind"]]
+            spec = spec_of(u["kind"])
             counts[spec.medium] += u["count"]
             max_r[spec.medium] = max(max_r[spec.medium], spec.radius)
     return counts, max_r
@@ -787,12 +800,15 @@ def _overlaps_mobile(pos, radius, placed_mobile):
     return False
 
 
-def _place_formation(grid0, seat_id, entries, anchor, facing0, rules, jitter, rng, placed_mobile, blocked_tiles):
-    """Place mobile units around anchor in canonical frame with exact mirror symmetry and no overlap."""
+def _place_formation(grid0, seat_id, entries, anchor, facing0, spec_of, jitter, rng, placed_mobile, blocked_tiles):
+    """Place mobile units around anchor in canonical frame with exact mirror symmetry and no overlap.
+
+    ``spec_of`` resolves a requested kind to the seat's effective (upgraded) definition.
+    """
     if not entries:
         return []
     W = grid0.width
-    _, step, files, depths = _formation_metrics(entries, rules, jitter)
+    _, step, files, depths = _formation_metrics(entries, spec_of, jitter)
     ax, ay = anchor
     results = []
     local_placed = list(placed_mobile)
@@ -808,7 +824,7 @@ def _place_formation(grid0, seat_id, entries, anchor, facing0, rules, jitter, rn
         return not _overlaps_mobile(pt, radius, local_placed)
 
     for idx, (kind, hp, garrison) in enumerate(entries):
-        spec = rules.types[kind]
+        spec = spec_of(kind)
         medium = spec.medium
         depth, member = divmod(idx, files)
         size = min(files, len(entries) - depth * files)
@@ -1341,14 +1357,14 @@ def _setup_internal(
         f0 = facing0_by_id[sid]
         player = w.players[sid]
         p_types = player.types
+        spec_of = lambda kind, player=player: player.types[player.aliases.get(kind, kind)]
         rng = w.rng(f"formation:{sid}")
         for medium in _MEDIA:
             entries = q[medium]
             if not entries:
                 continue
             for kind, hp, _ in entries:
-                resolved_kind = player.aliases.get(kind, kind)
-                spec = p_types[resolved_kind]
+                spec = spec_of(kind)
                 if hp is not None and not 0 < hp <= spec.hp:
                     raise ValueError(f"invalid hp {hp} for {kind!r} (max {spec.hp})")
             formed = _place_formation(
@@ -1357,7 +1373,7 @@ def _setup_internal(
                 entries,
                 anchors0[sid][medium],
                 f0,
-                rules,
+                spec_of,
                 parsed["jitter"],
                 rng,
                 placed_mobile,
