@@ -30,7 +30,7 @@ python -E -S -B -m sim match --teams 1,1,2 --strategies rush,balanced,boom --ter
 
 ## 驻军、增益与科技
 
-`volley.weapons` 以武器名为键。基础箭数 `base` 默认取单位规则的 `shots`。额外箭数为驻军总权重整除 `every`，上限 `max_extra`。二者都要给出。未设 `weights` 时真实驻军各计 1，设了权重表则未列明的种类计 0。匿名驻军按 `anonymous` 计数。已经离开、死亡或只是场外待命的单位不增加箭数。这只处理同一拍齐射。连续喷火、不同子弹伤害、多段延迟仍要分别建模。
+`volley.weapons` 以武器名为键。基础箭数 `base` 默认取单位规则的 `shots`。额外箭数为驻军总权重整除 `every`，上限 `max_extra`。二者都要给出。未设 `weights` 时真实驻军各计 1，设了权重表则未列明的种类计 0。匿名驻军按 `anonymous` 计数。已经离开、死亡或只是场外待命的单位不增加箭数。未列入 `volley.weapons` 的武器沿用默认式：`shots` 加匿名或真实驻军数整除 2，不区分近战与远程。内置参考规则的冲车容量为 0，不会触发。自定义规则若允许冲车驻军，每 2 名驻军会多结算一次完整撞击；可用 `"volley": {"weapons": {"ram": {"every": 1, "max_extra": 0}}}` 关闭。驻军冲车的真实伤害公式没有实机校准，这里不主张哪种数值正确。这只处理同一拍齐射。连续喷火、不同子弹伤害、多段延迟仍要分别建模。
 
 `auras.effects` 是一个列表，每项要求 `name`、`source`、`targets` 和 `radius`。按每拍开始时的位置计算，跨界效果从下拍生效。驻军、未完工和死亡的施加者不产生光环，已射出的弹体保留发射状态。
 
@@ -67,6 +67,6 @@ print(summary["incomplete"])
 ```
 
 - `fire` 按轮计，`launch` 按弹计。一个穿透弹可以对应多个 `impact`，以自己的 `flight_end` 结束。某一拍内接触的时间为 `tick - 1 + fraction`，除以 Hz 后换算为秒。
-- `impact.damage`、`splash` 和汇总中的 `reported_*` 是结算前提议伤害。实际伤害看 `damage` 事件，包含近战和致死截断。目标没被直接命中时可能产生 `miss` 并波及其他单位。
+- `impact.damage`、`splash` 和汇总中的 `reported_*` 是结算前提议伤害。实际伤害看 `damage` 事件，包含近战和致死截断，配置了范围武器（`battlefield.weapons`）或移动弹体（`projectiles`）时其 `splash` 字段区分直接命中（含拦截与穿透）和范围波及。目标没被直接命中时可能产生 `miss` 并波及其他单位。
 - 未飞完时结束对局属于可见的截断。检查 `unfinished`、`incomplete` 和具体问题，避免把在途弹都计作失手。若需要玩家视角，禁止把裁判日志交给策略。
 - [压力测试](combat_load.py)只测合成负载，席位数可取 2 到 8。加 `--memory` 使用 tracemalloc 单测 Python 分配峰值，耗时显著增加。它不会重置调用方已经启用的进程级峰值。

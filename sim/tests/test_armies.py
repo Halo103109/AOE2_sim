@@ -10,7 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from sim import Order, Rules, World
+from sim import Order, Rules, World, armies
 from sim.armies import load, main, play, series, setup
 from sim.run import run
 
@@ -203,6 +203,64 @@ class ArmiesTests(unittest.TestCase):
                     self.assertAlmostEqual(p[0] + q[0], width)
                     self.assertAlmostEqual(p[1], q[1])
             self.assertEqual(lcopy, rcopy)
+
+    def test_auto_layout_reserves_upgraded_radius_and_mirrors(self):
+        raw = Rules.load().export()
+        raw["types"]["battering_ram"] = dict(raw["types"]["ram"], radius=0.9)
+        raw["techs"]["up"] = dict(producer="workshop", age=3, seconds=1, cost=[1, 0, 0, 0],
+                                  convert=["ram", "battering_ram"])
+        rules = Rules.from_dict(raw)
+
+        def build(techs, *, reverse=False, side=None, **options):
+            seats = [dict(id=1, age=3, techs=techs, **(side or {"roster": {"ram": 4}})),
+                     dict(id=2, age=3, roster={"ram": 1})]
+            return setup(dict(seats=seats, **options), rules=rules, reverse=reverse)[0]
+
+        def closest(w):
+            own = [u for u in w.units.values() if u.owner == 1]
+            return min(hypot(a.x - b.x, a.y - b.y) for i, a in enumerate(own) for b in own[:i])
+
+        for options in ({}, {"jitter": 0.3}, {"map": {"terrain": "custom", "rows": ["." * 24] * 18}}):
+            for units in ({"roster": {"ram": 4}}, {"units": [{"kind": "ram", "count": 4}]},
+                          {"roster": {"ram": 3}, "units": [{"kind": "ram", "offset": [0, 0]}]}):
+                with self.subTest(options=options, units=units):
+                    left = build(["up"], side=units, **options)
+                    right = build(["up"], side=units, reverse=True, **options)
+                    for w in (left, right):
+                        self.assertEqual({u.kind for u in w.units.values() if u.owner == 1}, {"battering_ram"})
+                        _assert_no_overlap(self, w)
+                        self.assertGreaterEqual(closest(w), 1.8 - 1e-9)
+                    self.assertEqual([(left.grid.width - u.x, u.y) for u in left.units.values()],
+                                     [u.pos for u in right.units.values()])
+        # The small rank keeps its previous 1.1-tile layout.
+        plain = build([])
+        self.assertAlmostEqual(closest(plain), 1.1)
+        _assert_no_overlap(self, plain)
+        # Explicit coordinates are never moved to make room: they are still refused.
+        fixed = {"units": [{"kind": "ram", "pos": [6.5, 6.5]}, {"kind": "ram", "pos": [7.6, 6.5]}]}
+        build([], side=fixed)
+        with self.assertRaisesRegex(ValueError, "overlapping unit position"):
+            build(["up"], side=fixed)
+        # A map without room for the upgraded size is refused instead of overlapping.
+        tight = {"map": {"terrain": "custom", "rows": ["." * 8] * 2}}
+        with self.assertRaisesRegex(ValueError, "without overlap"):
+            build(["up"], side={"roster": {"ram": 9}}, **tight)
+
+    def test_layout_specs_match_the_spawned_world(self):
+        raw = Rules.load().export()
+        raw["types"]["battering_ram"] = dict(raw["types"]["ram"], radius=0.9)
+        raw["techs"]["age_ram"] = dict(producer="town_center", age=2, seconds=1, cost=[1, 0, 0, 0], new_age=3,
+                                       convert=["ram", "battering_ram"])
+        raw["civilizations"] = {"swap": {"replacements": {"knight": "scout"}}}
+        rules = Rules.from_dict(raw)
+        for age, civ, techs in ((2, "", []), (3, "", ["forging"]), (3, "swap", []), (4, "swap", ["scale"])):
+            with self.subTest(age=age, civ=civ, techs=techs):
+                seat = dict(id=1, age=age, civ=civ, techs=techs, roster={"ram": 2, "knight": 2})
+                w, _ = setup(dict(seats=[seat, dict(id=2, roster={"scout": 1})]), rules=rules)
+                spec_of, player = armies._starting_specs(seat, rules), w.players[1]
+                for kind in rules.types:
+                    self.assertEqual(spec_of(kind), player.types[player.aliases.get(kind, kind)])
+                _assert_no_overlap(self, w)
 
     def test_timeout_behavior(self):
         cfg = {

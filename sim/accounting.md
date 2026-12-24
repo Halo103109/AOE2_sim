@@ -39,7 +39,11 @@ json.dumps(report, allow_nan=False)
 3. **HP 分组、实际伤害与 Overkill**：
    - `hp` 按总计、`units`/`buildings`、`by_group` 与 `by_kind` 输出剩余 HP、最大 HP 与剩余资源价值。
    - `damage_dealt` / `damage_taken` 严格区分实际伤害 `actual`、溢出伤害 `overkill` 与原始伤害 `raw`，按 `units`/`buildings`、具体建筑（如 `town_center`、`castle`）、具体兵种（如 `ram`）、受害兵种与受害分组（如 `cavalry`、`building`）统计。
-   - 兼容共用 `"damage"` 事件的溅射模式（同拍次要目标、显式 `splash=True` 或多命中列表 `hits`/`targets`），单独汇总 `splash` 与 `friendly_fire`；启用 `relations` 时按事件流中的 `pact_began`/`pact_ended` 还原发生当拍的同盟关系判定友伤与友杀。
+   - 配置了范围武器（`battlefield.weapons`）或移动弹体（`projectiles`）时，引擎的 `damage` 事件以布尔字段 `splash` 写明来源：直接命中、拦截和穿透为 `false`，范围波及为 `true`。对账优先采用该字段，数值取实际扣血 `actual`，不取 `impact` 中的结算前提议伤害。
+   - 两者都未配置时只有对原目标的直接命中，事件不带该字段，格式与旧版一致，原推断结果正确。
+   - 没有该字段的旧事件沿用原推断（同拍次要目标，或多命中列表 `hits`/`targets`）。移动弹体的实际接触拍可能不同于 `fire.impact`，因此旧事件的 `splash` 子项可能漏记或误记，报告不会补造缺失的来源；总伤害、溢出和击杀不受影响。
+   - 单独汇总 `splash` 与 `friendly_fire`；启用 `relations` 时按事件流中的 `pact_began`/`pact_ended` 还原发生当拍的同盟关系判定友伤与友杀。
+   - `deaths.loss_cost` / `loss_value` 是**终局替换价值**：阵亡数量乘以该席终局规则（含后续科技）下的单价，不是历史支付。之后研究降价科技会改变同一次阵亡的估值。历史实际投入与退款看 `economy.spent`、`economy.refund` 和 `economy.net_spent`，它们按付款与退款当时的金额记账，不随后续科技重算。
 4. **载具与驻军**：
    - 跟踪 `boarded`/`unloaded`、`currently_inside`、沉船或被毁载具导致的 `carrier_lost` 伤亡及对应载具记录，并校验 `capacity_used`。
 5. **闲置与卡阻（未知项明示）**：

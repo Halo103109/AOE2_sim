@@ -225,14 +225,14 @@ class Projectiles:
         hit = Shot(w.tick, shot.source, shot.owner, shot.kind, uid or shot.target,
                    amount, point, -1)
         if uid is not None:
-            due[uid].append(hit)
+            due[uid].append((hit, False))
         extras = ()
         weapon = w.battlefield.weapons.get(shot.kind) if w.battlefield else None
         if weapon:
             extras = w.battlefield.splash(w, hit, attacker=shot.attacker,
                                            position=lambda unit: self._position(unit, part))
             for other in extras:
-                due[other.target].append(other)
+                due[other.target].append((other, True))
         result = 'hit' if uid == shot.target else 'indirect' if uid or extras else 'miss'
         self.impacts.append(dict(point=point, owner=shot.owner, result=result,
                                  radius=weapon.radius if weapon else 0))
