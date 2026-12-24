@@ -6,21 +6,16 @@ length of prefix. The file has only plain data. Scripts, rules, schedules and
 catalogs always come from the fresh ScriptMatch supplied by the operator.
 
 State layouts have no compatibility promise. A snapshot therefore names the
-simulator sources that wrote it and is refused by any other version. Keep a
-host_restart record when a match must outlive an update.
+simulator sources that wrote it and is refused by any other version. A process
+whose installed sources were updated can go on playing, but not save or load
+snapshots. Keep a host_restart record when a match must outlive an update.
 """
 from __future__ import annotations
-
-from functools import lru_cache
-from hashlib import sha256
-from importlib.resources import files
-import os
-from pathlib import Path
 
 from .. import (aid, arrival, attack_clock, auras, battlefield, civilizations, construction, endgame,
                 exchange, fortifications, growth, harvest, incoming, islands, livestock, map as maps,
                 model, objectives, passage, posture, projectiles, relations, settlement, shelter,
-                systems, volley)
+                startup, systems, volley)
 from ..rules import Spec, Tech
 from ..session import codec, graph
 from ..session.codec import ReplayError, keys, require
@@ -31,7 +26,7 @@ from .bindings import Seat
 from .host_accounting import Journal
 from .host_controller import HostController
 from .host_match import ScriptMatch, _hold, _Policy
-from .host_restart import _tree, machine_digest
+from .host_restart import _tree, machine_digest, publish
 from .host_trace import Trace
 from .host_vm import Machine, State
 from .language import ScriptError
@@ -49,18 +44,12 @@ _SESSION = {"world": "_world", "views": "_views", "log": "_log", "count": "_coun
             "batches": "_batches", "native": "_native", "policies": "_policies"}
 
 
-@lru_cache(maxsize=1)
 def engine_digest():
-    """Identify the installed simulator sources, independent of path and line endings."""
-    root = files(__package__.partition(".")[0])
-    result = sha256()
-    for folder in ("", "native", "per", "session"):
-        base = root.joinpath(folder) if folder else root
-        for item in sorted(base.iterdir(), key=lambda p: p.name) if base.is_dir() else ():
-            if item.name.endswith(".py"):
-                raw = item.read_bytes().replace(b"\r\n", b"\n")
-                result.update(f"{folder}/{item.name}:{len(raw)}\n".encode()+raw)
-    return result.hexdigest()
+    """The version this process runs, provided that it is still the installed one."""
+    require(startup.ENGINE is not None, "simulator sources could not be identified at startup")
+    require(startup.installed() == startup.ENGINE,
+            "simulator sources changed since this process started; snapshots need a new process")
+    return startup.ENGINE
 
 
 def _inputs(match):
@@ -111,10 +100,7 @@ def save(match, path):
     """
     body = payload(match)
     raw = codec.document(body, match._limits)
-    # Set creation mode atomically. chmod after open would expose hidden state
-    # during the write; "xb" also supplies exclusive create/no overwrite.
-    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
-        stream.write(raw)
+    publish(path, raw, mode=0o600)
     return codec.digest(body)
 
 

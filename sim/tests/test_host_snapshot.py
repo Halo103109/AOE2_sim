@@ -10,6 +10,7 @@ Run this module directly to time both formats for a growing prefix:
 from collections import Counter, deque
 from copy import deepcopy
 from dataclasses import asdict
+import errno
 from fractions import Fraction
 import json
 import os
@@ -24,13 +25,14 @@ from time import perf_counter
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
+from sim import startup
 from sim.match import Match, openings
 from sim.model import Order, Unit
 from sim.per import host_restart, host_snapshot
 from sim.per.host_match import Package, Schedule, ScriptMatch, _Policy
 from sim.per.host_vm import Machine
 from sim.per.sources import MappingSource
-from sim.session import ReplayError, Session, codec, graph
+from sim.session import Limits, ReplayError, Session, codec, graph
 from sim.systems import SYSTEMS
 from sim.tests import test_host_process_restart as restart
 from sim.world import World
@@ -286,6 +288,38 @@ class SnapshotTests(TestCase):
         with self.assertRaisesRegex(ValueError, "fresh"):
             host_snapshot.loads(self.match, self.raw)
 
+    def test_unidentified_or_changed_sources_are_refused(self):
+        self.assertEqual(startup.installed(), startup.ENGINE)
+        with patch.object(startup, "files", side_effect=OSError("unreadable")):
+            self.assertIsNone(startup.installed())
+        for started, installed, reason in (("0"*64, startup.ENGINE, "sources changed"),
+                                           (startup.ENGINE, None, "sources changed"),
+                                           (None, None, "could not be identified")):
+            with self.subTest(reason=reason, installed=installed), patch.object(startup, "ENGINE", started), \
+                    patch.object(startup, "installed", return_value=installed), TemporaryDirectory() as folder:
+                self.refuse(self.raw, reason)
+                with self.assertRaisesRegex(ReplayError, reason):
+                    host_snapshot.save(self.match, Path(folder) / "match.json")
+                self.assertEqual(os.listdir(folder), [])
+
+    def test_limits_come_from_the_template(self):
+        """Budgets are local. They are not part of the input identity."""
+        small = make(limits=Limits(ticks=40))
+        for name, copy in (("snapshot", host_snapshot.loads(small, self.raw)),
+                           ("restart", host_restart.loads(small, host_restart.dumps(self.match)))):
+            with self.subTest(format=name):
+                self.assertEqual(evidence(copy), evidence(self.match))
+                with self.assertRaisesRegex(ValueError, "tick budget exceeded"):
+                    copy.run(END)
+                expected = self.match.fork()
+                self.assertEqual(follow(copy, 40), follow(expected, 40))
+                before = evidence(copy)
+                with self.assertRaisesRegex(ReplayError, "step budget exceeded"):
+                    copy.step()
+                self.assertEqual(evidence(copy), before)
+                expected.run(END)
+        self.refuse(self.raw, "exceeds the session budget", template=make(limits=Limits(ticks=SPLIT-1)))
+
     def test_truncated_snapshots_are_refused(self):
         size = len(self.raw)
         with patch.object(graph, "load") as read:
@@ -355,6 +389,98 @@ class SnapshotTests(TestCase):
                 host_snapshot.save(self.match, path)
             copy = host_snapshot.load(self.template, path, expected=signature)
         self.assertEqual(evidence(copy), evidence(self.match))
+
+
+class SnapshotPublishTests(TestCase):
+    """Saving creates a complete file or nothing."""
+    module = host_snapshot
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = make()
+        cls.match = cls.root.fork()
+        cls.match.run(4)
+
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.path = self.folder / "match.json"
+        # Files of other calls or programs, also with a similar name.
+        self.others = {"notes.txt": b"notes", ".sim-0.tmp": b"another call"}
+        for name, raw in self.others.items():
+            (self.folder / name).write_bytes(raw)
+
+    def files(self):
+        return {p.name: p.read_bytes() for p in self.folder.iterdir()}
+
+    def test_a_full_disk_leaves_nothing_and_the_same_path_can_be_retried(self):
+        partial = []
+
+        def full(path, *args, **options):
+            stream = open(path, *args, **options)
+            write = stream.write
+
+            class Full:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    stream.close()
+
+                def write(self, raw):
+                    write(raw[:100])
+                    stream.flush()
+                    partial.append((Path(path).parent, Path(path).stat()))
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            return Full()
+
+        with patch.object(host_restart, "open", full, create=True):
+            with self.assertRaises(OSError) as caught:
+                self.module.save(self.match, self.path)
+        self.assertEqual(caught.exception.errno, errno.ENOSPC)
+        folder, status = partial.pop()
+        self.assertEqual((folder, status.st_size), (self.folder, 100))
+        if os.name == "posix" and self.module is host_snapshot:
+            self.assertEqual(stat.S_IMODE(status.st_mode) & 0o077, 0)
+        self.assertEqual(self.files(), self.others)
+        signature = self.module.save(self.match, self.path)
+        self.assertEqual(evidence(self.module.load(self.root, self.path, expected=signature)),
+                         evidence(self.match))
+        self.assertEqual(self.files(), self.others | {"match.json": self.module.dumps(self.match)})
+
+    def test_late_failures_leave_nothing(self):
+        for name in ("fsync", "link"):
+            with patch.object(host_restart.os, name, side_effect=OSError(errno.EIO, name)):
+                with self.assertRaisesRegex(OSError, name):
+                    self.module.save(self.match, self.path)
+            self.assertEqual(self.files(), self.others)
+
+    def test_an_existing_name_is_never_replaced(self):
+        link = os.link
+
+        def race(source, target):
+            Path(target).write_bytes(b"first")
+            link(source, target)
+
+        # Another writer takes the name after this call has written its data.
+        with patch.object(host_restart.os, "link", race), self.assertRaises(FileExistsError):
+            self.module.save(self.match, self.path)
+        with self.assertRaises(FileExistsError):
+            self.module.save(self.match, self.path)
+        self.assertEqual(self.files(), self.others | {"match.json": b"first"})
+
+    @skipUnless(os.name == "posix", "POSIX symbolic links")
+    def test_a_dangling_link_is_not_followed(self):
+        self.path.symlink_to(self.folder / "elsewhere.json")
+        with self.assertRaises(FileExistsError):
+            self.module.save(self.match, self.path)
+        self.assertTrue(self.path.is_symlink())
+        self.assertFalse((self.folder / "elsewhere.json").exists())
+
+
+class RestartPublishTests(SnapshotPublishTests):
+    module = host_restart
 
 
 class _Processes(list):

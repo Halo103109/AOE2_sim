@@ -7,9 +7,12 @@ are stored. Re-execution is checked against the world and each interpreter.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import asdict, is_dataclass
 from hashlib import sha256
+import os
 from pathlib import Path
+from secrets import token_hex
 
 from ..rules import integer
 from ..session import codec
@@ -59,12 +62,35 @@ def dumps(match):
     return codec.document(payload(match), match._limits)
 
 
+def publish(path, raw, *, mode=0o666):
+    """Create a complete file or none, without replacing an existing name.
+
+    A hard link is atomic and fails if the name is taken. There is no fallback
+    for file systems without hard links. A killed process can leave its
+    temporary file behind, but never a partial file at the requested path.
+    """
+    path = Path(path)
+    temporary = path.parent / f".sim-{token_hex(16)}.tmp"
+    # Set creation mode atomically. chmod after open would expose hidden state
+    # during the write.
+    stream = open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, mode))
+    try:
+        with stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        # Only this call's own file. A failed cleanup must not hide the outcome.
+        with suppress(OSError):
+            os.unlink(temporary)
+
+
 def save(match, path):
     """Create a local record, refusing to overwrite any existing file."""
     body = payload(match)
     raw = codec.document(body, match._limits)
-    with Path(path).open("xb") as stream:
-        stream.write(raw)
+    publish(path, raw)
     return codec.digest(body)
 
 
