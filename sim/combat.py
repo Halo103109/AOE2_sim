@@ -467,7 +467,7 @@ def resolve(w):
         else:
             if not isinstance(bf, Battlefield):
                 bf = None
-    due = defaultdict(list)
+    due = defaultdict(list)  # target id -> [(hit, splash)], resolved this tick only
     pending = []
     systems = getattr(w, "systems", None)
     missiles = systems.projectiles if systems else None
@@ -485,21 +485,26 @@ def resolve(w):
                 (shot.radius >= 0 and hypot(target.x-shot.aim[0], target.y-shot.aim[1]) > shot.radius)):
             w.event("miss", shot.source, target=shot.target)
         else:
-            due[target.id].append(shot)
+            due[target.id].append((shot, False))
         if bf is not None:
             for extra in bf.splash(w, shot, attacker=getattr(shot, "attacker", None)):
-                due[extra.target].append(extra)
+                due[extra.target].append((extra, True))
     w.shots = pending
     fallen = []
+    # Without area damage or moving missiles every hit is the fired target's own.
+    # Keep that event log, and archives verified against it, byte for byte.
+    classify = bool(bf is not None and bf.weapons
+                    or missiles and (missiles.weapons or missiles.default))
     for key, hits in due.items():
         victim = w.units[key]
-        for hit in hits:
+        for hit, splash in hits:
             actual = min(victim.hp, hit.damage)
             victim.hp -= actual
             if actual and systems and systems.incoming and systems.incoming.threat_mode:
                 systems.incoming.damage(w, hit, victim)
             w.event("damage", hit.source, target=key, damage=actual, weapon=hit.kind,
-                    overkill=hit.damage-actual, hp=victim.hp)
+                    overkill=hit.damage-actual, hp=victim.hp,
+                    **({"splash": splash} if classify else {}))
             if actual and victim.hp == 0:
                 fallen.append((victim, hit.source))
     for victim, source in fallen:

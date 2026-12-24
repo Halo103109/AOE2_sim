@@ -60,7 +60,7 @@ assert report == summarize(w, samples=sampler.export())
 
 ## 边界条件处理
 
-- **溅射与友伤**：兼容 `sim/battlefield.py` 的范围溅射、显式 `splash` / `hits` / `targets` 载荷以及 `on_miss="splash"`（原目标躲出 `shot.radius` 触发 `miss` 后仍被溅射命中时，按 `fire.shots - miss` 预算识别为 `splash` 而非 `direct`）。友伤与敌伤严格分离；启用 `relations` 模块时按事件流中的 `pact_began` / `pact_ended` 还原发生当拍的同盟/休战关系。
+- **溅射与友伤**：优先读取引擎 `damage.splash` 布尔值区分直接命中与溅射，与[赛后对账](accounting.md)口径相同。以下推断只用于没有该字段的事件：未配置范围武器与移动弹体时只有直接命中，结果正确；启用移动弹体的旧版事件可能分错直接与溅射，总量不变。兼容 `sim/battlefield.py` 的范围溅射、显式 `splash` / `hits` / `targets` 载荷以及 `on_miss="splash"`（原目标躲出 `shot.radius` 触发 `miss` 后仍被溅射命中时，按 `fire.shots - miss` 预算识别为 `splash` 而非 `direct`）。友伤与敌伤严格分离；启用 `relations` 模块时按事件流中的 `pact_began` / `pact_ended` 还原发生当拍的同盟/休战关系。
 - **消失目标与死后弹道**：目标飞行中驻扎/阵亡导致的 `miss` 记入 `vanished_target_misses.miss_on_vanished_target`；地基被 `cancel_build`（`build_cancelled`）或玩家投降清理（`removed`）不会产生幽灵报错；发射者在弹道飞行中阵亡后落地的命中与击杀仍通过事件注册表归属原席位，不退化为未知来源。
 - **非连续席位与非 1v1 聚合**：`players` 使用字符串席位 ID 为键；`teams` 按 `team:<id>` 与独立席位 `solo:<id>` 聚合，支持 2v1、混战 FFA 与 8 人 4v4。多名同队盟友的建筑共同协助击杀同一敌方单位时，队伍层的 `assisted_enemy` 按受害者 ID 去重，不重复计数。
 - **起始科技**：`_initial_techs` 与 `World.__init__` 一致：只计入有效果或被文明 `on_research` 触发的升代科技，再加 `Slot.techs`。回放结束时把重演出的科技序列与各席 `Player.techs` 逐一比对，不一致记为 `errors` 中的 `techs_mismatch`。
