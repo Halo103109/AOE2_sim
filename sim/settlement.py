@@ -76,6 +76,9 @@ def _gather_capacity(spec, unit_spec, role, kind, medium, *, civ="", techs=()):
 
 
 class Governor:
+    # Loaded workers this policy took off a stalled trip to reopen a drop-off.
+    carriers = frozenset()
+
     def __init__(self, terrain, rules, book, name, home, opponents, cap, facing=1):
         self.facing = facing
         self.grid = Grid(terrain)
@@ -489,9 +492,131 @@ class Decisions:
                         stack.append(nb)
         return total
 
+    def halted(self, u):
+        """A load that can only wait for a drop-off. An unfinished trip keeps working."""
+        node = self.known.get(u.order.target) if u.order.verb == "gather" else None
+        if u.order.verb == "gather" and node is None:
+            return u.cargo >= self.types[u.kind].capacity
+        if node is None or not node[3] or node[1] != u.cargo_kind:
+            return True
+        sources = getattr(self.gov, "harvest_sources", {})
+        name = dict(getattr(self.view, "harvest_sources", ()) or ()).get(node[0]) if sources else None
+        capacity = _gather_capacity(
+            sources.get(name) if name is not None else None, self.types[u.kind], u.kind,
+            node[1], node[4], civ=self.view.civ, techs=self.view.techs,
+        )
+        return capacity is None or u.cargo >= capacity
+
+    def restore(self, available, *, last=False):
+        """Reopen a drop-off once full loads have nowhere to go. True if a builder was committed.
+
+        Ordinary builders come first. Only when there is none may a worker with a stalled
+        load do it, keeping the load. Without a legal, affordable building nothing changes.
+        While ordinary builders exist, their normal plan also goes first (``last`` is the
+        call after it), unless the loads that pay for drop-offs are themselves stalled.
+        """
+        gov, view = self.gov, self.view
+        if gov.carriers:
+            gov.carriers &= {u.id for u in view.own if u.cargo}
+        depots = [u for u in view.own
+                  if self.types[u.kind].accepts and self.types[u.kind].medium == "land"]
+        served = {kind for u in depots if u.finished for kind in self.types[u.kind].accepts}
+        loads, stalled = Counter(), []
+        for u in self.workers:
+            kind = u.cargo_kind if u.cargo else (
+                self.known[u.order.target][1]
+                if u.order.verb == "gather" and u.order.target in self.known else "")
+            if not kind or kind in served:
+                continue
+            loads[kind] += 1
+            if u.cargo and u.id not in self.sent and self.halted(u):
+                stalled.append(u)
+        if not stalled:
+            return False
+        crew = available or stalled
+        walking = any(u.id in gov.carriers and u.order.verb == "move" for u in available)
+        defer = bool(available) and not walking and not last
+
+        def commit(u):
+            if u.cargo:
+                gov.carriers |= {u.id}
+
+        # A paid foundation is the remedy already. Resume it if its builder was lost.
+        working = {u.order.target for u in view.own if u.order.verb == "finish"}
+        for f in depots:
+            spec = self.types[f.kind]
+            if f.finished or not any(kind in loads for kind in spec.accepts):
+                continue
+            if f.id not in working:
+                if defer:
+                    return False
+                if gov.avoid_fire and self.exposed(f.pos, spec.footprint):
+                    continue
+                u = self.builder(crew, f.pos)
+                self.send(u, "finish", f.id)
+                commit(u)
+                return True
+            for kind in spec.accepts:
+                loads.pop(kind, None)
+        if not any(u.cargo_kind in loads for u in stalled):
+            return False
+
+        base = self.aliases.get(self.book["base"], self.book["base"])
+        depot_names = (self.aliases.get(n, n) for n in self.book["depots"].values())
+        names = dict.fromkeys((*(() if self.items[base] else (base,)), *depot_names))
+        specs = [s for s in (self.types[n] for n in names)
+                 if s.footprint and s.medium == "land" and any(kind in loads for kind in s.accepts)]
+        # Spending the last wood on a mill would strand the wood for every later camp.
+        currency = {kind for s in specs for kind, n in zip(RESOURCES, s.cost) if n}
+        if defer and not any(kind in loads for kind in currency):
+            return False
+        specs.sort(key=lambda s: (
+            s.name != base,
+            not any(kind in loads and kind in currency for kind in s.accepts),
+            -sum(loads[kind] for kind in s.accepts),
+        ))
+        for s in specs:
+            if not self.affordable(s):
+                continue
+            nodes = [n for kind in s.accepts if kind in loads for n in self.nodes["land", kind]
+                     if not self._unsafe_node(n[2])]
+            patch = min(nodes, default=None, key=lambda n: (
+                n[0] not in self.claims, n[0] in self.fields, dist(n[2], gov.home)))
+            anchors = [gov.home] if s.name == base or patch is None else [patch[2], gov.home]
+            for anchor in anchors:
+                p, occupied = self.site(s.name, anchor)
+                if not p and (extra := self.site_extra(s.name)):
+                    p, occupied = self.site(s.name, anchor, extra)
+                if not p:
+                    continue
+                u = self.builder(crew, p)
+                verb = self.start(u, s, p, occupied)
+                if not verb:
+                    continue
+                if verb == "move":
+                    self.pay(s)  # Hold the price until the builder arrives.
+                commit(u)
+                return True
+        return False
+
+    def start(self, u, s, p, occupied):
+        """Lay a foundation, or walk to where its site can be seen. Returns the verb sent."""
+        sight = self.types[u.kind].sight
+        unseen = self.survey(p, s.dimensions) if self.gov.survey_building else ()
+        if not unseen and dist(u.pos, p) <= sight:
+            self.send(u, "build", point=p, item=s.name)
+            self.pay(s)
+            return "build"
+        occupied.update(self.gov.grid.footprint(p, s.dimensions))
+        approach = self.gov.grid.around(p, sight, "land", occupied, self.gov.facing)
+        if unseen:
+            approach = [q for q in approach if all(dist(q, tile) <= sight for tile in unseen)]
+        if not approach:
+            return ""
+        self.send(u, "move", point=min(approach, key=lambda q: dist(q, u.pos)))
+        return "move"
+
     def build(self):
-        base, house = self.book["base"], self.book["house"]
-        field = self.book["field"]
         rescue = self.recovery()
         if rescue:
             wood = self.types[rescue].cost[1]
@@ -503,8 +628,13 @@ class Decisions:
             for u in self.workers
             if u.id not in self.sent and not (u.order.verb == "gather" and u.cargo)
         ]
-        if not available:
-            return
+        if (not self.restore(available) and available
+                and not self.develop(available, rescue)):
+            self.restore(available, last=True)
+
+    def develop(self, available, rescue):
+        """The normal building plan. True if it committed a builder or awaits earlier sites."""
+        base, house, field = self.book["base"], self.book["house"], self.book["field"]
         working = {u.order.target for u in self.view.own if u.order.verb == "finish"}
         pending = [u for u in self.view.own if not u.finished]
         for f in pending:
@@ -512,9 +642,9 @@ class Decisions:
                 if self.gov.avoid_fire and self.exposed(f.pos, self.types[f.kind].footprint):
                     continue
                 self.send(self.builder(available, f.pos), "finish", f.id)
-                return
+                return True
         if len(pending) >= max(1, len(self.workers) // 8):
-            return
+            return True
         home = self.gov.home
         shore = self.gov.shore
         choices = []
@@ -612,7 +742,7 @@ class Decisions:
                     self.send(self.builder(available, site.pos), "renew", site.id)
                     self.pay(s)
                     self.wood_floor = 0
-                    return
+                    return True
                 if spent:
                     # The last load still owns the site. Wait for a new observation.
                     continue
@@ -638,27 +768,15 @@ class Decisions:
                 and dist(p, desired) >= self.opts["camp_distance"]
             ):
                 continue
-            u = self.builder(available, p)
-            sight = self.types[u.kind].sight
-            unseen = self.survey(p, s.dimensions) if self.gov.survey_building else ()
-            if not unseen and dist(u.pos, p) <= sight:
-                self.send(u, "build", point=p, item=name)
-                self.pay(s)
-                if name == rescue:
-                    self.wood_floor = 0
-            else:
-                occupied.update(self.gov.grid.footprint(p, s.dimensions))
-                approach = self.gov.grid.around(
-                    p, sight, "land", occupied, self.gov.facing
-                )
-                if unseen:
-                    approach = [q for q in approach if all(dist(q, tile) <= sight for tile in unseen)]
-                if not approach:
-                    if self.siege and name == self.siege.producer:
-                        self.site_failed = True
-                    continue
-                self.send(u, "move", point=min(approach, key=lambda q: dist(q, u.pos)))
-            break
+            verb = self.start(self.builder(available, p), s, p, occupied)
+            if not verb:
+                if self.siege and name == self.siege.producer:
+                    self.site_failed = True
+                continue
+            if verb == "build" and name == rescue:
+                self.wood_floor = 0
+            return True
+        return False
 
     def assign_sites(self, workers, medium):
         """Keep paid trips and existing claims. Redistribute surplus workers only."""
@@ -700,6 +818,12 @@ class Decisions:
             if not quota[kind]:
                 if u.order.verb == "gather":
                     self.send(u, "idle")
+                elif u.id in self.gov.carriers and any(
+                    d.finished and self.types[d.kind].medium == medium
+                    and u.cargo_kind in self.types[d.kind].accepts for d in self.view.own
+                ):
+                    # No site is left to send it back to, so return its kept load directly.
+                    self.send(u, "drop")
                 continue
             node = min(
                 (n for n in sites[kind] if free[n[0]]),
