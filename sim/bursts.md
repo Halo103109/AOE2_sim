@@ -1,6 +1,6 @@
 # 多段攻击与连续火力
 
-[精细战斗](combat.md) · [可选系统](systems.md) · [入口](bursts.py) · [对账](burst_report.py) · [世界测试](tests/test_bursts_world.py) · [存读档测试](tests/test_bursts_session.py)
+[精细战斗](combat.md) · [可选系统](systems.md) · [入口](bursts.py) · [对账](burst_report.py) · [世界测试](tests/test_bursts_world.py) · [生命周期测试](tests/test_bursts_lifecycle.py) · [存读档测试](tests/test_bursts_session.py)
 
 **适用范围**　`bursts` 是可选的通用机制：一次装填按声明的时间放出若干段攻击。所有数值由实验配置给出并注明来源。程序不按兵种名称补值，不改内置目录，也没有做实机校准。未启用或未列出的兵种沿用原有单轮出手，事件、扣血和校验和不变。
 
@@ -11,7 +11,7 @@ python -E -S -B -m sim.burst_report sim/examples/bursts.json --hz 10
 python -E -S -B -m sim.viewer scenario sim/examples/bursts.json --interval 0.1 --output data/viewer/bursts.html
 ```
 
-[示例](examples/bursts.json)使用假想武器：塔为同拍齐射，弓兵为三段不等间隔，民兵为铺满 2 秒装填的连续攻击。第一条命令运行整场并逐段打印计划拍、实际拍、命中、扣血、溢出和击杀，发现矛盾时退出码为 1。
+[示例](examples/bursts.json)使用假想武器：塔为同拍齐射，弓兵为三段不等间隔，民兵为铺满 2 秒装填的连续攻击。第一条命令运行整场并逐段打印计划拍、实际拍、命中、扣血、溢出和击杀，发现矛盾时退出码为 1。证据不足列入 `unknown`，不影响退出码。
 
 ## 配置
 
@@ -63,23 +63,79 @@ python -E -S -B -m sim.viewer scenario sim/examples/bursts.json --interval 0.1 -
 | 停止、移动或改打别的目标 | 其余各段取消 | 继续攻击原目标 |
 | 目标超出射程、丢失视野或攻击者失去所需驻军 | 任一拍发生即取消其余各段 | 只作废当拍到期的段。之后恢复条件，后续段仍可放出 |
 | 攻击者死亡、离场、进入建筑或席位出局 | 取消 | 取消 |
-| 目标死亡、进入建筑或双方停战 | 取消 | 取消 |
+| 目标死亡、离场、进入建筑或双方停战 | 取消 | 取消 |
+| 升级后改用成对攻击类别，且余下仍有固定攻击值的段 | 取消 | 取消 |
+| 对局已分出胜负或判和 | 取消 | 取消 |
+| 到时未决（`timeout`） | 保持未完成 | 保持未完成 |
 
 任何情况都不收回已经放出的段，也不把剩余各段转给新目标。作废或取消的段不会补发。先停止再对同一目标下令也算改变命令。`cancel` 下被取消的一轮仍占用完整装填时间。
+
+攻击者或目标一离开世界，本轮就在同一拍结束，不等到下一拍。`burst_end.reason` 的取值：
+
+| 值 | 原因 |
+|---|---|
+| `complete` | 各段均已放出或作废 |
+| `order` `target` | `cancel` 下改了命令，或转向别的目标 |
+| `range` `sight` `unarmed` | `cancel` 下不满足射程、视野或所需驻军 |
+| `target_gone` | 目标死亡、被清场移除或进入建筑 |
+| `attacker_gone` `inside` `defeated` | 攻击者死亡或被移除、进入建筑、席位出局 |
+| `allied` | 双方停战或结盟 |
+| `paired_attacks` | 升级后的成对攻击类别无法用固定数值表达 |
+| `match_ended` | 对局已有结果，不会再推进 |
+
+## 途中升级
+
+研究在一轮中途完成时，程序对受影响的攻击者记录 `burst_upgrade`，含科技、升级后的兵种和下一段编号。已经放出的段不变，余下各段这样处理：
+
+- **`"rule"` 段**　放出时读取升级后的属性，包括成对攻击类别。
+- **固定数值段，升级后仍是普通攻击**　继续按声明的数值计算。
+- **固定数值段，升级后改用成对攻击类别**　本轮立即以 `paired_attacks` 结束。成对类别没有与单一数值对应的写法，继续打会把声明的 3 点变成新兵种的 30 点。两种中断策略都这样处理。
+
+升级本身、付款和装填时间不受影响。升级后的单位属于新兵种，下一轮按新兵种自己的配置执行。没有配置时就是普通单轮出手，事件不带 `burst`。
+
+## 终局
+
+胜负或和局一旦确定，仍未放出的段以 `match_ended` 结束，事件写在 `ended` 之后。目标在同一拍死亡的记为 `target_gone`。这一步不改变胜负判定，也不延长比赛。`endgame.await_shots` 为 `false` 时，结束时仍在飞的弹保留在途。
+
+到时的 `timeout` 只是截断，没有结果。未放出的段保持 `pending`，该轮计入 `open`。到时按积分或和局规则判定的对局已有结果，按终局处理。
 
 ## 事件与对账
 
 - 每段有一条 `fire`，移动弹体另有 `launch`、`impact`。由分段产生的 `fire`、`launch`、`impact`、`flight_end`、`miss`、`damage` 都带 `burst`（该轮首发的弹序号）和 `segment`。两者与攻击者编号合起来唯一确定一段。
-- `burst` 记录一轮的计划拍和各段发数。`burst_skip` 记录作废的段及原因。`burst_end` 记录结束原因和已放出、作废、取消的段数。
-- `sim.burst_report.report(events)` 只读已经发生的事件。`proposed` 为命中的结算前伤害，`actual` 为实际扣血，`overkill` 为溢出，三者满足 `proposed = actual + overkill`。它同时核对受害者的生命变化、计划拍与发数。未结束的轮次和在途弹单独列出，不推测结果。
+- `burst` 记录一轮的计划拍和各段发数。`burst_skip` 记录作废的段及原因。`burst_upgrade` 记录途中升级。`burst_end` 记录结束原因和已放出、作废、取消的段数。
+- `sim.burst_report.report(events, tick=None)` 只读已经发生的事件。`proposed` 为命中的结算前伤害，`actual` 为实际扣血，`overkill` 为溢出，三者满足 `proposed = actual + overkill`。`tick` 是事件覆盖到的最后一拍，默认取最后一条事件。对局之后又推进过时，请传入 `World.tick`。
+- `issues` 只列事件能证明的矛盾，`ok` 表示没有。`unknown` 列出事件不足以判断的部分及原因，`complete` 表示没有。未知项不算吻合，也不算矛盾。
 - `sim.weapon_timing` 按 `fire` 统计，因此会把每段计作一次出手。`incoming` 的连续攻击计数仍按一轮一次。
 - 这些是裁判数据，不进入席位视图。模拟器不据此生成训练资格或标签。
+
+### 弹丸状态
+
+每段的已放出弹数等于下列四项之和：
+
+| 字段 | 含义 |
+|---|---|
+| `in_flight` | 已发射、没有结束记录，且未到最迟到达拍 |
+| `ended` | 有真实的结束记录 |
+| `voided` | 席位认输或出局清场时，随 `World.shots` 一起作废 |
+| `unknown` | 缺少发射或结束记录，无法判断 |
+
+`struck` 是至少命中过一个单位的弹数，与上面四项无关。穿透弹命中后继续飞行时，`struck` 和 `in_flight` 会同时计入同一发。
+
+移动弹体按 `missile` 编号跟踪，沿用 `trajectory_report` 的 `unfinished` 判定，各发列在 `missiles` 中。穿透弹以 `flight_end` 结束，其余以唯一一次 `impact` 结束。每次 `impact` 还须与同拍的 `damage` 逐笔相符。未启用 `projectiles` 时弹丸没有编号，一段内各发都在 `fire.impact` 那一拍以一次命中或 `miss` 结束。
+
+### 生命核对
+
+- 同一拍对同一单位的多次扣血必然相邻，生命须逐笔衔接，没有例外。
+- 跨拍时，建造和修理会逐拍回血但不逐拍写事件，研究可能按比例改变生命。经过这些阶段后，与上次已知生命的差额记入 `unknown`，注明 `construction`、`repair` 或 `research`。事件不含单位出生记录时注明 `history`。
+- 建造和修理只会增加生命，因此其间多出的损失仍是矛盾。工作结束并再次取得生命值后，恢复逐笔核对。
+- 每次致死扣血须有同拍的死亡或移除记录，战斗死亡的来源须是打出致死一击的单位。溢出大于 0 时剩余生命必须为 0。
 
 ## 存档兼容
 
 - 段间状态进入 `World.checksum`，支持分叉、`Session` 存读与回放，也支持 PER 快照。`Limits.shots` 限制一轮的总发数。
 - 未启用 `bursts` 的存档与 `d031ef4` 双向可读，[兼容性测试](../tests/test_session_compatibility.py)用该版本的真实源码核对。
 - 含 `bursts` 的存档只能由支持 `sim.bursts.v1` 的版本读取。旧版本会以 `unknown systems` 拒绝，新版本拒绝未知的 `schema`。PER 快照照旧只接受写入它的同一份源码。程序不迁移旧档，也不会把旧样本改标为多段攻击。
+- 开发中的 `354b6a7` 也写 `sim.bursts.v1`，但它晚一拍才结束目标已死的轮次。这类存档若录到了受影响的时刻，重放会报 `replay mismatch` 并拒绝读取，请重新录制。
 
 ## 与原近似的区别
 

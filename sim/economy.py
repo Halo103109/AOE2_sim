@@ -686,6 +686,7 @@ def plan(w, u, moves):
 def _complete_tech(w, p, tech):
     before = p.types
     before_supplies = p.supplies
+    changed = []
     p.techs.append(tech.name)
     w._configure(p)
     if tech.new_age:
@@ -696,6 +697,8 @@ def _complete_tech(w, p, tech):
             old = before[actor.kind]
             actor.kind = upgraded(w, p, actor.kind)
             new = p.types[actor.kind]
+            if old != new:
+                changed.append(actor.id)
             if old.hp != new.hp:
                 actor.hp = max(1, new.hp*actor.hp/old.hp)
             p.pop += new.pop-old.pop
@@ -710,6 +713,9 @@ def _complete_tech(w, p, tech):
                     job.pop = pop
     w.peak_pop[p.slot.id] = max(w.peak_pop[p.slot.id], p.pop)
     w.event("researched", 0, owner=p.slot.id, item=tech.name, age=p.age)
+    bursts = _system(w, "bursts")
+    if bursts is not None:
+        bursts.upgraded(w, tech.name, changed)
     harvest = _system(w, "harvest")
     if harvest is not None:
         harvest.on_supply_upgrade(w, p, tech.name, before_supplies, p.supplies)

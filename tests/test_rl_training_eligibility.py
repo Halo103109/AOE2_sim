@@ -116,6 +116,39 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(row["view_sha256"],
                                  archive._log[i]["checkpoint"]["observations"][seat])
 
+    def test_a_finished_burst_match_stays_referee_evidence_in_every_seat(self):
+        burst = {"bursts": {"schema": "sim.bursts.v1", "weapons": {"knight": {
+            "source": "synthetic test", "interrupt": "commit",
+            "segments": [{"at": 0, "shots": 1, "attack": 6}, {"at": .3, "shots": 2, "attack": 4},
+                         {"at": .75, "shots": 1, "attack": 12}]}}}, "endgame": {}}
+        config = {"schema": "sim.scenario.v1", "map": {"width": 32, "height": 20}, "seed": 5, "hz": 10,
+                  "limit_s": 60, "victory": "last_standing", "systems": burst,
+                  "slots": [{"id": 1, "team": 1, "age": 3}, {"id": 2, "team": 1}, {"id": 3, "team": 2}],
+                  "units": [{"label": "k", "owner": 1, "kind": "knight", "pos": [10, 8]},
+                            {"label": "w", "owner": 2, "kind": "villager", "pos": [6, 8]},
+                            {"label": "e", "owner": 3, "kind": "villager", "pos": [10.9, 8], "hp": 7}],
+                  "orders": [{"owner": 1, "actor": "k", "verb": "attack", "target": "e"}]}
+        game = Session.scenario(config, manual=(1, 2, 3), interval=1)
+        while not game.done:
+            game.step({k: [] for k in game.required})
+        ends = [e for e in game.referee_events() if e["event"] == "burst_end"]
+        self.assertEqual([(e["reason"], e["cancelled"]) for e in ends], [("target_gone", 1)])
+        self.assertEqual(game._world.systems.bursts.state(), {"active": []})
+        blob = game.dumps()
+        self.assertEqual(Session.loads(blob).dumps(), blob)
+        declared = rl.scene_origins()
+        options = dict(family="public-burst-35", origins={k: declared[min(declared)] for k in ("1", "2", "3")})
+        evidence = rl.export(blob, **options)
+        rl.verify(evidence, blob, **options)
+        self.assertEqual(set(evidence["inputs"]), {"1", "2", "3"})
+        self.assertIs(evidence["referee"]["training_eligible"], False)
+        self.assertEqual(evidence["referee"]["terminal"]["winners"], [1, 2])
+        for doc in evidence["inputs"].values():
+            for row in doc["rows"]:
+                # The public list of enabled modules is the only place that names bursts.
+                view = dict(row["view"], modules=[])
+                self.assertNotIn("burst", json.dumps(view))
+
     def test_no_label_split_or_permission_is_issued(self):
         referee = group()[1][0]["referee"]
         self.assertIs(referee["training_eligible"], False)

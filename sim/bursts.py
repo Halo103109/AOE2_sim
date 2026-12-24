@@ -283,8 +283,38 @@ class Bursts:
             self._end(w, u.id, "order")
 
     def remove(self, w, uid):
+        """A unit left the world. No plan may outlive its attacker or its target."""
         if uid in self.active:
             self._end(w, uid, "attacker_gone")
+        for attacker in [k for k, burst in self.active.items() if burst.target == uid]:
+            self._end(w, attacker, "target_gone")
+
+    def upgraded(self, w, tech, changed):
+        """Finished research changed the definition of these units, perhaps in mid-burst.
+
+        A 'rule' segment reads the new definition when it leaves. A fixed attack cannot
+        express paired attack classes, so a plan that still holds one ends here instead of
+        dealing damage that nobody declared. ``bind`` refuses the same pairing at the start.
+        """
+        for uid in changed:
+            burst = self.active.get(uid)
+            if burst is None:
+                continue
+            u, rest = w.units[uid], self.weapons[burst.kind].segments[burst.next:]
+            w.event("burst_upgrade", uid, target=burst.target, burst=burst.number, item=tech,
+                    weapon=burst.kind, kind_name=u.kind, next=burst.next)
+            # Not w.spec: with auras that is still this step's snapshot of the old definition.
+            if w.players[u.owner].types[u.kind].attacks and any(s.attack is not None for s in rest):
+                self._end(w, uid, "paired_attacks")
+
+    def close(self, w):
+        """A decided match never steps again, so its unsent segments are over.
+
+        A timeout decides nothing: those plans stay open, as the cut left them.
+        """
+        if w.outcome is not None and w.outcome["status"] != "timeout":
+            for uid in list(self.active):
+                self._end(w, uid, "match_ended")
 
     def state(self):
         return dict(active=[[uid, b.number, b.kind, b.target, b.start, b.next, b.forfeited]

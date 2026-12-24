@@ -267,6 +267,8 @@ class Systems:
             self.relations.finish(w)
         if self.objectives:
             self.objectives.sync(w)
+        if self.bursts:
+            self.bursts.close(w)
 
     # ----- views and records --------------------------------------------------------
     def view(self, w, owner):
