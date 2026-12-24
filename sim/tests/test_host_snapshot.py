@@ -231,7 +231,8 @@ class SnapshotTests(TestCase):
         """Fortifications need custom gate rules, so its plain state is not covered here."""
         settings = {k: {} for k in SYSTEMS if k != "fortifications"}
         settings.update(volley={"weapons": {}}, livestock={"speed": 1, "capture_radius": 4},
-                        incoming={"threats": "damage", "reactions": True}, auras={"effects": []})
+                        incoming={"threats": "damage", "reactions": True}, auras={"effects": []},
+                        bursts={"schema": "sim.bursts.v1", "weapons": {}})
         package = Package(MappingSource({"self.per": b"(defrule (true) => (train villager))"}), "self.per")
         for terrain, systems in (("open", settings), ("islands", {}), ("coast", {})):
             with self.subTest(terrain=terrain):

@@ -16,7 +16,50 @@ ROOT = Path(__file__).resolve().parents[1]
 # The public parent of 85603a4, which changed automatic layouts and damage events.
 EARLIER = "3df69fa0b3b5cdc25ade1e6dda9bd51aaf20ddbb"
 
+# The last version before timed bursts (issue #33).
+BEFORE_BURSTS = "d031ef43db6bc07f37e11a69560ade10bf943c2f"
+
 # Runs unchanged under either version, in a fresh process started in its directory.
+BURST_PROBE = r'''
+import json, sys
+from pathlib import Path
+from sim.arena import Arena, Army
+from sim.session import ReplayError, Session
+
+BURST = {"bursts": {"schema": "sim.bursts.v1", "weapons": {"archer": {"source": "synthetic", "interrupt": "commit",
+         "segments": [{"at": 0, "shots": 1, "attack": 5}, {"at": 0.5, "shots": 1, "attack": 5}]}}}}
+GAMES = {"plain": None, "timing": {"timing": {}},
+         "missiles": {"timing": {}, "projectiles": {}, "volley": {"weapons": {}}},
+         "splash": {"battlefield": {"weapons": {"archer": {"radius": 1}}}}, "bursts": BURST}
+
+
+def verify(path):
+    try:
+        Session.load(path)
+    except ReplayError as exc:
+        return str(exc)
+    return "ok"
+
+
+out, *others = map(Path, sys.argv[1:])
+if others:
+    print(json.dumps({p.stem: verify(p) for p in others}))
+else:
+    result = {}
+    for name, systems in GAMES.items():
+        try:
+            game = Session.arena(Arena(Army("archer:3,knight:1"), Army("archer:3,ram:1"), distance=4,
+                                       systems=systems), seed=8)
+        except ValueError as exc:
+            result[name] = str(exc)
+            continue
+        for _ in range(8):
+            game.step()
+        result[name] = dict(damage=game._world.counts["damage"], fork=game.fork().checksum, own=game.checksum)
+        game.save(out / (name + ".json"))
+    print(json.dumps(result))
+'''
+
 PROBE = r'''
 import json, sys
 from math import hypot
@@ -76,19 +119,21 @@ else:
 '''
 
 
-def probe(home, *paths):
-    run = subprocess.run([sys.executable, "-E", "-S", "-B", "-c", PROBE, *map(str, paths)],
+def probe(home, *paths, code=PROBE):
+    run = subprocess.run([sys.executable, "-E", "-S", "-B", "-c", code, *map(str, paths)],
                          cwd=home, capture_output=True, text=True, timeout=120)
     if run.returncode:
         raise AssertionError(run.stderr)
     return json.loads(run.stdout)
 
 
-class EarlierVersionTests(unittest.TestCase):
+class CrossVersion:
+    """Play the same games in both versions, then let each one read the other's saves."""
+
     @classmethod
     def setUpClass(cls):
         try:
-            pack = subprocess.run(["git", "-C", str(ROOT), "archive", EARLIER, "sim"],
+            pack = subprocess.run(["git", "-C", str(ROOT), "archive", cls.commit, "sim"],
                                   capture_output=True, timeout=60)
         except OSError:
             raise unittest.SkipTest("needs Git to read the earlier version") from None
@@ -103,10 +148,14 @@ class EarlierVersionTests(unittest.TestCase):
         cls.facts, cls.crossed = {}, {}
         for name, home in homes.items():
             (base / name).mkdir()
-            cls.facts[name] = probe(home, base / name)
+            cls.facts[name] = probe(home, base / name, code=cls.code)
         for name, home in homes.items():
             other = base / ("new" if name == "old" else "old")
-            cls.crossed[name] = probe(home, base / name, *sorted(other.glob("*.json")))
+            cls.crossed[name] = probe(home, base / name, *sorted(other.glob("*.json")), code=cls.code)
+
+
+class EarlierVersionTests(CrossVersion, unittest.TestCase):
+    commit, code = EARLIER, PROBE
 
     def test_each_version_verifies_its_own_saves(self):
         for name, games in self.facts.items():
@@ -133,6 +182,25 @@ class EarlierVersionTests(unittest.TestCase):
             with self.subTest(reader=name):
                 self.assertGreater(self.facts[name]["missile_fight"]["damage"], 0)
                 self.assertRegex(games["missile_fight"], r"replay mismatch at turn \d+\.checkpoint\.events")
+
+
+class BeforeBurstsTests(CrossVersion, unittest.TestCase):
+    commit, code = BEFORE_BURSTS, BURST_PROBE
+
+    def test_worlds_without_bursts_are_byte_identical_in_both_directions(self):
+        names = {"plain", "timing", "missiles", "splash"}
+        for name in names:
+            with self.subTest(game=name):
+                self.assertEqual(self.facts["old"][name], self.facts["new"][name])
+                self.assertGreater(self.facts["new"][name]["damage"], 0)
+        for reader, games in self.crossed.items():
+            with self.subTest(reader=reader):
+                self.assertEqual({k: v for k, v in games.items() if k in names}, dict.fromkeys(names, "ok"))
+
+    def test_the_earlier_version_refuses_a_burst_save(self):
+        self.assertIn("unknown systems", self.facts["old"]["bursts"])
+        self.assertGreater(self.facts["new"]["bursts"]["damage"], 0)
+        self.assertIn("unknown systems", self.crossed["old"]["bursts"])
 
 
 if __name__ == "__main__":

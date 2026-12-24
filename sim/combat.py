@@ -117,23 +117,24 @@ def release(w, committed):
     released at t with a flight time of N ticks aims at the position at t. At
     impact the target has made exactly N further moves, never N+1.
     """
+    systems = getattr(w, "systems", None)
+    if systems and systems.bursts:
+        systems.bursts.release(w)
     for u, target, spec, them in committed:
         _launch(w, u, target, spec, them)
 
 
 def _launch(w, u, target, spec, them):
     systems = getattr(w, "systems", None)
-    volley = systems.volley if systems else None
-    shots = volley.count(w, u, spec) if volley else spec.shots + u.capacity_used // 2
-    if not shots:
-        return
-    missiles = systems.projectiles if systems and spec.projectile else None
-    weapon = missiles.weapon(u.kind) if missiles else None
-    if weapon is not None:
-        if not missiles.launch(w, u, target, spec, them, shots, weapon):
+    bursts = systems.bursts if systems else None
+    if bursts and u.kind in bursts.weapons:
+        if not bursts.begin(w, u, target, spec, them):
             return
     else:
-        _standard_shots(w, u, target, spec, them, shots)
+        volley = systems.volley if systems else None
+        shots = volley.count(w, u, spec) if volley else spec.shots + u.capacity_used // 2
+        if not shots or not shoot(w, u, target, spec, them, shots):
+            return
     if systems and systems.incoming:
         systems.incoming.strike(w, u, target)
         if spec.projectile:
@@ -144,9 +145,28 @@ def _launch(w, u, target, spec, them):
     else:
         u.ready = w.tick + w.ticks(spec.reload)
         u.windup = w.tick + w.ticks(spec.windup)
+    if bursts:
+        bursts.hold(w, u)
 
 
-def _standard_shots(w, u, target, spec, them, shots):
+def shoot(w, u, target, spec, them, shots, mark=None):
+    """Release shots together. ``mark`` names their burst segment. False: no known aim."""
+    systems = getattr(w, "systems", None)
+    missiles = systems.projectiles if systems and spec.projectile else None
+    weapon = missiles.weapon(u.kind) if missiles else None
+    if weapon is not None:
+        return missiles.launch(w, u, target, spec, them, shots, weapon, mark)
+    _standard_shots(w, u, target, spec, them, shots, mark)
+    return True
+
+
+def marks(shot):
+    """Event fields of a burst segment's shot. Empty for every ordinary shot."""
+    burst = getattr(shot, "burst", None)
+    return {} if burst is None else {"burst": burst, "segment": shot.segment}
+
+
+def _standard_shots(w, u, target, spec, them, shots, mark=None):
     d = separation(u, target, spec, them)
     delay = max(1, w.ticks(d/spec.projectile)) if spec.projectile else 0
     reach = (them.footprint / 2 if them.footprint else them.radius) + .2
@@ -173,13 +193,14 @@ def _standard_shots(w, u, target, spec, them, shots):
         if bf is not None:
             base = bf.adjust(w, u, target, base)
         if shot_cls is Shot:
-            w.shots.append(Shot(w.tick+delay, u.id, u.owner, u.kind, target.id,
-                                base, target.pos, reach if spec.projectile else -1))
+            shot = Shot(w.tick+delay, u.id, u.owner, u.kind, target.id,
+                        base, target.pos, reach if spec.projectile else -1)
         else:
-            w.shots.append(shot_cls(w.tick+delay, u.id, u.owner, u.kind, target.id,
-                                    base, target.pos, reach if spec.projectile else -1, spec))
+            shot = shot_cls(w.tick+delay, u.id, u.owner, u.kind, target.id,
+                            base, target.pos, reach if spec.projectile else -1, spec)
+        w.shots.append(mark.shot(shot, spec) if mark else shot)
     w.event("fire", u.id, target=target.id, shots=shots, impact=w.tick+delay,
-            aim=target.pos, flight_ticks=delay)
+            aim=target.pos, flight_ticks=delay, **(mark.fields if mark else {}))
 
 
 def _pursue(w, u, target, spec, them, previous, d, moves):
@@ -467,7 +488,7 @@ def resolve(w):
         else:
             if not isinstance(bf, Battlefield):
                 bf = None
-    due = defaultdict(list)  # target id -> [(hit, splash)], resolved this tick only
+    due = defaultdict(list)  # target id -> [(hit, splash, marks)], resolved this tick only
     pending = []
     systems = getattr(w, "systems", None)
     missiles = systems.projectiles if systems else None
@@ -483,12 +504,12 @@ def resolve(w):
         target = w.units.get(shot.target)
         if (not target or target.inside or not shot.damage or
                 (shot.radius >= 0 and hypot(target.x-shot.aim[0], target.y-shot.aim[1]) > shot.radius)):
-            w.event("miss", shot.source, target=shot.target)
+            w.event("miss", shot.source, target=shot.target, **marks(shot))
         else:
-            due[target.id].append((shot, False))
+            due[target.id].append((shot, False, marks(shot)))
         if bf is not None:
             for extra in bf.splash(w, shot, attacker=getattr(shot, "attacker", None)):
-                due[extra.target].append((extra, True))
+                due[extra.target].append((extra, True, marks(shot)))
     w.shots = pending
     fallen = []
     # Without area damage or moving missiles every hit is the fired target's own.
@@ -497,14 +518,14 @@ def resolve(w):
                     or missiles and (missiles.weapons or missiles.default))
     for key, hits in due.items():
         victim = w.units[key]
-        for hit, splash in hits:
+        for hit, splash, origin in hits:
             actual = min(victim.hp, hit.damage)
             victim.hp -= actual
             if actual and systems and systems.incoming and systems.incoming.threat_mode:
                 systems.incoming.damage(w, hit, victim)
             w.event("damage", hit.source, target=key, damage=actual, weapon=hit.kind,
                     overkill=hit.damage-actual, hp=victim.hp,
-                    **({"splash": splash} if classify else {}))
+                    **({"splash": splash} if classify else {}), **origin)
             if actual and victim.hp == 0:
                 fallen.append((victim, hit.source))
     for victim, source in fallen:

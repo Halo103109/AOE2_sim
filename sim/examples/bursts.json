@@ -1,0 +1,48 @@
+{
+  "schema": "sim.scenario.v1",
+  "map": {"width": 28, "height": 18},
+  "slots": [{"id": 2, "team": 1, "age": 3}, {"id": 6, "team": 2, "age": 3}],
+  "seed": 33,
+  "hz": 10,
+  "limit_s": 12,
+  "systems": {
+    "timing": {},
+    "bursts": {
+      "schema": "sim.bursts.v1",
+      "weapons": {
+        "tower": {
+          "source": "synthetic demo: same-tick salvo",
+          "interrupt": "commit",
+          "segments": [{"at": 0, "shots": 3, "attack": "rule"}]
+        },
+        "archer": {
+          "source": "synthetic demo: three uneven segments",
+          "interrupt": "commit",
+          "segments": [
+            {"at": 0, "shots": 1, "attack": 8},
+            {"at": 0.3, "shots": 2, "attack": 5},
+            {"at": 0.75, "shots": 1, "attack": 14}
+          ]
+        },
+        "militia": {
+          "source": "synthetic demo: continuous stream over the whole 2 s reload",
+          "interrupt": "cancel",
+          "stream": {"every": 0.25, "count": 8, "shots": 1, "attack": 3}
+        }
+      }
+    }
+  },
+  "units": [
+    {"label": "salvo", "owner": 2, "kind": "tower", "pos": [6, 4]},
+    {"label": "segments", "owner": 2, "kind": "archer", "pos": [6.5, 9.5]},
+    {"label": "stream", "owner": 2, "kind": "militia", "pos": [6.5, 14.5]},
+    {"label": "ram", "owner": 6, "kind": "ram", "pos": [12.5, 4.5]},
+    {"label": "runner", "owner": 6, "kind": "knight", "pos": [10, 9.5]},
+    {"label": "wall", "owner": 6, "kind": "house", "pos": [8, 15]}
+  ],
+  "orders": [
+    {"owner": 2, "actor": "salvo", "verb": "attack", "target": "ram"},
+    {"owner": 2, "actor": "segments", "verb": "attack", "target": "runner"},
+    {"owner": 2, "actor": "stream", "verb": "attack", "target": "wall"}
+  ]
+}

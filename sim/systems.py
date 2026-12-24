@@ -16,6 +16,7 @@ from .attack_clock import AttackClock
 from .arrival import Arrival
 from .auras import Auras
 from .battlefield import Battlefield
+from .bursts import Bursts
 from .projectiles import Projectiles
 from .volley import Volleys
 from .construction import Construction
@@ -62,7 +63,8 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "timing": _json_dict("timing", AttackClock),
            "auras": _json_dict("auras", Auras),
            "projectiles": _json_dict("projectiles", Projectiles),
-           "volley": _json_dict("volley", Volleys)}
+           "volley": _json_dict("volley", Volleys),
+           "bursts": _json_dict("bursts", Bursts)}
 
 
 def enabled(settings):
@@ -113,6 +115,7 @@ class Systems:
         self.auras = self.modules.get("auras")
         self.projectiles = self.modules.get("projectiles")
         self.volley = self.modules.get("volley")
+        self.bursts = self.modules.get("bursts")
         if self.incoming and self.incoming.reactions and not (self.posture and self.projectiles):
             raise ValueError("incoming reactions require posture and projectiles")
         self.verbs = frozenset((RESIGN,) if self.endgame else ()) | frozenset(
@@ -137,7 +140,8 @@ class Systems:
             self.livestock.bind(w)
         if self.objectives:
             self.objectives.validate(w)
-        for module in (self.auras, self.projectiles, self.volley, self.shelter, self.fortifications):
+        for module in (self.auras, self.projectiles, self.volley, self.bursts, self.shelter,
+                       self.fortifications):
             if module:
                 module.bind(w)
 
@@ -198,6 +202,8 @@ class Systems:
         """Forget superseded autonomous orders and obsolete trade routes."""
         if self.posture:
             self.posture.replaced(u, before)
+        if self.bursts:
+            self.bursts.replaced(w, u, before)
         if (self.exchange and before.verb == "trade" and u.order != before
                 and u.order.verb != "trade" and u.id in self.exchange.routes):
             self.exchange.cancel(w, u)
@@ -236,6 +242,8 @@ class Systems:
             self.posture.remove(u.id)
         if self.timing:
             self.timing.remove(u.id)
+        if self.bursts:
+            self.bursts.remove(w, u.id)
 
     def settle(self, w):
         """Before the outcome: release, harvest decay, objective timers. Once per tick."""

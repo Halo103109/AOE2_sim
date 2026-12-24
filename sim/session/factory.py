@@ -130,6 +130,23 @@ def _budget_volley(systems, rules, fallback, limits):
     _check_volley(Volleys({} if raw is None else raw), rules, fallback, limits)
 
 
+def _check_bursts(bursts, limits):
+    for weapon in bursts.weapons.values():
+        require(weapon.total <= limits.shots, "burst shot count exceeds budget")
+
+
+def _budget_bursts(systems, limits):
+    if isinstance(systems, dict) and isinstance(systems.get("bursts"), dict):
+        rows = systems["bursts"].get("weapons")
+        for row in rows.values() if isinstance(rows, dict) else ():
+            # A stream is expanded while parsing. Refuse an absurd count before that.
+            stream = row.get("stream") if isinstance(row, dict) else None
+            count = stream.get("count") if isinstance(stream, dict) else None
+            require(type(count) is not int or count <= limits.shots, "burst shot count exceeds budget")
+        from ..bursts import Bursts
+        _check_bursts(Bursts(systems["bursts"]), limits)
+
+
 def _budget_arena(cfg, limits):
     counts = [sum(count for _, count in group.roster) for group in (cfg.left, cfg.right)]
     require(sum(counts) + 2 <= limits.entities, "arena exceeds entity budget")
@@ -210,16 +227,19 @@ def construct(spec, factories, limits):
         game = match.Match(**cfg)
         _budget_match(game, book, limits)
         _budget_volley(book.get("systems"), rules, max_shots, limits)
+        _budget_bursts(book.get("systems"), limits)
         w, native = match.setup(game, **options, book=book, reverse=reverse, trace=True)
     elif mode == "arena":
         game = _arena(cfg)
         _budget_arena(game, limits)
         _budget_volley(game.systems, rules, max_shots, limits)
+        _budget_bursts(game.systems, limits)
         w, native = arena.setup(game, **options, reverse=reverse, trace=True)
     elif mode == "scenario":
         require(not reverse, "reflect hand-authored scenarios explicitly")
         _budget_scenario(cfg, limits)
         _budget_volley(cfg.get("systems"), rules, max_shots, limits)
+        _budget_bursts(cfg.get("systems"), limits)
         w, native = scenario.reset(cfg, **options, trace=True), {}
     else:
         factory = (factories or {}).get(mode)
@@ -232,6 +252,8 @@ def construct(spec, factories, limits):
             "factory did not honor the embedded rules or seed")
     if w.systems is not None and w.systems.volley is not None:
         _check_volley(w.systems.volley, rules, max_shots, limits)
+    if w.systems is not None and w.systems.bursts is not None:
+        _check_bursts(w.systems.bursts, limits)
     limits.grid(w.grid.width, w.grid.height)
     require(len(w.units) + len(w.nodes) + len(w.players) <= limits.entities, "too many entities")
     seat_list(native, w.players)

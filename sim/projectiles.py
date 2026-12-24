@@ -133,7 +133,7 @@ class Projectiles:
         horizon = hypot(w.grid.width, w.grid.height) / spec.projectile
         return lead(u.pos, at, velocity, spec.projectile, horizon) or at
 
-    def launch(self, w, u, target, spec, them, shots, cfg):
+    def launch(self, w, u, target, spec, them, shots, cfg, mark=None):
         at = self._aim(w, u, target, spec, cfg)
         if at is None:
             return False
@@ -142,6 +142,7 @@ class Projectiles:
             nominal = w.battlefield.adjust(w, u, target, nominal)
         accuracy = 1 if cfg.accuracy_tech in w.players[u.owner].techs else spec.accuracy
         last_due = w.tick
+        extra = mark.fields if mark else {}
         for _ in range(shots):
             u.shot_no += 1
             accurate = accuracy == 1 or w.rng(f'shot:{u.id}').random() < accuracy
@@ -159,14 +160,14 @@ class Projectiles:
             due = w.tick + max(1, ceil(duration - 1e-10))
             flight = Flight(due, u.id, u.owner, u.kind, target.id, nominal, aim, cfg.radius,
                             w.tick, u.shot_no, u.pos, duration, spec)
-            w.shots.append(flight)
+            w.shots.append(mark.shot(flight, spec) if mark else flight)
             last_due = max(last_due, due)
             w.event('launch', u.id, missile=flight.key, owner=u.owner, target=target.id,
                     origin=u.pos, mode=cfg.mode, accuracy=accuracy, accurate=accurate,
-                    intended=at, aim=aim, impact=due, duration=duration)
+                    intended=at, aim=aim, impact=due, duration=duration, **extra)
         # Maintain one fire event per volley. Its nominal expiry is the last missile's.
         w.event('fire', u.id, target=target.id, shots=shots, impact=last_due, aim=at,
-                flight_ticks=last_due-w.tick)
+                flight_ticks=last_due-w.tick, **extra)
         return True
 
     def _candidates(self, w, a, b, shot):
@@ -225,21 +226,21 @@ class Projectiles:
         hit = Shot(w.tick, shot.source, shot.owner, shot.kind, uid or shot.target,
                    amount, point, -1)
         if uid is not None:
-            due[uid].append((hit, False))
+            due[uid].append((hit, False, combat.marks(shot)))
         extras = ()
         weapon = w.battlefield.weapons.get(shot.kind) if w.battlefield else None
         if weapon:
             extras = w.battlefield.splash(w, hit, attacker=shot.attacker,
                                            position=lambda unit: self._position(unit, part))
             for other in extras:
-                due[other.target].append((other, True))
+                due[other.target].append((other, True, combat.marks(shot)))
         result = 'hit' if uid == shot.target else 'indirect' if uid or extras else 'miss'
         self.impacts.append(dict(point=point, owner=shot.owner, result=result,
                                  radius=weapon.radius if weapon else 0))
         w.event('impact', shot.source, missile=shot.key, owner=shot.owner, target=uid,
                 intended=shot.target, mode=cfg.mode, point=point, fraction=part, result=result,
                 radius=weapon.radius if weapon else 0, damage=amount,
-                splash=tuple((other.target, other.damage) for other in extras))
+                splash=tuple((other.target, other.damage) for other in extras), **combat.marks(shot))
 
     def _position(self, unit, part):
         return _along(self.before.get(unit.id, unit.pos), unit.pos, part)
@@ -265,6 +266,6 @@ class Projectiles:
         if cfg.mode == 'pierce':
             # A hit is not the end of a piercing shot. Close even a sparse trace explicitly.
             w.event('flight_end', shot.source, owner=shot.owner, missile=shot.key,
-                    contacts=len(struck))
+                    contacts=len(struck), **combat.marks(shot))
         if shot.target not in struck:
-            w.event('miss', shot.source, target=shot.target, missile=shot.key)
+            w.event('miss', shot.source, target=shot.target, missile=shot.key, **combat.marks(shot))

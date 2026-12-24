@@ -6,7 +6,7 @@
 
 [离线战局查看器](viewer.md)可生成带时间轴的单个 HTML 文件，能切换裁判与玩家视角。地图和数据页共用时间轴，支持规则来源、资源曲线、兵力、采集、战损和驻军对比。仅向某一方提供信息时，用 `--seat` 单独导出。用于训练的依赖、教师和结果存档留在模拟器外。
 
-[时序、弹道、范围伤害和光环](combat.md) · [文明与科技](profiles.md) · [手动接管、保存和分叉](session/README.md) · [本地 PER 子集](per/README.md)
+[时序、弹道、范围伤害和光环](combat.md) · [多段与连续攻击](bursts.md) · [文明与科技](profiles.md) · [手动接管、保存和分叉](session/README.md) · [本地 PER 子集](per/README.md)
 
 替换数据时先做[规则与开局预检](preflight.md)，再查看[工种、田地与采集](harvest.md)和[跨岛舱单](crossings.md)。[独立运行与换边验收](acceptance.md)可一次检查常规对局、指定战斗、多人控制、存读档与批处理。
 

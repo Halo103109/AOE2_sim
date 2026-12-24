@@ -620,6 +620,9 @@ class World:
         missiles = self.systems.projectiles if self.systems else None
         if missiles:
             missiles.begin(self)
+        bursts = self.systems.bursts if self.systems else None
+        if bursts:
+            bursts.observe(self)
         for p in self.players.values():
             p.work_seen.clear()
         moves = {}

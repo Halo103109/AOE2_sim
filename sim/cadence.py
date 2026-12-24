@@ -49,6 +49,7 @@ SYSTEM_MODULE_VERBS = {
     "auras": frozenset(),
     "projectiles": frozenset(),
     "volley": frozenset(),
+    "bursts": frozenset(),
 }
 SYSTEM_PERSISTENT_VERBS = frozenset({"repair", "trade", "patrol", HEAL}) | OBJECTIVE_VERBS
 ATOMIC_SYSTEM_VERBS = frozenset({"buy", "sell", "tribute", "rally", "stance", "cancel_build", "cancel_job"})

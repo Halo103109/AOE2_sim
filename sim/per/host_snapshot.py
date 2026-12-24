@@ -12,7 +12,7 @@ snapshots. Keep a host_restart record when a match must outlive an update.
 """
 from __future__ import annotations
 
-from .. import (aid, arrival, attack_clock, auras, battlefield, civilizations, construction, endgame,
+from .. import (aid, arrival, attack_clock, auras, battlefield, bursts, civilizations, construction, endgame,
                 exchange, fortifications, growth, harvest, incoming, islands, livestock, map as maps,
                 model, objectives, passage, posture, projectiles, relations, settlement, shelter,
                 startup, systems, volley)
@@ -34,7 +34,7 @@ from .xs_host import XS
 
 SCHEMA = "sim.per.snapshot.v1"
 _CLASSES = graph.registry(
-    (aid, arrival, attack_clock, auras, battlefield, civilizations, construction, endgame, exchange,
+    (aid, arrival, attack_clock, auras, battlefield, bursts, civilizations, construction, endgame, exchange,
      fortifications, growth, harvest, incoming, islands, livestock, maps, model, objectives, passage,
      posture, projectiles, relations, settlement, shelter, systems, volley),
     (Spec, Tech, World, Receipt, Seat, Journal, HostController, _Policy, Trace, Machine, State, XS))

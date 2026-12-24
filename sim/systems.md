@@ -20,12 +20,13 @@
 | `projectiles` | `sim.projectiles.Projectiles` | `default`、`weapons` | `w.systems.projectiles` |
 | `auras` | `sim.auras.Auras` | `effects` | `w.systems.auras` |
 | `volley` | `sim.volley.Volleys` | `weapons`，逐类型设置权重和上限 | `w.systems.volley` |
+| `bursts` | `sim.bursts.Bursts` | [bursts.md](bursts.md) 中的 JSON，`schema` 与 `weapons` 必填 | `w.systems.bursts` |
 
 [战斗配置与复现](combat.md)包含发射间隔、射线相交、落点爆炸、驻军加箭及按席生效的科技和增益。
 
 `w.construction`、`w.harvest`、`w.objectives`、`w.battlefield` 在未启用时为 `None`，启用后指向 `w.systems` 中对应实例。`World` 与 `economy` 仅经 `w.systems` 分派命令、规划、移除回调、结算、审计与视图，事后给 `w.construction`、`w.harvest`、`w.objectives` 赋值不会接入这些钩子。`sim.combat` 的地势修正与溅射直接读取 `w.battlefield`（要求为 `Battlefield` 实例），`heal` 命令和治疗规划仍经 `w.systems` 分派。
 
-子配置为 `null` 或 `{}` 时尝试使用对应模块默认值。`volley` 仍须传入 `weapons`。`harvest` 为空或只含 `farm_sources` 时使用 `harvest.default_config()`。出现未知键、非字典值或非法子配置时，构造 `World` 会直接抛出 `ValueError`。各模块子配置均须为内联 JSON 对象或 `null`，字符串（例如文件路径）一律拒绝，不读文件，不导入模块。依赖规则和地图的配置在 `World` 建立席位后立即经 `Systems.bind` 检查，`farm_sources` 的键须为规则中的专用供给建筑且来源接受其资源与介质，目标配置的兵种、建筑与坐标须与规则和地图相符。依赖规则的终局配置在第一拍检查，非法时同样抛出异常。所有异常都不会被吞掉。
+子配置为 `null` 或 `{}` 时尝试使用对应模块默认值。`volley` 仍须传入 `weapons`，`bursts` 仍须传入 `schema` 与 `weapons`。`harvest` 为空或只含 `farm_sources` 时使用 `harvest.default_config()`。出现未知键、非字典值或非法子配置时，构造 `World` 会直接抛出 `ValueError`。各模块子配置均须为内联 JSON 对象或 `null`，字符串（例如文件路径）一律拒绝，不读文件，不导入模块。依赖规则和地图的配置在 `World` 建立席位后立即经 `Systems.bind` 检查，`farm_sources` 的键须为规则中的专用供给建筑且来源接受其资源与介质，目标配置的兵种、建筑与坐标须与规则和地图相符。依赖规则的终局配置在第一拍检查，非法时同样抛出异常。所有异常都不会被吞掉。
 
 只启用 `objectives` 而没有 `endgame` 时，系统自动挂接 `Endgame({})`（沿用 `World.victory`），保证目标达成一定有人结算；此时也就开放了 `resign` 命令。沙盒模式按惯例不因目标提前结束。
 
