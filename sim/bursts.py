@@ -308,12 +308,17 @@ class Bursts:
                 self._end(w, uid, "paired_attacks")
 
     def close(self, w):
-        """A decided match never steps again, so its unsent segments are over.
+        """After this tick's settlement: end the plans that can never send again.
 
-        A timeout decides nothing: those plans stay open, as the cut left them.
+        A seat that is out never fires again, even where its units stay on the map. A
+        decided match never steps again. A timeout decides nothing: the plans of seats
+        still in the match stay open, as the cut left them.
         """
-        if w.outcome is not None and w.outcome["status"] != "timeout":
-            for uid in list(self.active):
+        decided = w.outcome is not None and w.outcome["status"] != "timeout"
+        for uid in list(self.active):
+            if w.players[w.units[uid].owner].defeated:
+                self._end(w, uid, "defeated")
+            elif decided:
                 self._end(w, uid, "match_ended")
 
     def state(self):

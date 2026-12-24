@@ -1,6 +1,6 @@
 # 多段攻击与连续火力
 
-[精细战斗](combat.md) · [可选系统](systems.md) · [入口](bursts.py) · [对账](burst_report.py) · [世界测试](tests/test_bursts_world.py) · [生命周期测试](tests/test_bursts_lifecycle.py) · [存读档测试](tests/test_bursts_session.py)
+[精细战斗](combat.md) · [可选系统](systems.md) · [入口](bursts.py) · [对账](burst_report.py) · [世界测试](tests/test_bursts_world.py) · [生命周期测试](tests/test_bursts_lifecycle.py) · [截取与淘汰测试](tests/test_bursts_windows.py) · [存读档测试](tests/test_bursts_session.py)
 
 **适用范围**　`bursts` 是可选的通用机制：一次装填按声明的时间放出若干段攻击。所有数值由实验配置给出并注明来源。程序不按兵种名称补值，不改内置目录，也没有做实机校准。未启用或未列出的兵种沿用原有单轮出手，事件、扣血和校验和不变。
 
@@ -66,11 +66,11 @@ python -E -S -B -m sim.viewer scenario sim/examples/bursts.json --interval 0.1 -
 | 目标死亡、离场、进入建筑或双方停战 | 取消 | 取消 |
 | 升级后改用成对攻击类别，且余下仍有固定攻击值的段 | 取消 | 取消 |
 | 对局已分出胜负或判和 | 取消 | 取消 |
-| 到时未决（`timeout`） | 保持未完成 | 保持未完成 |
+| 到时未决（`timeout`），席位仍在场 | 保持未完成 | 保持未完成 |
 
 任何情况都不收回已经放出的段，也不把剩余各段转给新目标。作废或取消的段不会补发。先停止再对同一目标下令也算改变命令。`cancel` 下被取消的一轮仍占用完整装填时间。
 
-攻击者或目标一离开世界，本轮就在同一拍结束，不等到下一拍。`burst_end.reason` 的取值：
+攻击者或目标一离开世界，或攻击者的席位一出局，本轮就在同一拍结束，不等到下一拍。`burst_end.reason` 的取值：
 
 | 值 | 原因 |
 |---|---|
@@ -97,20 +97,60 @@ python -E -S -B -m sim.viewer scenario sim/examples/bursts.json --interval 0.1 -
 
 胜负或和局一旦确定，仍未放出的段以 `match_ended` 结束，事件写在 `ended` 之后。目标在同一拍死亡的记为 `target_gone`。这一步不改变胜负判定，也不延长比赛。`endgame.await_shots` 为 `false` 时，结束时仍在飞的弹保留在途。
 
-到时的 `timeout` 只是截断，没有结果。未放出的段保持 `pending`，该轮计入 `open`。到时按积分或和局规则判定的对局已有结果，按终局处理。
+到时的 `timeout` 只是截断，没有结果。仍在场席位未放出的段保持 `pending`，该轮计入 `open`。到时按积分或和局规则判定的对局已有结果，按终局处理。
+
+席位出局与整局是否有结果无关。多席对局中，某席出局的那一拍结算后，它的未完成轮次立即结束，其他席位照常继续，同队席位也不受影响：
+
+| 出局方式 | 该席的攻击者 | `burst_end.reason` | 已放出的弹 |
+|---|---|---|---|
+| 淘汰，`eliminated` 为 `keep` 或未启用 `endgame` | 留在场上，不再行动 | `defeated` | 继续飞行并结算 |
+| 淘汰，`remove` 或 `kill` | 清场移除 | `attacker_gone` | 作废，计入 `voided` |
+| 认输（只有 `remove` 或 `kill`） | 清场移除 | `attacker_gone` | 作废，计入 `voided` |
+
+因此，同一拍既有席位出局又到时，出局席位没有残余计划，仍在场的席位保持 `pending`。同一拍又分出胜负时，出局席位仍记 `defeated`，其余记 `match_ended`。
 
 ## 事件与对账
 
 - 每段有一条 `fire`，移动弹体另有 `launch`、`impact`。由分段产生的 `fire`、`launch`、`impact`、`flight_end`、`miss`、`damage` 都带 `burst`（该轮首发的弹序号）和 `segment`。两者与攻击者编号合起来唯一确定一段。
 - `burst` 记录一轮的计划拍和各段发数。`burst_skip` 记录作废的段及原因。`burst_upgrade` 记录途中升级。`burst_end` 记录结束原因和已放出、作废、取消的段数。
 - `sim.burst_report.report(events, tick=None)` 只读已经发生的事件。`proposed` 为命中的结算前伤害，`actual` 为实际扣血，`overkill` 为溢出，三者满足 `proposed = actual + overkill`。`tick` 是事件覆盖到的最后一拍，默认取最后一条事件。对局之后又推进过时，请传入 `World.tick`。
-- `issues` 只列事件能证明的矛盾，`ok` 表示没有。`unknown` 列出事件不足以判断的部分及原因，`complete` 表示没有。未知项不算吻合，也不算矛盾。
+- 每次未完成的轮次还会与 `ended`、`defeated` 对照。对局已有结果或席位已出局后仍未结束的轮次记为矛盾。
 - `sim.weapon_timing` 按 `fire` 统计，因此会把每段计作一次出手。`incoming` 的连续攻击计数仍按一轮一次。
 - 这些是裁判数据，不进入席位视图。模拟器不据此生成训练资格或标签。
 
+### `ok`、`complete` 与 `unknown`
+
+| 字段 | 含义 |
+|---|---|
+| `issues` / `ok` | 事件能证明的矛盾。`ok` 只表示没有发现矛盾，不表示证据齐全 |
+| `unknown` / `complete` | 事件不足以判断的部分，各带 `kind` 和 `cause`。`complete` 表示没有这样的部分 |
+
+两者互不替代：未知项不算吻合，也不算矛盾。需要完整对账时，两个字段都要检查。`complete` 不表示各轮都已打完，未完成的轮次看 `open` 和 `pending`。
+
+### 截取的日志
+
+完整历史从第 0 拍的 `spawn` 开始。`World.events` 的后半段也可以对账，任意切点都合法，包括一拍之中。程序不补写缺少的事件，只把缺口记为 `unknown`，`cause` 为 `history`：
+
+| `kind` | 何时出现 |
+|---|---|
+| `window` | 首条事件不是第 0 拍的 `spawn`，或推进过却没有任何事件 |
+| `hp` | 单位没有出生记录。首次出现生命值时，此前的生命无法证明，`change` 为 `null` |
+| `unit` | 攻击者没有出生记录，更早的轮次可能缺失 |
+| `burst` | 轮次在日志开始前就已宣布 |
+| `shots` | 某段在日志开始前放出，只见到命中或落空，发数未知 |
+| `impact` | 日志从一拍之中开始，扣血对应的 `impact` 在切点之前 |
+
+发射记录在切点之前的移动弹体仍记为 `missile`，`cause` 为 `missing_launch`。
+
+- **什么能证明生命**　`spawn.hp` 证明初始生命。没有它时，第一条带生命值的记录（`damage`、`regen`、`heal`、`repaired`）只证明该条之后的生命，此后照常逐笔核对。
+- **早于日志的轮次**　`bursts[].announced` 为 `false`，只列日志中出现过的段，`due_tick`、`weapon` 和 `interrupt` 为 `null`。段的状态 `earlier` 表示在日志开始前放出。只见到弹丸、见不到计划时，`end` 为 `"unknown"`，不计入 `open`。
+- **仍是矛盾的情况**　攻击者在日志内出生，或日志内已宣布过更早的轮次，此时缺少宣布就不能归因于截取。段序跳跃或重复、中途换目标、结束后再放出、放出前就命中、发数或结束计数不符，以及溢出、击杀来源和同拍生命错误，在截取的日志中同样会报。
+- **看不到的弹**　切点之前放出、尚未落地的弹没有任何事件，不会计入 `in_flight`，只由 `window` 提示。
+- 第 0 拍之后才放入首个单位的对局与截取的日志无法区分，也会记为 `window`。
+
 ### 弹丸状态
 
-每段的已放出弹数等于下列四项之和：
+状态为 `sent` 的段，弹数等于下列四项之和：
 
 | 字段 | 含义 |
 |---|---|
@@ -126,7 +166,7 @@ python -E -S -B -m sim.viewer scenario sim/examples/bursts.json --interval 0.1 -
 ### 生命核对
 
 - 同一拍对同一单位的多次扣血必然相邻，生命须逐笔衔接，没有例外。
-- 跨拍时，建造和修理会逐拍回血但不逐拍写事件，研究可能按比例改变生命。经过这些阶段后，与上次已知生命的差额记入 `unknown`，注明 `construction`、`repair` 或 `research`。事件不含单位出生记录时注明 `history`。
+- 跨拍时，建造和修理会逐拍回血但不逐拍写事件，研究可能按比例改变生命。经过这些阶段后，与上次已知生命的差额记入 `unknown`，注明 `construction`、`repair` 或 `research`。单位没有出生记录、无法排除更早开始的工作时注明 `history`。
 - 建造和修理只会增加生命，因此其间多出的损失仍是矛盾。工作结束并再次取得生命值后，恢复逐笔核对。
 - 每次致死扣血须有同拍的死亡或移除记录，战斗死亡的来源须是打出致死一击的单位。溢出大于 0 时剩余生命必须为 0。
 
@@ -136,6 +176,7 @@ python -E -S -B -m sim.viewer scenario sim/examples/bursts.json --interval 0.1 -
 - 未启用 `bursts` 的存档与 `d031ef4` 双向可读，[兼容性测试](../tests/test_session_compatibility.py)用该版本的真实源码核对。
 - 含 `bursts` 的存档只能由支持 `sim.bursts.v1` 的版本读取。旧版本会以 `unknown systems` 拒绝，新版本拒绝未知的 `schema`。PER 快照照旧只接受写入它的同一份源码。程序不迁移旧档，也不会把旧样本改标为多段攻击。
 - 开发中的 `354b6a7` 也写 `sim.bursts.v1`，但它晚一拍才结束目标已死的轮次。这类存档若录到了受影响的时刻，重放会报 `replay mismatch` 并拒绝读取，请重新录制。
+- `d5a4fb7` 及更早的开发版本晚一拍才结束出局席位的轮次。若某席出局时建筑保留且有未完成的轮次，这类存档在两个版本之间互不可读，同样报 `replay mismatch`。其他含 `bursts` 的存档双向可读，兼容性测试用该版本的真实源码核对。
 
 ## 与原近似的区别
 

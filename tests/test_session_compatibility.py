@@ -19,6 +19,57 @@ EARLIER = "3df69fa0b3b5cdc25ade1e6dda9bd51aaf20ddbb"
 # The last version before timed bursts (issue #33).
 BEFORE_BURSTS = "d031ef43db6bc07f37e11a69560ade10bf943c2f"
 
+# The reviewed head of PR #36. It ended the plan of an eliminated seat one tick later (issue #37).
+BEFORE_SEAT_ENDINGS = "d5a4fb7e6189515be072c3c73dbb668861d0c8cc"
+
+# Three seats under conquest. Seat 1 owns a tower only, so it is out in the first tick.
+SEAT_PROBE = r'''
+import json, sys
+from pathlib import Path
+from sim.session import ReplayError, Session
+
+PLAN = {"source": "synthetic", "interrupt": "commit", "segments": [{"at": 0, "shots": 2, "attack": 5},
+                                                                   {"at": 0.5, "shots": 1, "attack": 5}]}
+
+
+def game(victory, eliminated, ticks):
+    game = Session.scenario(dict(
+        schema="sim.scenario.v1", map=dict(width=40, height=24), seed=5, hz=10, limit_s=60, victory=victory,
+        slots=[dict(id=k, age=3) for k in (1, 2, 3)],
+        units=[dict(label="t", kind="tower", owner=1, pos=[10, 8]),
+               dict(label="b", kind="knight", owner=2, pos=[15, 8]),
+               dict(label="c", kind="villager", owner=3, pos=[30, 20])],
+        systems={"bursts": {"schema": "sim.bursts.v1", "weapons": {"tower": PLAN}},
+                 "endgame": {"eliminated": eliminated}}))
+    while not game._world.counts["fire"]:
+        game.step({k: [] for k in game.required}, ticks=1)
+    game.step({k: [] for k in game.required}, ticks=ticks)
+    return game
+
+
+def verify(path):
+    try:
+        Session.load(path)
+    except ReplayError as exc:
+        return str(exc)
+    return "ok"
+
+
+out, *others = map(Path, sys.argv[1:])
+if others:
+    print(json.dumps({p.stem: verify(p) for p in others}))
+else:
+    result = {}
+    for name, args in (("active", ("sandbox", "keep", 8)), ("kept", ("conquest", "keep", 8)),
+                       ("cleared", ("conquest", "remove", 8))):
+        play = game(*args)
+        play.save(out / (name + ".json"))
+        world = play._world
+        result[name] = dict(own=verify(out / (name + ".json")), out=world.players[1].defeated,
+                            ends=world.counts["burst_end"], checksum=play.checksum)
+    print(json.dumps(result))
+'''
+
 # Runs unchanged under either version, in a fresh process started in its directory.
 BURST_PROBE = r'''
 import json, sys
@@ -201,6 +252,20 @@ class BeforeBurstsTests(CrossVersion, unittest.TestCase):
         self.assertIn("unknown systems", self.facts["old"]["bursts"])
         self.assertGreater(self.facts["new"]["bursts"]["damage"], 0)
         self.assertIn("unknown systems", self.crossed["old"]["bursts"])
+
+
+class BeforeSeatEndingTests(CrossVersion, unittest.TestCase):
+    commit, code = BEFORE_SEAT_ENDINGS, SEAT_PROBE
+
+    def test_only_kept_seats_with_an_open_plan_changed(self):
+        for name, games in self.facts.items():
+            with self.subTest(version=name):
+                self.assertEqual({k: (v["own"], v["ends"]) for k, v in games.items()}, dict.fromkeys(games, ("ok", 1)))
+                self.assertEqual({k: v["out"] for k, v in games.items()}, dict(active=False, kept=True, cleared=True))
+        for reader, games in self.crossed.items():
+            with self.subTest(reader=reader):
+                self.assertEqual((games["active"], games["cleared"]), ("ok", "ok"))
+                self.assertIn("replay mismatch", games["kept"])
 
 
 if __name__ == "__main__":
