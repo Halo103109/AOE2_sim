@@ -224,6 +224,16 @@ def export(blob, *, family=None, origins=None, limits=Limits(), factories=None):
     states = [digest([start, body["initial"]])]
     for row in log:
         states.append(digest([states[-1], row]))
+    # The raw history (and archive checksum) keeps the host's requested
+    # duration. For duplicate played-history detection only, the terminal
+    # frame ends at the actual replayed tick. Time requested beyond victory
+    # or the clock but never executed is not a second independent recording.
+    # Keep every previous frame and the final orders/receipts/checkpoint.
+    played_history = states[-1]
+    if log and session.done:
+        elapsed = turn.tick - turns[-1][0]
+        require(0 <= elapsed <= log[-1]["ticks"], "inconsistent replay terminal clock")
+        played_history = digest([states[-2], dict(log[-1], ticks=elapsed)])
     control = {}
     for seat in session.seats:
         external = {seat in row["external"] for row in log}
@@ -286,7 +296,7 @@ def export(blob, *, family=None, origins=None, limits=Limits(), factories=None):
                  for k in session.seats},
         legal_menu=None,  # the engine judges submitted orders; it does not enumerate a menu
         reconciliation=dict(ok=book["ok"], checks=book["checks"]),
-        turns=rows, final_state=states[-1],
+        turns=rows, final_state=states[-1], played_history=played_history,
         terminal=terminal, audit=audit)
     return dict(inputs=docs, referee=_plain(referee))
 
@@ -341,9 +351,14 @@ def _recorded_history(referee):
 
     The archive checksum also includes the control assignment for the NEXT
     frame. Changing it after saving the last frame is not another played game.
-    Distinct histories which happen to reach the same world remain distinct.
+    Requested time after an already reached terminal also does not change the
+    played history. Distinct histories reaching the same world stay distinct.
+    Old documents have no replayed proof of the normalized history.
     """
-    return referee["root"], referee["final_state"]
+    played = referee.get("played_history")
+    if type(played) is str and len(played) == 64 and not set(played) - set("0123456789abcdef"):
+        return referee["root"], played
+    return None
 
 
 def _continuation_refusals(rows, at):
@@ -402,7 +417,13 @@ def compare_forks(referees):
         codes.add("fork_missing")
     if len({r["match"] for r in rows}) < len(rows):
         codes.add("match_duplicate")
-    if len({_recorded_history(r) for r in rows}) < len(rows):
+    if len({(r["root"], r["final_state"]) for r in rows}) < len(rows):
+        codes.add("match_duplicate")
+    histories = [_recorded_history(r) for r in rows]
+    if None in histories:
+        codes.add("recording_history_unverified")
+    proved = [h for h in histories if h is not None]
+    if len(set(proved)) < len(proved):
         codes.add("match_duplicate")
     result = dict(schema=FORK, training_eligible=False, parent=None, tick=None, seat=None,
                   branches=[], refusals=[])
@@ -459,17 +480,21 @@ def audit_set(referees):
     """Conflicts that would let one opening reach two partitions. Assigns no partition."""
     rows, codes = list(referees), defaultdict(set)
 
-    def clash(key, value, code):
+    def clash(key, value, code, *, skip_missing=False):
         groups = defaultdict(list)
         for i, r in enumerate(rows):
-            groups[key(r)].append(i)
+            identity = key(r)
+            if skip_missing and identity is None:
+                continue
+            groups[identity].append(i)
         for members in groups.values():
             if len({value(i) for i in members}) > 1:
                 for i in members:
                     codes[i].add(code)
 
     clash(lambda r: r["match"], lambda i: i, "match_duplicate")
-    clash(_recorded_history, lambda i: i, "match_duplicate")
+    clash(lambda r: (r["root"], r["final_state"]), lambda i: i, "match_duplicate")
+    clash(_recorded_history, lambda i: i, "match_duplicate", skip_missing=True)
     clash(lambda r: r["seed"], lambda i: rows[i]["family"], "opening_crosses_families")
     clash(lambda r: r["opening"], lambda i: rows[i]["family"], "opening_crosses_families")
     clash(lambda r: r["family"], lambda i: rows[i]["seed"], "family_mixes_seeds")
@@ -478,6 +503,8 @@ def audit_set(referees):
     for i, r in enumerate(rows):
         if r["family"] is None:
             codes[i].add("family_missing")
+        if _recorded_history(r) is None:
+            codes[i].add("recording_history_unverified")
     return [dict(match=r["match"], refusals=sorted(codes[i])) for i, r in enumerate(rows)]
 
 

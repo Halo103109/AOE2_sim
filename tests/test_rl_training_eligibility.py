@@ -425,6 +425,7 @@ class ForkTests(unittest.TestCase):
         self.assertTrue(all(a.observe(k) == b.observe(k) for k in a.seats))
         self.assertEqual(a._world.checksum(), b._world.checksum())
         self.assertNotEqual(rows[0]["final_state"], rows[1]["final_state"])
+        self.assertNotEqual(rows[0]["played_history"], rows[1]["played_history"])
         self.assertEqual([r["refusals"] for r in rl.audit_set(rows)], [[], []])
         # The history is genuinely different (not a duplicate recording),
         # but the same debit multiset is not a useful spending comparison.
@@ -525,9 +526,101 @@ class ForkTests(unittest.TestCase):
         self.assertNotEqual(a["match"], b["match"])
         self.assertEqual((a["root"], a["turns"], a["final_state"]),
                          (b["root"], b["turns"], b["final_state"]))
+        self.assertEqual(a["played_history"], b["played_history"])
         self.assertEqual([r["refusals"] for r in rl.audit_set([a, b])],
                          [["match_duplicate"], ["match_duplicate"]])
         self.refused("match_duplicate", [a, b])
+
+    def test_terminal_requested_but_unexecuted_ticks_cannot_count_again(self):
+        parent, trains, _, _ = evidence_yard()
+        games = []
+        for requested in (1, 5):
+            game = parent.fork()
+            game.step({1: trains, 2: []})
+            foe = game.observe(2).own[0].id
+            game.step({1: [], 2: [Order(foe, "resign")]}, ticks=requested)
+            games.append(game)
+        a, b = games
+        self.assertEqual((a.tick, b.tick), (5, 5))
+        self.assertEqual(a._log[:-1], b._log[:-1])
+        self.assertEqual({k: v for k, v in a._log[-1].items() if k != "ticks"},
+                         {k: v for k, v in b._log[-1].items() if k != "ticks"})
+        self.assertEqual(a._world.checksum(), b._world.checksum())
+        self.assertTrue(all(a.observe(k) == b.observe(k) for k in a.seats))
+        x, y = [self.replayed(g) for g in games]
+        self.assertEqual((x["turns"][-1]["ticks"], y["turns"][-1]["ticks"]), (1, 5))
+        self.assertNotEqual(x["match"], y["match"])
+        self.assertNotEqual(x["final_state"], y["final_state"])
+        self.assertEqual(x["played_history"], x["final_state"])  # requested exactly actual
+        self.assertEqual(x["played_history"], y["played_history"])
+        self.assertEqual(x["terminal"], y["terminal"])
+        self.assertEqual([r["refusals"] for r in rl.audit_set([x, y])],
+                         [["match_duplicate"], ["match_duplicate"]])
+        self.refused("match_duplicate", [x, y])
+
+    def test_first_frame_terminal_and_clock_terminal_normalization(self):
+        parent, _, _, _ = evidence_yard()
+        # A terminal in the very first executed tick has no earlier command
+        # frames, but its actual orders, receipts and checkpoint still bind
+        # the identity.
+        early = []
+        for requested in (1, 8):
+            g = parent.fork()
+            foe = g.observe(2).own[0].id
+            g.step({1: [], 2: [Order(foe, "resign")]}, ticks=requested)
+            self.assertEqual(g.tick, 1)
+            early.append(self.replayed(g))
+        self.assertEqual(early[0]["played_history"], early[1]["played_history"])
+        self.assertNotEqual(early[0]["match"], early[1]["match"])
+        self.assertEqual([r["refusals"] for r in rl.audit_set(early)],
+                         [["match_duplicate"], ["match_duplicate"]])
+        # Even timeout (not a decided result) is an actual terminal; a
+        # requested duration greater than its clock has no extra history.
+        config = deepcopy(parent._spec["config"])
+        config["limit_s"] = 1
+        clock = Session.scenario(config, manual=(1, 2), interval=1)
+        rows = []
+        for requested in (4, 12):
+            g = clock.fork()
+            g.step({1: [], 2: []}, ticks=requested)
+            self.assertTrue(g.done)
+            self.assertEqual(g.tick, 4)
+            rows.append(self.replayed(g))
+        self.assertEqual([r["terminal"]["status"] for r in rows], ["timeout", "timeout"])
+        self.assertTrue(all(not r["terminal"]["decided"] for r in rows))
+        self.assertEqual(rows[0]["played_history"], rows[1]["played_history"])
+        self.refused("match_duplicate", rows)
+
+    def test_actual_nonterminal_durations_remain_distinct(self):
+        parent, trains, _, _ = evidence_yard()
+        rows = []
+        for duration in (1, 5):
+            g = parent.fork()
+            g.step({1: trains, 2: []}, ticks=duration)
+            self.assertFalse(g.done)
+            self.assertEqual(g.tick, duration)
+            blob = g.dumps()
+            evidence = rl.export(blob, **REVIEW)
+            self.assertEqual(rl.verify(evidence, blob, **REVIEW), [])
+            rows.append(evidence["referee"])
+        self.assertNotEqual(rows[0]["final_state"], rows[1]["final_state"])
+        self.assertTrue(all(r["played_history"] == r["final_state"] for r in rows))
+        self.assertEqual([r["refusals"] for r in rl.audit_set(rows)], [[], []])
+
+    def test_legacy_or_altered_played_history_requires_reverification(self):
+        parent, trains, _, _ = evidence_yard()
+        game, _ = decided_arm(parent, trains)
+        blob = game.dumps()
+        evidence = rl.export(blob, **REVIEW)
+        old = deepcopy(evidence)
+        old["referee"].pop("played_history")
+        self.assertEqual(rl.verify(old, blob, **REVIEW), [".referee.played_history"])
+        self.assertEqual(rl.audit_set([old["referee"]])[0]["refusals"],
+                         ["recording_history_unverified"])
+        self.refused("recording_history_unverified", [old["referee"], evidence["referee"]])
+        changed = deepcopy(evidence)
+        changed["referee"]["played_history"] = "0" * 64
+        self.assertEqual(rl.verify(changed, blob, **REVIEW), [".referee.played_history"])
 
     def test_two_unpaid_siblings_do_not_pass_beside_a_paid_branch(self):
         parent, trains, _, _ = evidence_yard()
@@ -545,6 +638,31 @@ class CommandTests(unittest.TestCase):
         with redirect_stdout(out):
             code = rl.main([str(a) for a in args])
         return code, json.loads(out.getvalue())
+
+    def test_cli_duplicate_played_history_after_unexecuted_terminal_ticks(self):
+        parent, trains, _, _ = evidence_yard()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            origins = root / "origins.json"
+            origins.write_text(json.dumps(REVIEW["origins"]))
+            dirs = []
+            for i, requested in enumerate((1, 5)):
+                g = parent.fork()
+                g.step({1: trains, 2: []})
+                foe = g.observe(2).own[0].id
+                g.step({1: [], 2: [Order(foe, "resign")]}, ticks=requested)
+                archive, directory = root / f"{i}.json", root / f"evidence-{i}"
+                archive.write_bytes(g.dumps())
+                args = ("--archive", archive, "--family", REVIEW["family"], "--origins", origins)
+                self.assertEqual(self.run_main("export", *args, "--output", directory)[0], 0)
+                self.assertEqual(self.run_main("verify", *args, "--evidence", directory),
+                                 (0, {"status": "MATCH", "differences": [], "count": 0}))
+                dirs.append(directory)
+            code, result = self.run_main("fork", *dirs)
+            self.assertEqual(code, 3)
+            self.assertIn("match_duplicate", result["refusals"])
+            self.assertEqual([r["refusals"] for r in result["links"]],
+                             [["match_duplicate"], ["match_duplicate"]])
 
     def test_cli_independent_verify_match_but_fork_refused_for_equal_debits_and_confounds(self):
         parent, trains, site, _ = evidence_yard()
