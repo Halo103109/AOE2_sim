@@ -121,7 +121,9 @@ class _Jobs:
                 self.sites.pop(actor)["completed"] = tick
             elif kind == "build_cancelled":
                 self.sites.pop(actor)["refund"] = dict(tick=tick, amount=e["refund"])
-            elif kind == "death":
+            elif kind in ("death", "removed"):
+                # Endgame's remove cleanup writes a removal rather than a
+                # death. The paid, unfinished site no longer exists either way.
                 self.sites.pop(actor)["lost"] = tick
 
 
@@ -334,20 +336,77 @@ def script_evidence(match):
 
 # --- several archives ---
 
+def _recorded_history(referee):
+    """Opening plus full command/checkpoint chain, not a physical final state.
+
+    The archive checksum also includes the control assignment for the NEXT
+    frame. Changing it after saving the last frame is not another played game.
+    Distinct histories which happen to reach the same world remain distinct.
+    """
+    return referee["root"], referee["final_state"]
+
+
+def _continuation_refusals(rows, at):
+    """Check the controlled conditions AFTER the common intervention.
+
+    Native decisions in match/arena are recomputed by replay from the same
+    pinned engine and opening; they may react differently to different Views.
+    External callbacks/manual commands are NOT recomputed by replay. A common
+    source declaration alone cannot prove the same policy or random stream.
+    Only an identical complete, timed, actually submitted external command
+    tape establishes a controlled open-loop continuation for this format.
+    """
+    codes = set()
+    if any(r["mode"] not in ("match", "arena", "scenario") for r in rows):
+        # Custom host factories are not identified by the engine/opening hash.
+        codes.add("fork_continuation_unverified")
+    after = [r["turns"][at + 1:] for r in rows]
+    # While at least two branches are still running, keep the same decision
+    # clock and assignments. Natural endings may end one native/held branch
+    # earlier; no comparison of its nonexistent later commands is possible.
+    for index in range(max(map(len, after), default=0)):
+        turns = [t[index] for t in after if index < len(t)]
+        if len({digest([t["tick"], t["ticks"], t["external"]]) for t in turns}) > 1:
+            codes.add("fork_incomparable")
+    # A longer surviving branch can keep running the same fixed cadence.
+    # A changed host cadence after another arm is no longer observable is
+    # not proved by a digest of its native policy or the original opening.
+    if len({len(t) for t in after}) > 1 and len({t["ticks"] for turns in after for t in turns}) > 1:
+        codes.add("fork_continuation_unverified")
+
+    def external_tape(turns):
+        tape = []
+        for t in turns:
+            # Include empty choices by active external seats. Inactive seats
+            # have no command batch and do not contribute a decision.
+            active = [[s, t["seats"][str(s)]["orders"]] for s in t["external"]
+                      if str(s) in t["seats"]]
+            if active:
+                tape.append([t["tick"], t["ticks"], t["external"], active])
+        return tape
+
+    if len({digest(external_tape(turns)) for turns in after}) > 1:
+        codes.add("fork_continuation_unverified")
+    return codes
+
+
 def compare_forks(referees):
     """Judge one intervention: same parent, one seat, legal and really different execution.
 
-    The whole group is refused together. An unpaid control branch is legitimate; what
-    counts is that the debits differ, not that every branch buys something.
+    The whole group is refused together. One unpaid control is legitimate;
+    every pair must differ in the actual debit multiset, not the order of
+    entries in a command list or an invented menu.
     """
     codes, rows = set(), list(referees)
     if len(rows) < 2:
         codes.add("fork_missing")
     if len({r["match"] for r in rows}) < len(rows):
         codes.add("match_duplicate")
+    if len({_recorded_history(r) for r in rows}) < len(rows):
+        codes.add("match_duplicate")
     result = dict(schema=FORK, training_eligible=False, parent=None, tick=None, seat=None,
                   branches=[], refusals=[])
-    for name in ("engine", "rules", "root", "family", "seed", "origins"):
+    for name in ("engine", "rules", "root", "family", "seed", "origins", "mode"):
         if len({digest(r[name]) for r in rows}) > 1:
             codes.add("fork_incomparable")
     for r in rows:
@@ -367,10 +426,7 @@ def compare_forks(referees):
                  if len({digest(t["seats"][k]["orders"]) for t in turns}) > 1]
         if len(seats) != 1 or len({digest([t["ticks"], t["external"]]) for t in turns}) > 1:
             codes.add("fork_incomparable")
-        # After the intervention the same seats must be controlled in the same way.
-        after = [sorted({tuple(t["external"]) for t in r["turns"][at + 1:]}) for r in rows]
-        if len({digest(a) for a in after if a}) > 1 or any(len(a) > 1 for a in after):
-            codes.add("fork_incomparable")
+        codes.update(_continuation_refusals(rows, at))
         if len(seats) == 1:
             seat = seats[0]
             result["seat"] = int(seat)
@@ -386,10 +442,12 @@ def compare_forks(referees):
                     codes.add("payment_unknown")
                 if any(p.get("refund") for p in own["payments"]):
                     codes.add("payment_refunded")
-                debits.append(digest(paid))
+                # Sorting canonical entries preserves multiplicity (two
+                # actual payments are not one) but ignores issuing order.
+                debits.append(digest(sorted(paid, key=encode)))
                 result["branches"].append(dict(match=r["match"], orders=own["orders"],
                                                payments=own["payments"], terminal=r["terminal"]))
-            if len(set(debits)) < 2:
+            if len(set(debits)) < len(debits):
                 codes.add("fork_no_executed_difference")
     if any(not r["terminal"]["decided"] or _ending_refusal(r["terminal"]) for r in rows):
         codes.add("fork_undecided")
@@ -411,6 +469,7 @@ def audit_set(referees):
                     codes[i].add(code)
 
     clash(lambda r: r["match"], lambda i: i, "match_duplicate")
+    clash(_recorded_history, lambda i: i, "match_duplicate")
     clash(lambda r: r["seed"], lambda i: rows[i]["family"], "opening_crosses_families")
     clash(lambda r: r["opening"], lambda i: rows[i]["family"], "opening_crosses_families")
     clash(lambda r: r["family"], lambda i: rows[i]["seed"], "family_mixes_seeds")
@@ -508,7 +567,7 @@ def smoke():
 # --- files and commands ---
 
 def write(evidence, directory):
-    """Separate files: hand a model reader only the ``inputs-seat*`` ones."""
+    """Separate files: encode only the selected seat document's ``rows[].view``."""
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
 

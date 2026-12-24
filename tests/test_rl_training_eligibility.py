@@ -17,8 +17,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sim import Order
-from sim.match import Match
+from sim import Order, scenario
+from sim.match import Match, openings
 from sim.session import ReplayError, Session
 from tools import rl_training_eligibility as rl
 
@@ -54,6 +54,44 @@ def yard():
     game = Session.scenario(config, manual=(1, 2))
     ids = {u.kind: u.id for u in game.observe(1).own}
     return game, ids["barracks"], ids["villager"]
+
+
+REVIEW = dict(family="public-review-73", origins=rl.scene_origins())
+
+
+def evidence_yard(cleanup="remove", producers=1, *, custom=False):
+    """Independently extend the public yard to genuine, decided short endings."""
+    original, _, _ = yard()
+    config = deepcopy(original._spec["config"])
+    config.update(seed=73, victory="conquest",
+                  systems={"construction": {}, "endgame": {
+                      "resign": {"allowed": True, "mode": cleanup}}})
+    config["slots"][0]["stock"] = [300, 200, 100, 0]
+    if producers == 2:
+        config["units"].append(dict(label="b2", owner=1, kind="barracks", pos=[8.5, 5.5]))
+    if custom:
+        def factory(config, *, seed, rules, reverse):
+            return scenario.reset(config, seed=seed, rules=rules, trace=True), {}
+        factories = {"public-yard-factory": factory}
+        game = Session.create("public-yard-factory", config, manual=(1, 2),
+                              interval=1, factories=factories)
+    else:
+        factories = None
+        game = Session.scenario(config, manual=(1, 2), interval=1)
+    trains = [Order(u.id, "train", item="militia") for u in game.observe(1).own
+              if u.kind == "barracks"]
+    worker = next(u.id for u in game.observe(1).own if u.kind == "villager")
+    return game, trains, Order(worker, "build", point=(14, 12), item="house"), factories
+
+
+def decided_arm(parent, orders, loser=2):
+    """Only the intervention differs until the next recorded external decision."""
+    game = parent.fork()
+    game.step({1: orders, 2: []})
+    observed = game.observe(2)
+    leave = Order(game.observe(loser).own[0].id, "resign")
+    game.step({k: [leave] if k == loser else [] for k in game.seats})
+    return game, observed
 
 
 class EvidenceTests(unittest.TestCase):
@@ -185,6 +223,23 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual((build["event"], build["cost"], build["refund"]),
                          ("foundation", [0, 25, 0, 0], None))
         self.assertEqual(row["payments"], [{"status": "free"}])
+
+    def test_resignation_removes_unfinished_paid_site_as_a_loss(self):
+        for cleanup, event in (("remove", "removed"), ("kill", "death")):
+            with self.subTest(cleanup=cleanup):
+                parent, _, site, _ = evidence_yard(cleanup)
+                game, _ = decided_arm(parent, [site], loser=1)
+                blob = game.dumps()
+                evidence = rl.export(blob, **REVIEW)
+                self.assertEqual(rl.verify(evidence, blob, **REVIEW), [])
+                self.assertEqual(evidence["referee"]["terminal"]["reason"], "resign")
+                paid = evidence["referee"]["turns"][0]["seats"]["1"]["payments"][0]
+                foundation = next(e for e in game.referee_events() if e["event"] == "foundation")
+                loss = next(e for e in game.referee_events() if e["event"] == event
+                            and e["actor"] == foundation["actor"])
+                self.assertEqual((paid["cost"], paid["refund"], paid["completed"], paid["lost"]),
+                                 ([0, 25, 0, 0], None, None, loss["tick"]))
+                self.assertTrue(evidence["referee"]["reconciliation"]["ok"])
 
     def test_verb_with_unmodelled_price_stays_unknown(self):
         for verb, status in (("repair", "unknown"), ("sell", "unknown"), ("move", "free")):
@@ -354,6 +409,135 @@ class ForkTests(unittest.TestCase):
                 change(changed[0])
                 self.assertIn(code, rl.audit_set(changed)[0]["refusals"])
 
+    def replayed(self, game, options=REVIEW):
+        self.assertTrue(game.done)
+        blob = game.dumps()
+        evidence = rl.export(blob, **options)
+        self.assertEqual(rl.verify(evidence, blob, **options), [])
+        self.assertIs(evidence["referee"]["training_eligible"], False)
+        return evidence["referee"]
+
+    def test_same_actual_paid_multiset_in_another_order_is_not_a_contrast(self):
+        parent, trains, site, _ = evidence_yard()
+        a, _ = decided_arm(parent, [trains[0], site])
+        b, _ = decided_arm(parent, [site, trains[0]])
+        rows = [self.replayed(g) for g in (a, b)]
+        self.assertTrue(all(a.observe(k) == b.observe(k) for k in a.seats))
+        self.assertEqual(a._world.checksum(), b._world.checksum())
+        self.assertNotEqual(rows[0]["final_state"], rows[1]["final_state"])
+        self.assertEqual([r["refusals"] for r in rl.audit_set(rows)], [[], []])
+        # The history is genuinely different (not a duplicate recording),
+        # but the same debit multiset is not a useful spending comparison.
+        fork = rl.compare_forks(rows)
+        self.assertEqual(fork["refusals"], ["fork_no_executed_difference"])
+        self.assertEqual([[p["cost"] for p in b["payments"]] for b in fork["branches"]],
+                         [[[60, 0, 20, 0], [0, 25, 0, 0]],
+                          [[0, 25, 0, 0], [60, 0, 20, 0]]])
+
+    def test_real_debit_multiplicity_not_lost_and_every_pair_must_differ(self):
+        parent, trains, _, _ = evidence_yard(producers=2)
+        self.assertEqual(len(trains), 2)
+        games = [decided_arm(parent, orders)[0] for orders in (trains[:1], trains, trains[::-1])]
+        rows = [self.replayed(g) for g in games]
+        distinct = rl.compare_forks(rows[:2])
+        self.assertEqual(distinct["refusals"], [])
+        self.assertEqual([[p["cost"] for p in b["payments"]] for b in distinct["branches"]],
+                         [[[60, 0, 20, 0]], [[60, 0, 20, 0], [60, 0, 20, 0]]])
+        self.refused("fork_no_executed_difference", rows)
+
+    def test_different_later_manual_commands_cannot_explain_first_action(self):
+        parent, trains, _, _ = evidence_yard()
+        a, seen_a = decided_arm(parent, trains, loser=2)
+        b, seen_b = decided_arm(parent, [], loser=1)
+        self.assertEqual(seen_a, seen_b)
+        rows = [self.replayed(g) for g in (a, b)]
+        self.assertEqual([r["terminal"]["winners"] for r in rows], [[1], [2]])
+        self.assertTrue(all(r["terminal"]["decided"] and not r["audit"]["1"]["value"]
+                            for r in rows))
+        self.assertEqual(rl.compare_forks(rows)["refusals"], ["fork_continuation_unverified"])
+        # Exact subsequent open-loop commands, including a real resignation,
+        # are comparable even though a differing external callback is not.
+        held, _ = decided_arm(parent, [], loser=2)
+        self.assertEqual(rl.compare_forks([rows[0], self.replayed(held)])["refusals"], [])
+
+    def test_native_replayed_decisions_can_legitimately_differ(self):
+        book = openings()
+        book["systems"] = {"endgame": {"resign": {"allowed": True, "mode": "remove"}}}
+        parent = Session.match(Match(limit_s=12, interval=1, spacing=25,
+                                     stock=(250, 250, 150, 0), ages=(2, 2)),
+                               seed=87, manual=(1, 2), book=book)
+        tc = next(u.id for u in parent.observe(1).own if u.kind == "town_center")
+        foe = next(u.id for u in parent.observe(2).own if u.kind == "town_center")
+        rows = []
+        for choice in ([Order(tc, "train", item="villager")], []):
+            game = parent.fork()
+            game.step({1: choice, 2: []})
+            game.control()  # actual built-in governors, replayed by the engine
+            game.step()
+            game.step()
+            # Fixed, identical external tape only at the end.
+            game.control(manual=(2,))
+            game.step({2: [Order(foe, "resign")]})
+            rows.append(self.replayed(game, dict(REVIEW, family="public-native-87")))
+        self.assertNotEqual(rows[0]["turns"][1]["seats"]["1"]["orders"],
+                            rows[1]["turns"][1]["seats"]["1"]["orders"])
+        self.assertEqual([r["terminal"]["winners"] for r in rows], [[1], [1]])
+        self.assertEqual(rl.compare_forks(rows)["refusals"], [])
+
+    def test_external_tape_missing_coverage_and_different_timing_are_refused(self):
+        parent, trains, _, _ = evidence_yard()
+        a, _ = decided_arm(parent, trains)
+        b = parent.fork()
+        b.step({1: [], 2: []})
+        b.step({1: [], 2: []})  # an additional external choice before the same resignation
+        foe = next(u.id for u in b.observe(2).own)
+        b.step({1: [], 2: [Order(foe, "resign")]})
+        self.refused("fork_continuation_unverified", [self.replayed(a), self.replayed(b)])
+
+    def test_variable_cadence_after_a_sibling_ends_is_not_verified(self):
+        blobs, evidence = group()
+        rows = [e["referee"] for e in evidence]
+        long, short = 1, 2  # both genuinely decided, one has more held steps
+        count = len(rows[short]["turns"])
+        self.assertGreater(len(rows[long]["turns"]), count)
+        self.assertEqual(rl.compare_forks([rows[long], rows[short]])["refusals"], [])
+        resumed = Session.loads(blobs[long], at=count)
+        self.assertFalse(resumed.done)
+        resumed.control()
+        resumed.step(ticks=1)
+        while not resumed.done:
+            resumed.step()
+        changed = self.replayed(resumed, OPTIONS)
+        self.refused("fork_continuation_unverified", [changed, rows[short]])
+
+    def test_custom_host_factory_identity_not_proven_by_single_replay(self):
+        parent, trains, _, factories = evidence_yard(custom=True)
+        rows = [self.replayed(decided_arm(parent, orders)[0], dict(REVIEW, factories=factories))
+                for orders in (trains, [])]
+        self.assertEqual(rl.compare_forks(rows)["refusals"], ["fork_continuation_unverified"])
+
+    def test_saved_terminal_assignment_cannot_count_the_same_history_twice(self):
+        parent, trains, _, _ = evidence_yard()
+        game, _ = decided_arm(parent, trains)
+        again = game.fork()
+        again.control()  # changes only the next control assignment, not played frames
+        a, b = [self.replayed(g) for g in (game, again)]
+        self.assertNotEqual(a["match"], b["match"])
+        self.assertEqual((a["root"], a["turns"], a["final_state"]),
+                         (b["root"], b["turns"], b["final_state"]))
+        self.assertEqual([r["refusals"] for r in rl.audit_set([a, b])],
+                         [["match_duplicate"], ["match_duplicate"]])
+        self.refused("match_duplicate", [a, b])
+
+    def test_two_unpaid_siblings_do_not_pass_beside_a_paid_branch(self):
+        parent, trains, _, _ = evidence_yard()
+        worker = next(u.id for u in parent.observe(1).own if u.kind == "villager")
+        rows = [self.replayed(decided_arm(parent, orders)[0]) for orders in (
+            trains, [Order(worker, "move", point=(15, 10))], [])]
+        self.assertEqual(rl.compare_forks(rows)["refusals"], ["fork_no_executed_difference"])
+        self.assertEqual(rl.compare_forks(rows[:2])["refusals"], [])
+        self.assertEqual(rl.compare_forks(rows[1:])["refusals"], ["fork_no_executed_difference"])
+
 
 class CommandTests(unittest.TestCase):
     def run_main(self, *args):
@@ -361,6 +545,31 @@ class CommandTests(unittest.TestCase):
         with redirect_stdout(out):
             code = rl.main([str(a) for a in args])
         return code, json.loads(out.getvalue())
+
+    def test_cli_independent_verify_match_but_fork_refused_for_equal_debits_and_confounds(self):
+        parent, trains, site, _ = evidence_yard()
+        cases = [
+            ([decided_arm(parent, [trains[0], site])[0],
+              decided_arm(parent, [site, trains[0]])[0]], "fork_no_executed_difference"),
+            ([decided_arm(parent, trains, loser=2)[0],
+              decided_arm(parent, [], loser=1)[0]], "fork_continuation_unverified")]
+        for games, reason in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                origins = root / "origins.json"
+                origins.write_text(json.dumps(REVIEW["origins"]))
+                dirs = []
+                for i, game in enumerate(games):
+                    archive, directory = root / f"{i}.json", root / f"evidence-{i}"
+                    archive.write_bytes(game.dumps())
+                    args = ("--archive", archive, "--family", REVIEW["family"], "--origins", origins)
+                    self.assertEqual(self.run_main("export", *args, "--output", directory)[0], 0)
+                    self.assertEqual(self.run_main("verify", *args, "--evidence", directory),
+                                     (0, {"status": "MATCH", "differences": [], "count": 0}))
+                    dirs.append(directory)
+                code, fork = self.run_main("fork", *dirs)
+                self.assertEqual((code, fork["refusals"], fork["training_eligible"]),
+                                 (3, [reason], False))
 
     def clock_group(self, root, tiebreak, resign=()):
         """Real 4s forks; a resignation on the clock tick has priority over its tiebreak."""
@@ -405,7 +614,12 @@ class CommandTests(unittest.TestCase):
             ends.append(end)
         rc, fork = self.run_main("fork", *dirs)
         refused = len(resign) != 3
-        self.assertEqual((rc, fork["refusals"]), (3, ["fork_undecided"]) if refused else (0, []))
+        expected = {"fork_undecided"} if refused else set()
+        if resign and len(resign) != 3:
+            # Some branches received a different later external command.
+            # Natural resignations remain genuine individual endings.
+            expected.add("fork_continuation_unverified")
+        self.assertEqual((rc, set(fork["refusals"])), (3, expected) if expected else (0, set()))
         self.assertIs(fork["training_eligible"], False)
         self.assertEqual([b["terminal"] for b in fork["branches"]], ends)
         self.assertEqual([[p["cost"] for p in b["payments"]] for b in fork["branches"]],
@@ -570,31 +784,46 @@ class HandoffTests(unittest.TestCase):
                                     for j in ledger.jobs])
 
     def test_sibling_groups(self):
-        pair, outcome = self.bot["branches"].paired_labels, self.bot["protocol"].outcome
-        score = self.bot["branches"].terminal
+        branches, outcome = self.bot["branches"], self.bot["protocol"].outcome
+        # The newer BOT's terminal-consistency contract uses the actual
+        # recording's final checksum and stopping tick. Exercise that contract
+        # with verified referee facts, NOT made-up BOT observations or menus.
+        def facts(referees, fork):
+            result = []
+            for r in referees:
+                end = r["terminal"]
+                target = outcome(end["status"], end["winners"], fork["seat"]) if end[
+                    "decided"] else "unresolved"
+                result.append(dict(final=r["match"], stop=end["tick"], seat=fork["seat"],
+                                   family=r["family"], seed=r["seed"], target=target,
+                                   split=self.bot["splits"].partition(r["family"], "public-handoff")))
+            return result
 
-        def rows(fork):
-            out = []
-            for i, b in enumerate(fork["branches"]):
-                target = outcome(b["terminal"]["status"], b["terminal"]["winners"], fork["seat"])
-                # x, state and mask are BOT encodings. Constants only satisfy the group check.
-                out.append(dict(start=fork["parent"], parent=fork["parent"], seat=fork["seat"],
-                                tick=fork["tick"], family="f", seed=1, split="train", x=[], state={},
-                                mask=[True] * 3, continuation="c", source="sim-branch", expert=0,
-                                suggested=0, action=i, match=b["match"], target=target,
-                                score=score(target), order_digest=rl.digest(b["orders"])))
-            return out
+        rows = referees()
+        good = rl.compare_forks(rows)
+        decided = facts(rows, good)
+        self.assertEqual(good["refusals"], [])
+        self.assertTrue(all(branches.terminal(r["target"]) is not None for r in decided))
+        branches.consistent(decided)
+        # One recording only has one ending per seat. A deliberately
+        # contradictory test claim must be rejected by BOT's real guard.
+        wrong = dict(decided[0], target="loss" if decided[0]["target"] == "win" else "win")
+        with self.assertRaisesRegex(ValueError, "contradictory terminal evidence"):
+            branches.consistent([*decided, wrong])
 
-        good = rl.compare_forks(referees())
-        labels, reports = pair(rows(good))
-        self.assertEqual((len(labels), reports[0]["censored"], good["refusals"]), (3, False, []))
-        open_group = rl.compare_forks(referees(foes=("ram",), seed=31))
-        labels, reports = pair(rows(open_group))
-        self.assertEqual((labels, reports[0]["censored"]), ([], True))
+        rows = referees(foes=("ram",), seed=31)
+        open_group = rl.compare_forks(rows)
+        uncertain = facts(rows, open_group)
+        branches.consistent(uncertain)
+        self.assertTrue(any(branches.terminal(r["target"]) is None for r in uncertain))
         self.assertEqual(open_group["refusals"], ["fork_undecided"])
-        with self.assertRaises(ValueError):
-            pair(rows(good)[:1])
-        self.assertIn("fork_missing", rl.compare_forks(referees()[:1])["refusals"])
+        self.assertIn("fork_missing", rl.compare_forks(rows[:1])["refusals"])
+        # Neither group is a BOT training row: no lawful menu or intervention
+        # encoding is available from this exporter, even for resolved arms.
+        for fork, group in ((good, decided), (open_group, uncertain)):
+            self.assertIs(fork["training_eligible"], False)
+            with self.assertRaises(ValueError):
+                branches.paired_labels(group)
 
 
 def seat_frames(blob, seat):
