@@ -510,10 +510,11 @@ class Decisions:
     def restore(self, available, *, last=False):
         """Reopen a drop-off once full loads have nowhere to go. True if a builder was committed.
 
-        Ordinary builders come first. Only when there is none may a worker with a stalled
-        load do it, keeping the load. Without a legal, affordable building nothing changes.
-        While ordinary builders exist, their normal plan also goes first (``last`` is the
-        call after it), unless the loads that pay for drop-offs are themselves stalled.
+        Idle workers come first, along with a builder already on its way. Only when there is
+        none may a worker with a stalled load do it, keeping the load. Nobody is taken off a
+        harvest or a delivery that still works. Without a legal, affordable building nothing
+        changes. While other workers are available, their normal plan also goes first
+        (``last`` is the call after it), unless the loads that pay for drop-offs are stalled.
         """
         gov, view = self.gov, self.view
         if gov.carriers:
@@ -533,9 +534,14 @@ class Decisions:
                 stalled.append(u)
         if not stalled:
             return False
-        crew = available or stalled
+        # A gatherer already heading home keeps its gather order. A direct one reads "drop".
+        unloading = {u.id for u in available
+                     if u.order.verb == "drop" and u.cargo and u.cargo_kind in served}
+        free = [u for u in available if u.order.verb in ("idle", "move") and not u.cargo
+                or u.order.verb == "move" and u.id in gov.carriers]
+        crew = free or stalled
         walking = any(u.id in gov.carriers and u.order.verb == "move" for u in available)
-        defer = bool(available) and not walking and not last
+        defer = len(available) > len(unloading) and not walking and not last
 
         def commit(u):
             if u.cargo:
@@ -548,8 +554,8 @@ class Decisions:
             if f.finished or not any(kind in loads for kind in spec.accepts):
                 continue
             if f.id not in working:
-                if defer:
-                    return False
+                if defer and not unloading:
+                    return False  # The normal plan resumes it, with any available worker.
                 if gov.avoid_fire and self.exposed(f.pos, spec.footprint):
                     continue
                 u = self.builder(crew, f.pos)
