@@ -17,9 +17,14 @@ from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 from multiprocessing import get_context
+import os
 from pathlib import Path
 import platform
+from queue import Empty, SimpleQueue
+import re
+import signal
 import subprocess
+from threading import Thread
 from time import monotonic
 from zipfile import BadZipFile
 
@@ -27,6 +32,7 @@ from sim import output as cli_output
 from sim.match import Match, openings, setup
 from sim.per.host_catalog import Catalog
 from sim.per.host_match import Package, Schedule, ScriptMatch
+from sim.per.host_scenario import civ_name, load_for_match
 from sim.per.language import ScriptError
 from sim.per.sources import Archive, Directory
 from sim.rules import Rules, digest, integer, number
@@ -55,15 +61,12 @@ _CHANNEL = {event: name for name, events in CHANNELS.items() for event in events
 MAX_SEEDS = 16
 MAX_WINDOW_S = 4 * 3600
 STARTUP_S = 120
+# Bounds each wait for a worker to leave, before and after it is killed.
+JOIN_S = 5
 
-# ZipFile supports optional codecs; do not require either to run plain PER.
-_READ_ERRORS = (OSError, BadZipFile, EOFError, NotImplementedError)
-with suppress(ImportError):
-    from zlib import error as DeflateError
-    _READ_ERRORS += (DeflateError,)
-with suppress(ImportError):
-    from lzma import LZMAError
-    _READ_ERRORS += (LZMAError,)
+
+class UsageError(ValueError):
+    """Rejected input with a fixed message, safe to print. Other errors may quote private data."""
 
 
 def _hold(view):
@@ -81,11 +84,27 @@ class Contender:
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
-            raise ValueError("a contender needs a name")
+            raise UsageError("a contender needs a name")
         if sum((bool(self.strategy), self.package is not None, self.policy is not None)) > 1:
-            raise ValueError("a contender has a single controller")
+            raise UsageError("a contender has a single controller")
         if self.policy is not None:
             copy_policy(self.policy)
+        if self.package is not None:
+            self._bind_civ()
+
+    def _bind_civ(self):
+        """One civilization for the engine seat, the script and the report."""
+        label = self.package.civ
+        if not isinstance(self.civ, str) or not isinstance(label, str):
+            raise UsageError("expected a civilization name")
+        civ = self.civ or label
+        if label and civ_name(label) != civ_name(civ):
+            raise UsageError("a contender and its package name different civilizations")
+        if not civ and any(isinstance(x, str) and x.lower().endswith("-civ")
+                           for x in self.package.defines):
+            raise UsageError("name the civilization instead of defining its symbol")
+        object.__setattr__(self, "civ", civ)
+        object.__setattr__(self, "package", replace(self.package, civ=civ))
 
     @property
     def kind(self):
@@ -110,14 +129,14 @@ class Plan:
     def __post_init__(self):
         object.__setattr__(self, "seeds", tuple(self.seeds))
         if not self.seeds or len(set(self.seeds)) != len(self.seeds) or len(self.seeds) > MAX_SEEDS:
-            raise ValueError(f"expected 1..{MAX_SEEDS} distinct seeds")
+            raise UsageError(f"expected 1..{MAX_SEEDS} distinct seeds")
         for seed in self.seeds:
             integer(seed)
         for key in ("window_s", "match_limit_s", "stall_s", "sample_s"):
             integer(getattr(self, key), 1)
         number(self.wall_s, .001)
         if self.window_s > min(self.match_limit_s, MAX_WINDOW_S):
-            raise ValueError(f"the window may not exceed the match clock or {MAX_WINDOW_S} s")
+            raise UsageError(f"the window may not exceed the match clock or {MAX_WINDOW_S} s")
 
 
 class PolicyError(ScriptError):
@@ -137,7 +156,7 @@ class _Guard:
     def __call__(self, view):
         try:
             return prepare(view, self.callback(view), Limits().orders)
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             raise PolicyError(view.owner, view.tick) from exc
 
 
@@ -163,7 +182,8 @@ class _Job:
 
     def header(self):
         return dict(seed=self.seed, leg=self.leg,
-                    seats={str(i): c.name for i, c in enumerate(self.seats, 1)})
+                    seats={str(i): c.name for i, c in enumerate(self.seats, 1)},
+                    civs={str(i): c.civ for i, c in enumerate(self.seats, 1)})
 
 
 class _PackageFailure(ScriptError):
@@ -172,57 +192,122 @@ class _PackageFailure(ScriptError):
         self.code = code
 
 
-@dataclass(frozen=True)
-class _PackageSource:
-    """Deliver package I/O errors at the host's seat-specific load boundary."""
-    source: object
-    entry: str
-    open_failed: bool = False
+class _Unopened:
+    """An existing outer file that is not a readable package."""
+
+    def resolve(self, key):
+        raise _PackageFailure("package_open_failed")
+
+
+def _open(path, archived):
+    try:
+        return Archive(path) if archived else Directory(path.parent)
+    except (OSError, BadZipFile, ValueError):
+        # Report a load error in both legs. A missing path was handled by the
+        # CLI and still blocks the whole run.
+        return _Unopened()
+
+
+class _PinnedSource:
+    """Ask the package once per key and replay the answer, including a failure.
+
+    Both legs then read identical bytes even if the files change in between. A
+    failure is kept as a fixed code and surfaces at the host's seat-specific
+    load boundary. After seal() the original source is never consulted again.
+    """
+
+    def __init__(self, source, entry):
+        self.source, self.entry, self.answers = source, entry, {}
 
     @classmethod
-    def local(cls, path, archived, entry):
-        try:
-            return cls(Archive(path) if archived else Directory(path.parent), entry)
-        except (OSError, BadZipFile, ValueError):
-            # Keep a pinned input (or its error) for both legs. A missing path
-            # was handled separately by the CLI and still blocks the whole run.
-            return cls(None, entry, open_failed=True)
-
-    @classmethod
-    def checked(cls, package):
+    def of(cls, package):
         if isinstance(package.source, cls):
             return package
         return replace(package, source=cls(package.source, package.entry))
 
+    def seal(self):
+        self.source = None
+
     def resolve(self, key):
-        if self.open_failed:
-            raise _PackageFailure("package_open_failed")
-        try:
-            return self.source.resolve(key)
-        except FileNotFoundError as exc:
-            if key != self.entry:
-                raise  # the host adds the referencing file and line for dependencies
-            raise _PackageFailure("package_entry_missing") from exc
-        except OSError as exc:
-            raise _PackageFailure("package_resolve_failed") from exc
+        return self._answer("resolve", key, str)
 
     def read(self, key):
+        return self._answer("read", key, bytes)
+
+    def _answer(self, op, key, kind):
+        if (op, key) not in self.answers:
+            self.answers[op, key] = self._ask(op, key, kind)
+        value, code = self.answers[op, key]
+        if code == "dependency_missing":
+            raise FileNotFoundError  # the host treats it as an error of the referencing file
+        if code:
+            raise _PackageFailure(code)
+        return value
+
+    def _ask(self, op, key, kind):
+        if self.source is None:
+            return None, "package_not_pinned"
         try:
-            return self.source.read(key)
-        except _READ_ERRORS as exc:
-            raise _PackageFailure("package_read_failed") from exc
+            value = getattr(self.source, op)(key)
+        except _PackageFailure as exc:
+            return None, exc.code
+        except FileNotFoundError:
+            if op == "read":
+                return None, "package_read_failed"
+            return None, "package_entry_missing" if key == self.entry else "dependency_missing"
+        except ScriptError:
+            return None, "package_refused"
+        except (Exception, SystemExit):
+            # Archives raise codec-specific types and a caller may supply any source.
+            return None, f"package_{op}_failed"
+        return (value, None) if type(value) is kind else (None, f"package_{op}_failed")
+
+    def identity(self):
+        """Hashes only. Neither keys nor contents leave this digest."""
+        return sorted([op, key, code or (sha256(value).hexdigest() if op == "read" else value)]
+                      for (op, key), (value, code) in self.answers.items())
+
+
+def _pin(jobs):
+    """Read exactly what both seat assignments load, before any game starts."""
+    for job in jobs:
+        for seat, contender in enumerate(job.seats, 1):
+            if (package := contender.package) is not None:
+                # The worker meets the same failure and reports it for its seat.
+                with suppress(Exception):
+                    load_for_match(package.source, package.entry, job.config, seat,
+                                   per_root=package.per_root, xs_root=package.xs_root,
+                                   defines=package.defines, civ=package.civ)
+    for contender in jobs[0].seats:
+        if contender.package is not None:
+            contender.package.source.seal()
+
+
+def _package_digest(package):
+    """Identify the pinned inputs of a script, independent of its seat."""
+    if package is None:
+        return None
+    return digest(dict(entry=package.entry, roots=[package.per_root, package.xs_root],
+                       defines=sorted(package.defines), files=package.source.identity()))
 
 
 def _start(job):
     rules = Rules.from_dict(deepcopy(job.rules))
-    scripts = {i: _PackageSource.checked(c.package) for i, c in enumerate(job.seats, 1)
+    scripts = {i: _PinnedSource.of(c.package) for i, c in enumerate(job.seats, 1)
                if c.package is not None}
     if scripts:
-        return ScriptMatch(job.config, scripts, idle=tuple({1, 2} - set(scripts)), seed=job.seed,
+        game = ScriptMatch(job.config, scripts, idle=tuple({1, 2} - set(scripts)), seed=job.seed,
                            catalog=Catalog(rules), book=job.book, schedule=job.plan.schedule)
-    policies = {i: _Guard(c.policy) if c.policy is not None else _hold
-                for i, c in enumerate(job.seats, 1) if not c.strategy}
-    return Session.match(job.config, seed=job.seed, rules=rules, book=job.book, policies=policies)
+        bound = game.report()["inputs"]["scripts"]
+        if any(row["civ"] != job.seats[int(k)-1].civ.lower() for k, row in bound.items()):
+            raise RuntimeError("a script and its contender disagree on the civilization")
+    else:
+        policies = {i: _Guard(c.policy) if c.policy is not None else _hold
+                    for i, c in enumerate(job.seats, 1) if not c.strategy}
+        game = Session.match(job.config, seed=job.seed, rules=rules, book=job.book, policies=policies)
+    if any(_world(game).players[i].slot.civ != c.civ for i, c in enumerate(job.seats, 1)):
+        raise RuntimeError("a seat and its contender disagree on the civilization")
+    return game
 
 
 def _world(game):
@@ -239,6 +324,16 @@ def _map(world):
                        nodes=[asdict(n) for n in world.nodes.values()]))
 
 
+def _progress(event):
+    """The channel an event advances, or None. Giving up one's own units is not combat."""
+    if event["event"] == "death":
+        # A carrier's passengers share its fate. Only an attack leaves a source.
+        reason = event["reason"]
+        if reason != "combat" and not (reason == "carrier_lost" and event["source"]):
+            return None
+    return _CHANNEL.get(event["event"])
+
+
 class _Monitor:
     """Exact progress gaps from the referee log, with evidence taken at the first stall."""
 
@@ -251,13 +346,26 @@ class _Monitor:
         self.rejected, self.stuck = Counter(), Counter()
         self.block = self.first_rejection = self.first_path_block = None
         self.samples = []
+        self.sent = None
         self.sample(world)
 
+    def news(self, world):
+        """Evidence for the supervisor if a sample or a first occurrence was added."""
+        state = (len(self.samples), self.first_rejection is None, self.first_path_block is None,
+                 self.block is None, self.block and self.block["resumed_tick"])
+        if state == self.sent:
+            return None
+        fresh = self.sent is None or state[0] != self.sent[0]
+        self.sent = state
+        return dict(tick=world.tick, sample=self.samples[-1] if fresh else None,
+                    first_block=self.block, first_rejection=self.first_rejection,
+                    first_path_block=self.first_path_block)
+
     def update(self, world):
-        """Read the new events. Returns a sample when one is due."""
+        """Read the new events and sample when due."""
         for event in world.events[self.seen:]:
             kind, tick = event["event"], event["tick"]
-            if channel := _CHANNEL.get(kind):
+            if channel := _progress(event):
                 self._quiet(world, tick)
                 row = self.channels[channel]
                 row["count"] += 1
@@ -284,8 +392,7 @@ class _Monitor:
         self.seen = len(world.events)
         self._quiet(world, world.tick)
         if world.tick - self.samples[-1]["tick"] >= self.every:
-            return self.sample(world)
-        return None
+            self.sample(world)
 
     def _quiet(self, world, tick):
         gap = tick - self.last
@@ -326,7 +433,6 @@ class _Monitor:
         last = self.last if self.observed() else None
         self.samples.append(dict(tick=world.tick, seats=seats, last_progress_tick=last,
                                  events={k: v["count"] for k, v in self.channels.items()}))
-        return self.samples[-1]
 
     def observed(self):
         return any(row["count"] for row in self.channels.values())
@@ -384,9 +490,7 @@ def _failure(exc, phase):
         if isinstance(exc, PolicyError):
             kind, code = "PolicyError", "callback_failed"
         elif phase == "load" and type(cause) is _PackageFailure:
-            if cause.code in ("package_open_failed", "package_entry_missing",
-                              "package_resolve_failed", "package_read_failed"):
-                code = cause.code
+            code = cause.code
         elif phase == "scan" and isinstance(cause, ScriptError):
             # The VM may supply an expanded rule index. Older hosts do not.
             rule = getattr(cause, "rule", None)
@@ -395,18 +499,18 @@ def _failure(exc, phase):
     return dict(kind=kind, code=code, phase=phase, seat=seat, tick=tick, rule=rule)
 
 
-def _play(job, emit=lambda sample: None):
+def _play(job, emit=lambda evidence: None):
     """Run one game in this process, without a wall-clock bound."""
     try:
         game = _start(job)
+        world = _world(game)
+        fingerprints = dict(map=_map(world), initial=world.checksum(), rules=world.rules.fingerprint)
+        monitor = _Monitor(world, job.plan)
     except ScriptError as exc:
         return dict(_blank(job, "script_error", "load"), error=_failure(exc, "load"))
     except Exception as exc:
         return dict(_blank(job, "engine_error", "setup"), error=_failure(exc, "setup"))
-    world = _world(game)
-    fingerprints = dict(map=_map(world), initial=world.checksum(), rules=world.rules.fingerprint)
-    monitor = _Monitor(world, job.plan)
-    emit(monitor.samples[-1])
+    emit(monitor.news(world))
     end = world.ticks(job.plan.window_s)
     error, status, cause, result, terminal = None, "unresolved", "diagnostic_window", None, None
     try:
@@ -414,8 +518,9 @@ def _play(job, emit=lambda sample: None):
             gap = game.interval if isinstance(game, ScriptMatch) else game.interval_ticks
             game.step(ticks=min(gap, end - world.tick))
             world = _world(game)
-            if sample := monitor.update(world):
-                emit(sample)
+            monitor.update(world)
+            if news := monitor.news(world):
+                emit(news)
         if game.done:
             outcome, reason, defeats = _settlement(world)
             terminal = dict(outcome=outcome, reason=reason, tick=world.tick, defeats=defeats)
@@ -449,9 +554,43 @@ def _play(job, emit=lambda sample: None):
 
 
 def _child(pipe, job):
-    pipe.send(("ready", None))
-    pipe.send(("row", _play(job, lambda sample: pipe.send(("sample", sample)))))
-    pipe.close()
+    if hasattr(os, "setpgrp"):
+        os.setpgrp()  # lets the supervisor stop anything a callback leaves behind
+    try:
+        pipe.send(("ready", None))
+        pipe.send(("row", _play(job, lambda evidence: pipe.send(("evidence", evidence)))))
+        pipe.close()
+    except BaseException:
+        # Exit without a traceback, which could quote a script or a local path.
+        raise SystemExit(1) from None
+
+
+def _receive(pipe, inbox):
+    """Stamp every message on arrival. A blocked read never holds up the supervisor."""
+    with suppress(Exception), pipe:
+        while True:
+            inbox.put((*pipe.recv(), monotonic()))
+    inbox.put(("closed", None, monotonic()))
+
+
+def _stop(worker):
+    """Bounded cleanup. Returns the worker's own exit code, or None if it had to be killed."""
+    worker.join(JOIN_S)
+    code = worker.exitcode
+    _kill(worker)
+    worker.join(JOIN_S)
+    if worker.exitcode is not None:
+        worker.close()
+    return code
+
+
+def _kill(worker):
+    if hasattr(os, "killpg"):
+        # Only a worker that reached _child leads a group with its own id.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(worker.pid, signal.SIGKILL)
+    if worker.exitcode is None:
+        worker.kill()
 
 
 def supervise(job):
@@ -459,49 +598,67 @@ def supervise(job):
     context = get_context("spawn")
     receiver, sender = context.Pipe(False)
     worker = context.Process(target=_child, args=(sender, job), daemon=True)
-    row = sample = started = None
-    expired = False
+    inbox = SimpleQueue()
+    row = latest = None
+    samples = []
+    phase, limit, expired, gone = "startup", STARTUP_S, False, False
     begin = monotonic()
     worker.start()
-    sender.close()
-    deadline = begin + STARTUP_S
     try:
+        sender.close()
+        Thread(target=_receive, args=(receiver, inbox), daemon=True).start()
         while row is None:
-            if not expired and not receiver.poll(max(0, deadline - monotonic())):
-                # Stop the worker first, then drain what it had already completed.
-                expired = True
-                worker.kill()
+            left = begin + limit - monotonic()
             try:
-                kind, value = receiver.recv()
-            except (EOFError, OSError):
+                kind, value, stamp = inbox.get(timeout=min(max(0, left), .5))
+            except Empty:
+                if left <= 0:
+                    expired = True
+                    break
+                if gone:
+                    break
+                # A descendant can hold the pipe open after the worker itself has died.
+                gone = worker.exitcode is not None
+                continue
+            if kind == "closed":
+                break
+            if stamp > begin + limit:
+                # Late news never reopens a budget that has already run out.
+                expired = True
                 break
             if kind == "ready":
-                started = monotonic()
-                deadline = started + job.plan.wall_s
-            elif kind == "sample":
-                sample = value
+                phase, limit, begin = "setup", job.plan.wall_s, stamp
+            elif kind == "evidence":
+                phase, latest = "play", value
+                if value["sample"] is not None:
+                    samples.append(value["sample"])
             else:
                 row = value
-    finally:
-        elapsed = monotonic() - (started or begin)
-        if row is None:
-            worker.kill()
-        worker.join()
-        code = worker.exitcode
-        worker.close()
-        receiver.close()
+        elapsed = monotonic() - begin
+        if expired:
+            _kill(worker)
+        code = _stop(worker)
+    except BaseException:
+        _kill(worker)
+        raise
     if row is None:
-        row = (_blank(job, "engine_timeout", "wall_clock") if expired and started else
-               dict(_blank(job, "engine_error", "worker_lost"),
-                    error=dict(kind="WorkerLost", code="worker_lost", phase="process",
-                               seat=None, tick=None, rule=None, exit_code=code)))
-        # The stopping point depends on this machine. Report the last sample only.
+        if expired and phase != "startup":
+            row = _blank(job, "engine_timeout", "wall_clock")
+        else:
+            cause = "startup_timeout" if expired else "worker_lost"
+            row = dict(_blank(job, "engine_error", cause),
+                       error=dict(kind="WorkerLost", code=cause,
+                                  phase="startup" if expired else "process", seat=None, tick=None,
+                                  rule=None, exit_code=None if expired else code))
+        # The stopping point depends on this machine. Report what was received, nothing inferred.
         row["reproducible"] = False
-        if sample is not None:
-            row.update(tick=sample["tick"], time_s=sample["tick"] / job.plan.hz,
-                       progress=dict(state="unknown", samples=[sample]))
+        if latest is not None:
+            row.update(tick=latest["tick"], time_s=latest["tick"] / job.plan.hz,
+                       progress=dict(state="unknown", samples=samples),
+                       **{k: latest[k] for k in ("first_block", "first_rejection", "first_path_block")})
     row["digest"] = digest(row)
-    row["wall"] = dict(limit_s=job.plan.wall_s, elapsed_s=round(elapsed, 3))
+    row["wall"] = dict(phase=phase, limit_s=limit, elapsed_s=round(elapsed, 3),
+                       worker_killed=code is None or expired)
     return row
 
 
@@ -559,24 +716,32 @@ def blocked(missing):
 def diagnose(a, b, plan=Plan(), *, rules=None, book=None):
     """Play every seed in both seat assignments and return a JSON-ready report."""
     if a.name == b.name:
-        raise ValueError("contenders need distinct names")
+        raise UsageError("contenders need distinct names")
     kinds = {a.kind, b.kind}
     if "script" in kinds and not kinds <= {"script", "idle"}:
-        raise ValueError("a script package may only face another package or an idle seat")
+        raise UsageError("a script package may only face another package or an idle seat")
     bundled = rules is None and book is None
     rules = Rules.load() if rules is None else rules
     book = deepcopy(openings(book))
     # An empty endgame settles exactly like the plain engine and also accepts resignation.
     systems = book["systems"] = book.get("systems") or {}
     systems.setdefault("endgame", {})
+    if any(c.civ and c.civ not in rules.civilizations for c in (a, b)):
+        raise UsageError("a civilization is not defined by the rules in use")
+    if any(c.strategy and c.strategy not in book["plans"] for c in (a, b)):
+        raise UsageError("unknown built-in strategy")
+    a, b = (c if c.package is None else replace(c, package=_PinnedSource.of(c.package))
+            for c in (a, b))
     jobs = [_Job(seed, leg, seats, plan, rules.export(), book)
             for seed in plan.seeds for leg, seats in zip(LEGS, ((a, b), (b, a)))]
     # Reject an unusable configuration before starting any process.
     for job in jobs[:2]:
         setup(job.config, seed=job.seed, rules=rules, book=book)
+    _pin(jobs[:2])
     rows = [supervise(job) for job in jobs]
     config = dict(plan=asdict(plan), contenders=[dict(name=c.name, kind=c.kind, strategy=c.strategy,
-                                                      civ=c.civ) for c in (a, b)],
+                                                      civ=c.civ, package=_package_digest(c.package))
+                                                 for c in (a, b)],
                   match=asdict(jobs[0].config), rules=rules.fingerprint, rules_label=rules.label,
                   openings=digest(book), systems=sorted(systems))
     return _document("complete", inputs="bundled-reference" if bundled else "caller-supplied",
@@ -593,15 +758,14 @@ def _contender(name, text, civ, missing):
     if kind == "native" and value:
         return Contender(name, strategy=value, civ=civ)
     if kind != "script" or not value:
-        raise ValueError("expected native:PLAN, idle or script:PATH")
+        raise UsageError("expected native:PLAN, idle or script:PATH")
     filename, archived, entry = value.partition("!")
     path = Path(filename)
     if not path.is_file():
         missing.append(f"script for {name}")
         return None
     key = entry if archived else path.name
-    source = _PackageSource.local(path, archived, key)
-    return Contender(name, package=Package(source, key, civ=civ))
+    return Contender(name, package=Package(_open(path, archived), key, civ=civ))
 
 
 def _object(path, label, missing):
@@ -610,16 +774,38 @@ def _object(path, label, missing):
     if not path.is_file():
         missing.append(label)
         return None
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise UsageError(f"{label} must be a readable JSON file") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"{label} must be a JSON object")
+        raise UsageError(f"{label} must be a JSON object")
     return data
+
+
+def _seeds(text):
+    try:
+        return tuple(int(s) for s in text.split(","))
+    except ValueError as exc:
+        raise UsageError("expected comma-separated integer seeds") from exc
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse quotes the rejected words, which may be local paths. Name the option only."""
+
+    def error(self, message):
+        option = re.match(r"argument (--[a-z-]+)", message)
+        self.reject(f"invalid use of {option[1]}" if option else "invalid command line, see --help")
+
+    def reject(self, fixed):
+        """Exit with code 2 and a message that quotes no input."""
+        super().error(fixed)
 
 
 def main(argv=None):
     base = Plan()
-    cli = argparse.ArgumentParser(prog="python -m tools.host_long_window_diagnostics",
-                                  description=__doc__)
+    cli = _Parser(prog="python -m tools.host_long_window_diagnostics",
+                      description=__doc__)
     cli.add_argument("--a", default="native:balanced", help=_contender.__doc__)
     cli.add_argument("--b", default="native:rush")
     cli.add_argument("--civ-a", default="")
@@ -636,10 +822,11 @@ def main(argv=None):
                      help="let scripts use named approximations, recorded in every report")
     cli_output.options(cli)
     args = cli.parse_args(argv)
+    stage = "the plan"
     try:
         if args.output and args.output.exists():
-            raise FileExistsError(args.output)
-        plan = Plan(seeds=tuple(int(s) for s in args.seeds.split(",")), window_s=args.window_s,
+            raise UsageError("the output file already exists")
+        plan = Plan(seeds=_seeds(args.seeds), window_s=args.window_s,
                     match_limit_s=args.match_limit_s, wall_s=args.wall_s, stall_s=args.stall_s,
                     sample_s=args.sample_s, schedule=Schedule(allow_approximate=args.allow_approximate))
         missing = []
@@ -647,12 +834,18 @@ def main(argv=None):
         b = _contender("b", args.b, args.civ_b, missing)
         rules = _object(args.rules, "rules", missing)
         book = _object(args.openings, "openings", missing)
-        report = blocked(missing) if missing else diagnose(
-            a, b, plan, rules=None if rules is None else Rules.from_dict(rules), book=book)
+        stage = "the rules"
+        rules = None if rules is None or missing else Rules.from_dict(rules)
+        stage = "the openings or match settings"
+        report = blocked(missing) if missing else diagnose(a, b, plan, rules=rules, book=book)
+        stage = "the report destination"
         cli_output.emit(args, "long-window", json.dumps(report, ensure_ascii=False, indent=2,
                                                        allow_nan=False))
-    except (ValueError, KeyError, TypeError, OSError) as exc:
-        cli.error(str(exc))
+    except UsageError as exc:
+        cli.reject(str(exc))
+    except Exception:
+        # Engine messages quote names from private rules, and OSError quotes paths.
+        cli.reject(f"could not use {stage}")
     if report["status"] == "blocked":
         return 3
     return int(any(report["summary"]["statuses"][k] for k in ERRORS))
