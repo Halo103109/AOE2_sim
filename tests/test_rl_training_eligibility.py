@@ -17,7 +17,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sim import Order, scenario
+from sim import Order, Rules, scenario
+from sim.arena import Arena, Army
 from sim.match import Match, openings
 from sim.session import ReplayError, Session
 from tools import rl_training_eligibility as rl
@@ -515,7 +516,11 @@ class ForkTests(unittest.TestCase):
         parent, trains, _, factories = evidence_yard(custom=True)
         rows = [self.replayed(decided_arm(parent, orders)[0], dict(REVIEW, factories=factories))
                 for orders in (trains, [])]
-        self.assertEqual(rl.compare_forks(rows)["refusals"], ["fork_continuation_unverified"])
+        self.assertEqual(rl.compare_forks(rows)["refusals"],
+                         ["fork_continuation_unverified", "recording_history_unverified"])
+        self.assertTrue(all(r["played_history"] is None for r in rows))
+        self.assertTrue(all(r["refusals"] == ["recording_history_unverified"]
+                            for r in rl.audit_set(rows)))
 
     def test_saved_terminal_assignment_cannot_count_the_same_history_twice(self):
         parent, trains, _, _ = evidence_yard()
@@ -551,7 +556,6 @@ class ForkTests(unittest.TestCase):
         self.assertEqual((x["turns"][-1]["ticks"], y["turns"][-1]["ticks"]), (1, 5))
         self.assertNotEqual(x["match"], y["match"])
         self.assertNotEqual(x["final_state"], y["final_state"])
-        self.assertEqual(x["played_history"], x["final_state"])  # requested exactly actual
         self.assertEqual(x["played_history"], y["played_history"])
         self.assertEqual(x["terminal"], y["terminal"])
         self.assertEqual([r["refusals"] for r in rl.audit_set([x, y])],
@@ -604,8 +608,139 @@ class ForkTests(unittest.TestCase):
             self.assertEqual(rl.verify(evidence, blob, **REVIEW), [])
             rows.append(evidence["referee"])
         self.assertNotEqual(rows[0]["final_state"], rows[1]["final_state"])
-        self.assertTrue(all(r["played_history"] == r["final_state"] for r in rows))
+        self.assertNotEqual(rows[0]["played_history"], rows[1]["played_history"])
         self.assertEqual([r["refusals"] for r in rl.audit_set(rows)], [[], []])
+
+    def test_unused_scheduler_defaults_are_not_independent_played_recordings(self):
+        parent, trains, _, _ = evidence_yard()
+        config = parent._spec["config"]
+        book = openings()
+        book["systems"] = {"endgame": {"resign": {"allowed": True, "mode": "remove"}}}
+
+        def match(config_interval, session_interval):
+            return Session.match(Match(limit_s=15, interval=config_interval),
+                                 seed=17, manual=(1, 2), interval=session_interval, book=book)
+
+        def arena(config_interval, session_interval):
+            return Session.arena(Arena(Army({"militia": 1}), Army({"militia": 1}),
+                                       interval=config_interval, limit_s=15, systems=book["systems"]),
+                                 seed=17, manual=(1, 2), interval=session_interval)
+
+        for mode, games in (
+                ("scenario", [Session.scenario(config, manual=(1, 2), interval=i)
+                              for i in (1, 2)]),
+                ("match", [match(a, b) for a, b in ((1, 1), (1, 2), (2, 1), (2, 2))]),
+                ("arena", [arena(a, b) for a, b in ((1, 1), (1, 2), (2, 1), (2, 2))])):
+            with self.subTest(mode=mode):
+                for game in games:
+                    own = ([Order(next(u.id for u in game.observe(1).own
+                                       if u.kind == "town_center"), "train", item="villager")]
+                           if mode == "match" else trains if mode == "scenario" else [])
+                    game.step({1: own, 2: []}, ticks=game.hz)
+                    foe = game.observe(2).own[0].id
+                    game.step({1: [], 2: [Order(foe, "resign")]}, ticks=5)
+                    self.assertEqual(game.tick, game.hz + 1)
+                    self.assertEqual(game._initial, games[0]._initial)
+                    self.assertEqual(game._log, games[0]._log)
+                    self.assertEqual(game.referee_events(), games[0].referee_events())
+                    self.assertEqual(game._world.checksum(), games[0]._world.checksum())
+                    self.assertTrue(all(game.observe(k) == games[0].observe(k) for k in game.seats))
+                rows = [self.replayed(game) for game in games]
+                for field in ("match", "root", "final_state"):
+                    self.assertEqual(len({r[field] for r in rows}), len(games))
+                self.assertEqual(len({r["played_history"] for r in rows}), 1)
+                self.assertEqual([r["refusals"] for r in rl.audit_set(rows)],
+                                 [["match_duplicate"]] * len(rows))
+                self.refused("match_duplicate", rows)
+                # The normalized identity NEVER supplies fork ancestry.
+                self.refused("fork_incomparable", rows)
+
+    def test_actual_default_cadence_and_joint_control_remain_distinct(self):
+        parent, trains, _, _ = evidence_yard()
+        config = parent._spec["config"]
+        games = []
+        for mode in ("default-one", "explicit-one", "default-two", "held-seat"):
+            game = Session.scenario(config, manual=(1, 2),
+                                    interval=2 if mode in ("explicit-one", "default-two") else 1)
+            if mode == "held-seat":
+                game.control(manual=(1,))
+                game.step({1: trains})
+                game.control(manual=(1, 2))
+            else:
+                game.step({1: trains, 2: []}, ticks=game.hz if mode == "explicit-one" else None)
+            game.step({1: [], 2: [Order(game.observe(2).own[0].id, "resign")]}, ticks=5)
+            games.append(game)
+        self.assertEqual([g.tick for g in games], [5, 5, 9, 5])
+        self.assertEqual(games[0]._log, games[1]._log)
+        # A held seat versus an active external seat's empty batch can end
+        # at exactly the same world but describes a different joint recording.
+        self.assertEqual(games[0]._world.checksum(), games[3]._world.checksum())
+        rows = [self.replayed(g) for g in games]
+        self.assertEqual(rows[0]["played_history"], rows[1]["played_history"])
+        self.assertEqual(len({rows[i]["played_history"] for i in (0, 2, 3)}), 3)
+        self.assertEqual([r["refusals"] for r in rl.audit_set(rows)],
+                         [["match_duplicate"], ["match_duplicate"], [], []])
+
+    def test_match_default_step_and_replayed_native_controller(self):
+        book = openings()
+        book["systems"] = {"endgame": {"resign": {"allowed": True, "mode": "remove"}}}
+        games = []
+        for explicit, interval in ((True, 1), (True, 2), (False, 2)):
+            # Leave seat 1 to the actual native governor. With no session
+            # override Match.interval really is the default step length.
+            game = Session.match(Match(limit_s=15, interval=interval), seed=17,
+                                 manual=(2,), book=book)
+            game.step({2: []}, ticks=2 if explicit else None)
+            game.step({2: [Order(game.observe(2).own[0].id, "resign")]}, ticks=5)
+            games.append(game)
+            self.assertTrue(game._log[0]["orders"]["1"])
+        self.assertEqual(games[0]._log, games[1]._log)
+        self.assertEqual([g.tick for g in games], [3, 3, 5])
+        rows = [self.replayed(game) for game in games]
+        self.assertEqual(rows[0]["played_history"], rows[1]["played_history"])
+        self.assertNotEqual(rows[0]["played_history"], rows[2]["played_history"])
+        self.assertEqual([r["refusals"] for r in rl.audit_set(rows)],
+                         [["match_duplicate"], ["match_duplicate"], []])
+
+    def test_normalized_history_binds_real_opening_and_native_policy(self):
+        parent, trains, _, _ = evidence_yard()
+        config = parent._spec["config"]
+        other_config = deepcopy(config)
+        other_config["slots"][0]["stock"][1] += 10
+        other_rules = Rules.load().export()
+        other_rules["types"]["militia"]["hp"] += 1
+        scenarios = [Session.scenario(layout, manual=(1, 2), interval=interval,
+                                      seed=seed, rules=rules)
+                     for layout, interval, seed, rules in (
+                         (config, 1, 73, None), (other_config, 2, 73, None),
+                         (config, 2, 73, other_rules), (config, 2, 74, None))]
+        rows = []
+        for game in scenarios:
+            game.step({1: trains, 2: []}, ticks=4)
+            game.step({1: [], 2: [Order(game.observe(2).own[0].id, "resign")]}, ticks=5)
+            rows.append(self.replayed(game, dict(REVIEW, family=f"yard-{game._world.seed}")))
+        self.assertEqual(len({r["played_history"] for r in rows}), len(rows))
+        self.assertTrue(all("match_duplicate" not in r["refusals"] for r in rl.audit_set(rows)))
+        self.assertTrue(all("rules_mixed" in r["refusals"] for r in rl.audit_set(rows)))
+        # Different built-in controller plans are genuine opening settings,
+        # even when both happen to be taken over for the entire recording.
+        book = openings()
+        book["systems"] = {"endgame": {"resign": {"allowed": True, "mode": "remove"}}}
+        games = []
+        for plans, reverse in ((("balanced", "balanced"), False),
+                               (("rush", "balanced"), False),
+                               (("balanced", "balanced"), True)):
+            game = Session.match(Match(limit_s=15, strategies=plans), seed=17,
+                                 manual=(1, 2), reverse=reverse, interval=2, book=book)
+            game.step({1: [], 2: []}, ticks=2)
+            game.step({1: [], 2: [Order(game.observe(2).own[0].id, "resign")]}, ticks=5)
+            games.append(game)
+        self.assertEqual(games[0]._initial, games[1]._initial)
+        self.assertEqual(games[0]._log, games[1]._log)
+        self.assertNotEqual(games[0]._initial, games[2]._initial)
+        rows = [self.replayed(game) for game in games]
+        self.assertEqual(len({r["played_history"] for r in rows}), 3)
+        self.assertEqual([r["refusals"] for r in rl.audit_set(rows)], [[], [], []])
 
     def test_legacy_or_altered_played_history_requires_reverification(self):
         parent, trains, _, _ = evidence_yard()
@@ -621,6 +756,19 @@ class ForkTests(unittest.TestCase):
         changed = deepcopy(evidence)
         changed["referee"]["played_history"] = "0" * 64
         self.assertEqual(rl.verify(changed, blob, **REVIEW), [".referee.played_history"])
+        # R2 had a hash, but no versioned opening normalization. An old hash
+        # cannot silently pass the new multi-recording audit.
+        for version in (None, 1, True, "2"):
+            legacy = deepcopy(evidence)
+            if version is None:
+                legacy["referee"].pop("played_history_version")
+            else:
+                legacy["referee"]["played_history_version"] = version
+            self.assertEqual(rl.verify(legacy, blob, **REVIEW),
+                             [".referee.played_history_version"])
+            self.assertEqual(rl.audit_set([legacy["referee"]])[0]["refusals"],
+                             ["recording_history_unverified"])
+            self.refused("recording_history_unverified", [legacy["referee"], evidence["referee"]])
 
     def test_two_unpaid_siblings_do_not_pass_beside_a_paid_branch(self):
         parent, trains, _, _ = evidence_yard()
@@ -646,9 +794,9 @@ class CommandTests(unittest.TestCase):
             origins = root / "origins.json"
             origins.write_text(json.dumps(REVIEW["origins"]))
             dirs = []
-            for i, requested in enumerate((1, 5)):
-                g = parent.fork()
-                g.step({1: trains, 2: []})
+            for i, (requested, interval) in enumerate(((1, 1), (5, 1), (5, 2))):
+                g = Session.scenario(parent._spec["config"], manual=(1, 2), interval=interval)
+                g.step({1: trains, 2: []}, ticks=4)
                 foe = g.observe(2).own[0].id
                 g.step({1: [], 2: [Order(foe, "resign")]}, ticks=requested)
                 archive, directory = root / f"{i}.json", root / f"evidence-{i}"
@@ -662,7 +810,7 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(code, 3)
             self.assertIn("match_duplicate", result["refusals"])
             self.assertEqual([r["refusals"] for r in result["links"]],
-                             [["match_duplicate"], ["match_duplicate"]])
+                             [["match_duplicate"]] * 3)
 
     def test_cli_independent_verify_match_but_fork_refused_for_equal_debits_and_confounds(self):
         parent, trains, site, _ = evidence_yard()

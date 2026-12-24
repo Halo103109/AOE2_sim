@@ -46,7 +46,7 @@ python -E -S -B -m tools.rl_training_eligibility smoke
 | 来源 | `origin_unknown` `hidden_information` `assisted_dispatch` `simulation_approximate` `script_diagnostic` |
 | 终局（V、Q） | `terminal_timeout` `terminal_truncated` `terminal_unverified` |
 | 整份存档 | `accounting_mismatch` `family_missing` |
-| 分叉组（Q） | `fork_missing` `fork_undecided` `fork_incomparable` `fork_continuation_unverified` `fork_duplicate_action` `fork_no_executed_difference` `payment_refunded` 以及上述来源、接单和付款代码 |
+| 分叉组（Q） | `fork_missing` `fork_undecided` `fork_incomparable` `fork_continuation_unverified` `fork_duplicate_action` `fork_no_executed_difference` `payment_refunded` `recording_history_unverified` 以及上述来源、接单和付款代码 |
 | 多份存档 | `match_duplicate` `recording_history_unverified` `opening_crosses_families` `family_mixes_seeds` `engine_mixed` `rules_mixed` |
 
 - `terminal.status/winners` 保留引擎原判；`reason` 来自重放结算。到时按积分判胜（`score`）、到时判和（`time`）和普通到时（`timeout`）的 `decided` 都是 `false`，两席的 V/Q 都拒绝。一条这种分支就足以拒绝整个 Q 组。不能拿原始胜者代替这个判断。
@@ -56,9 +56,10 @@ python -E -S -B -m tools.rl_training_eligibility smoke
 - 分叉组须同父状态、只改一席、续打控制条件可比较、命令全部接单且实际扣款不同。比较的是由物品、扣款事件、费用构成的**多重集**：交换支付顺序不算差异；同样的费用发生两次与一次不同。组内任何一对的多重集相同就拒绝整个组（`fork_no_executed_difference`），因此最多一条未付款对照。任一分支未决则整组拒绝。
 - 首个干预后，在仍同时运行的分支中核对共同决策时钟、步幅和席位控制安排。内置 match/arena 策略会在逐份重放中重新执行；同一固定引擎和开局的内置策略可能根据不同本席观察发出不同命令，这本身不是拒绝理由。scenario 中未接管的席位延续旧命令。自然终局之后不存在后续可比拍；若某分支先结束，其余分支可以继续相同固定步幅，无法再从双方记录核实的可变步幅则拒绝。
 - 外部回调或人工命令不会在重放中重新计算。同一来源声明不证明同一策略、内部状态或随机流。只有首个干预后全部实际活动外部席的完整定时指令带相同（含空批次）时，才核实为相同的固定开环续打条件；不是证明同一个外部策略适用于不同局面。后续外部命令、时序或覆盖不一致（包含一支提前结束、其他支额外接受外部决策）即 `fork_continuation_unverified`，不能把后续外部选择导致的胜负归因于首个动作。自定义宿主 factory 的实现身份不在录制中，现有证据也不能证明其跨分叉可比较，按此码拒绝。单份 `verify: MATCH` 和自然终局事实仍独立成立。
-- 多录制查重同时核对 `match`、原始历史链（`root`、`final_state`）及从逐份真实重放计算的已执行历史身份（`root`、裁判专用 `played_history`）。仅改变最后一拍之后尚未执行的席位分配，或增加已经终局的最后指令帧中未被执行的请求时长，不是另一场比赛，按 `match_duplicate` 拒绝重复。规范化摘要只将**终局最后帧**的请求步数替换为从最后帧起点到实际终止拍的执行步数，完整保留前面每一帧及最后帧的联合命令、回执和检查点（状态、事件、观察）。原始 `match`、`final_state`、请求步数、引擎事实和输入文档均不改变。非终局的帧时长不作规范化；由不同历史偶然到达同一物理终局的真实录制不是这种重复。旧导出没有此新增裁判摘要时，多录制比较不能确认完整历史去重（`recording_history_unverified`），须从原会话重新导出和校验。
+- 多录制查重同时核对 `match`、原始历史链（`root`、`final_state`）及从逐份真实重放计算的裁判专用已执行历史身份（`played_history_version: 2`、`played_history`）。对内置 scenario/match/arena，独立查重链绑定引擎指纹、完整有效开局配置和已验证的初始检查点；仅忽略顶层会话默认 `interval` 及 Match/Arena 配置中的 `interval`（这两种字段只选择调度默认值，不进入内置世界和控制器）。实际步幅和决策边界均由逐帧重放绑定：若采用了默认值，实际步幅不同仍是不同历史。开局其余配置、种子、方向、规则、开局书、控制器配置及字段顺序均保留。每一联合帧的控制安排、命令、回执及检查点（状态、事件、观察）均进入摘要；仅将**终局最后帧**请求步数替换为实际终止拍减帧起点。改变尚未执行的最后控制分配、未生效的调度默认值或已经终局后未执行的时间，不是另一场比赛，按 `match_duplicate` 拒绝重复。已执行历史摘要本身绑定规范化开局，跨录制查重不再附加原始 `root`，否则不同默认值会再次隔离实际相同录制。
+- 这不是按最终世界状态查重，也不尝试推断任意配置、外部策略及不同指令历史的语义等价。不同真实配置、控制安排或不同的实际历史即使偶然形成同一物理终局，也不会被这项规范化合并。自定义 factory 的实现身份当前无法从存档证明，`played_history` 为 `null`；旧版无版本摘要、不受支持的版本或缺可信摘要均按 `recording_history_unverified` 拒绝多录制比较。旧内置资料须重导出逐份核验。原始 `match`、`root`、`opening`、`final_state`、分叉的祖先/决策 ID、请求时长、输入文档和引擎事实均不改变；查重身份不能替代同父原始历史证据。单份 replay/verify 仍可独立验证事实，不等于分叉可比较或训练许可。
 
-本次仍使用原 `sim.evidence.*.v1` 格式，只增添一个裁判侧历史摘要，未增加模型输入字段、标签或训练资格；分叉与多录制拒绝语义比旧版严格。旧导出的未完工工地清场丢失字段可能与新重放不同，且缺少新历史摘要，重新导出并逐份验证后才能比较。跨仓消费者应明确更新到独立核准的新版模拟器提交后复验，而不把旧版本的空拒绝结果沿用为证明。
+本次仍使用原 `sim.evidence.*.v1` 格式，只增添裁判侧版本化历史摘要，未增加模型输入字段、标签或训练资格；分叉与多录制拒绝语义比旧版严格。旧导出的未完工工地清场丢失字段可能与新重放不同，且缺少当前版本的历史摘要，重新导出并逐份验证后才能比较。跨仓消费者应明确更新到独立核准的新版模拟器提交后复验，而不把旧版本的空拒绝结果沿用为证明。
 
 ## 与 AOE2_BOT 的契约
 

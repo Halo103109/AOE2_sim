@@ -37,6 +37,8 @@ CLOCK_REASONS = {"score", "time", "timeout"}
 SETTLED_REASONS = {"conquest", "last_standing", "resign", "wonder", "objective", "wonder+objective"}
 TERMINAL_CODES = {"terminal_timeout", "terminal_truncated", "terminal_unverified"}
 ORIGIN = ("controller", "input", "assists", "approximations", "diagnostic")
+PLAYED_HISTORY_VERSION = 2
+BUILTIN_MODES = ("match", "arena", "scenario")
 
 
 def engine_fingerprint():
@@ -194,6 +196,40 @@ def _terminal(world, turn):
     return dict(status=turn.status, winners=turn.winners, tick=turn.tick, reason=reason)
 
 
+def _played_history(start, initial, log, engine, terminal_tick):
+    """Identity of the executed recording, separate from raw ancestry.
+
+    Session.step always records the requested cadence, even when the host
+    uses its default. For the built-in constructors the top-level interval
+    and Match/Arena.config.interval only choose this scheduler default;
+    setup does not pass them to the world or controllers. Consequently the
+    actual frames, not the unused defaults, bind the cadence. Keep ALL other
+    opening settings (including native policies, seed, orientation, rules,
+    book and their insertion order) and the verified initial checkpoint.
+    A custom factory can consume arbitrary config and has no replay-bound
+    implementation identity, so do not attest such a normalized history.
+    """
+    if start["mode"] not in BUILTIN_MODES:
+        return None
+    opening = {k: v for k, v in start.items() if k != "interval"}
+    if start["mode"] in ("match", "arena"):
+        opening["config"] = {k: v for k, v in start["config"].items() if k != "interval"}
+    played = digest(["sim.evidence.played-history", PLAYED_HISTORY_VERSION,
+                     engine, opening, initial])
+    before = initial["tick"]
+    for i, row in enumerate(log):
+        # Only the terminal frame may have requested time which never ran.
+        # Keep the complete joint frame, including orders, receipts, events,
+        # world state and all observations, even when it ends immediately.
+        if terminal_tick is not None and i == len(log) - 1:
+            elapsed = terminal_tick - before
+            require(0 <= elapsed <= row["ticks"], "inconsistent replay terminal clock")
+            row = dict(row, ticks=elapsed)
+        played = digest([played, row])
+        before = row["checkpoint"]["tick"]
+    return played
+
+
 def export(blob, *, family=None, origins=None, limits=Limits(), factories=None):
     """Replay an archive completely and return its input and referee documents."""
     envelope = decode(blob, limits)
@@ -224,16 +260,9 @@ def export(blob, *, family=None, origins=None, limits=Limits(), factories=None):
     states = [digest([start, body["initial"]])]
     for row in log:
         states.append(digest([states[-1], row]))
-    # The raw history (and archive checksum) keeps the host's requested
-    # duration. For duplicate played-history detection only, the terminal
-    # frame ends at the actual replayed tick. Time requested beyond victory
-    # or the clock but never executed is not a second independent recording.
-    # Keep every previous frame and the final orders/receipts/checkpoint.
-    played_history = states[-1]
-    if log and session.done:
-        elapsed = turn.tick - turns[-1][0]
-        require(0 <= elapsed <= log[-1]["ticks"], "inconsistent replay terminal clock")
-        played_history = digest([states[-2], dict(log[-1], ticks=elapsed)])
+    engine = engine_fingerprint()
+    played_history = _played_history(start, body["initial"], log, engine,
+                                     turn.tick if session.done else None)
     control = {}
     for seat in session.seats:
         external = {seat in row["external"] for row in log}
@@ -289,7 +318,7 @@ def export(blob, *, family=None, origins=None, limits=Limits(), factories=None):
         schema=REFEREE, training_eligible=False, source="sim", **identity,
         # Everything about the opening except which side it was mirrored to.
         opening=digest({k: v for k, v in start.items() if k not in ("reverse", "interval")}),
-        mode=start["mode"], reverse=start["reverse"], engine=engine_fingerprint(),
+        mode=start["mode"], reverse=start["reverse"], engine=engine,
         rules=dict(fingerprint=world.rules.fingerprint, label=world.rules.label),
         inputs={k: digest(doc) for k, doc in docs.items()},
         origins={str(k): dict(control=control[k], declared=origins.get(str(k)))
@@ -297,6 +326,7 @@ def export(blob, *, family=None, origins=None, limits=Limits(), factories=None):
         legal_menu=None,  # the engine judges submitted orders; it does not enumerate a menu
         reconciliation=dict(ok=book["ok"], checks=book["checks"]),
         turns=rows, final_state=states[-1], played_history=played_history,
+        played_history_version=PLAYED_HISTORY_VERSION,
         terminal=terminal, audit=audit)
     return dict(inputs=docs, referee=_plain(referee))
 
@@ -351,13 +381,19 @@ def _recorded_history(referee):
 
     The archive checksum also includes the control assignment for the NEXT
     frame. Changing it after saving the last frame is not another played game.
-    Requested time after an already reached terminal also does not change the
-    played history. Distinct histories reaching the same world stay distinct.
-    Old documents have no replayed proof of the normalized history.
+    Neither unused default scheduling settings nor unexecuted terminal time
+    are a second played recording. The normalized chain itself binds the
+    opening: adding the raw root here would reintroduce the ignored defaults.
+    Only the current version is a verified identity; unversioned (legacy)
+    hashes and unknown factory implementations need re-export or refusal.
     """
     played = referee.get("played_history")
-    if type(played) is str and len(played) == 64 and not set(played) - set("0123456789abcdef"):
-        return referee["root"], played
+    if (referee.get("mode") in BUILTIN_MODES
+            and type(referee.get("played_history_version")) is int
+            and referee["played_history_version"] == PLAYED_HISTORY_VERSION
+            and type(played) is str and len(played) == 64
+            and not set(played) - set("0123456789abcdef")):
+        return played
     return None
 
 
@@ -372,7 +408,7 @@ def _continuation_refusals(rows, at):
     tape establishes a controlled open-loop continuation for this format.
     """
     codes = set()
-    if any(r["mode"] not in ("match", "arena", "scenario") for r in rows):
+    if any(r["mode"] not in BUILTIN_MODES for r in rows):
         # Custom host factories are not identified by the engine/opening hash.
         codes.add("fork_continuation_unverified")
     after = [r["turns"][at + 1:] for r in rows]
