@@ -228,7 +228,7 @@ class World:
             harvest.check(source, kind, medium)
         animal = self.livestock and self.livestock.tracks(source)
         if animal:
-            self.livestock.check(kind, medium, farm, blocks)
+            self.livestock.check(kind, medium, farm, blocks, source=source, amount=amount)
         node = self.nodes[uid] = Node(uid, kind, tuple(pos), amount, medium, farm)
         if source is not None:
             try:
@@ -237,7 +237,7 @@ class World:
                 del self.nodes[uid]
                 raise
         if animal:
-            self.livestock.register(uid, source)
+            self.livestock.register(uid, source, node.pos)
         if not farm:
             self._next_node += 1
         else:

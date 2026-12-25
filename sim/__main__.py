@@ -104,7 +104,7 @@ def execute(args):
         )
         if args.wildlife is not None:
             from . import wildlife
-            book = wildlife.opening(match.openings(book), args.wildlife or None)
+            book = wildlife.opening(match.openings(book), args.wildlife or None, rules=rules)
         return match.play(
             config,
             seed=args.seed,

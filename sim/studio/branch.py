@@ -106,6 +106,9 @@ def restore(point, battle):
         world = state["world"]
         require(world.tick == point.tick and world.outcome is None
                 and state["controllers"].keys() == battle.s.controllers.keys(), "内容不完整")
+        if world.systems is not None and world.systems.wildlife is not None:
+            world.systems.wildlife.verify_rules(world.rules)
+            world.systems.wildlife.audit(world)
         battle.world = battle.s.world = world
         battle.s.controllers = state["controllers"]
         battle.flight = {id(row[0]): row for row in state["flight"]}
@@ -114,7 +117,7 @@ def restore(point, battle):
         require(sha256(encode(battle)).hexdigest() == point.state, "还原后的世界或控制器状态不一致")
         return battle
     except (ValueError, TypeError, KeyError, AttributeError, IndexError, ArithmeticError,
-            RecursionError, zlib.error) as exc:
+            AssertionError, RecursionError, zlib.error) as exc:
         raise ReplayError(f"第 {point.tick} 拍的恢复点无法使用：{exc}") from exc
 
 

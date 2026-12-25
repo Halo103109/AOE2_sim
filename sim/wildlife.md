@@ -32,7 +32,7 @@ py -3.11 -E -S -B -m sim match --rules sim/standard.json --openings sim/combined
 
 | 字段 | 内容 |
 | --- | --- |
-| `provenance` | `kind` 为 `illustrative` 或 `converted`。后者必须有 `rules_sha256`，可附 `build`、`note` |
+| `provenance` | `kind` 为 `illustrative` 或 `converted`。后者必须给出与当前所选规则一致的 64 位小写十六进制 `rules_sha256`，可附 `build`、`note`；`illustrative` 不得声明 `rules_sha256`。所有入口（直接 API、CLI、Studio、批处理、预检、会话/恢复与分支）统一校验规则指纹与未知字段 |
 | `species` | 物种名到数值。`{"as": "sheep"}` 表示同数值的替代物种，画面仍显示自己的名字 |
 | `hunters` | 单位名到 `range`，可选 `damage`、`reload`，缺省时用该单位规则里的攻击和装填 |
 | `sources` | 每种动物沿用哪个已有采集来源的速率和腐败 |
@@ -56,6 +56,7 @@ py -3.11 -E -S -B -m sim match --rules sim/standard.json --openings sim/combined
 - 优先给所有席位相同的相对偏移，按各席朝向镜像。地形不允许时，各席在相同距离上分别选角度。
 - 每只动物都在从本席起始单位步行可达的空地上，离自己的城镇中心比离别人的近，不落在水面、森林、障碍或其他资源上。
 - 有一席放不下时，所有席位都不放这一组，并记入 `unplaced` 和 `wildlife_unplaced` 事件。
+- 开局若预先在 `site_sources` 中包含已定义物种（如 `boar`、`deer`、`sheep`）且未被 `replaces` 移除，会通过同一套注册入口完成物种身份、`home`、血量、`placed` 计数、归属与采集账本初始化，并保持物种既定食物量；若食物量不符、误将猛兽或别名用作采集点，或用于 `landscape_sources` / `farm_sources`，会在开局前明确拒绝。
 - 演示参数在海岸图不放狼，群岛图不放野猪和狼。
 
 ## 观测和显示

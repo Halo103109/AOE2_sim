@@ -219,10 +219,16 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
     # A shared offset makes resource variation paired even under left-right reversal.
     offset = w.rng("sites").choice((-1, 0, 1))
     jitter = book.get("site_variation", 0)
-    amounts = [
-        max(1, round(integer(row[3], 1) * w.rng("supply").uniform(1 - jitter, 1 + jitter)))
-        for row in book["sites"]
-    ]
+    wildlife_mod = w.systems.wildlife if w.systems is not None else None
+    raw_sources = book.get("site_sources")
+    tracked = (raw_sources if wildlife_mod is not None and isinstance(raw_sources, (list, tuple))
+               and len(raw_sources) == len(book["sites"]) else [None] * len(book["sites"]))
+    amounts = []
+    for row, source in zip(book["sites"], tracked):
+        raw_amount = integer(row[3], 1)
+        factor = w.rng("supply").uniform(1 - jitter, 1 + jitter)
+        amounts.append(raw_amount if (wildlife_mod is not None and wildlife_mod.tracks(source))
+                       else max(1, round(raw_amount * factor)))
     groups = site_groups(book, book["sites"])
     blocking = book.get("site_blocking", [False] * len(groups))
     if (not isinstance(blocking, (list, tuple)) or len(blocking) != len(groups)
@@ -240,15 +246,25 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         raise ValueError("expected one optional harvest source per opening site")
     if not isinstance(extra, dict) or set(extra) - set(RESOURCES):
         raise ValueError("invalid generated resource sources")
-    for row, source in zip(book["sites"], sources):
+    for row, amount, source, group, blocks in zip(book["sites"], amounts, sources, groups, blocking):
         if source is not None:
             if w.harvest is None:
                 raise ValueError("opening sources require the harvest system")
-            w.harvest.check(source, row[0], row[4] if len(row) > 4 else "land")
+            medium = row[4] if len(row) > 4 else "land"
+            w.harvest.check(source, row[0], medium)
+            if wildlife_mod is not None and wildlife_mod.tracks(source):
+                per_node, extra_units = divmod(amount, len(group))
+                if not per_node:
+                    raise ValueError("opening site has less supply than group members")
+                if extra_units:
+                    wildlife_mod.check(row[0], medium, 0, blocks, source=source, amount=per_node + 1)
+                wildlife_mod.check(row[0], medium, 0, blocks, source=source, amount=per_node)
     for kind, source in extra.items():
         if w.harvest is None:
             raise ValueError("landscape sources require the harvest system")
         w.harvest.check(source, kind, "land")
+        if wildlife_mod is not None and wildlife_mod.tracks(source):
+            raise ValueError(f"landscape_sources cannot use wildlife source {source!r}")
     for slot, plan in zip(slots, plans):
         k = slot.id
         x, y = homes[k]

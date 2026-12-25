@@ -38,7 +38,7 @@ class Livestock:
             raise ValueError("livestock requires harvest")
         w.harvest.check(self.source, "food", "land")
 
-    def check(self, kind, medium, farm, blocks):
+    def check(self, kind, medium, farm, blocks, *, source=None, amount=None):
         if kind != "food" or medium != "land" or farm or blocks:
             raise ValueError("livestock needs a nonblocking land food source")
 
@@ -46,7 +46,7 @@ class Livestock:
         """Whether a new site of this harvest source is an animal of this module."""
         return source == self.source
 
-    def register(self, uid, source):
+    def register(self, uid, source, pos=None):
         self.animals[uid] = Animal()
 
     def reach(self, uid):

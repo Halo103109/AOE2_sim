@@ -71,11 +71,10 @@ def wildlife_opening(pair):
     path = pair.rules_path.with_name("wildlife.json")
     profile = wildlife.load(path if path.is_file() else None)
     if path.is_file():
-        origin = profile.get("provenance")
-        if (not isinstance(origin, dict) or origin.get("kind") != "converted"
-                or origin.get("rules_sha256") != pair.rules.fingerprint):
+        origin = profile.get("provenance") if isinstance(profile, dict) else None
+        if not isinstance(origin, dict) or origin.get("kind") != "converted":
             raise ValueError("本机野生动物参数没有绑定当前联合转换档的规则指纹")
-    return wildlife.opening(pair.options, profile)
+    return wildlife.opening(pair.options, profile, rules=pair.rules)
 
 
 def load_index(pair):

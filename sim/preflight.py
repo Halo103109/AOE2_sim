@@ -203,9 +203,14 @@ def _check_systems_refs(rules: Rules, raw) -> list[str]:
         return []
     errors: list[str] = []
     try:
-        Systems.create(raw)
+        attached = Systems.create(raw)
     except (ValueError, KeyError, TypeError) as exc:
         return [str(exc)]
+    if attached is not None and attached.wildlife is not None:
+        try:
+            attached.wildlife.verify_rules(rules)
+        except (ValueError, TypeError) as exc:
+            errors.append(str(exc))
 
     bf = raw.get("battlefield")
     if isinstance(bf, dict):

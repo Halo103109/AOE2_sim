@@ -1,30 +1,43 @@
 """Separate animals: placement, behavior, food ledger, privacy, records and frozen old profiles."""
 from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import json
 from math import dist
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from sim import Grid, Order, Slot, World, converted, wildlife
+from sim import Grid, Order, Slot, World, batch, converted, preflight, scenario, wildlife
 from sim.__main__ import execute, parser
 from sim.accounting import summarize
 from sim.economy import audit
+from sim.harvest import default_config as harvest_defaults
 from sim.map import CARDINAL
 from sim.match import Match, openings, play, setup
 from sim.model import LivestockView, WILDLIFE_VIEWS
-from sim.per import Seat
+from sim.per import Seat, host_snapshot
+from sim.per.host_catalog import Catalog
 from sim.per.host_controller import HostController
+from sim.per.host_match import Package, ScriptMatch
+from sim.per.sources import MappingSource
 from sim.rules import Rules, digest
-from sim.session import Session
+from sim.session import ReplayError, Session
+from sim.session.__main__ import main as session_cli
+from sim.session.codec import decode as session_decode, document as session_document, Limits
 from sim.studio.activity import witness
 from sim.tests import studio_standin as standin
 from sim.tests.test_host_vm import script
+from sim.tests.test_native_profiles import _mock_native_runtime
 from sim.viewer import frame
+from sim.viewer.__main__ import generate as viewer_generate, parser as viewer_parser
 
 SIM = Path(__file__).resolve().parents[1]
 RULES = Rules.load(SIM / "standard.json")
+REF_RULES = Rules.load(SIM / "reference.json")
 BASE = json.loads((SIM / "combined.json").read_text(encoding="utf8"))
 BOOK = wildlife.opening(BASE)
 SYSTEMS = {k: BOOK["systems"][k] for k in ("harvest", "wildlife")}
@@ -410,6 +423,574 @@ def herd_book():
     book["systems"] = {"harvest": {}, "livestock": {"speed": 1, "capture_radius": 4}}
     book["site_sources"] = ["herd"] + [None]*(len(book["sites"])-1)
     return book
+
+
+def converted_profile(sha, **extra):
+    doc = wildlife.load()
+    doc["provenance"] = dict(kind="converted", rules_sha256=sha, build="test")
+    doc.update(extra)
+    return doc
+
+
+def preexisting_book(species="boar", food=300, *, jitter=0, groups=(), site_group=None,
+                     replaces=None, prep_seconds=0, offset=(-3.5, 2.5)):
+    book = deepcopy(BASE)
+    book["site_variation"] = jitter
+    hcfg = harvest_defaults()
+    base_src = "herd" if species == "sheep" else "hunt"
+    hcfg["sources"][species] = deepcopy(hcfg["sources"][base_src])
+    if species in ("deer", "boar"):
+        hcfg["sources"][species]["prep_seconds"] = prep_seconds
+    book["systems"]["harvest"] = {**hcfg, **book["systems"]["harvest"]}
+    book["sites"].append(["food", offset[0], offset[1], food])
+    book["site_sources"].append(species)
+    if site_group is not None:
+        book["site_groups"] = [None] * (len(book["sites"]) - 1) + [site_group]
+    profile = wildlife.load()
+    profile["groups"] = list(groups)
+    if replaces is not None:
+        profile["replaces"] = list(replaces)
+    return wildlife.opening(book, profile)
+
+
+class RuleBinding(TestCase):
+    def _scenario(self, config):
+        return {
+            "schema": "sim.scenario.v1",
+            "map": {"width": 24, "height": 18},
+            "slots": [{"id": 1}, {"id": 2}],
+            "hz": 2,
+            "limit_s": 10,
+            "units": [
+                {"label": "v1", "owner": 1, "kind": "villager", "pos": [8.5, 8.5]},
+                {"label": "v2", "owner": 2, "kind": "villager", "pos": [15.5, 8.5]},
+            ],
+            "nodes": [{"label": "b1", "kind": "food", "pos": [11.5, 8.5], "amount": 300, "source": "boar"}],
+            "systems": {"harvest": deepcopy(BOOK["systems"]["harvest"]), "wildlife": deepcopy(config)},
+        }
+
+    def test_converted_sha_unknown_fields_and_illustrative_across_direct_apis(self):
+        good = converted_profile(RULES.fingerprint)
+        book_good = wildlife.opening(BASE, good, rules=RULES)
+        res = play(Match(limit_s=2), seed=1, rules=RULES, book=book_good)
+        self.assertEqual(res["systems"]["wildlife"]["provenance"]["kind"], "converted")
+        self.assertEqual(res["systems"]["wildlife"]["provenance"]["rules_sha256"], RULES.fingerprint)
+
+        # Direct World and scenario.reset accept matching SHA and valid illustrative.
+        for cfg, expected_kind in (
+            (book_good["systems"]["wildlife"], "converted"),
+            (BOOK["systems"]["wildlife"], "illustrative"),
+        ):
+            w = World(Grid.plain(24, 18), [Slot(1), Slot(2)], rules=RULES, hz=2,
+                      systems={"harvest": deepcopy(BOOK["systems"]["harvest"]), "wildlife": deepcopy(cfg)})
+            self.assertEqual(w.systems.wildlife.provenance["kind"], expected_kind)
+            ws = scenario.reset(self._scenario(cfg), rules=RULES)
+            self.assertEqual(ws.systems.wildlife.provenance["kind"], expected_kind)
+            audit(ws)
+
+        # Empty, missing, malformed SHA, illustrative+SHA, and unknown fields fail immediately.
+        immediate_bad = [
+            converted_profile(""),
+            converted_profile("0" * 63),
+            converted_profile("0" * 65),
+            converted_profile("A" * 64),
+            converted_profile("z" * 64),
+            converted_profile(123),
+            dict(wildlife.load(), provenance={"kind": "converted"}),
+            dict(wildlife.load(), provenance={"kind": "illustrative", "rules_sha256": RULES.fingerprint}),
+            dict(wildlife.load(), provenance={"kind": "illustrative", "extra": 1}),
+            converted_profile(RULES.fingerprint, unknown_top=1),
+            dict(converted_profile(RULES.fingerprint), provenance={
+                "kind": "converted", "rules_sha256": RULES.fingerprint, "extra": "x"
+            }),
+        ]
+        for idx, prof in enumerate(immediate_bad):
+            with self.subTest(immediate=idx):
+                with self.assertRaises(ValueError):
+                    wildlife.opening(BASE, prof)
+                with self.assertRaises(ValueError):
+                    wildlife.opening(BASE, prof, rules=RULES)
+                cfg = {k: v for k, v in prof.items() if k not in ("sources", "replaces", "groups")}
+                with self.assertRaises(ValueError):
+                    World(Grid.plain(24, 18), [Slot(1), Slot(2)], rules=RULES, hz=2,
+                          systems={"harvest": deepcopy(BOOK["systems"]["harvest"]), "wildlife": cfg})
+
+        # Syntactically valid but mismatched SHA (64 zeros, or SHA of another ruleset).
+        for bad_sha in ("0" * 64, REF_RULES.fingerprint):
+            with self.subTest(bad_sha=bad_sha):
+                prof = converted_profile(bad_sha)
+                with self.assertRaisesRegex(ValueError, "规则指纹"):
+                    wildlife.opening(BASE, prof, rules=RULES)
+                book_unbound = wildlife.opening(BASE, prof)
+                with self.assertRaisesRegex(ValueError, "规则指纹"):
+                    setup(Match(limit_s=2), seed=1, rules=RULES, book=book_unbound)
+                with self.assertRaisesRegex(ValueError, "规则指纹"):
+                    play(Match(limit_s=2), seed=1, rules=RULES, book=book_unbound)
+                with self.assertRaisesRegex(ValueError, "规则指纹"):
+                    World(Grid.plain(24, 18), [Slot(1), Slot(2)], rules=RULES, hz=2,
+                          systems={"harvest": deepcopy(book_unbound["systems"]["harvest"]),
+                                   "wildlife": deepcopy(book_unbound["systems"]["wildlife"])})
+                with self.assertRaisesRegex(ValueError, "规则指纹"):
+                    scenario.reset(self._scenario(book_unbound["systems"]["wildlife"]), rules=RULES)
+
+        # Cross-version check in the opposite direction: standard.json SHA rejected when default reference rules are used.
+        ref_book_base = openings()
+        ref_book_base["systems"] = {"harvest": {}}
+        book_std = wildlife.opening(ref_book_base, converted_profile(RULES.fingerprint))
+        with self.assertRaisesRegex(ValueError, "规则指纹"):
+            setup(Match(limit_s=2), seed=1, book=book_std)
+
+        # Duplicate keys in a wildlife JSON file are rejected.
+        with TemporaryDirectory() as tmp:
+            dup = Path(tmp) / "dup.json"
+            dup.write_text('{"schema":"sim.wildlife.v1","schema":"sim.wildlife.v1"}', encoding="utf8")
+            with self.assertRaises(ValueError):
+                wildlife.load(dup)
+
+    def test_headless_cli_enforces_rule_binding_for_all_cases(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write(name, doc):
+                p = root / name
+                p.write_text(json.dumps(doc), encoding="utf8")
+                return p
+
+            good_std = write("good_std.json", converted_profile(RULES.fingerprint))
+            zero_sha = write("zero_sha.json", converted_profile("0" * 64))
+            empty_sha = write("empty_sha.json", converted_profile(""))
+            wrong_ref = write("wrong_ref.json", converted_profile(REF_RULES.fingerprint))
+            unknown_f = write("unknown.json", converted_profile(RULES.fingerprint, bogus=True))
+            illus_ok = write("illus_ok.json", wildlife.load())
+            illus_spoof = write("illus_spoof.json", dict(
+                wildlife.load(), provenance={"kind": "illustrative", "rules_sha256": RULES.fingerprint}
+            ))
+            ref_openings = openings()
+            ref_openings["systems"] = {"harvest": {}}
+            ref_book_path = write("ref_book.json", ref_openings)
+            bad_sys_path = write("bad_systems.json", {
+                "harvest": deepcopy(BOOK["systems"]["harvest"]),
+                "wildlife": deepcopy(wildlife.opening(BASE, converted_profile("0" * 64))["systems"]["wildlife"]),
+            })
+
+            def cli(*argv):
+                return subprocess.run(
+                    [sys.executable, "-E", "-S", "-B", "-m", "sim", *argv],
+                    capture_output=True, text=True, check=False,
+                )
+
+            # Positive cases: matching SHA, explicit illustrative profile, bundled --wildlife.
+            for label, extra, expected_kind in (
+                ("converted_ok", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "combined.json"),
+                                  "--wildlife", str(good_std)], "converted"),
+                ("illustrative_file", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "combined.json"),
+                                       "--wildlife", str(illus_ok)], "illustrative"),
+                ("illustrative_bundled", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "combined.json"),
+                                          "--wildlife"], "illustrative"),
+            ):
+                with self.subTest(ok=label):
+                    proc = cli("match", *extra, "--seconds", "2", "--seed", "1", "--stdout-only")
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    out = json.loads(proc.stdout)
+                    self.assertEqual(out["systems"]["wildlife"]["provenance"]["kind"], expected_kind)
+
+            # Negative cases: 64 zeros, empty SHA, cross-version SHA (both directions), unknown field, illustrative+SHA, --systems.
+            for label, extra in (
+                ("zero_sha", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "combined.json"),
+                              "--wildlife", str(zero_sha)]),
+                ("empty_sha", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "combined.json"),
+                               "--wildlife", str(empty_sha)]),
+                ("ref_sha_on_standard", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "combined.json"),
+                                         "--wildlife", str(wrong_ref)]),
+                ("std_sha_on_default_ref", ["--openings", str(ref_book_path), "--wildlife", str(good_std)]),
+                ("unknown_field", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "combined.json"),
+                                   "--wildlife", str(unknown_f)]),
+                ("illus_with_sha", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "combined.json"),
+                                    "--wildlife", str(illus_spoof)]),
+                ("bad_systems_file", ["--rules", str(SIM / "standard.json"), "--openings", str(SIM / "openings.json"),
+                                      "--systems", str(bad_sys_path)]),
+            ):
+                with self.subTest(rejected=label):
+                    proc = cli("match", *extra, "--seconds", "2", "--seed", "1", "--stdout-only")
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                    self.assertTrue(proc.stderr.strip())
+
+    def test_batch_preflight_and_session_enforce_rule_binding(self):
+        good_book = wildlife.opening(BASE, converted_profile(RULES.fingerprint), rules=RULES)
+        zero_book = wildlife.opening(BASE, converted_profile("0" * 64))
+        cross_book = wildlife.opening(BASE, converted_profile(REF_RULES.fingerprint))
+        empty_book = deepcopy(good_book)
+        empty_book["systems"]["wildlife"]["provenance"]["rules_sha256"] = ""
+        unknown_book = deepcopy(good_book)
+        unknown_book["systems"]["wildlife"]["provenance"]["extra"] = "bad"
+        spoof_book = deepcopy(BOOK)
+        spoof_book["systems"]["wildlife"]["provenance"]["rules_sha256"] = RULES.fingerprint
+
+        cfg = dict(limit_s=2, hz=2, interval=1)
+        jobs = [
+            dict(id="good", mode="match", seed=1, config=cfg, book=good_book),
+            dict(id="illus", mode="match", seed=1, config=cfg, book=BOOK),
+            dict(id="zero", mode="match", seed=1, config=cfg, book=zero_book),
+            dict(id="cross", mode="match", seed=1, config=cfg, book=cross_book),
+            dict(id="empty", mode="match", seed=1, config=cfg, book=empty_book),
+            dict(id="unknown", mode="match", seed=1, config=cfg, book=unknown_book),
+            dict(id="spoof", mode="match", seed=1, config=cfg, book=spoof_book),
+            dict(id="scn_zero", mode="scenario", seed=1, config=self._scenario(zero_book["systems"]["wildlife"])),
+        ]
+        res = batch.run_batch(jobs, rules=RULES)
+        rows = {r["id"]: r for r in res["rows"]}
+        self.assertEqual(rows["good"]["status"], "ok")
+        self.assertEqual(rows["good"]["result"]["systems"]["wildlife"]["provenance"]["kind"], "converted")
+        self.assertEqual(rows["illus"]["status"], "ok")
+        self.assertEqual(rows["illus"]["result"]["systems"]["wildlife"]["provenance"]["kind"], "illustrative")
+        for bad_id in ("zero", "cross", "empty", "unknown", "spoof", "scn_zero"):
+            self.assertEqual(rows[bad_id]["status"], "unsupported", rows[bad_id])
+
+        # Preflight validates wildlife rule binding statically and in startup checks.
+        self.assertTrue(preflight.preflight(RULES, good_book)["ok"])
+        self.assertTrue(preflight.preflight(RULES, BOOK)["ok"])
+        for bad_book in (zero_book, cross_book, empty_book, unknown_book, spoof_book):
+            rep = preflight.preflight(RULES, bad_book)
+            self.assertFalse(rep["ok"])
+            self.assertTrue(rep["errors"])
+
+        # Session create, save, load, fork, and tampered re-signed archives.
+        game = Session.match(Match(limit_s=12), seed=5, rules=RULES, book=good_book, manual=(1, 2))
+        game.step({1: [], 2: []})
+        blob = game.dumps()
+        reloaded = Session.loads(blob)
+        self.assertEqual(reloaded.checksum, game.checksum)
+        forked = reloaded.fork()
+        game.step({1: [], 2: []})
+        forked.step({1: [], 2: []})
+        self.assertEqual(forked.checksum, game.checksum)
+
+        for bad_book in (zero_book, cross_book, empty_book, unknown_book, spoof_book):
+            with self.assertRaises(ValueError):
+                Session.match(Match(limit_s=12), seed=5, rules=RULES, book=bad_book)
+
+        # Re-sign a tampered archive where rules_sha256 is altered to 64 zeros or rules are swapped.
+        limits = Limits()
+        envelope = session_decode(blob, limits)
+        tampered_sha = deepcopy(envelope["payload"])
+        tampered_sha["start"]["book"]["systems"]["wildlife"]["provenance"]["rules_sha256"] = "0" * 64
+        with self.assertRaises(ReplayError):
+            Session.loads(session_document(tampered_sha, limits))
+
+        tampered_rules = deepcopy(envelope["payload"])
+        tampered_rules["start"]["rules"] = REF_RULES.export()
+        with self.assertRaises(ReplayError):
+            Session.loads(session_document(tampered_rules, limits))
+
+        # Old archive without wildlife continues to save, load, and fork cleanly.
+        legacy = Session.match(Match(limit_s=12), seed=5, rules=RULES, book=BASE, manual=(1, 2))
+        legacy.step({1: [], 2: []})
+        legacy_loaded = Session.loads(legacy.dumps())
+        self.assertEqual(legacy_loaded.checksum, legacy.checksum)
+
+        # Viewer, Session CLI, and PER host_snapshot all enforce wildlife rule binding.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_path = root / "good_book.json"
+            bad_path = root / "bad_book.json"
+            good_path.write_text(json.dumps(good_book), encoding="utf8")
+            bad_path.write_text(json.dumps(zero_book), encoding="utf8")
+
+            v_ok = viewer_generate(viewer_parser().parse_args([
+                "match", "--rules", str(SIM / "standard.json"), "--openings", str(good_path),
+                "--seconds", "2", "--seed", "1",
+            ]))
+            self.assertTrue(v_ok["frames"])
+            with self.assertRaisesRegex(ValueError, "规则指纹"):
+                viewer_generate(viewer_parser().parse_args([
+                    "match", "--rules", str(SIM / "standard.json"), "--openings", str(bad_path),
+                    "--seconds", "2", "--seed", "1",
+                ]))
+
+            out_ok = root / "ok.session.json"
+            out_bad = root / "bad.session.json"
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                session_cli(["new", "match", str(out_ok), "--rules", str(SIM / "standard.json"),
+                             "--book", str(good_path), "--seed", "1"])
+            self.assertTrue(out_ok.is_file())
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as ctx:
+                session_cli(["new", "match", str(out_bad), "--rules", str(SIM / "standard.json"),
+                             "--book", str(bad_path), "--seed", "1"])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertFalse(out_bad.exists())
+
+        pkg = Package(MappingSource({"ai.per": b"(defrule (true) => (do-nothing))"}), "ai.per")
+        cat = Catalog(RULES)
+        sm = ScriptMatch(Match(limit_s=20), {1: pkg, 2: pkg}, catalog=cat, book=good_book, seed=3)
+        sm.step()
+        sm.step()
+        snap = host_snapshot.dumps(sm)
+        template = ScriptMatch(Match(limit_s=20), {1: pkg, 2: pkg}, catalog=cat, book=good_book, seed=3)
+        restored = host_snapshot.loads(template, snap)
+        sm.step()
+        restored.step()
+        self.assertEqual(restored._game.checksum, sm._game.checksum)
+
+        tampered_snap = deepcopy(session_decode(snap, limits)["payload"])
+        raw_state = json.dumps(tampered_snap["state"]).replace(RULES.fingerprint, "0" * 64)
+        tampered_snap["state"] = json.loads(raw_state)
+        with self.assertRaises(ReplayError):
+            host_snapshot.loads(template, session_document(tampered_snap, limits))
+
+
+class PreexistingSpecies(TestCase):
+    def test_preexisting_boar_site_sources_both_mirrors_hunt_harvest_and_ledger(self):
+        for jitter in (0, 0.08):
+            book = preexisting_book("boar", 300, jitter=jitter, groups=())
+            reports = []
+            homes_by_rev = {}
+            for rev in (False, True):
+                with self.subTest(jitter=jitter, reverse=rev):
+                    w, _ = setup(Match(limit_s=120), seed=1, rules=RULES, book=book, reverse=rev, trace=True)
+                    audit(w)
+                    self.assertEqual(w.livestock.tally["boar/placed"], 2)
+                    self.assertEqual(len(w.livestock.animals), 2)
+                    for uid, a in w.livestock.animals.items():
+                        self.assertEqual((a.species, a.hp, a.keeper, a.home),
+                                         ("boar", 60, 0, w.nodes[uid].pos))
+                    homes_by_rev[rev] = [(uid, a.home) for uid, a in sorted(w.livestock.animals.items())]
+                    v = w.observe(1)
+                    workers = [u.id for u in v.own if u.kind == "villager"]
+                    boar_handle = next(r[0] for r in v.wildlife if r[1] == "boar")
+                    receipts = w.issue({1: [Order(u, "gather", boar_handle) for u in workers]})
+                    self.assertTrue(all(not r[2] for r in receipts))
+                    for _ in range(120):
+                        w.step()
+                        audit(w)
+                    rep = w.livestock.report(w)["species"]["boar"]
+                    self.assertEqual(rep["placed"], 2)
+                    self.assertGreater(rep["strikes"], 0)
+                    self.assertEqual(rep["killed"], 1)
+                    self.assertGreater(rep["food_collected"], 0)
+                    self.assertEqual(rep["food_left"] + rep["food_collected"] + rep["food_decayed"], 600)
+                    self.assertEqual(summarize(w)["reconciliation"]["errors"], [])
+                    reports.append(rep)
+            self.assertEqual(reports[0], reports[1])
+            width = setup(Match(limit_s=120), seed=1, rules=RULES, book=book)[0].grid.width
+            self.assertEqual(
+                [(uid, (width - pos[0], pos[1])) for uid, pos in homes_by_rev[False]],
+                homes_by_rev[True],
+            )
+
+        # Verify Python vs mock-native parity on both mirrors with pre-existing boars.
+        book = preexisting_book("boar", 300, jitter=0, groups=())
+        with TemporaryDirectory() as tmp:
+            fake_lib = Path(tmp) / "mock_native.so"
+            fake_lib.write_bytes(b"mock")
+            from sim import native as sim_native
+            for rev in (False, True):
+                def run_short(use_mock):
+                    if use_mock:
+                        with _mock_native_runtime(), sim_native.use_native(fake_lib):
+                            return self._drive_boar(book, rev)
+                    return self._drive_boar(book, rev)
+                self.assertEqual(run_short(False), run_short(True))
+
+    @staticmethod
+    def _drive_boar(book, rev):
+        w, _ = setup(Match(limit_s=120), seed=1, rules=RULES, book=book, reverse=rev, trace=True)
+        v = w.observe(1)
+        workers = [u.id for u in v.own if u.kind == "villager"]
+        boar_handle = next(r[0] for r in v.wildlife if r[1] == "boar")
+        receipts = w.issue({1: [Order(u, "gather", boar_handle) for u in workers]})
+        for _ in range(80):
+            w.step()
+        audit(w)
+        return w.checksum(), receipts, w.livestock.report(w), w.observe(1), w.observe(2)
+
+    def test_preexisting_sheep_deer_mixed_groups_direct_resource_and_scenario(self):
+        # Pre-existing sheep (herd): initialized with home, placed, captured by nearby seat, movable & harvestable.
+        sheep_book = preexisting_book("sheep", 120, jitter=0.08, groups=(), offset=(-2.5, 0.5))
+        ws, _ = setup(Match(limit_s=60), seed=2, rules=RULES, book=sheep_book, trace=True)
+        audit(ws)
+        self.assertEqual(ws.livestock.tally["sheep/placed"], 2)
+        self.assertTrue(all(a.home == ws.nodes[uid].pos and a.keeper in (1, 2)
+                            for uid, a in ws.livestock.animals.items()))
+        v1 = ws.observe(1)
+        self.assertTrue(any(row[1] == 1 and row[2] for row in v1.livestock))
+        worker = next(u.id for u in v1.own if u.kind == "villager")
+        ws.step({1: [Order(worker, "gather", v1.livestock[0][0])]})
+        steps(ws, 40)
+        audit(ws)
+        srep = ws.livestock.report(ws)["species"]["sheep"]
+        self.assertGreater(srep["food_collected"], 0)
+        self.assertEqual(srep["food_left"] + srep["food_collected"] + srep["food_decayed"], 240)
+        self.assertEqual(summarize(ws)["reconciliation"]["errors"], [])
+
+        # Pre-existing deer (prey): initialized with home, placed, flees, killed, harvested.
+        deer_book = preexisting_book("deer", 150, jitter=0.08, groups=(), offset=(-3.5, 2.5))
+        wd, _ = setup(Match(limit_s=60), seed=2, rules=RULES, book=deer_book, trace=True)
+        audit(wd)
+        self.assertEqual(wd.livestock.tally["deer/placed"], 2)
+        v1d = wd.observe(1)
+        workers_d = [u.id for u in v1d.own if u.kind == "villager"]
+        deer_h = next(r[0] for r in v1d.wildlife if r[1] == "deer")
+        wd.step({1: [Order(u, "gather", deer_h) for u in workers_d]})
+        steps(wd, 60)
+        audit(wd)
+        drep = wd.livestock.report(wd)["species"]["deer"]
+        self.assertEqual(drep["killed"], 1)
+        self.assertEqual(drep["food_left"] + drep["food_collected"] + drep["food_decayed"], 300)
+        self.assertEqual(summarize(wd)["reconciliation"]["errors"], [])
+
+        # Pre-existing boar + additional boar group: no duplicate init or duplicate food nodes.
+        mixed_book = preexisting_book(
+            "boar", 300, jitter=0,
+            groups=[{"species": "boar", "count": 1, "distance": [10, 14], "spread": 0}],
+        )
+        wm, _ = setup(Match(limit_s=60), seed=4, rules=RULES, book=mixed_book)
+        audit(wm)
+        self.assertEqual(wm.livestock.tally["boar/placed"], 4)
+        self.assertEqual(len(wm.livestock.animals), 4)
+        boar_nodes = [uid for uid in wm.nodes if wm.harvest.source(uid) == "boar"]
+        self.assertEqual(len(boar_nodes), 4)
+        self.assertEqual(wm.livestock.report(wm)["species"]["boar"]["food_left"], 1200)
+
+        # Direct w.resource("food", pos, sp.food, source=sp.kind) produces exact same state as Wildlife.add.
+        w_add, w_res = world(), world()
+        w_add.livestock.add(w_add, "boar", (13.5, 10.5))
+        w_res.resource("food", (13.5, 10.5), 300, source="boar")
+        self.assertEqual(w_add.checksum(), w_res.checksum())
+        audit(w_res)
+
+        # Scenario nodes with source="boar" initialize home and placed and hunt cleanly.
+        scn = {
+            "schema": "sim.scenario.v1",
+            "map": {"width": 24, "height": 18},
+            "slots": [{"id": 1}, {"id": 2}],
+            "hz": 4,
+            "limit_s": 40,
+            "units": [
+                {"label": f"v{i}", "owner": 1, "kind": "villager", "pos": [9.5, 7.5 + i]}
+                for i in range(4)
+            ] + [{"label": "e1", "owner": 2, "kind": "villager", "pos": [20.5, 8.5]}],
+            "nodes": [{"label": "boar1", "kind": "food", "pos": [12.5, 9.5], "amount": 300, "source": "boar"}],
+            "orders": [{"owner": 1, "actor": f"v{i}", "verb": "gather", "target": "boar1"} for i in range(4)],
+            "systems": deepcopy(SYSTEMS),
+        }
+        wsc = scenario.reset(scn, rules=RULES)
+        audit(wsc)
+        self.assertEqual(wsc.livestock.tally["boar/placed"], 1)
+        steps(wsc, 80)
+        audit(wsc)
+        self.assertEqual(wsc.livestock.report(wsc)["species"]["boar"]["killed"], 1)
+        self.assertEqual(summarize(wsc)["reconciliation"]["errors"], [])
+
+    def test_preexisting_boar_session_save_load_fork_and_ledger(self):
+        book = preexisting_book("boar", 300, jitter=0, groups=())
+        game = Session.match(Match(limit_s=120), seed=1, rules=RULES, book=book, manual=(1, 2))
+        v = game.observe(1)
+        workers = [u.id for u in v.own if u.kind == "villager"]
+        boar_handle = next(r[0] for r in v.wildlife if r[1] == "boar")
+        game.step({1: [Order(u, "gather", boar_handle) for u in workers], 2: []}, ticks=10)
+        blob = game.dumps()
+        loaded = Session.loads(blob)
+        self.assertEqual(loaded.checksum, game.checksum)
+        branch = loaded.fork()
+        for _ in range(15):
+            game.step({1: [], 2: []}, ticks=6)
+            loaded.step({1: [], 2: []}, ticks=6)
+            branch.step({1: [], 2: []}, ticks=6)
+        self.assertEqual(loaded.checksum, game.checksum)
+        self.assertEqual(branch.checksum, game.checksum)
+        self.assertEqual(branch.observe(1), game.observe(1))
+        rep = branch.referee_report()["systems"]["wildlife"]["species"]["boar"]
+        self.assertEqual(rep["placed"], 2)
+        self.assertEqual(rep["killed"], 1)
+        self.assertEqual(rep["food_left"] + rep["food_collected"] + rep["food_decayed"], 600)
+
+    def test_unsupported_preexisting_wildlife_inputs_are_rejected_cleanly(self):
+        # Wrong food amount in opening site_sources (exact or uneven site_group split).
+        for label, food, sgroup in (
+            ("too_little", 250, None),
+            ("too_much", 301, None),
+            ("uneven_group", 599, [[0, 0], [1, 0]]),
+            ("over_group", 601, [[0, 0], [1, 0]]),
+        ):
+            with self.subTest(amount_case=label):
+                bad_book = preexisting_book("boar", food, jitter=0, groups=(), site_group=sgroup)
+                with self.assertRaises(ValueError):
+                    setup(Match(limit_s=10), seed=1, rules=RULES, book=bad_book)
+
+        # Even valid group split of 2 * 300 = 600 succeeds cleanly.
+        ok_group_book = preexisting_book("boar", 600, jitter=0, groups=(), site_group=[[0, 0], [0, -1]])
+        wg, _ = setup(Match(limit_s=10), seed=1, rules=RULES, book=ok_group_book)
+        audit(wg)
+        self.assertEqual(wg.livestock.tally["boar/placed"], 4)
+
+        # Direct w.resource with wrong amount leaves world state untouched.
+        w = world()
+        before = w.checksum()
+        with self.assertRaises(ValueError):
+            w.resource("food", (10.5, 10.5), 250, source="boar")
+        self.assertEqual(w.checksum(), before)
+        self.assertEqual(w.livestock.animals, {})
+        self.assertEqual(dict(w.livestock.tally), {})
+
+        # Predator or alias manually added to harvest sources cannot be registered as a food site.
+        for bad_source in ("wolf", "javelina"):
+            sys_bad = deepcopy(SYSTEMS)
+            sys_bad["harvest"]["sources"][bad_source] = deepcopy(sys_bad["harvest"]["sources"]["boar"])
+            wb = World(Grid.plain(24, 18), [Slot(1), Slot(2)], rules=RULES, hz=2, systems=sys_bad)
+            snap = wb.checksum()
+            with self.subTest(bad_source=bad_source), self.assertRaises(ValueError):
+                wb.resource("food", (10.5, 10.5), 300, source=bad_source)
+            self.assertEqual(wb.checksum(), snap)
+
+        # landscape_sources using a wildlife species is rejected before start.
+        bad_land = preexisting_book("boar", 300, groups=())
+        bad_land["landscape_sources"] = {**bad_land["landscape_sources"], "food": "boar"}
+        with self.assertRaises(ValueError):
+            setup(Match(limit_s=10), seed=1, rules=RULES, book=bad_land)
+
+        # farm_sources using a wildlife species is rejected at bind time.
+        bad_farm = deepcopy(SYSTEMS)
+        bad_farm["harvest"]["farm_sources"] = {"farm": "boar"}
+        with self.assertRaises(ValueError):
+            World(Grid.plain(24, 18), [Slot(1), Slot(2)], rules=RULES, hz=2, systems=bad_farm)
+
+        # Wildlife harvest source with regrowing supply is rejected at bind time.
+        bad_growth = deepcopy(SYSTEMS)
+        bad_growth["harvest"]["sources"]["boar"]["growth"] = {
+            "mode": "linear", "initial_fraction": 0.5, "rate_per_second": 1.0,
+        }
+        with self.assertRaises(ValueError):
+            World(Grid.plain(24, 18), [Slot(1), Slot(2)], rules=RULES, hz=2, systems=bad_growth)
+
+        # Direct Wildlife.register rejects missing home or duplicate uid.
+        w2 = world()
+        uid = w2.livestock.add(w2, "boar", (10.5, 10.5))
+        with self.assertRaises(ValueError):
+            w2.livestock.register(-99, "boar")
+        with self.assertRaises(ValueError):
+            w2.livestock.register(uid, "boar", (10.5, 10.5))
+
+        # Wildlife.audit catches missing home, inconsistent placed tally, unregistered node, and tampered SHA.
+        w_bad_home = w2.fork()
+        w_bad_home.livestock.animals[uid].home = None
+        with self.assertRaises(AssertionError):
+            audit(w_bad_home)
+
+        w_bad_tally = w2.fork()
+        w_bad_tally.livestock.tally["boar/placed"] = 0
+        with self.assertRaises(AssertionError):
+            audit(w_bad_tally)
+
+        w_unreg = w2.fork()
+        del w_unreg.livestock.animals[uid]
+        w_unreg.livestock.tally["boar/placed"] = 0
+        with self.assertRaises(AssertionError):
+            audit(w_unreg)
+
+        w_bad_sha = w2.fork()
+        w_bad_sha.livestock.provenance = {"kind": "converted", "rules_sha256": "0" * 64}
+        with self.assertRaises(AssertionError):
+            audit(w_bad_sha)
 
 
 FROZEN = json.loads((SIM / "tests" / "wildlife_frozen.json").read_text(encoding="utf8"))

@@ -2,17 +2,21 @@
 import asyncio
 from copy import deepcopy
 import json
+from hashlib import sha256
 from io import BytesIO
 from math import dist
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import zlib
 
 from sim import converted, wildlife
 from sim.per.host_controller import HostController
-from sim.rules import digest
+from sim.rules import Rules, digest
+from sim.session.codec import ReplayError
 from sim.studio.archive import Tape
-from sim.studio.branch import bindings, freeze, restore
+from sim.studio.battle import Battle
+from sim.studio.branch import Point, bindings, freeze, restore
 from sim.studio.scenes import build
 from sim.tests import studio_standin as standin
 from sim.tests.test_studio_branch import MATCH, Case, signature
@@ -54,10 +58,25 @@ class Choice(Case):
         pair = converted.load("match", self.folder)
         path = base / "wildlife.json"
         profile = wildlife.load()
-        for origin in (profile["provenance"], dict(kind="converted", rules_sha256="0" * 64)):
+        ref_fp = Rules.load(Path(__file__).resolve().parents[1] / "reference.json").fingerprint
+        for origin in (
+            profile["provenance"],
+            dict(kind="converted", rules_sha256="0" * 64),
+            dict(kind="converted", rules_sha256=""),
+            dict(kind="converted", rules_sha256=ref_fp),
+            dict(kind="converted"),
+            dict(kind="illustrative", rules_sha256=pair.rules.fingerprint),
+        ):
             path.write_text(json.dumps(dict(profile, provenance=origin)), encoding="utf8")
-            with self.assertRaisesRegex(ValueError, "规则指纹"):
+            with self.subTest(origin=origin), self.assertRaisesRegex(ValueError, "规则指纹"):
                 build(WILD, pair)
+            with self.subTest(preview=origin), self.assertRaisesRegex(ValueError, "规则指纹"):
+                build(WILD, pair, preview=True)
+        # Unknown fields in local converted wildlife.json are rejected even with matching SHA.
+        bad_extra = dict(profile, extra_option=1, provenance=dict(kind="converted", rules_sha256=pair.rules.fingerprint))
+        path.write_text(json.dumps(bad_extra), encoding="utf8")
+        with self.assertRaises(ValueError):
+            build(WILD, pair)
         mine = dict(profile, provenance=dict(kind="converted", rules_sha256=pair.rules.fingerprint))
         path.write_text(json.dumps(mine), encoding="utf8")
         first = build(WILD, pair).world
@@ -145,6 +164,27 @@ class Branches(Case):
             battle.advance(24)
             self.assertFalse(battle.error)
         self.assertEqual(signature(copy), signature(original))
+
+    def test_converted_branch_and_tampered_wildlife_point_rejection(self):
+        base = standin.write(self.folder)
+        pair = converted.load("match", self.folder)
+        profile = wildlife.load()
+        profile["provenance"] = dict(kind="converted", rules_sha256=pair.rules.fingerprint)
+        (base / "wildlife.json").write_text(json.dumps(profile), encoding="utf8")
+        original = Battle(build(WILD, pair))
+        self.assertEqual(original.info()["wildlife"]["provenance"]["kind"], "converted")
+        original.advance(40)
+        point = freeze(original)
+        copy = restore(point, Battle(build(WILD, pair)))
+        self.assertEqual(signature(copy), signature(original))
+
+        # Tamper the serialized state to replace the valid SHA with 64 zeros and re-hash the point.
+        raw_text = zlib.decompress(point.blob).decode("utf8")
+        self.assertIn(pair.rules.fingerprint, raw_text)
+        tampered_bytes = raw_text.replace(pair.rules.fingerprint, "0" * 64).encode("utf8")
+        bad_point = Point(point.tick, sha256(tampered_bytes).hexdigest(), zlib.compress(tampered_bytes, 1))
+        with self.assertRaises(ReplayError):
+            restore(bad_point, Battle(build(WILD, pair)))
 
 
 @unittest.skipUnless(EXTRA, "Studio requires aiohttp")

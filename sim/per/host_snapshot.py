@@ -149,6 +149,9 @@ def _restore(template, envelope, expected):
         where = "result"
         # Recompute digests from the rebuilt objects. The recorded log is not executed.
         world = game._world
+        if world.systems is not None and world.systems.wildlife is not None:
+            world.systems.wildlife.verify_rules(world.rules)
+            world.systems.wildlife.audit(world)
         recorded = game._log[-1]["checkpoint"] if game._log else game._initial
         current = _checkpoint(world, game._views, world.events)
         # A recorded frame only covers its own events. The snapshot has a digest of all.

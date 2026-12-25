@@ -21,11 +21,12 @@ from random import Random
 from .livestock import Livestock
 from .map import CARDINAL
 from .model import WILDLIFE_VIEWS
-from .rules import digest, integer, number
+from .rules import Rules, digest, integer, number
 
 SCHEMA = "sim.wildlife.v1"
 BUNDLED = Path(__file__).with_name("wildlife.json")
 PROVENANCE = ("illustrative", "converted")
+_HEX = frozenset("0123456789abcdef")
 _FOOD = ("food", "speed")
 _BODY = ("hp", "speed")
 _FIGHT = ("attack", "reload", "reach", "leash")
@@ -103,6 +104,51 @@ def _keys(raw, allowed, label):
     return raw
 
 
+def _reject_constant(token):
+    raise ValueError(f"invalid JSON constant in wildlife profile: {token}")
+
+
+def _unique_pairs(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f"duplicate key {key!r} in wildlife profile")
+        data[key] = value
+    return data
+
+
+def _provenance(raw):
+    origin = _keys(raw, ("kind", "note", "build", "rules_sha256"), "provenance")
+    kind = origin.get("kind")
+    if kind not in PROVENANCE:
+        raise ValueError(f"wildlife provenance must be one of {PROVENANCE}")
+    for field in ("note", "build"):
+        if field in origin and type(origin[field]) is not str:
+            raise ValueError(f"wildlife provenance.{field} must be a string")
+    if kind == "converted":
+        sha = origin.get("rules_sha256")
+        if type(sha) is not str or len(sha) != 64 or any(c not in _HEX for c in sha):
+            raise ValueError("converted wildlife requires a 64-character lowercase hex rules_sha256 (规则指纹无效)")
+    elif "rules_sha256" in origin:
+        raise ValueError("illustrative wildlife cannot declare rules_sha256")
+    return origin
+
+
+def verify_rules(provenance, rules):
+    """Verify that converted wildlife provenance is bound to ``rules``."""
+    origin = _provenance(provenance)
+    if origin["kind"] != "converted":
+        return origin
+    if not isinstance(rules, Rules):
+        raise TypeError("expected Rules to verify converted wildlife")
+    if origin["rules_sha256"] != rules.fingerprint:
+        raise ValueError(
+            f"converted wildlife rules_sha256 {origin['rules_sha256']} does not match "
+            f"selected rules fingerprint {rules.fingerprint} (规则指纹不符)"
+        )
+    return origin
+
+
 def parse(config):
     """Return ``(species, hunters)``. Reports every unknown value at once."""
     _keys(config, ("schema", "label", "provenance", "species", "hunters"), "wildlife")
@@ -110,11 +156,7 @@ def parse(config):
         raise ValueError(f"expected {SCHEMA}")
     if not isinstance(config.get("label"), str) or not config["label"]:
         raise ValueError("wildlife requires a label")
-    origin = _keys(config.get("provenance"), ("kind", "note", "build", "rules_sha256"), "provenance")
-    if origin.get("kind") not in PROVENANCE:
-        raise ValueError(f"wildlife provenance must be one of {PROVENANCE}")
-    if origin["kind"] == "converted" and not isinstance(origin.get("rules_sha256"), str):
-        raise ValueError("converted wildlife must name the rules it was converted with")
+    _provenance(config.get("provenance"))
     raw = config.get("species")
     if not isinstance(raw, dict) or not raw:
         raise ValueError("wildlife requires at least one species")
@@ -176,11 +218,18 @@ class Wildlife(Livestock):
         self._next = 1
 
     # ----- hooks shared with sim.livestock --------------------------------------------
+    def verify_rules(self, rules):
+        return verify_rules(self.provenance, rules)
+
     def bind(self, w):
+        self.verify_rules(w.rules)
         if w.harvest is None:
             raise ValueError("wildlife requires harvest")
         if missing := sorted(set(self.hunters) - set(w.rules.types)):
             raise ValueError(f"wildlife hunters are not in the rules: {missing}")
+        for field, source in w.harvest.farm_sources.items():
+            if self.tracks(source):
+                raise ValueError(f"farm {field!r} cannot use wildlife source {source!r}")
         for sp in self.species.values():
             if sp.behavior == "predator":
                 continue
@@ -188,10 +237,14 @@ class Wildlife(Livestock):
             source = w.harvest.sources[sp.kind]
             if source.decay_start == "on_register":
                 raise ValueError(f"a living {sp.kind} cannot decay from the start")
+            if source.growth is not None:
+                raise ValueError(f"wildlife source {sp.kind!r} cannot use regrowing supply")
             if sp.behavior not in HUNTED:
                 continue
             workers = source.gatherers or tuple(
                 k for k, t in w.rules.types.items() if "food" in t.gathers and t.medium == "land")
+            if not workers:
+                raise ValueError(f"{sp.kind} has no eligible land food gatherers")
             if missing := sorted(set(workers) - set(self.hunters)):
                 raise ValueError(f"{sp.kind} must be killed first, but these workers cannot hunt: {missing}")
             longest = max(self.hunters[k].range for k in workers)
@@ -199,11 +252,35 @@ class Wildlife(Livestock):
                 raise ValueError(f"{sp.kind}.leash must exceed the hunting range {longest}")
 
     def tracks(self, source):
-        sp = self.species.get(source)
-        return sp is not None and sp.behavior != "predator"
+        return isinstance(source, str) and source in self.species
 
-    def register(self, uid, source):
-        self.animals[uid] = Wild(source, hp=self.species[source].hp)
+    def check(self, kind, medium, farm, blocks, *, source=None, amount=None):
+        super().check(kind, medium, farm, blocks, source=source, amount=amount)
+        if source is None:
+            return
+        sp = self.species[source]
+        if sp.behavior == "predator":
+            raise ValueError(f"predator {source!r} carries no food and cannot be a resource site")
+        if sp.name != sp.kind:
+            raise ValueError(
+                f"wildlife alias {source!r} cannot be registered as a harvest source; "
+                f"use {sp.kind!r} or Wildlife.add()"
+            )
+        if amount is not None and amount != sp.food:
+            raise ValueError(f"wildlife {source!r} site requires {sp.food} food, got {amount}")
+
+    def register(self, uid, source, pos=None):
+        if pos is None:
+            raise ValueError(f"wildlife site {uid} requires a home position")
+        if uid in self.animals:
+            raise ValueError(f"wildlife site {uid} is already registered")
+        sp = self.species[source]
+        if sp.behavior == "predator":
+            raise ValueError(f"predator {source!r} cannot be registered as a resource site")
+        if sp.name != sp.kind:
+            raise ValueError(f"wildlife alias {source!r} cannot be registered as a harvest source")
+        self.animals[uid] = Wild(source, hp=sp.hp, home=tuple(pos))
+        self.tally[f"{source}/placed"] += 1
 
     def reach(self, uid):
         sp = self.species[self.animals[uid].species]
@@ -235,19 +312,24 @@ class Wildlife(Livestock):
     # ----- population -----------------------------------------------------------------
     def add(self, w, name, pos):
         """Place one animal and return its site id, or 0 for a predator."""
+        if name not in self.species:
+            raise ValueError(f"unknown wildlife species {name!r}")
         sp, pos = self.species[name], tuple(pos)
         if sp.behavior == "predator":
             if not w.grid.contains(pos) or not w.grid.allows(pos, "land"):
                 raise ValueError("animal on invalid terrain")
             self.predators[self._next] = Roamer(name, hp=sp.hp, home=pos, pos=pos)
             self._next += 1
-            uid = 0
-        else:
-            uid = w.resource("food", pos, sp.food, source=sp.kind)
-            a = self.animals[uid]
-            a.species, a.hp, a.home = name, sp.hp, pos
-        self.tally[f"{name}/placed"] += 1
-        w._dirty = True
+            self.tally[f"{name}/placed"] += 1
+            w._dirty = True
+            return 0
+        uid = w.resource("food", pos, sp.food, source=sp.kind)
+        if name != sp.kind:
+            self.animals[uid].species = name
+            self.tally[f"{sp.kind}/placed"] -= 1
+            if not self.tally[f"{sp.kind}/placed"]:
+                del self.tally[f"{sp.kind}/placed"]
+            self.tally[f"{name}/placed"] += 1
         return uid
 
     # ----- observation ----------------------------------------------------------------
@@ -529,18 +611,46 @@ class Wildlife(Livestock):
                     unplaced=list(self.unplaced))
 
     def audit(self, w):
+        try:
+            self.verify_rules(w.rules)
+        except (ValueError, TypeError) as exc:
+            raise AssertionError(str(exc)) from exc
+        seen = Counter()
         for uid, a in self.animals.items():
-            sp, node = self.species[a.species], w.nodes.get(uid)
+            sp, node = self.species.get(a.species), w.nodes.get(uid)
+            if sp is None or sp.behavior == "predator":
+                raise AssertionError(f"invalid wildlife species for site {uid}")
             hunted = sp.behavior in HUNTED
-            if (node is None or w.harvest.source(uid) != sp.kind
+            entry = w.harvest._nodes.get(uid)
+            if (node is None or entry is None or w.harvest.source(uid) != sp.kind
+                    or entry.initial_amount != sp.food
+                    or not isinstance(a.home, tuple) or len(a.home) != 2 or not w.grid.contains(a.home)
                     or a.keeper and (hunted or a.keeper not in w.players or not a.live)
+                    or sp.behavior == "herd" and a.destination is not None and not a.keeper
                     or a.live and (not node.amount or not w.grid.allows(node.pos, "land"))
                     or not a.live and (a.destination is not None or a.target)
                     or hunted and a.live != (a.hp > 0)
                     or hunted and a.live and node.amount != sp.food):
                 raise AssertionError(f"invalid wildlife state for site {uid}")
-        if any(a.hp <= 0 or a.keeper for a in self.predators.values()):
-            raise AssertionError("invalid predator state")
+            seen[a.species] += 1
+        for uid in w.nodes:
+            src = w.harvest.source(uid)
+            if self.tracks(src) and uid not in self.animals:
+                raise AssertionError(f"unregistered wildlife site {uid}")
+        pred = Counter()
+        for a in self.predators.values():
+            sp = self.species.get(a.species)
+            if (sp is None or sp.behavior != "predator" or a.hp <= 0 or a.keeper
+                    or not isinstance(a.home, tuple) or len(a.home) != 2 or not w.grid.contains(a.home)):
+                raise AssertionError("invalid predator state")
+            pred[a.species] += 1
+        for name, sp in self.species.items():
+            placed = self.tally.get(f"{name}/placed", 0)
+            if sp.behavior == "predator":
+                if pred[name] + self.tally.get(f"{name}/killed", 0) != placed:
+                    raise AssertionError(f"inconsistent predator placement tally for {name}")
+            elif seen[name] != placed:
+                raise AssertionError(f"inconsistent wildlife placement tally for {name}")
 
 
 # ----- opening books ------------------------------------------------------------------
@@ -548,10 +658,14 @@ def load(source=None):
     """A complete profile document: the bundled demonstration, a path or a dict."""
     if isinstance(source, dict):
         return deepcopy(source)
-    return json.loads(Path(source or BUNDLED).read_text(encoding="utf8"))
+    return json.loads(
+        Path(source or BUNDLED).read_text(encoding="utf8"),
+        parse_constant=_reject_constant,
+        object_pairs_hook=_unique_pairs,
+    )
 
 
-def opening(book, profile=None):
+def opening(book, profile=None, *, rules=None):
     """A new opening with separate animals in place of the generic animal sites.
 
     ``book`` is not modified. The result has its own digest, so no result, archive or
@@ -559,6 +673,8 @@ def opening(book, profile=None):
     """
     from .harvest import default_config
 
+    if not isinstance(book, dict):
+        raise ValueError("opening book must be an object")
     profile = load(profile)
     _keys(profile, ("schema", "label", "provenance", "species", "hunters", "sources", "replaces", "groups"),
           "wildlife profile")
@@ -571,6 +687,8 @@ def opening(book, profile=None):
     systems = new["systems"]
     herd = systems.pop("livestock", None) or {}
     config = deepcopy({k: v for k, v in profile.items() if k not in ("sources", "replaces", "groups")})
+    if rules is not None:
+        verify_rules(config.get("provenance"), rules)
     for row in config.get("species", {}).values():
         if isinstance(row, dict) and row.get("behavior") == "herd":
             # A converted opening already knows these two. Never replace a value that is given.
@@ -599,9 +717,13 @@ def opening(book, profile=None):
     if not isinstance(replaced, list) or not all(isinstance(s, str) for s in replaced):
         raise ValueError("replaces must list harvest sources")
     if named := new.get("site_sources"):
+        if not isinstance(named, list) or len(named) != len(new.get("sites", [])):
+            raise ValueError("site_sources must match sites")
         keep = [i for i, source in enumerate(named) if source not in replaced]
         for key in ("sites", "site_sources", "site_groups", "site_reservations", "site_blocking"):
             if key in new:
+                if not isinstance(new[key], list) or len(new[key]) != len(named):
+                    raise ValueError(f"{key} must match sites")
                 new[key] = [new[key][i] for i in keep]
     systems["wildlife"] = config
     new["wildlife"] = {"groups": deepcopy(profile.get("groups", []))}
