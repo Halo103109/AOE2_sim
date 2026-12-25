@@ -259,6 +259,14 @@ class Pixels {
     return out;
   }
 
+  /** Breathing out: everything above `cut` sinks by one pixel. Feet, legs and keel stay. */
+  sink(cut: number): void {
+    for (let y = cut - 1; y > -MARGIN; y--) {
+      const [to, from] = [this.index(-MARGIN, y), this.index(-MARGIN, y - 1)];
+      this.data.copyWithin(to, from, from + this.stride);
+    }
+  }
+
   under(layer: Pixels): void {
     layer.data.forEach((c, i) => {
       if (c !== EMPTY && this.data[i] === EMPTY) this.data[i] = c;
@@ -286,7 +294,9 @@ const HEADINGS: readonly (readonly [View, boolean])[] = [
 ];
 
 export type Motion = 'idle' | 'walk' | 'chop' | 'mine' | 'farm' | 'forage' | 'hunt' | 'fish' | 'gather'
-  | 'build' | 'repair' | 'heal' | 'aim' | 'strike' | 'produce';
+  | 'build' | 'repair' | 'heal' | 'aim' | 'strike' | 'produce'
+  // Moments of handing something over: goods, passengers, a relic.
+  | 'load' | 'unload' | 'board' | 'land' | 'take' | 'store';
 
 interface Pose {
   readonly view: View;
@@ -295,8 +305,19 @@ interface Pose {
   readonly go: Frame;
   /** Position in a blow or a piece of work: before 0.5 it is prepared, then carried out. */
   readonly hit: Frame;
+  /** Position in a breath while standing, or null on a still picture. */
+  readonly rest: Frame;
   readonly load: string;
 }
+
+/** Cloth, foam and flames keep moving on a unit that stands. */
+const air = (o: Pose): Frame => o.go ?? o.rest;
+/** How far a handed over piece is on its way in, 0..1. Unloading runs backwards. */
+const inward = (o: Pose): number => {
+  const t = Math.min(1, (o.hit ?? 0) / 0.8);
+  return o.act === 'unload' || o.act === 'land' || o.act === 'store' ? 1 - t : t;
+};
+const HANDOVER: readonly Motion[] = ['load', 'unload', 'board', 'land', 'take', 'store'];
 
 const away = (view: View): boolean => view === 'n' || view === 'ne';
 const endOn = (view: View): boolean => view === 'n' || view === 's';
@@ -416,6 +437,7 @@ const LOADS: Readonly<Record<string, readonly string[]>> = {
   food: ['..x.v.x.', '.xvxxvxx', 'FfFfFfFE', 'EFfFfFFE', '.EEEEEE.'],
   gold: ['...gg...', '.gyggGg.', 'gGggyGGG', 'LlLllLLL', '.LLLLLL.'],
   stone: ['...rr...', '.rrRrRR.', 'rRrrRRQQ', 'LlLllLLL', '.LLLLLL.'],
+  relic: ['...gg...', '..gGGg..', '.gyyyyG.', '.gGggGG.', '.GGGGGG.'],
 };
 const LOAD_AT: Readonly<Record<View, Point>> = { e: [3, 13], se: [3, 13], s: [10, 17], n: [10, 14], ne: [6, 14] };
 
@@ -527,11 +549,13 @@ function villager(o: Pose): Pixels {
             break;
           }
           case 'fish': {
-            const [tx, ty] = haft(-38, 11);
+            const [tx, ty] = haft(swing(f, -38, -72, -24), 11);
             q.line(tx, ty, tx + 1, 25 + Math.round(wave(f)), 'c');
             break;
           }
           case 'forage':
+          case 'take':
+          case 'store':
           case 'gather': {
             // Picking by hand: the arm goes out and back.
             const out = Math.round(strike(f) * 4);
@@ -541,6 +565,13 @@ function villager(o: Pose): Pixels {
               q.art(18, 23, ['x.xvx.', 'FfFfFE', '.EEEE.']);
             }
             hand(q, hx + out, hy + 1 - out);
+            return;
+          }
+          case 'unload': {
+            const y = hy + 1 + Math.round((1 - inward(o)) * 5);
+            q.line(hx - 2, hy - 1, hx + 2, y, 'C', 2);
+            q.art(hx - 1, y, ['.lL..', 'lllL.', 'llLLL', '.LLL.']);
+            hand(q, hx + 1, y - 1);
             return;
           }
           case 'strike': {
@@ -693,8 +724,8 @@ function skirmisher(o: Pose, elite: boolean): Pixels {
 function monk(o: Pose): Pixels {
   const p = new Pixels(28, 32);
   const f = o.hit;
-  const sway = endOn(o.view) ? 0 : Math.round(wave(o.go));
-  const step = endOn(o.view) ? Math.round(wave(o.go)) : 0;
+  const sway = endOn(o.view) ? 0 : Math.round(wave(o.go) * 1.8);
+  const step = endOn(o.view) ? Math.round(wave(o.go) * 1.8) : 0;
   const lift = o.go === null ? 0 : -Math.round(Math.abs(wave(o.go)));
   const staff = (): void => p.held(o.view, (q) => {
     // Staff rises and shines through the chant.
@@ -707,7 +738,13 @@ function monk(o: Pose): Pixels {
       for (const [dx, dy] of [[-5, 0], [5, 0], [-4, -3], [4, -3], [-4, 4], [4, 4]] as const) q.set(20 + dx, 7 - raise + dy, 'y');
     }
   });
-  if (away(o.view)) staff();
+  // The shrine is carried before the chest, or handed over at arm's length.
+  const relic = (): void => {
+    const out = o.act === 'take' || o.act === 'store' ? Math.round((1 - inward(o)) * 6) : -1;
+    if (out < 0 && o.load !== 'relic') return;
+    p.held(o.view, (q) => q.art(14 + Math.max(0, out), 17 + lift + Math.max(0, out), ['..g..', '.gGg.', 'gyyyG', 'gGgGG', 'GGGGG']));
+  };
+  if (away(o.view)) { staff(); relic(); }
   p.part((q) => {
     q.rect(11 + sway, FOOT - 2 + step, 3, 2, 'L');
     q.rect(15 - sway, FOOT - 2 - step, 3, 2, 'L');
@@ -717,7 +754,7 @@ function monk(o: Pose): Pixels {
     ]);
   });
   p.part((q) => q.art(9, 6 + lift, headArt('tonsure', o.view)));
-  if (!away(o.view)) staff();
+  if (!away(o.view)) { staff(); relic(); }
   p.shadow(14, FOOT, 9, 3);
   return p;
 }
@@ -727,9 +764,17 @@ function standardBearer(o: Pose): Pixels {
   return person(o, {
     head: 'leather', body: 'jerkin',
     front: (p, lift) => p.held(o.view, (q) => {
+      if (o.hit !== null) {
+        const reach = Math.round(thrust(o.hit) * 3);
+        q.line(9 + reach, 21 + lift, 25 + reach, 13 + lift, 'w');
+        q.set(26 + reach, 12 + lift, 'g');
+        banner(q, 17 + reach, 14 + lift, 7, 6, o.hit);
+        hand(q, 18, 17 + lift);
+        return;
+      }
       q.line(19, 2 + lift, 19, 25 + lift, 'w');
       q.set(19, 1 + lift, 'g');
-      banner(q, 20, 3 + lift, 7, 6, o.go ?? o.hit);
+      banner(q, 20, 3 + lift, 7, 6, air(o));
       hand(q, 18, 18 + lift);
     }),
   });
@@ -895,7 +940,7 @@ function scout(o: Pose): Pixels {
       }
       q.line(x + 1, y - 13, x - 1, y + 5, 'w');
       q.rect(x + 1, y - 14, 1, 2, 'm');
-      banner(q, x + 2, y - 12, 8, 5, o.go);
+      banner(q, x + 2, y - 12, 8, 5, air(o));
       hand(q, x - 1, y);
     },
   });
@@ -969,8 +1014,9 @@ function drawHull(p: Pixels, hull: Hull): void {
   }
 }
 
-function drawFoam(p: Pixels, hull: Hull, f: Frame): void {
-  const drift = f === null ? 0 : Math.floor(f * 8);
+function drawFoam(p: Pixels, hull: Hull, f: Frame, rest: Frame): void {
+  // Under way the foam streams past. At anchor it only laps to and fro.
+  const drift = f === null ? (rest !== null && rest >= 0.5 ? 1 : 0) : Math.floor(f * 8);
   const layer = new Pixels(p.width, p.height);
   layer.oval((hull.from + hull.to) / 2, WATERLINE + 1, (hull.to - hull.from) / 2 + 2, 4, '#');
   for (let x = hull.from - 1; x <= hull.to; x++) {
@@ -1081,7 +1127,7 @@ function shipEnd(o: Pose, e: EndOn): Pixels {
   if (deck) p.part((q) => deck(q, row));
   if (e.fire) {
     p.part((q) => q.line(cx - 1, row(0.35), cx - 1, row(0.08), 'G', 3));
-    flames(p, cx - 4, toward ? bottom + (o.hit === null ? 3 : 8) : top + 2, o.hit ?? o.go, o.hit !== null);
+    flames(p, cx - 4, toward ? bottom + (o.hit === null ? 3 : 8) : top + 2, o.hit ?? air(o), o.hit !== null);
   }
   for (const sail of [...(e.sails ?? [])].sort((a, b) => row(a.t) - row(b.t))) {
     const base = row(sail.t);
@@ -1097,12 +1143,12 @@ function shipEnd(o: Pose, e: EndOn): Pixels {
       }
       q.line(left - 1, base - sail.h - 5, left + sail.w, base - sail.h - 5, 'V');
     });
-    p.part((q) => banner(q, cx, base - sail.h - 10, 6, 3, o.go));
+    p.part((q) => banner(q, cx, base - sail.h - 10, 6, 3, air(o)));
   }
   if (e.guns && o.hit !== null && o.hit > 0.5 && o.hit < 0.8) p.part((q) => { q.oval(cx + e.half + 3, row(0.6), 4, 3, 'z'); q.oval(cx + e.half + 2, row(0.6), 2, 2, 'y'); });
   const water = new Pixels(p.width, p.height);
   water.oval(cx, (top + bottom) / 2 + 3, e.half + 4, span / 2 + 3, '#');
-  const drift = o.go === null ? 0 : Math.floor(o.go * 6);
+  const drift = o.go === null ? (o.rest !== null && o.rest >= 0.5 ? 1 : 0) : Math.floor(o.go * 6);
   for (let y = top + 4; y <= bottom + 3; y++) if ((y + (toward ? drift : 6 - drift)) % 6 < 3) for (const side of [-1, 1]) {
     water.set(cx + side * (half(Math.min(1, Math.max(0.05, toward ? (bottom + 3 - y) / span : (y - top) / span))) + 2), y, 'u');
   }
@@ -1116,32 +1162,53 @@ function ship(o: Pose, hull: Hull, fittings: (p: Pixels) => void, end: EndOn, af
   p.part((q) => drawHull(q, hull));
   fittings(p);
   if (after) after(p);
-  drawFoam(p, hull, o.go);
+  drawFoam(p, hull, o.go, o.rest);
   return p.turned(o.view, 23);
 }
 
+/** A crate between the shore or ground and the deck, only while it changes hands. */
+function handover(p: Pixels, o: Pose, from: Point, to: Point): void {
+  if (o.act !== 'load' && o.act !== 'unload') return;
+  const t = inward(o);
+  const y = from[1] + (to[1] - from[1]) * t - Math.sin(t * Math.PI) * 4;
+  p.part((q) => crate(q, Math.round(from[0] + (to[0] - from[0]) * t), Math.round(y)));
+}
+/** A soldier on a gangplank, only while somebody really boards or lands. */
+function gangplank(p: Pixels, o: Pose, from: Point, to: Point): void {
+  if (o.act !== 'board' && o.act !== 'land') return;
+  const t = inward(o);
+  p.part((q) => q.line(from[0], from[1], to[0], to[1], 'w', 2));
+  p.part((q) => q.art(Math.round(from[0] + (to[0] - from[0]) * t) - 2, Math.round(from[1] + (to[1] - from[1]) * t) - 7,
+    ['.mM.', 'mMMN', '.sS.', '1223', '1223', '2233', '.LL.']));
+}
+const GOLD_PILE = ['.gg.', 'gGgG', 'GgGG'];
+const FISH_BASKET = ['.M.mM.', 'mMMmMM', 'FfFfFE', '.EEEE.'];
 const crate = (p: Pixels, x: number, y: number): void => p.art(x, y, ['wwwwV', 'wWWWV', 'wWwWV', 'VVVVV']);
 const barrel = (p: Pixels, x: number, y: number): void => p.art(x, y, ['.ww.', 'NMMN', 'wwWV', 'NMNN', '.WV.']);
 
 function fishingShip(o: Pose): Pixels {
   return ship(o, { from: 9, to: 37, deck: 28, stern: 3, bow: 5 }, (p) => {
-    drawSail(p, { x: 26, top: 11, width: 10, height: 11, cloth: 'striped' }, o.go);
+    drawSail(p, { x: 26, top: 11, width: 10, height: 11, cloth: 'striped' }, air(o));
     p.part((q) => {
       // Fisher with a net over the side.
       q.art(12, 13, HEADS.straw);
       q.art(12, 21, BODIES.tunic.slice(0, 5));
     });
     p.part((q) => {
+      if (o.load === 'food') q.art(19, 22, FISH_BASKET);
       // The net is only over the side while fish are really being caught.
       if (o.act !== 'fish') { q.art(28, 22, ['.CcC.', 'CcCcC', 'cCcCc']); return; }
       const dip = Math.round(strike(o.hit) * 3);
       q.line(13, 24, 6, 20 + dip, 'w');
       for (let j = 0; j < 9; j++) for (let i = 0; i < 6; i++) if ((i + j) % 2 === 0) q.set(3 + i, 22 + dip + j, 'C');
     });
+    handover(p, o, [2, 33], [18, 21]);
   }, {
     half: 6, sails: [{ t: 0.4, w: 11, h: 9, cloth: 'striped' }],
     deck: (q, row) => {
       q.art(19, row(0.85) - 9, headArt('straw', o.view));
+      if (o.load === 'food') q.art(20, row(o.view === 's' ? 0.2 : 0.6) - 2, FISH_BASKET);
+      handover(q, o, [33, row(0.6) + 4], [21, row(0.6) - 2]);
       if (o.act !== 'fish') return;
       const dip = Math.round(strike(o.hit) * 3);
       q.line(27, row(0.75), 33, row(0.75) + dip, 'w');
@@ -1153,30 +1220,47 @@ function fishingShip(o: Pose): Pixels {
 function transportShip(o: Pose): Pixels {
   return ship(o, { from: 3, to: 42, deck: 27, stern: 6, bow: 6 }, (p) => {
     p.part((q) => {
-      for (const x of [9, 13, 30, 34]) q.art(x, 19, ['.mM.', 'mMMN', '.sS.', '1223', '1223', '2233']);
+      for (const x of [9, 13, 30, 34]) {
+        if (o.load === 'crew') q.art(x, 19, ['.mM.', 'mMMN', '.sS.', '1223', '1223', '2233']);
+        else q.art(x, 22, ['wwww', 'V..V']);
+      }
     });
-    drawSail(p, { x: 22, top: 8, width: 14, height: 11, cloth: 'plain' }, o.go);
+    drawSail(p, { x: 22, top: 8, width: 14, height: 11, cloth: 'plain' }, air(o));
+    gangplank(p, o, [44, 38], [36, 25]);
   }, {
     half: 9, sails: [{ t: 0.5, w: 16, h: 9, cloth: 'plain' }],
-    deck: (q, row) => { for (const t of [0.3, 0.85]) for (const x of [17, 21, 25]) q.art(x, row(t) - 4, ['.mM.', 'mMMN', '.sS.', '1223']); },
+    deck: (q, row) => { for (const t of [0.3, 0.85]) for (const x of [17, 21, 25]) q.art(x, row(t) - (o.load === 'crew' ? 4 : 1), o.load === 'crew' ? ['.mM.', 'mMMN', '.sS.', '1223'] : ['wwww', 'V..V']); gangplank(q, o, [40, row(0.5) + 5], [29, row(0.5)]); },
   });
 }
 
 function tradeShip(o: Pose): Pixels {
   return ship(o, { from: 4, to: 41, deck: 27, stern: 7, bow: 6 }, (p) => {
-    drawSail(p, { x: 23, top: 8, width: 15, height: 13, cloth: 'striped' }, o.go);
+    drawSail(p, { x: 23, top: 8, width: 15, height: 13, cloth: 'striped' }, air(o));
     p.part((q) => { crate(q, 9, 21); crate(q, 13, 23); });
-    p.part((q) => { barrel(q, 32, 21); q.art(28, 23, ['.gg.', 'gGgG', 'GgGG']); });
+    p.part((q) => { barrel(q, 32, 21); if (o.load === 'gold') q.art(27, 22, GOLD_PILE); });
+    handover(p, o, [1, 33], [15, 20]);
   }, {
     half: 8, sails: [{ t: 0.5, w: 16, h: 11, cloth: 'striped' }],
-    deck: (q, row) => { crate(q, 18, row(0.85) - 3); barrel(q, 24, row(0.85) - 4); q.art(21, row(0.25) - 2, ['.gg.', 'gGgG', 'GgGG']); },
+    deck: (q, row) => { crate(q, 18, row(0.85) - 3); barrel(q, 24, row(0.85) - 4); if (o.load === 'gold') q.art(21, row(0.25) - 2, GOLD_PILE); handover(q, o, [36, row(0.6) + 4], [24, row(0.6) - 3]); },
   });
+}
+
+/** Stands up on deck to shoot. The arrow leaves with the release and not before. */
+function bowman(p: Pixels, o: Pose, x: number, y: number): void {
+  const f = o.hit ?? 0;
+  const pull = f < 0.65 ? Math.round(Math.min(1, f / 0.6) * 2) : 0;
+  p.art(x, y, ['.22..', '2sS..', '1223.', '1223.', '2233.']);
+  p.line(x + 6, y - 1, x + 7, y + 2, 'w');
+  p.line(x + 7, y + 2, x + 6, y + 5, 'w');
+  p.line(x + 6, y - 1, x + 5 - pull, y + 2, 'c');
+  p.line(x + 5 - pull, y + 2, x + 6, y + 5, 'c');
+  if (f < 0.65) p.line(x + 5 - pull, y + 2, x + 9 - pull, y + 2, 'm');
 }
 
 function galley(o: Pose, war: boolean): Pixels {
   const hull: Hull = { from: 2, to: 42, deck: 28, stern: war ? 9 : 7, bow: war ? 5 : 8 };
   return ship(o, hull, (p) => {
-    drawSail(p, { x: war ? 26 : 22, top: 8, width: war ? 16 : 15, height: 14 }, o.go);
+    drawSail(p, { x: war ? 26 : 22, top: 8, width: war ? 16 : 15, height: 14 }, air(o));
     if (war) {
       // Fighting castle at the stern and a bronze ram.
       p.part((q) => {
@@ -1187,8 +1271,12 @@ function galley(o: Pose, war: boolean): Pixels {
       });
       p.part((q) => q.art(39, 30, ['gG...', 'ggggG', 'GGG..']));
     }
-  }, { half: war ? 8 : 7, oars: true, castle: war, sails: [{ t: 0.45, w: war ? 18 : 15, h: 12 }] }, (p) => {
+  }, {
+    half: war ? 8 : 7, oars: true, castle: war, sails: [{ t: 0.45, w: war ? 18 : 15, h: 12 }],
+    deck: (q, row) => { if (o.hit !== null) bowman(q, o, 20, o.view === 's' ? row(0.12) - 9 : row(0.6) - 4); },
+  }, (p) => {
     drawOars(p, hull, o.go);
+    if (o.hit !== null) p.part((q) => bowman(q, o, 35, 14));
     if (war) p.part((q) => { for (let x = 13; x < 36; x += 6) q.art(x, 28, ['.mm.', 'm12M', 'm23N', '.NN.']); });
   });
 }
@@ -1196,7 +1284,7 @@ function galley(o: Pose, war: boolean): Pixels {
 function fireShip(o: Pose, heavy: boolean): Pixels {
   const hull: Hull = { from: 3, to: 38, deck: 28, stern: 7, bow: 3 };
   return ship(o, hull, (p) => {
-    if (heavy) drawSail(p, { x: 15, top: 10, width: 13, height: 12 }, o.go);
+    if (heavy) drawSail(p, { x: 15, top: 10, width: 13, height: 12 }, air(o));
     p.part((q) => {
       // Bronze siphon over a glowing brazier.
       q.rect(24, 20, 7, 6, 'N');
@@ -1208,22 +1296,22 @@ function fireShip(o: Pose, heavy: boolean): Pixels {
     });
     if (!heavy) p.part((q) => {
       q.rect(9, 13, 1, 12, 'w');
-      banner(q, 10, 13, 9, 6, o.go);
+      banner(q, 10, 13, 9, 6, air(o));
       barrel(q, 16, 22);
     });
     if (o.hit !== null) flames(p, 38, 24, o.hit, true);
-    else flames(p, 39, 21, o.go, false);
-    flames(p, 26, 19, o.go, false);
+    else flames(p, 39, 21, air(o), false);
+    flames(p, 26, 19, air(o), false);
   }, {
     half: 7, oars: true, fire: true, sails: heavy ? [{ t: 0.7, w: 14, h: 10 }] : [],
-    deck: (q, row) => { if (!heavy) { barrel(q, 21, row(0.7) - 3); q.rect(20, row(0.9) - 13, 1, 12, 'w'); banner(q, 21, row(0.9) - 13, 8, 5, o.go); } },
+    deck: (q, row) => { if (!heavy) { barrel(q, 21, row(0.7) - 3); q.rect(20, row(0.9) - 13, 1, 12, 'w'); banner(q, 21, row(0.9) - 13, 8, 5, air(o)); } },
   }, (p) => drawOars(p, hull, o.go));
 }
 
 function cannonGalleon(o: Pose): Pixels {
   return ship(o, { from: 2, to: 42, deck: 27, stern: 11, bow: 7 }, (p) => {
-    drawSail(p, { x: 13, top: 9, width: 11, height: 11 }, o.go);
-    drawSail(p, { x: 28, top: 7, width: 13, height: 13 }, o.go);
+    drawSail(p, { x: 13, top: 9, width: 11, height: 11 }, air(o));
+    drawSail(p, { x: 28, top: 7, width: 13, height: 13 }, air(o));
   }, { half: 8, guns: true, sails: [{ t: 0.35, w: 15, h: 11 }, { t: 0.8, w: 12, h: 9 }] }, (p) => {
     p.part((q) => {
       for (const x of [12, 19, 26, 33]) { q.rect(x, 30, 3, 3, 'N'); q.rect(x + 1, 31, 1, 1, 'k'); }
@@ -1234,12 +1322,12 @@ function cannonGalleon(o: Pose): Pixels {
 
 function demolitionShip(o: Pose): Pixels {
   return ship(o, { from: 6, to: 40, deck: 28, stern: 4, bow: 4 }, (p) => {
-    p.part((q) => { q.rect(11, 12, 1, 14, 'w'); banner(q, 12, 12, 9, 6, o.go); });
+    p.part((q) => { q.rect(11, 12, 1, 14, 'w'); banner(q, 12, 12, 9, 6, air(o)); });
     p.part((q) => { for (const x of [17, 22, 27]) barrel(q, x, 22); barrel(q, 20, 18); barrel(q, 25, 18); });
-    flames(p, 24, 18, o.hit ?? o.go, false);
+    flames(p, 24, 18, o.hit ?? air(o), o.hit !== null);
   }, {
     half: 7,
-    deck: (q, row) => { for (const [x, t] of [[18, 0.4], [24, 0.4], [18, 0.65], [24, 0.65], [21, 0.9]] as const) barrel(q, x, row(t) - 3); flames(q, 19, row(0.5) - 3, o.hit ?? o.go, false); },
+    deck: (q, row) => { for (const [x, t] of [[18, 0.4], [24, 0.4], [18, 0.65], [24, 0.65], [21, 0.9]] as const) barrel(q, x, row(t) - 3); flames(q, 19, row(0.5) - 3, o.hit ?? air(o), o.hit !== null); },
   });
 }
 
@@ -1266,6 +1354,7 @@ function engine(o: Pose, draw: (p: Pixels) => void, end: (p: Pixels) => void, re
   const p = new Pixels(42, 38);
   if (endOn(o.view)) {
     end(p);
+    pennant(p, 29, 3, 16, air(o));
     p.shadow(20, AXLE, 12, 5);
     return p;
   }
@@ -1305,6 +1394,7 @@ function ram(o: Pose): Pixels {
       q.quad([16, 6], [23, 6], [25, 19], [14, 19], (s, t) => (t > 11 ? 'g' : s < 3 ? '1' : s < 8 ? '2' : '3'));
       q.rect(9, 5, 22, 2, 'V');
     });
+    pennant(p, 11, -4, 9, air(o));
     for (const x of [9, 19, 29]) wheel(p, x, o.go);
   }, (p) => {
     wheelsEnd(p, 9, o.go);
@@ -1320,6 +1410,8 @@ function ram(o: Pose): Pixels {
       const y = 24 + Math.round(thrust(o.hit) * 3);
       q.oval(20, y, 4, 4, 'N'); q.oval(20, y, 2.6, 2.6, 'M'); q.oval(19.5, y - 0.5, 1.4, 1.4, 'm');
     });
+    // From behind, its other end swings in the opening.
+    else p.part((q) => { const y = 23 - Math.round(thrust(o.hit) * 2); q.rect(18, y, 5, 4, 'W'); q.rect(18, y, 5, 1, 'w'); });
   });
 }
 
@@ -1349,7 +1441,7 @@ function mangonel(o: Pose, heavy: boolean): Pixels {
       q.rect(18, 20, 5, 4, heavy ? 'M' : 'l');
     });
     p.part((q) => q.art(23, 19, ['1111111', '1222223', '.12223.', '..123..']));
-    pennant(p, 28, 1, 8, o.go);
+    pennant(p, 28, 1, 8, air(o));
     for (const x of [9, 31]) wheel(p, x, o.go, heavy ? 5 : 4);
   }, (p) => {
     const f = o.hit;
@@ -1378,7 +1470,7 @@ function scorpion(o: Pose): Pixels {
       if (!loose) { q.line(17, 17, 35, 12, 'm'); q.rect(34, 11, 3, 2, 'm'); }
     });
     p.part((q) => q.art(12, 19, ['11111', '12223', '12223', '.123.', '..2..']));
-    pennant(p, 9, 6, 15, o.go);
+    pennant(p, 9, 6, 15, air(o));
     for (const x of [10, 29]) wheel(p, x, o.go);
   }, (p) => {
     const [ahead, loose] = [o.view === 's' ? 1 : -1, o.hit !== null && o.hit > 0.55];
@@ -1408,6 +1500,7 @@ function trebuchet(o: Pose): Pixels {
       q.rect(16, by, 10, 7, 'Q'); q.rect(16, by, 10, 2, 'R'); q.rect(16, by + 3, 10, 2, '2');
       q.oval(x, y + 2, 2.5, 2.5, 'r');
     });
+    p.part((q) => { q.rect(27, 4, 1, 10, 'w'); banner(q, 28, 4, 8, 5, air(o)); });
     p.shadow(21, 42, 14, 5);
     return p;
   }
@@ -1426,7 +1519,7 @@ function trebuchet(o: Pose): Pixels {
     q.rect(bx - 4, by + 3, 9, 2, '2');
     q.oval(x + 1, y + 2, 2.5, 2.5, 'r');
   });
-  p.part((q) => { q.rect(20, 5, 1, 10, 'w'); banner(q, 21, 4, 9, 5, o.go); });
+  p.part((q) => { q.rect(20, 5, 1, 10, 'w'); banner(q, 21, 4, 9, 5, air(o)); });
   p.shadow(21, 42, 19, 4);
   return p.turned(o.view, 21);
 }
@@ -1443,7 +1536,7 @@ function bombard(o: Pose): Pixels {
       q.rect(35 + kick, 13, 2, 6, 'k');
     });
     if (kick) p.part((q) => { q.oval(37, 14, 3.5, 3.5, 'z'); q.oval(36, 15, 2, 2, 'y'); });
-    pennant(p, 7, 10, 17, o.go);
+    pennant(p, 7, 10, 17, air(o));
     wheel(p, 20, o.go, 5);
   }, (p) => {
     const toward = o.view === 's';
@@ -1473,7 +1566,7 @@ function siegeTower(o: Pose): Pixels {
       // The drop bridge is on the front.
       if (o.view === 's') { q.rect(16, 15, 10, 8, 'k'); q.rect(16, 21, 10, 3, 'W'); }
     });
-    p.part((q) => { q.rect(20, 0, 1, 8, 'w'); banner(q, 21, 0, 8, 5, o.go); });
+    p.part((q) => { q.rect(20, 0, 1, 8, 'w'); banner(q, 21, 0, 8, 5, air(o)); });
     p.shadow(21, ground - 2, 14, 5);
     return p;
   }
@@ -1484,7 +1577,7 @@ function siegeTower(o: Pose): Pixels {
     q.quad([11, 20], [21, 22], [21, 37], [11, 35], (s, t) => (t > 12 ? 'g' : s < 3 ? '1' : s < 8 ? '2' : '3'));
     q.rect(26, 23, 5, 6, 'k');
   });
-  p.part((q) => { q.rect(20, 2, 1, 10, 'w'); banner(q, 21, 2, 8, 5, o.go); });
+  p.part((q) => { q.rect(20, 2, 1, 10, 'w'); banner(q, 21, 2, 8, 5, air(o)); });
   for (const [x, y] of [[11, 46], [22, 49], [32, 45]] as const) p.part((q) => { q.oval(x, y, 3.5, 3.5, 'W'); q.oval(x, y, 2, 2, 'V'); });
   p.shadow(21, ground - 2, 17, 5);
   return p.turned(o.view, 21);
@@ -1503,8 +1596,9 @@ function tradeCart(o: Pose): Pixels {
         const height = Math.round(12 * Math.sqrt(1 - Math.pow((x + 0.5) / 9.5, 2)));
         for (let y = 0; y < height; y++) q.set(20 + x, 21 - y, height - y < 4 || Math.abs(x + 0.5) > 6 ? (Math.floor((x + 9) / 3) % 2 ? '2' : 'c') : 'k');
       }
-      q.art(16, 17, ['.gg.gg..', 'gGgGgGg.', 'GgGGgGG.', 'GGGGGGG.']);
+      if (o.load === 'gold') q.art(16, 17, ['.gg.gg..', 'gGgGgGg.', 'GgGGgGG.', 'GGGGGGG.']);
     });
+    handover(canvas, o, [30, 28], [17, 18]);
     const at = (dy: number): void => { for (let y = -MARGIN; y < p.height + MARGIN; y++) for (let x = -MARGIN; x < p.width + MARGIN; x++) { const c = canvas.at(x, y); if (c !== EMPTY) p.set(x + 3, y + dy, String.fromCharCode(c)); } };
     // Whichever of the two is farther away is drawn first.
     if (toward) { at(-6); horseEnd(p, 23, 14 + lift, o, false, false); } else { horseEnd(p, 23, 2 + lift, { ...o, view: 'n' }, false, false); at(0); }
@@ -1528,8 +1622,9 @@ function tradeCart(o: Pose): Pixels {
       for (let y = top; y < 21; y++) q.set(x, y, (stripe ? '123' : 'cCD').charAt(y < top + 3 ? 0 : y < 17 ? 1 : 2));
     }
   });
-  p.part((q) => { q.art(17, 17, ['.gg.', 'gGgG', 'GgGG', 'GGGG']); });
+  if (o.load === 'gold') p.part((q) => { q.art(17, 17, ['.gg.', 'gGgG', 'GgGG', 'GGGG']); });
   wheel(p, 13, o.go, 5);
+  handover(p, o, [-6, 27], [3, 18]);
   p.shadow(22, AXLE + 1, 20, 4);
   return p.turned(o.view, 23);
 }
@@ -2119,9 +2214,14 @@ interface Sprite {
   readonly layers: readonly { readonly color: string; readonly rects: readonly number[] }[];
 }
 
-const mobile = (paint: (o: Pose) => Pixels, ground: number): Model => ({
+/** `cut` is the row down to which the body moves with its breath. Engines have none, only their pennant. */
+const mobile = (paint: (o: Pose) => Pixels, ground: number, cut = 0): Model => ({
   structure: false,
-  draw: (o) => { const p = paint(o); return bake(p, p.width / 2, ground); },
+  draw: (o) => {
+    const p = paint(o);
+    if (cut && o.rest !== null && o.rest >= 0.5) p.sink(cut);
+    return bake(p, p.width / 2, ground);
+  },
 });
 
 const building = (paint: Building): Model => ({
@@ -2129,9 +2229,9 @@ const building = (paint: Building): Model => ({
   draw: (o) => { const s = paint(o.hit); return bake(s.p, s.cx, s.cy); },
 });
 
-const foot = (paint: (o: Pose) => Pixels): Model => mobile(paint, FOOT);
-const rider = (paint: (o: Pose) => Pixels): Model => mobile(paint, HOOF - 1);
-const vessel = (paint: (o: Pose) => Pixels): Model => mobile(paint, WATERLINE - 1);
+const foot = (paint: (o: Pose) => Pixels): Model => mobile(paint, FOOT, FOOT - 6);
+const rider = (paint: (o: Pose) => Pixels): Model => mobile(paint, HOOF - 1, HOOF - 6);
+const vessel = (paint: (o: Pose) => Pixels): Model => mobile(paint, WATERLINE - 1, WATERLINE - 3);
 const siege = (paint: (o: Pose) => Pixels): Model => mobile(paint, AXLE - 1);
 
 const MODELS = {
@@ -2166,7 +2266,7 @@ const MODELS = {
   trebuchet: mobile(trebuchet, 41),
   bombard: siege(bombard),
   siege_tower: mobile(siegeTower, 47),
-  trade_cart: siege(tradeCart),
+  trade_cart: mobile(tradeCart, AXLE - 1, 20),
   soldier: foot(standardBearer),
   house: building(house),
   town_center: building(townCenter),
@@ -2221,6 +2321,7 @@ const NAME_RULES: readonly (readonly [RegExp, ModelName])[] = [
   [/onager/, 'onager'],
   [/mangonel|catapult/, 'mangonel'],
   [/scorpion|ballista/, 'scorpion'],
+  [/hand_cannon/, 'crossbowman'],
   [/bombard|cannon/, 'bombard'],
   [/\bram\b|_ram$|^ram_/, 'ram'],
   [/elite_skirm|imperial_skirm/, 'elite_skirmisher'],
@@ -2233,7 +2334,7 @@ const NAME_RULES: readonly (readonly [RegExp, ModelName])[] = [
   [/spear/, 'spearman'],
   [/cavalier|paladin/, 'cavalier'],
   [/knight|camel|elephant|cataphract/, 'knight'],
-  [/scout|hussar|light_cav/, 'scout'],
+  [/scout|hussar|light_cav|lancer/, 'scout'],
   [/monk|priest|missionary/, 'monk'],
   [/villager|worker|peasant/, 'villager'],
   [/champion|two_handed/, 'champion'],
@@ -2257,10 +2358,20 @@ function resolveModel(kind: string, group: string): ModelName {
   if (known) return known;
   const name = kind.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_');
   const byGroup = Object.prototype.hasOwnProperty.call(GROUP_MODELS, group) ? GROUP_MODELS[group] : undefined;
-  const model = isModelName(name) ? name : NAME_RULES.find(([rule]) => rule.test(name))?.[1] ?? byGroup ?? 'soldier';
+  const byName = isModelName(name) ? name : NAME_RULES.find(([rule]) => rule.test(name))?.[1];
+  const model = byName ?? byGroup ?? 'soldier';
   if (resolved.size >= CACHE_LIMIT) resolved.clear();
   resolved.set(key, model);
   return model;
+}
+
+/** Which artwork stands for a kind, and how sure that is. A stand-in is never passed off as the real thing. */
+export function artwork(kind: string, group: string): { readonly model: string; readonly basis: 'own' | 'shared' | 'group' | 'neutral' } {
+  const model = resolveModel(kind, group);
+  const name = kind.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  const basis = name === model ? 'own' : NAME_RULES.find(([rule]) => rule.test(name))?.[1] === model ? 'shared'
+    : GROUP_MODELS[group] === model ? 'group' : 'neutral';
+  return { model, basis };
 }
 
 // ---------------------------------------------------------------------------
@@ -2306,20 +2417,27 @@ export interface Look {
   readonly act?: Motion;
   /** 0..1 in the stride or work cycle. A shot is prepared below 0.5 and carried out above it. */
   readonly phase?: number;
-  /** Resource kind on a worker's shoulder. */
+  /** What is known to be carried: a resource, a relic, or 'crew' for passengers. */
   readonly load?: string;
 }
 
 /** Seen half from the front, whoever owns the unit, until a heading is known. */
 const DEFAULT_FACE = 1;
 const COMBAT: readonly Motion[] = ['aim', 'strike'];
+const REST_FRAMES = 4;
+/** What each model can be seen to carry. */
+const CARGO: Partial<Readonly<Record<ModelName, readonly string[]>>> = {
+  villager: Object.keys(LOADS), fishing_ship: ['food'], trade_cart: ['gold'], trade_ship: ['gold'], monk: ['relic'], transport: ['crew'],
+};
+const DEEDS: Partial<Readonly<Record<ModelName, readonly Motion[]>>> = {
+  villager: ['chop', 'mine', 'farm', 'forage', 'hunt', 'fish', 'gather', 'build', 'repair', 'unload', 'take', 'store'],
+  fishing_ship: ['fish', 'unload'], monk: ['heal', 'take', 'store'], transport: ['board', 'land'],
+  trade_cart: ['load', 'unload'], trade_ship: ['load', 'unload'],
+};
 
 /** Motions that a model has artwork for. Others show it standing instead of doing something else. */
 function motionFor(name: ModelName, act: Motion): Motion {
-  if (act === 'idle' || act === 'walk' || COMBAT.includes(act)) return act;
-  if (name === 'villager') return act === 'heal' || act === 'produce' ? 'idle' : act;
-  if (name === 'monk' && act === 'heal' || name === 'fishing_ship' && act === 'fish') return act;
-  return 'idle';
+  return act === 'idle' || act === 'walk' || COMBAT.includes(act) || DEEDS[name]?.includes(act) ? act : 'idle';
 }
 
 /** Bounded by construction: headings x motions x frames per model, baked on first use. */
@@ -2331,16 +2449,21 @@ function spriteFor(name: ModelName, look: Look): Sprite {
   const act = look.act ?? 'idle';
   if (model.structure) {
     const frame = act === 'produce' ? Math.min(STRUCTURE_FRAMES - 1, Math.floor(cycle * STRUCTURE_FRAMES)) : -1;
-    return cached(`${name}:${frame}`, () => model.draw({ view: 'e', act, go: null, hit: frame < 0 ? null : frame / STRUCTURE_FRAMES, load: '' }));
+    return cached(`${name}:${frame}`, () => model.draw({ view: 'e', act, go: null, rest: null, hit: frame < 0 ? null : frame / STRUCTURE_FRAMES, load: '' }));
   }
   const motion = motionFor(name, act);
   const view = HEADINGS[look.face ?? DEFAULT_FACE]?.[0] ?? 'se';
-  const frame = motion === 'idle' ? -1 : Math.min(MOBILE_FRAMES - 1, Math.floor(cycle * MOBILE_FRAMES));
-  const at = frame < 0 ? null : frame / MOBILE_FRAMES;
-  const load = name === 'villager' && (motion === 'idle' || motion === 'walk') && look.load && LOADS[look.load] ? look.load : '';
+  // Without a phase the picture is still: portraits, drafts, and units whose doings are unknown.
+  const frames = motion === 'idle' ? (look.phase === undefined ? 0 : REST_FRAMES) : MOBILE_FRAMES;
+  const frame = Math.min(frames - 1, Math.floor(cycle * frames));
+  const at = frame < 0 ? null : frame / frames;
+  // Working hands are empty. A handover shows its own piece.
+  const shown = name === 'villager' ? motion === 'idle' || motion === 'walk' : !HANDOVER.includes(motion) || name === 'transport';
+  const load = shown && look.load && CARGO[name]?.includes(look.load) ? look.load : '';
   const kind = COMBAT.includes(motion) ? 'strike' : motion;
   return cached(`${name}:${view}:${kind}:${frame}:${load}`, () => model.draw({
-    view, act: kind, load, go: motion === 'walk' ? at : null, hit: motion === 'walk' ? null : at,
+    view, act: kind, load, go: motion === 'walk' ? at : null, rest: motion === 'idle' ? at : null,
+    hit: motion === 'walk' || motion === 'idle' ? null : at,
   }));
 }
 

@@ -1,4 +1,5 @@
 import type {CombatInfo, Values, Weapon} from './combat'
+import type {Actions} from './reel'
 
 export type Point = [number, number]
 export type Named = { kind: string; label: string }
@@ -9,6 +10,8 @@ export type Soldier = Named & {
   accuracy:number; reload:number; windup:number; projectile:number; seconds:number; capacity:number|null
   sight:number; minimum:number; shots:number; pierce:boolean; bonus:Values['bonus']
   attacks:Values['attacks']; armors:Values['armors']; weapon:Weapon
+  /** Acts that the loaded rules and modules allow. From the server, never guessed from a name. */
+  deeds?:string[]
 }
 export type Catalog = {
   units: Soldier[]; techs: (Named & { age: number })[]; civs: Named[]; strategies: Named[]
@@ -35,9 +38,12 @@ export type Fighter = {
   carrying?:number; cargo?:string
   // What really happened in the last tick. Own units only, missing in older recordings.
   // act: deed or reason for none. face: 0..7 clockwise from east. on: kind it refers to.
-  // why: what stops a waiting gatherer (site, depot, no_depot).
+  // why: what holds up a wait. A gatherer has site, depot or no_depot, another task blocked.
+  // Older recordings say blocked or nodrop.
   act?:string; face?:number; on?:string; struck?:number; aimIn?:number; why?:string
 }
+/** An own unit that died a moment ago. tick is the tick of its death. */
+export type Fallen = Pick<Fighter,'id'|'owner'|'kind'|'pos'|'size'|'group'|'face'>&{tick:number}
 export type Stats = {
   owner: string; team: number | null; forces: number; workers: number; fallen: number; fleet: number
   age: number; pop: number; cap: number; stock: number[]; techs: string[]; trained: Record<string,number>
@@ -47,12 +53,15 @@ export type Stats = {
     approximateCalls?:number; totalApproximateCalls?:number}
 }
 export type Frame = {
+  /** Tick of the recorded picture, if `tick` is a later one that has none of its own. */
+  pictured?: number
   tick: number; units: Fighter[]; stats: Stats[]
   nodes: {pos: Point; kind:string; amount:number}[]; forest?: Point[]
   // aim is where the shot itself ends. source, kind and start are missing in older recordings.
   flights?: {pos:Point; aim:Point; owner:string|number; mode?:string; estimated?:boolean
     source?:string; kind?:string; start?:Point}[]
   arrivals?: {pos:Point;owner:string}[]
+  fallen?: Fallen[]
   // exploded is recorded for area weapons. Older recordings only have result and radius.
   impacts?: {point:Point;owner:number;result:string;radius:number;source?:string;kind?:string;exploded?:boolean}[]
   // Changed attributes per seat and unit kind. Missing in recordings made before this field.
@@ -70,9 +79,12 @@ export type Meta = {
 export type Live = {
   type:'state'; status:Status; meta:Meta; frame:Frame; actual:number; saved:string|null
   points:number[]; pointsError:string; saveError:string|null; seat:number|null; ack?:number
+  actions?:Actions
 }
 export type Replay = {
   schema: 'sim.studio.v1'; meta: Meta; frames: Frame[]; sampleTicks:number; created:string
+  /** Every tick's deeds. Missing in recordings from before this field. */
+  actions?:Actions
   summary:{interventions:{tick:number;change:{op:string}}[]; status:Status; checksum:string}
 }
 export const colors = ['#4a9bff','#ef6359','#36c594','#eeba55','#ae8bff','#e78bb6','#65cfdc','#dd9149']
@@ -83,7 +95,8 @@ export const rates = [.25,.5,1,2,4,8,16,0]
 export const orders:Record<string,string> = {
   idle:'待命',attack:'攻击',move:'移动',patrol:'巡逻',guard:'防守',train:'训练',build:'建造',
   research:'研究',gather:'采集',repair:'修理',renew:'补种',trade:'贸易',unload:'卸载',board:'登船',
-  stop:'停止',finish:'建造',drop:'返回卸货',heal:'治疗',assault:'攻击移动',rally:'集结',garrison:'驻扎',attack_move:'攻击移动'
+  stop:'停止',finish:'建造',drop:'返回卸货',heal:'治疗',assault:'攻击移动',rally:'集结',garrison:'驻扎',attack_move:'攻击移动',
+  take_relic:'拾取圣物',store_relic:'安放圣物',drop_relic:'放下圣物'
 }
 export const time = (sec:number) => [Math.floor(sec/60),Math.floor(sec%60)].map(n=>String(n).padStart(2,'0')).join(':')
 export const uid = (unit:Fighter)=> unit.owner+':'+unit.id

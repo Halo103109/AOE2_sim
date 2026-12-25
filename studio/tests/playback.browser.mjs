@@ -68,8 +68,11 @@ try{
   const shot=async name=>{if(process.env.STUDIO_SHOTS)await p.screenshot({path:join(process.env.STUDIO_SHOTS,name+'.png')})}
   // The seat panel must belong to the displayed frame, not to the live front.
   async function consistent(){
-    const tick=await shown(),frame=frames.get(tick)
+    // Between two pictures the deeds of every tick are known, but the numbers are those of the last picture, and say so.
+    const tick=await shown(),named=(await p.locator('.sceneFoot small').innerText()).match(/取自第 (\d+) 拍/)
+    const frame=frames.get(named?+named[1]:tick)
     assert.ok(frame,'only received frames are shown')
+    assert.equal(frame.tick,Math.max(...[...frames.keys()].filter(t=>t<=tick)),'the last picture before the tick')
     const forces=await p.locator('.seatStats .quick').first().innerText()
     assert.match(forces,new RegExp('战力\\s*'+frame.stats[0].forces))
     const details=p.locator('.seatStats details').first()
@@ -169,7 +172,8 @@ try{
   step('views and diagnostics')
   // Branch: a picture is refused, exact neighbours are offered, the original stays.
   for(let i=0;i<3;i++){await p.getByTitle('单步 · 物理拍').click();await wait(()=>msg.frame.tick===tick+i+1,'step')}
-  await drag(1);const picture=await shown();assert.ok(!msg.points.includes(picture))
+  // The view was changed, so its record starts at the front of that moment.
+  await drag(tick+1);const picture=await shown();assert.ok(!msg.points.includes(picture))
   const parent=meta.run.id;await hit('从此处分支')
   await p.getByText('只有画面记录，不能精确恢复').waitFor();await shot('branch')
   const target=msg.points.filter(t=>t<picture).at(-1)??msg.points.find(t=>t>picture)
