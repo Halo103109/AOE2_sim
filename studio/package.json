@@ -14,6 +14,7 @@
     "test:activity": "node tests/activity.browser.mjs",
     "test:speed": "node tests/speed.browser.mjs",
     "test:pixels": "node tests/pixels.browser.mjs",
+    "test:pace": "node tests/pace.browser.mjs",
     "test:roster": "node tests/roster.browser.mjs"
   },
   "dependencies": {
