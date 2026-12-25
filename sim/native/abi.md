@@ -9,6 +9,8 @@ cargo build --manifest-path sim/native/Cargo.toml --release
 
 The library is optional. The static mod and the Python simulator do not need it.
 
+The same crate also exports a separately versioned group, `aoes_economy_*`, described in [economy.md](economy.md). It does not change ABI v1.
+
 ## Conventions
 
 | Letter | C type | Rust type |

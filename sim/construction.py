@@ -10,7 +10,7 @@ from fractions import Fraction
 from math import ceil, floor
 
 from .combat import contact_goal, separation, travel
-from .economy import _can_build, _credit, _pay
+from .economy import _can_build, _credit, _pay, accelerator
 from .map import SYMBOL
 from .model import Order
 from .rules import FREE, RESOURCES, cost, number, producers
@@ -263,6 +263,10 @@ class Construction:
             return 1
 
         eff = self._extra_builder_efficiency(worker_index - 1)
+        solved = None if (api := accelerator()) is None else api.assist(prog.remainder, eff)
+        if solved is not None:
+            prog.remainder, whole = solved
+            return whole
         prog.remainder += eff
         if prog.remainder >= 1:
             prog.remainder -= 1
@@ -338,13 +342,17 @@ class Construction:
             renewing = bool(u.renewing)
         else:
             remaining = min(u.builders_needed, site.total_ticks)
-            refund = tuple(
-                min(
-                    paid_i,
-                    int(Fraction(paid_i * remaining, site.total_ticks) * self._cancel_refund_ratio),
+            api = accelerator()
+            refund = None if api is None else api.refund(
+                site.paid, remaining, site.total_ticks, self._cancel_refund_ratio)
+            if refund is None:
+                refund = tuple(
+                    min(
+                        paid_i,
+                        int(Fraction(paid_i * remaining, site.total_ticks) * self._cancel_refund_ratio),
+                    )
+                    for paid_i in site.paid
                 )
-                for paid_i in site.paid
-            )
             renewing = site.renewing or bool(u.renewing)
 
         p = w.players[u.owner]
@@ -499,7 +507,12 @@ class Construction:
             self._finish_repair(w, host, moves)
             return
 
-        if step_hp >= missing:
+        api = accelerator()
+        solved = None if api is None else api.repair(
+            ledger, max_hp, step_hp, self._repair_cost_ratio, target.cost)
+        if solved is not None:
+            finishing, next_hp_exact, new_hp, new_acc, due = solved
+        elif step_hp >= missing:
             finishing = True
             dhp = missing
             next_hp_exact = max_hp
@@ -510,11 +523,12 @@ class Construction:
             next_hp_exact = ledger.hp_exact + dhp
             new_hp = round(float(next_hp_exact), 6)
 
-        new_acc = [
-            ledger.acc[i] + Fraction(target.cost[i]) * self._repair_cost_ratio * dhp / max_hp
-            for i in range(len(RESOURCES))
-        ]
-        due = tuple(max(0, ceil(new_acc[i]) - ledger.paid[i]) for i in range(len(RESOURCES)))
+        if solved is None:
+            new_acc = [
+                ledger.acc[i] + Fraction(target.cost[i]) * self._repair_cost_ratio * dhp / max_hp
+                for i in range(len(RESOURCES))
+            ]
+            due = tuple(max(0, ceil(new_acc[i]) - ledger.paid[i]) for i in range(len(RESOURCES)))
 
         p = w.players[u.owner]
         paid_now = any(due)

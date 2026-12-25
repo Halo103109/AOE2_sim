@@ -24,6 +24,7 @@
 | 多人输入、席位交接、分支与故障复现 | [会话](session/README.md)、[逐席导出](perspectives.md)、[比较存档](reproduce.md) |
 | 批量运行、地图换边、检查资源和伤亡 | [批次](batch.md)、[对照矩阵](matrix.md)、[裁判账本](accounting.md) |
 | 选用本机 Rust 实现并对照 Python | [构建和逐拍验证](native/binding.md) |
+| 启用 Rust 资源经济内核并核对账本 | [覆盖范围与对照](native/economy.md) |
 
 ## 常规对局
 
