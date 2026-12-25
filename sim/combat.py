@@ -8,6 +8,16 @@ from .map import accelerator
 from .posture import PASSIVE, STAND
 from .model import Order, Shot
 
+try:
+    from .native.combat import current as settlement
+except ModuleNotFoundError as exc:
+    # A reduced Python-only distribution may omit the optional package.
+    if exc.name not in (__package__ + ".native", __package__ + ".native.combat"):
+        raise
+
+    def settlement():
+        return None
+
 _Q = 1 << 28
 
 
@@ -118,6 +128,8 @@ def release(w, committed):
     impact the target has made exactly N further moves, never N+1.
     """
     systems = getattr(w, "systems", None)
+    if committed and (kernel := settlement()) is not None:
+        kernel.prepare(committed)
     if systems and systems.bursts:
         systems.bursts.release(w)
     for u, target, spec, them in committed:
@@ -185,13 +197,18 @@ def _standard_shots(w, u, target, spec, them, shots, mark=None):
                 bf = None
             elif u.kind in bf.weapons:
                 shot_cls = FieldShot
+    kernel = settlement()
+    nominal = kernel.nominal(w, bf, u, target, spec, them) if kernel is not None else None
     # Chance belongs to the attacker. Firing elsewhere does not shift this stream.
     for _ in range(shots):
         u.shot_no += 1
         hit = spec.accuracy == 1 or w.rng(f"shot:{u.id}").random() < spec.accuracy
-        base = damage(spec, them) if hit else 0
-        if bf is not None:
-            base = bf.adjust(w, u, target, base)
+        if nominal is not None:
+            base = nominal if hit else 0
+        else:
+            base = damage(spec, them) if hit else 0
+            if bf is not None:
+                base = bf.adjust(w, u, target, base)
         if shot_cls is Shot:
             shot = Shot(w.tick+delay, u.id, u.owner, u.kind, target.id,
                         base, target.pos, reach if spec.projectile else -1)
@@ -488,6 +505,9 @@ def resolve(w):
         else:
             if not isinstance(bf, Battlefield):
                 bf = None
+    kernel = settlement()
+    if kernel is not None and kernel.resolve(w, bf):
+        return
     due = defaultdict(list)  # target id -> [(hit, splash, marks)], resolved this tick only
     pending = []
     systems = getattr(w, "systems", None)
