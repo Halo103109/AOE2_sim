@@ -2502,6 +2502,53 @@ function evenScale(scale: number): number {
   return whole > 0 && Math.abs(scale - whole) <= scale * 0.1 ? whole : scale;
 }
 
+/** One sprite in its colours at one scale, ready to copy. `null` was drawn once and is made on the next use. */
+type Print = { readonly picture: HTMLCanvasElement; readonly left: number; readonly top: number } | null;
+let prints = new Map<string, Print>();
+let printed = 0;
+const serial = new WeakMap<Sprite, number>();
+let serials = 0;
+/** Longest side of a copy, pixels of all copies together, and their number. Then the cache starts anew. */
+const PRINT_SIDE = 320, PRINT_PIXELS = 8e6, PRINT_COUNT = 4000;
+
+/**
+ * Hundreds of rectangles per unit and paint become one copy. Offsets are whole device pixels from a whole
+ * origin, so the copy has the same pixels. Without a document (tests) or for huge sprites there is none.
+ */
+function printOf(sprite: Sprite, color: string, scaleX: number, scaleY: number, direction: number,
+                 fill: (ctx: CanvasRenderingContext2D, x: number, y: number) => void): Print {
+  if (typeof document === 'undefined') return null;
+  let id = serial.get(sprite);
+  if (id === undefined) serial.set(sprite, id = ++serials);
+  const key = `${id}|${color}|${scaleX}|${scaleY}|${direction}`;
+  const known = prints.get(key);
+  if (known) return known;
+  if (known === undefined) {
+    if (prints.size >= PRINT_COUNT) { prints = new Map(); printed = 0; }
+    prints.set(key, null);
+    return null;
+  }
+  let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const { rects } of sprite.layers) for (let i = 0; i < rects.length; i += 4) {
+    const a = ((rects[i] ?? 0) - sprite.anchorX) * scaleX * direction, b = a + (rects[i + 2] ?? 0) * scaleX * direction;
+    left = Math.min(left, a, b); right = Math.max(right, a, b);
+    top = Math.min(top, ((rects[i + 1] ?? 0) - sprite.anchorY) * scaleY);
+    bottom = Math.max(bottom, ((rects[i + 1] ?? 0) - sprite.anchorY + (rects[i + 3] ?? 0)) * scaleY);
+  }
+  left = Math.floor(left) - 1; top = Math.floor(top) - 1;
+  const width = Math.ceil(right) + 1 - left, height = Math.ceil(bottom) + 1 - top;
+  if (!(width > 0 && height > 0 && width <= PRINT_SIDE && height <= PRINT_SIDE)) return null;
+  if (printed + width * height > PRINT_PIXELS) { prints = new Map(); printed = 0; }
+  const picture = document.createElement('canvas');
+  picture.width = width; picture.height = height;
+  const ctx = picture.getContext('2d');
+  if (!ctx) return null;
+  fill(ctx, -left, -top);
+  const print = { picture, left, top };
+  prints.set(key, print); printed += width * height;
+  return print;
+}
+
 /**
  * Draws one unit or building.
  *
@@ -2539,18 +2586,23 @@ export function drawUnit(
   const snap = upright ? Math.round : (value: number): number => value;
   const direction = mirrored ? -1 : 1;
 
-  for (const { color: slot, rects } of sprite.layers) {
-    const team = TEAM.indexOf(slot);
-    ctx.fillStyle = (team >= 0 ? tones[team] : PALETTE[slot]) ?? '#000';
-    for (let i = 0; i < rects.length; i += 4) {
-      const left = (rects[i] ?? 0) - sprite.anchorX;
-      const top = (rects[i + 1] ?? 0) - sprite.anchorY;
-      const near = originX + snap(left * scaleX * direction);
-      const far = originX + snap((left + (rects[i + 2] ?? 0)) * scaleX * direction);
-      const y0 = originY + snap(top * scaleY);
-      const y1 = originY + snap((top + (rects[i + 3] ?? 0)) * scaleY);
-      if (far !== near && y1 !== y0) ctx.fillRect(Math.min(near, far), y0, Math.abs(far - near), y1 - y0);
+  const fill = (ctx: CanvasRenderingContext2D, originX: number, originY: number): void => {
+    for (const { color: slot, rects } of sprite.layers) {
+      const team = TEAM.indexOf(slot);
+      ctx.fillStyle = (team >= 0 ? tones[team] : PALETTE[slot]) ?? '#000';
+      for (let i = 0; i < rects.length; i += 4) {
+        const left = (rects[i] ?? 0) - sprite.anchorX;
+        const top = (rects[i + 1] ?? 0) - sprite.anchorY;
+        const near = originX + snap(left * scaleX * direction);
+        const far = originX + snap((left + (rects[i + 2] ?? 0)) * scaleX * direction);
+        const y0 = originY + snap(top * scaleY);
+        const y1 = originY + snap((top + (rects[i + 3] ?? 0)) * scaleY);
+        if (far !== near && y1 !== y0) ctx.fillRect(Math.min(near, far), y0, Math.abs(far - near), y1 - y0);
+      }
     }
-  }
+  };
+  const print = upright ? printOf(sprite, color, scaleX, scaleY, direction, fill) : null;
+  if (print) ctx.drawImage(print.picture, originX + print.left, originY + print.top);
+  else fill(ctx, originX, originY);
   ctx.restore();
 }
