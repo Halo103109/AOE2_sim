@@ -302,6 +302,35 @@ class World:
         if not self._dirty:
             return
         seen = self._visibility()
+        undo = self._sight_undo()
+        try:
+            self._update_sight(seen)
+        except BaseException:
+            # No seat may keep a view that mixes two ticks.
+            undo()
+            raise
+        self._dirty = False
+        if self.tick == 0 and self.systems is not None and self.systems.objectives is not None:
+            self.systems.objectives.sync(self)
+
+    def _sight_undo(self):
+        """Capture everything _update_sight writes. Containers keep their identity."""
+        saved = [(live, live.copy()) for p in self.players.values()
+                 for live in (p.visible, p.memory, p.handles, p.identities, p.resources)]
+        saved += [(live, live.copy()) for live in
+                  (self._mapped, self.passage.grants, self.passage.physical)]
+        # Layers replace these values instead of changing them in place.
+        layers = [(g, g.solid, g.forest, g.walkable, g.revision) for g in self.routes.values()]
+
+        def undo():
+            for live, old in saved:
+                live.clear()
+                live.update(old)
+            for g, solid, forest, walkable, revision in layers:
+                g.solid, g.forest, g.walkable, g.revision = solid, forest, walkable, revision
+        return undo
+
+    def _update_sight(self, seen):
         for owner, p in self.players.items():
             p.visible.clear()
             mapped = {(u.id, u.kind, u.pos) for u in self.units.values()
@@ -342,9 +371,6 @@ class World:
                     if old[3] and seen(owner, old[2]):
                         p.resources[n.id] = (*old[:3], 0, *old[4:])
             self.passage.update(self, owner, mapped, seen)
-        self._dirty = False
-        if self.tick == 0 and self.systems is not None and self.systems.objectives is not None:
-            self.systems.objectives.sync(self)
 
     def contact_id(self, owner, actor):
         """Referee helper. Policies must take target handles from visible contacts."""
