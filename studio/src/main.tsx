@@ -323,7 +323,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
           <Board rows={meta?.rows||cfg.rows} seed={cfg.seed} types={types} colors={colors} frame={frame} selection={selection} select={setKeys}
             brush={allowed?brush:null} mark={mark} interactive={allowed} inEditor={isDraft} count={count} owner={owner}
             cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} exact={replaying} seen={seen} clock={line.clock} speed={pace} hz={hz}
-            fog={!!live?.seat} label={title} status={badge} resetId={meta?.run?.id||meta?.initial||'draft'} follow={follow}
+            calm={live?.display==='fast'&&!pace&&!replaying} fog={!!live?.seat} label={title} status={badge} resetId={meta?.run?.id||meta?.initial||'draft'} follow={follow}
             undo={past.current.length?()=>historyMove():undefined} redo={future.current.length?()=>historyMove(true):undefined}/>
           {state?.error?<div className="errorBar"><CircleAlert/>{state.error}</div>:result&&(record||line.live)?<div className="resultBar"><Flag/>{resultText}<button onClick={()=>show('stats')}>查看统计 <ChevronRight/></button></div>:null}
           <div className="sceneFoot">
@@ -347,9 +347,11 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
           <button title="下一决策点" disabled={editing||playing||replaying||closed} onClick={()=>step(true)}><SkipForward/></button>
           <b className="clock">{time(frame.tick/hz)}</b>
         </div>
-        <div className="rateGroup"><Gauge/><span>倍速</span><div className="rateButtons">{rates.map(r=><button key={r} aria-pressed={pace===r} onClick={()=>setSpeed(r)}>{fmtSpeed(r)}</button>)}</div></div>
+        <div className="rateGroup"><Gauge/><span>倍速</span><div className="rateButtons">{rates.map(r=><button key={r} aria-pressed={pace===r} onClick={()=>setSpeed(r)}>{fmtSpeed(r)}</button>)}</div>
+          {live&&!record&&!pace&&<div className="rateButtons" role="group" aria-label="最大倍速的显示方式" title="只改变画面刷新，不改变模拟、决策、录制和恢复点。流畅显示每秒最多 25 张画面，尽快模拟每秒最多 4 张">
+            {([['smooth','流畅显示'],['fast','尽快模拟']] as const).map(([k,name])=><button key={k} aria-pressed={(live.display||'smooth')===k} onClick={()=>void req('display',{display:k})}>{name}</button>)}</div>}</div>
         <div className="rateEnd">
-         {live&&playing&&!replaying?<><i className="dot on"/>实际 <b>{live.actual?live.actual+'×':'测量中'}</b></>:replaying?<span>{line.on?'按 '+fmtSpeed(pace)+' 回放':'历史画面'}{live&&!record?' · 前沿 '+time(live.frame.tick/hz):''}</span>:isDraft?<><span className="key">Space</span>开始 / 暂停</>:<span>{state?.result?'演练结束':'已暂停'}</span>}
+         {live&&playing&&!replaying?<><i className="dot on"/><span title="对局时间与真实时间之比，按实际推进的拍数计算，不是画面帧率">实际</span> <b>{live.actual?live.actual+'×':'测量中'}</b></>:replaying?<span>{line.on?'按 '+fmtSpeed(pace)+' 回放':'历史画面'}{live&&!record?' · 前沿 '+time(live.frame.tick/hz):''}</span>:isDraft?<><span className="key">Space</span>开始 / 暂停</>:<span>{state?.result?'演练结束':'已暂停'}</span>}
         </div>
       </footer>
     </>}
@@ -376,6 +378,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     {dialog==='help'&&<Modal title="演练指南" close={()=>show(null)}>
       <div className="guide"><p><b>自由布兵</b>　选阵营，再点兵种和地图。框选部队后可以拖动、修改属性、复制或删除。用阵营设置调整队伍、科技和阵型。</p>
       <p><b>操控</b>　空格开始或暂停。滚轮缩放，Alt 拖动平移。右键或 Esc 取消放置。Ctrl + D 复制，Ctrl + Z 撤销，Ctrl + Y 重做。</p>
+      <p><b>倍速</b>　「实际」是对局时间与真实时间之比，不是画面帧率。单位多时，模拟本身可能达不到所选倍速。选「最大」后可在「流畅显示」和「尽快模拟」之间切换：只改变画面刷新，每一拍、每次决策和录制都不变。</p>
       <p><b>临场调整</b>　暂停时选择全图视角，点击「干预演练」。增援和移动会写入回放记录。拖动时间轴查看历史后，继续会按所选倍速回放已记录的画面，播到前沿再接着推演。「返回实时」直接回到前沿。</p>
       <p><b>从此处分支</b>　用当时完整保存的世界和 AI 状态另开一局。只有画面的时刻会列出邻近的精确恢复点。原对局和回放不变。</p>
       <p><b>常规对局</b>　内置策略通过决策间隔调整难度。挂载的 PER 脚本接收各自的难度条件。所有 AI 只读取本席视野。</p>

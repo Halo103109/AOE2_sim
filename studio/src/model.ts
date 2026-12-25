@@ -67,7 +67,7 @@ export type Meta = {
   rules:string; label:string; provenance:string; mechanics:string
 }
 export type Live = {
-  type:'state'; status:Status; meta:Meta; frame:Frame; actual:number; saved:string|null
+  type:'state'; push?:number; display?:'smooth'|'fast'; status:Status; meta:Meta; frame:Frame; actual:number; saved:string|null
   points:number[]; pointsError:string; saveError:string|null; seat:number|null; ack?:number
 }
 export type Replay = {

@@ -12,6 +12,21 @@ export const listReplays=()=>request<string[]>('/api/replays')
 export const readPoints=(name:string)=>request<{points:number[];reason:string}>('/api/points/'+encodeURIComponent(name))
 export const readReplay=(name:string)=>request<Replay>('/api/replays/'+encodeURIComponent(name))
 
+/**
+ * Tell the server that a picture is painted. It makes the next one only then, so a slow page gets
+ * fewer pictures and never a queue of them. A hidden page does not paint and asks once a second.
+ */
+export function receipt(socket:Pick<WebSocket,'readyState'|'send'>,n:number){
+  let done=false
+  const send=()=>{
+    if(done)return
+    done=true;clearTimeout(timer)
+    if(socket.readyState===1)socket.send('{"shown":'+n+'}')
+  }
+  const timer=setTimeout(send,1000)
+  requestAnimationFrame(()=>setTimeout(send))
+}
+
 export function useStudio(alert:(msg:string)=>void){
   const [catalog,setCatalog]=useState<{match:Catalog;arena:Catalog}>()
   const [live,setLive]=useState<Live|null>(null), [ready,setReady]=useState(false)
@@ -23,6 +38,7 @@ export function useStudio(alert:(msg:string)=>void){
     function connect(){
       if(closed)return
       const socket=ws.current=new WebSocket('ws://'+location.host+'/control')
+      socket.onopen=()=>socket.send('{"shown":0}')
       socket.onmessage=(event)=>{
         const msg=JSON.parse(event.data)
         const pending=tasks.current.get(msg.ack)
@@ -33,6 +49,7 @@ export function useStudio(alert:(msg:string)=>void){
           return
         }
         failed=0;setReady(true)
+        if(msg.push)receipt(socket,msg.push)
         if(msg.type==='ready'){
           history.current=[];setLive(null);state.current=null;pending?.resolve(null)
         }else if(msg.type==='state'){

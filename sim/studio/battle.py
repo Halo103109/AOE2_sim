@@ -167,7 +167,7 @@ class Battle:
         w = self.world
         if seat is not None and (type(seat) is not int or seat not in w.players):
             raise ValueError("无效的观战席位")
-        frame = viewer.frame(w, seat)
+        frame = viewer.frame(w, seat, seats=False)
         view = frame["views"]["ref" if seat is None else str(seat)]
         for row in view["stats"]:
             k = int(row["owner"])

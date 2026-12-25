@@ -10,6 +10,11 @@ from .clock import Pacer
 from .scenes import build, fields
 from ..session.codec import require
 
+SLICE = .03     # seconds of simulation before the server looks at the page again
+# Pictures per second at most, and the part of the simulation's time that they may take. Only the
+# display changes: every tick, decision, recorded frame and restore point stays.
+DISPLAYS = {"smooth": (25, .25), "fast": (4, .05)}
+
 
 class Room:
     def __init__(self, profiles, store, scripts=None):
@@ -18,8 +23,11 @@ class Room:
         self.scripts = scripts or {}
         self.battle = self.tape = self.points = self.seat = None
         self.clock = Pacer()
+        self.display = "smooth"
+        self.waiting = False    # set by the server when a command arrives during a pulse
         self.changed()
-        self.last_frame = 0.
+        self.last_frame = self.cost = 0.
+        self.stale = False
         self.attached = False
 
     def reset_timer(self):
@@ -31,12 +39,22 @@ class Room:
             return dict(type="ready", ack=ack)
         b = self.battle
         result = dict(type="state", status=b.status(), actual=self.clock.actual,
-                      seat=self.seat, frame=b.snapshot(self.seat), ack=ack,
+                      seat=self.seat, frame=self.picture(), ack=ack,
                       saved=self.saved, saveError=self.save_error,
                       points=self.points.ticks, pointsError=self.points.reason)
+        result["display"] = self.display
+        self.stale = False
         if meta:
             result.update(meta=b.info())
         return result
+
+    def picture(self):
+        return self.tape.picture(self.battle) if self.seat is None else self.battle.snapshot(self.seat)
+
+    def interval(self):
+        """Seconds between two pictures. A picture that is expensive to make is made less often."""
+        rate, share = DISPLAYS["smooth" if self.battle.speed else self.display]
+        return min(1., max(1 / rate, self.cost / share))
 
     def adopt(self, battle, tape, points, seat=None):
         """Replace the current run in one place, after everything new is complete."""
@@ -117,7 +135,7 @@ class Room:
                 self.save_error = str(exc)
 
     def command(self, req):
-        fields(req, "id op config speed seat change tick replay")
+        fields(req, "id op config speed seat change tick replay display")
         op, request_id = req.get("op"), req.get("id")
         if type(request_id) is not int or not 0 <= request_id < 2**52:
             raise ValueError("请求编号错误")
@@ -135,6 +153,11 @@ class Room:
         if op == "branch":
             self.branch(req)
             return self.message(meta=True, ack=request_id)
+        if op == "display":
+            if req.get("display") not in tuple(DISPLAYS):
+                raise ValueError("无效的显示方式")
+            self.display = req["display"]
+            return self.message(ack=request_id)
         if self.battle is None:
             raise ValueError("请先创建对局")
         b = self.battle
@@ -170,20 +193,33 @@ class Room:
         self.finish()
         return self.message(meta=op == "sync", ack=request_id)
 
-    def pulse(self):
+    def pulse(self, *, wanted=True):
+        """Run the ticks that are due, one at a time, and return a message if a picture is due.
+
+        ``wanted`` is false while the page still works on the last picture. Then none is made, so
+        nothing can queue up and nothing that a message carries is thrown away.
+        """
         b = self.battle
         if not b or not b.running:
             return None
-        tick, hz = b.world.tick, b.world.hz
-        n = self.clock.due(time.monotonic(), hz, b.speed)
-        if not n:
-            return None
-        self.changed()
-        b.advance(n, sampled=self.sample)
+        tick, hz, start = b.world.tick, b.world.hz, time.monotonic()
+        due = self.clock.due(start, hz, b.speed)
+        if due:
+            self.changed()
+            self.stale = True
+            while True:
+                b.advance(1, sampled=self.sample)
+                now, ran = time.monotonic(), b.world.tick - tick
+                if b.closed or self.waiting or now - start >= SLICE or b.speed and ran >= due:
+                    break
+            if b.speed:
+                self.clock.defer(max(0, due - ran))
+            self.clock.measure(now, ran, hz)
+            self.finish()
         now = time.monotonic()
-        self.clock.measure(now, b.world.tick - tick, hz)
-        self.finish()
-        if b.closed or now - self.last_frame >= 1 / 25:
-            self.last_frame = now
-            return self.message()
+        if b.closed or wanted and self.stale and now - self.last_frame >= self.interval():
+            result = self.message()
+            self.last_frame = time.monotonic()
+            self.cost = self.last_frame - now
+            return result
         return None

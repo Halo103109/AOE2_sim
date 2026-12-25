@@ -27,6 +27,19 @@ def encoded(obj):
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
+class Picture(dict):
+    """A recorded frame that keeps its own JSON text, so that a page never needs a second one."""
+    __slots__ = ("raw",)
+
+
+def packed(message):
+    """``encoded`` for a message. A recorded picture in it is not serialized again."""
+    raw = getattr(message.get("frame"), "raw", None)
+    if raw is None:
+        return encoded(message)
+    return encoded({k: v for k, v in message.items() if k != "frame"})[:-1] + b',"frame":' + raw + b"}"
+
+
 class Tape:
     """Keep the whole timeline. When full, halve temporal resolution, not world steps."""
     def __init__(self, battle, *, budget=MAX_RAW):
@@ -35,13 +48,16 @@ class Tape:
         self.budget = budget
         self.frames = []
         self.size = self.packed = 0
+        self.latest = None      # (world, tick, Picture), only the last one
         self.capture(battle, True)
 
     def capture(self, battle, force=False):
         tick = battle.world.tick
         if not force and not battle.closed and tick % self.stride:
             return
-        frame = encoded(battle.snapshot())
+        picture = Picture(battle.snapshot())
+        frame = picture.raw = encoded(picture)
+        self.latest = battle.world, tick, picture
         blob = zlib.compress(frame, level=1)
         if self.frames and self.frames[-1][0] == tick:
             _, old, n = self.frames.pop()
@@ -57,6 +73,12 @@ class Tape:
             self.frames = [f for f in self.frames[:-1] if f[0] % self.stride == 0] + [last]
             self.size = sum(f[2] for f in self.frames)
             self.packed = sum(len(f[1]) for f in self.frames)
+
+    def picture(self, battle):
+        """The referee's picture of this moment. A failed tick has changed counters, so it is read again."""
+        if self.latest and not battle.error and self.latest[0] is battle.world and self.latest[1] == battle.world.tick:
+            return self.latest[2]
+        return battle.snapshot()
 
     def write(self, battle, stream):
         self.capture(battle, True)

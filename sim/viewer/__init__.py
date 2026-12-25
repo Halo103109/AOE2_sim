@@ -118,8 +118,11 @@ def _forest(cells):
     return [[x, y] for x, y in sorted(cells, key=lambda cell: (cell[1], cell[0]))]
 
 
-def frame(world, seat=None):
-    """All views for a local referee, or a single projection with no referee payload."""
+def frame(world, seat=None, *, seats=True):
+    """All views for a local referee, or a single projection with no referee payload.
+
+    ``seats=False`` leaves the projections of the seats out of the referee's frame.
+    """
     perspectives = {}
     if seat is None:
         referee = dict(units=[], stats=[], nodes=_resources(
@@ -147,6 +150,8 @@ def frame(world, seat=None):
         if seat is None:
             referee['units'].extend(mine)
             referee['stats'].append(stats)
+            if not seats:
+                continue
         # Contact.id is a per-view handle. Never index world.units using a contact ID.
         contacts = [_piece(c, c.owner, f'c{c.id}', world.rules.types[c.kind]) for c in view.visible]
         nodes = _resources((kind, pos, count) for _, kind, pos, count, _, tick in view.resources
