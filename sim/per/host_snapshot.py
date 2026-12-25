@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from .. import (aid, arrival, attack_clock, auras, battlefield, bursts, civilizations, construction, endgame,
                 exchange, fortifications, growth, harvest, incoming, islands, livestock, map as maps,
-                model, navigation, objectives, passage, posture, projectiles, relations, settlement, shelter,
+                model, navigation, objectives, passage, posture, projectiles, reach, relations, settlement, shelter,
                 startup, systems, volley, wildlife)
 from ..rules import Spec, Tech
 from ..session import codec, graph
@@ -36,7 +36,7 @@ SCHEMA = "sim.per.snapshot.v1"
 CLASSES = graph.registry(
     (aid, arrival, attack_clock, auras, battlefield, bursts, civilizations, construction, endgame, exchange,
      fortifications, growth, harvest, incoming, islands, livestock, maps, model, navigation, objectives,
-     passage, posture, projectiles, relations, settlement, shelter, systems, volley, wildlife),
+     passage, posture, projectiles, reach, relations, settlement, shelter, systems, volley, wildlife),
     (Spec, Tech, World, Receipt, Seat, Journal, HostController, _Policy, Trace, Machine, State, XS))
 # Decoded rule tables hold operator functions. The next scan builds them again.
 DERIVED = frozenset({("per.host_vm.Machine", "_predicates")})

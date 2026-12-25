@@ -2,7 +2,7 @@
 
 [Rust 实现](src/command.rs) · [Python 适配器](command.py) · [对照检查](../command_check.py) · [测试](../tests/test_native_command.py) · [C ABI v1](abi.md)
 
-可选模块，接管 `World.issue`：同拍多席排序、目标句柄换算、冲突、合法性、资源与人口预约、动作状态转换和回执。默认仍走 Python 的 `World._issue`，它也是对照基准。模块不做 AI 决策，也不重写战斗、经济和科技的数值规则。
+可选模块，接管 `World.issue`：同拍多席排序、目标句柄换算、冲突、合法性、资源与人口预约、动作状态转换和回执。回执的[执行序号](../gather-access.md#依据执行序号)与 Python 相同，由 Python 侧在每条命令结算时写入。默认仍走 Python 的 `World._issue`，它也是对照基准。模块不做 AI 决策，也不重写战斗、经济和科技的数值规则。
 
 ```python
 from sim.native.command import use_commands

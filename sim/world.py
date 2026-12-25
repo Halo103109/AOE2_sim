@@ -16,7 +16,7 @@ from .map import Grid, accelerator
 from .model import IncomingView, LivestockIncomingView, ProjectileOwn, StanceOwn, StanceProjectileOwn
 from .model import LivestockThreatView, ThreatView, LivestockReactionView, ReactionView
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
-from .model import ROSTER_VIEWS
+from .model import ROSTER_VIEWS, Row, with_commands
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
 from .passage import Passage
@@ -84,6 +84,9 @@ class World:
             name for s in self.rules.types.values() for name in (s.producer, *s.producers) if name
         )
         self._next_node = 1
+        # unit -> (accepted commands for its task, tick of the last one). Bookkeeping for the
+        # owner's View only: no rule reads it, and the checksum covers the state it follows from.
+        self.commanded = {}
         self.routes = {}
         self._mapped = {}
         self.streams = {}
@@ -408,11 +411,11 @@ class World:
 
     def observe(self, owner):
         view = self._observe(owner)
-        if not self.public_roster:
-            return view
-        # Scoreboard facts only. Pending research and other seats' stock stay private.
-        rows = tuple((k, p.slot.civ, p.age, self.ages[k][p.age]) for k, p in self.players.items())
-        return ROSTER_VIEWS[type(view)](*(getattr(view, f.name) for f in fields(view)), rows)
+        if self.public_roster:
+            # Scoreboard facts only. Pending research and other seats' stock stay private.
+            rows = tuple((k, p.slot.civ, p.age, self.ages[k][p.age]) for k, p in self.players.items())
+            view = ROSTER_VIEWS[type(view)](*(getattr(view, f.name) for f in fields(view)), rows)
+        return with_commands(view, tuple((u.id, *self.commanded[u.id]) for u in view.own if u.id in self.commanded))
 
     def _observe(self, owner):
         self._refresh()
@@ -526,11 +529,30 @@ class World:
                 u.last_target = self.units[order.target].pos
         return ""
 
+    def _setting(self, order):
+        """Unit and building settings are independent of the primary order."""
+        return self.systems and (
+            self.systems.posture and order.verb == "stance"
+            or self.systems.shelter and order.verb == "hold_inside"
+            or self.construction and self.construction.independent_rally and order.verb == "rally")
+
+    def commissioned(self, order):
+        """Count one accepted command for a unit's task and return its ``Row.serial``.
+
+        Every executor of ``issue`` calls this once per accepted order, as it carries them out.
+        """
+        if order.actor not in self.units or isinstance(order, Tribute) or self._setting(order):
+            return None
+        count, _ = self.commanded.get(order.actor, (0, 0))
+        self.commanded[order.actor] = serial = count + 1, self.tick
+        return serial
+
     def issue(self, intents):
         """Freeze sight before resolving conflicting orders; tuple order breaks own budget ties.
 
         Seats settle by id, or by this tick's arrangement when order origins are
-        set. Receipts always return by seat id, then in each seat's tuple order.
+        set. Receipts always return by seat id, then in each seat's tuple order. Each is
+        a ``model.Row``, which also tells where an accepted command stands among its unit's.
         """
         engine = command_engine()
         return self._issue(intents) if engine is None else engine.issue(self, intents)
@@ -562,14 +584,9 @@ class World:
         # A typed transfer uses an already built market as proof of access.
         # It debits immediately and installs no persistent unit task. Multiple
         # resources can be sent through that same market in one PER scan.
-        # Unit and building settings are independent of the primary order.
         # Two writes to the same setting still conflict at this boundary.
         def channel(owner, order):
-            setting = self.systems and (
-                self.systems.posture and order.verb == "stance"
-                or self.systems.shelter and order.verb == "hold_inside"
-                or self.construction and self.construction.independent_rally and order.verb == "rally")
-            return owner, order.actor, order.verb if setting else ""
+            return owner, order.actor, order.verb if self._setting(order) else ""
 
         counts = Counter(channel(owner, o) for owner, o in pending if not isinstance(o, Tribute))
         result, retired = [], []
@@ -578,7 +595,7 @@ class World:
         for owner, o in sorted(pending, key=lambda pair: pair[0] if rank is None else rank[pair[0]]):
             conflict = not isinstance(o, Tribute) and counts[channel(owner, o)] > 1
             reason = "conflict" if conflict else self._install(owner, o)
-            result.append((owner, o.actor, reason))
+            result.append(Row.of(owner, o.actor, reason, None if reason else self.commissioned(o)))
             if o.verb == "retire" and not reason:
                 retired.append(o.actor)
             self.event("rejected" if reason else "accepted", o.actor, owner=owner, verb=o.verb,
@@ -607,6 +624,7 @@ class World:
         self.event("death", unit.id, owner=unit.owner, kind_name=unit.kind,
                    source=source, pos=unit.pos, reason=reason)
         del self.units[unit.id]
+        self.commanded.pop(unit.id, None)
         economy.on_death(self, unit, source)
         self._dirty = True
         # Class-level dispatch: a subclass may override the hook; deaths never reach a

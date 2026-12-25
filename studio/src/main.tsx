@@ -6,16 +6,19 @@ import {Board} from './Board'
 import {useStudio,readReplay,readPoints,listReplays,saveFile} from './connect'
 import {useTimeline} from './playback'
 import {observe} from './activity'
+import {covers,moment,wind} from './reel'
+import type {Reel} from './reel'
 import {BranchDialog,Diagnostics,Lineage} from './History'
 import {Setup, Catalog, Frame, Piece, Soldier, Mode, Point, preset, uid, valid, snap, paint, teamMap, parseSetup, rates, fmtSpeed, time, Replay, Meta} from './model'
 import {Palette, draftFrame} from './Palette'
+import {Gallery} from './Gallery'
 import {Lobby,Modal,ArmySettings,FieldSettings,Pick} from './forms'
 import {Rail,SeatStats} from './Rail'
 import Trends from './Trends'
 import {Scripts} from './Scripts'
 import './theme.css'
 
-type Dialog='army'|'field'|'stats'|'files'|'examples'|'replays'|'help'|'clear'|'scripts'|'branch'|null
+type Dialog='army'|'field'|'stats'|'files'|'examples'|'replays'|'help'|'gallery'|'clear'|'scripts'|'branch'|null
 const examples=[
   ['pass','塔前交锋','弩兵、骑士和冲车迎战长枪兵、掷矛手与箭塔',Castle],
   ['duel','远程对射','32 名步弓手迎战 32 名掷矛手',Crosshair],
@@ -34,9 +37,8 @@ function Studio(){
 }
 
 function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profiles:{match:Catalog;arena:Catalog};toast:(v:string)=>void}){
-  const catalog=profiles.arena
   const {ready,send,live,latest,history}=api
-  const arenaTypes=useMemo(()=>new Map(catalog.units.map(u=>[u.kind,u])),[catalog])
+  const arenaTypes=useMemo(()=>new Map(profiles.arena.units.map(u=>[u.kind,u])),[profiles])
   const matchTypes=useMemo(()=>new Map(profiles.match.units.map(u=>[u.kind,u])),[profiles])
   const [arena,setArena]=useState(()=>{const d=preset('arena','pass',arenaTypes);return d.units.every(u=>arenaTypes.has(u.kind))?d:preset('arena','empty')})
   const [lobby,setLobby]=useState(()=>preset('match'))
@@ -47,24 +49,30 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   const importRef=useRef<HTMLInputElement>(null)
   const [manipulate,edit]=useState(false),[speed,rate]=useState(1)
   const [replays,files]=useState<string[]>([])
-  const [record,open]=useState<Replay&{name:string;points:number[];reason:string}|null>(null)
+  const [record,open]=useState<Replay&{name:string;points:number[];reason:string;reel:Reel|null}|null>(null)
   const meta=record?.meta||live?.meta
   const cfg=meta?.config||(mode==='arena'?arena:lobby)
   const editing=!meta, standard=cfg.mode==='match', closed=!!live?.status.result||!!live?.status.error
   const isDraft=editing&&!standard
+  // Rules and modules of the match on screen, or of the mode that is being set up.
+  const catalog=profiles[cfg.mode]
   const types=standard?matchTypes:arenaTypes
   const ghost=useMemo(()=>draftFrame(arena,arenaTypes),[arena,arenaTypes])
   const frames=record?.frames||history.current
   const pace=record?speed:live?.status.speed??speed,hz=meta?.hz??4
   // One cursor over recorded frames. The simulator only runs at the live front.
+  const reel=record?record.reel:api.reel.current
   const line=useTimeline({id:record?record.name:meta?.run?.id||'draft',frames,start:record?record.frames[0].tick:null,
-    hz,speed:pace,front:()=>{if(live&&!record&&!closed)run(true)}})
+    hz,speed:pace,known:tick=>covers(reel,tick),front:()=>{if(live&&!record&&!closed)run(true)}})
   const replaying=!!record||!line.live
   const playing=line.on||!replaying&&!!live?.status.running
-  const frame=(replaying?frames[line.index]:live?.frame)||live?.frame||ghost
+  const picture=(replaying?frames[line.index]:live?.frame)||live?.frame||ghost
+  // Between two pictures the recorded deeds of the tick are shown on the last one.
+  const frame=useMemo(()=>replaying?moment(picture,reel,line.tick,hz):picture,[picture,reel,replaying,line.tick,hz])
   const at=replaying?line.index:frames.length-1
   // Only frames up to the shown one. The draft is not a recorded frame and has no past.
-  const seen=useMemo(()=>frames[at]===frame?observe(frames,at,hz,types):undefined,[frame,frames,at,hz,types])
+  const seen=useMemo(()=>frames[at]===picture?observe(frames,at,hz,types):undefined,[picture,frames,at,hz,types])
+  const timed=isDraft||!meta||covers(reel,frame.tick)
   const seats=cfg.seats
   const colors=useMemo(()=>teamMap(seats,'color'),[seats]),names=useMemo(()=>teamMap(seats,'name'),[seats])
   const selected=frame.units.filter(u=>selection.includes(uid(u)))
@@ -110,9 +118,9 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       await req('play')
     }finally{setBusy(false)}
   }
-  function scrub(n:number){
+  function scrub(tick:number){
     if(!record&&wanted())run(false)
-    line.seek(n);clear();edit(false)
+    line.seek(tick);clear();edit(false)
   }
   // Commands are answered in order. Until then a second click acts on the intended state, not the old one.
   const intent=useRef<{on:boolean}|null>(null)
@@ -126,7 +134,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     if(line.on)return line.hold()
     clear();edit(false)
     // A finished run or replay starts over from its record. Only 重新演练 starts another match.
-    if(record||closed)return line.play(line.index===frames.length-1?0:line.index)
+    if(record||closed)return line.play(line.index===frames.length-1?frames[0].tick:line.tick)
     if(!line.live)return line.play()
     run(!wanted())
   }
@@ -147,7 +155,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   }
   function setSpeed(n:number){rate(n);if(live)void req('speed',{speed:n})}
   function step(decision=false){
-    if(replaying)return line.seek(line.index+1)
+    if(replaying)return line.seek(line.tick+1)
     if(live&&!playing&&!closed)void req(decision?'decision':'tick')
   }
   async function leave(){
@@ -220,7 +228,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       if(!profile||data.meta.rules!==profile.rules||data.meta.mechanics!==profile.mechanics)
         throw Error('此回放没有使用当前核验的转换档和配套机制')
       parseSetup(data.meta.config,profiles,true)
-      clear();setOwner(1);edit(false);show(null);open({...data,...exact,name})
+      clear();setOwner(1);edit(false);show(null);open({...data,...exact,name,reel:wind(data.actions)})
     }catch(e){toast((e as Error).message)}finally{setBusy(false)}
   }
   async function loadFile(file:File){
@@ -322,15 +330,16 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
           </div>
           <Board rows={meta?.rows||cfg.rows} seed={cfg.seed} types={types} colors={colors} frame={frame} selection={selection} select={setKeys}
             brush={allowed?brush:null} mark={mark} interactive={allowed} inEditor={isDraft} count={count} owner={owner}
-            cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} exact={replaying} seen={seen} clock={line.clock} speed={pace} hz={hz}
+            cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} exact={replaying} seen={seen} reel={reel} clock={line.clock} speed={pace} hz={hz}
             fog={!!live?.seat} names={names} label={title} status={badge} resetId={meta?.run?.id||meta?.initial||'draft'} follow={follow}
             undo={past.current.length?()=>historyMove():undefined} redo={future.current.length?()=>historyMove(true):undefined}/>
           {state?.error?<div className="errorBar"><CircleAlert/>{state.error}</div>:result&&(record||line.live)?<div className="resultBar"><Flag/>{resultText}<button onClick={()=>show('stats')}>查看统计 <ChevronRight/></button></div>:null}
           <div className="sceneFoot">
             {allowed?<><MousePointer2/><span>{brush?'点击地图部署 · 右键结束':mark?'拖动绘制地形 · 右键结束':'拖动框选 · 滚轮缩放 · Alt 拖动平移'}</span><small>{isDraft?'Ctrl + D 复制 · Del 删除':'本次修改会被记录'}</small></>:<>
               <Clock3/><span>{time(frame.tick/hz)} / {time((meta?.limit||0)/hz)}</span>
-              <input type="range" aria-label="时间轴" min={0} max={Math.max(1,frames.length-1)} value={line.index} onChange={e=>scrub(+e.target.value)} disabled={frames.length<=1}/>
-              <small>第 {frame.tick} 拍{points.includes(frame.tick)?' · 可精确恢复':''}</small>
+              <input type="range" aria-label="时间轴" min={frames[0]?.tick??0} max={Math.max((frames[0]?.tick??0)+1,frames[frames.length-1]?.tick??1)} value={line.tick} onChange={e=>scrub(+e.target.value)} disabled={frames.length<=1}/>
+              <small>第 {frame.tick} 拍{points.includes(frame.tick)?' · 可精确恢复':''}{picture.tick!==frame.tick?' · 位置与数值取自第 '+picture.tick+' 拍':''}</small>
+              {!timed&&<span className="warn" title="这段记录没有保存逐拍动作事件。只显示采样时刻的状态，两次采样之间的出手和作业节奏无法还原。">动作时序未记录</span>}
             </>}
           </div>
         </main>
@@ -366,7 +375,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     </Modal>}
     {dialog==='stats'&&meta&&<Modal title="战局统计" close={()=>show(null)} wide>
       <Trends samples={frames.map(f=>({tick:f.tick,stats:f.stats}))} hz={hz} colors={colors} names={names}
-        onSeek={(tick:number)=>{const at=frames.findIndex(f=>f.tick>=tick);scrub(at>=0?at:frames.length-1);show(null)}}/>
+        onSeek={(tick:number)=>{scrub(tick);show(null)}}/>
       <p className="hint">{record?'按存档采样帧显示走势。':'显示当前视角最近的观测。完整走势请在回放库查看。'}{manual?' 本场含人工干预。':''}</p>
     </Modal>}
     {dialog==='scripts'&&<Scripts catalog={profiles.match} reload={api.reload} toast={toast} close={()=>show(null)}/>}
@@ -379,11 +388,12 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       <p><b>临场调整</b>　暂停时选择全图视角，点击「干预演练」。增援和移动会写入回放记录。拖动时间轴查看历史后，继续会按所选倍速回放已记录的画面，播到前沿再接着推演。「返回实时」直接回到前沿。</p>
       <p><b>从此处分支</b>　用当时完整保存的世界和 AI 状态另开一局。只有画面的时刻会列出邻近的精确恢复点。原对局和回放不变。</p>
       <p><b>常规对局</b>　内置策略通过决策间隔调整难度。挂载的 PER 脚本接收各自的难度条件。所有 AI 只读取本席视野。</p>
-      <p><b>单位动作</b>　动作来自每拍实际执行的结果：走路、砍树、采矿、建造、携货和攻击各不相同，空手站立表示没有作业。小字 z 标出闲置的村民。敌方单位只按看得见的位移显示走动，其余活动未知。</p>
+      <p><b>单位动作</b>　动作来自每拍实际执行的结果，出手、作业快慢和卸货等都按真实发生的拍显示：走路、砍树、采矿、建造、携货和攻击各不相同，空手站立表示没有作业。小字 z 标出闲置的村民。敌方单位只按看得见的位移显示走动，其余活动未知。<button className="outline" onClick={()=>show('gallery')}>查看全部单位动作</button></p>
       <p><b>数据</b>　两个模式共用同一套联合转换档。点选兵种可查看基础攻击、克制加成、范围和逐项伤害计算，开战后点选单位查看科技和文明生效后的属性。地图左下角可切换攻击范围和范围伤害圈。</p>
       <p><b>记录</b>　「保存场景」导出开局配置。完整对局结束或返回配置时写入本机回放库。保存回放会包含全图信息。</p></div>
       <div className="infoCard">{profiles[cfg.mode].provenance} · {profiles[cfg.mode].units.length} 个对象类型 · {profiles[cfg.mode].rules.slice(0,12)}<br/>模拟器用于实验，结果仍需实机校准。</div>
     </Modal>}
+    {dialog==='gallery'&&<Modal title="单位动作一览" close={()=>show(null)} wide><Gallery catalog={catalog} mode={cfg.mode} color={cfg.seats[owner-1]?.color||'#4a9bff'}/></Modal>}
     {dialog==='replays'&&<Modal title="本机回放库" close={()=>show(null)}>
       <p className="hint">最近 100 场演练，按保存时间排列。打开后可以回放、查看统计或重新载入开局配置。</p>
       <div className="replayList">{replays.length?replays.map(name=><button className="example" key={name} disabled={busy} onClick={()=>void inspect(name)}>

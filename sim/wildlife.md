@@ -2,7 +2,7 @@
 
 [实现](wildlife.py) · [公开演示参数](wildlife.json) · [测试](tests/test_wildlife.py) · [Studio 测试](tests/test_wildlife_studio.py) · [采集](harvest.md) · [系统分派](systems.md)
 
-默认不启用。旧开局、旧存档和诊断配置的指纹与行为不变，[冻结记录](tests/wildlife_frozen.json)取自加入本模块之前的提交。
+默认不启用。旧开局、旧存档和诊断配置的指纹与行为不变，[冻结记录](tests/wildlife_frozen.json)取自加入本模块之前的 main。
 
 > **数值来源**　仓库自带的 `wildlife.json` 是公开演示参数，不是原版数值。行为是有界近似，不代表原版完整规则。
 
