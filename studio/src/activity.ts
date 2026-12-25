@@ -102,7 +102,7 @@ function doing(u:Fighter,seen:Seen|undefined,order:string){
   }
   if(work[u.act])return work[u.act]
   switch(u.act){
-    case 'strike':return '攻击'
+    case 'strike':return u.size?'开火':'攻击'
     case 'aim':return '准备攻击'
     case 'reload':return '攻击间隔'
     case 'unload':return '卸下物资'

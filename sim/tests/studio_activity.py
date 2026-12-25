@@ -47,6 +47,10 @@ def scene(profile, config=None):
     ids["grove"] = w.resource("wood", (35.5, 8.5), 400)
     put("depot", 2, "town_center", 40, 14)
     put("house", 2, "house", 34, 20)
+    put("sentry", 1, "archer", 8, 20)               # aims south, then its order ends before the shot
+    put("hut", 2, "house", 8, 24)
+    put("tower", 1, "tower", 14, 20)                # really fires
+    put("shed", 2, "house", 14, 24)
 
     def seat1(view):
         def contact(role):
@@ -59,8 +63,11 @@ def scene(profile, config=None):
             yield Order(ids["near"], "finish", ids["site"])
             yield Order(ids["far"], "finish", ids["site"])
             yield Order(ids["knight"], "move", point=(26, 17))
-            if house := contact("house"):
-                yield Order(ids["ram"], "attack", house)
+            for role, goal in (("ram", "house"), ("sentry", "hut"), ("tower", "shed")):
+                if target := contact(goal):
+                    yield Order(ids[role], "attack", target)
+        if view.tick == 1:
+            yield Order(ids["sentry"], "idle")
         busy = w.units[ids["archer"]].order.verb == "attack"
         target = contact("first") or contact("second")
         if not busy and target:

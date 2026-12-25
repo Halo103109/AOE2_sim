@@ -102,6 +102,10 @@ try{
   assert.deepEqual([(await read(cutter)).实际活动,(await read(idler)).实际活动,(await read(near)).实际活动,(await read(far)).实际活动],
     ['前往采集','闲置','建造','前往建造'])
   assert.equal((await read(near)).目标,'民居')
+  // Its order ended at tick 1, before the shot and without a step: it still looks south.
+  const sentry=unit('archer',[8,20]),tower=unit('tower',[14,20])
+  assert.deepEqual([sentry.act,sentry.order,sentry.face],['idle','idle',2])
+  const southward=await pixels(sentry.pos)
   await shot('start');step('one order, different facts')
 
   // Paused pictures stand still. Every single tick of walking is another picture.
@@ -136,6 +140,7 @@ try{
 
   await hit('2×');await p.locator('.play').click()
   await wait(()=>byId('1',cutter.id).act==='chop'&&msg.frame.tick>=20,'chopping')
+  await hit('1×') // a busy machine samples slowly: do not let the tree trip end meanwhile
   // While match time runs, the axe moves and the idle villager does not.
   const swings=new Set(),rests=new Map(),tree=byId('1',cutter.id).pos
   for(let i=0;i<16;i++){swings.add(await pixels(tree));rests.set(await pixels(idler.pos),msg.frame.tick);await p.waitForTimeout(60)}
@@ -161,6 +166,11 @@ try{
   assert.deepEqual([back.实际活动,back.携带,back.当前命令],['携货返回','木材 10','采集'])
   assert.equal(byId('1',cutter.id,middle).face,5)
   await shot('return');step('carrying home')
+
+  await seek(cut);assert.equal(await pixels(sentry.pos),southward);step('a cancelled aim keeps its heading')
+  const volley=[...frames].filter(([k,f])=>k.startsWith('all:')&&f.tick>=cut&&byId('1',tower.id,f).act==='strike').map(([,f])=>f)
+  assert.ok(volley.length);await seek(volley[0].tick)
+  assert.equal((await read(tower)).实际活动,'开火');step('the tower fires')
 
   // Back to a recorded tick: the same picture as when it was live, then playback and pause.
   await seek(cut);assert.equal(await pixels(chop.pos),picture)

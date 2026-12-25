@@ -9,6 +9,7 @@ random stream or plan, and nothing in the engine or in a controller reads it.
 
 ``act``     the deed of the last tick, or why there was none. See ``ACTS``.
 ``face``    heading 0..7, clockwise on the map from east. Absent until something is known.
+            Kept with the track of every tick, so it never depends on which frames were seen.
 ``on``      unit type or resource kind that ``act`` refers to, only if the seat knows it.
 ``struck``  tick of the last executed shot or blow, while it is still recent.
 ``aimIn``   ticks until the weapon is ready, while ``act`` is ``aim``.
@@ -21,6 +22,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from math import atan2, hypot, pi
 import re
+
+from ..combat import separation
+from ..economy import _can_build
 
 WORK = ("chop", "mine", "farm", "forage", "hunt", "fish", "gather", "build", "repair", "heal")
 STILL = ("idle", "wait", "aim", "reload")
@@ -116,11 +120,19 @@ def witness(world, tracks):
             return result
         return listen
 
+    crews = _crews(w) if w.construction is None else {}
     before = {u.id: (u.pos, u.inside, u.work, u.cargo, bool(u.queue and u.queue[0].ticks),
-                     u.order, u.builders_needed) for u in w.units.values()}
+                     u.order) for u in w.units.values()}
     with (_around(w, "event", event), _around(w.construction, "contribute", contribute),
           _around(w.construction, "plan", mend), _around(w.harvest, "work", harvest)):
         yield
+    for site, (needed, crew) in crews.items():
+        host = w.units.get(site)
+        done = needed - host.builders_needed if host else 0
+        # Everyone in reach worked, or the first ones finished the site. Otherwise nobody is named.
+        if done == len(crew) or host and not host.builders_needed and 0 < done < len(crew):
+            for uid in crew[:done]:
+                did(uid, "build", host.pos, host.kind)
     fresh = {}
     for u in w.units.values():
         old = tracks.get(u.id, {})
@@ -128,19 +140,22 @@ def witness(world, tracks):
         start = before.get(u.id)
         if u.inside or start is None or start[1]:
             continue  # carried or just set down: that is no step of its own
-        (x, y), _, work, cargo, busy, order, needed = start
+        (x, y), _, work, cargo, busy, order = start
         spec = w.players[u.owner].types[u.kind]
         if spec.footprint:
-            if u.id in deeds:
-                row["struck"] = w.tick
-            elif busy and not needed:
+            act, _, on = deeds.get(u.id, (None, None, None))
+            if act == "strike":
+                row.update(act=act, struck=w.tick)
+                if on:
+                    row["on"] = on
+            elif busy and not u.builders_needed:
                 row["act"] = "produce"
             continue
         dx, dy = u.x - x, u.y - y
         moved = hypot(dx, dy) >= max(1e-6, _STEP * spec.speed / w.hz)
         act, pos, on = deeds.get(u.id, (None, None, None))
         if act is None and not moved:
-            act, pos, on = _plain(w, u, order, work, cargo, before)
+            act, pos, on = _plain(w, u, order, work, cargo)
         if act:
             row["act"] = act
             if on:
@@ -150,6 +165,9 @@ def witness(world, tracks):
             dx, dy = pos[0] - u.x, pos[1] - u.y
         elif moved:
             row["act"] = "return" if u.cargo and (u.returning or u.order.verb == "drop") else "walk"
+        elif u.aiming and u.last_target:
+            # Where this unit itself last saw its target. Keep it: the order can end before the shot.
+            dx, dy = u.last_target[0] - u.x, u.last_target[1] - u.y
         else:
             continue
         face = heading(dx, dy, row.get("face"))
@@ -159,27 +177,44 @@ def witness(world, tracks):
     tracks.update(fresh)
 
 
-def _plain(w, u, order, work, cargo, before):
-    """The same facts for a site without a harvest source, or a world without construction."""
+def _crews(w):
+    """``{site: (work left, builders in reach)}`` before a step without the construction module.
+
+    That engine path keeps no record of who worked. Every builder that passes these checks, the
+    same ones as in ``economy.plan``, takes one tick off the site, in the order of ``w.units``.
+    """
+    result = {}
+    for u in w.units.values():
+        if u.order.verb != "finish" or u.inside or u.builders_needed or w.players[u.owner].defeated:
+            continue
+        host = w.units.get(u.order.target)
+        if (host and host.builders_needed and host.owner == u.owner and _can_build(w, u, w.spec(host), host)
+                and separation(u, host, w.spec(u), w.spec(host)) <= .9):
+            result.setdefault(host.id, (host.builders_needed, []))[1].append(u.id)
+    return result
+
+
+def _plain(w, u, order, work, cargo):
+    """The same facts for a site without a harvest source."""
     if order.verb == "gather" and (u.work > work or u.cargo > cargo):
         node = w.nodes.get(order.target)
         if node:
             return _harvesting(w, node), node.pos, node.kind
-    if order.verb == "finish" and w.construction is None:
-        host, old = w.units.get(order.target), before.get(order.target)
-        if host and old and host.builders_needed < old[6] and not u.path:
-            return "build", host.pos, host.kind
     return None, None, None
 
 
 def carry_over(tracks, old, new):
-    """After an intervention: forget units that were moved or given another order."""
+    """After an intervention: forget moved units. Another order on the spot keeps the heading."""
     result = {}
     for uid, row in tracks.items():
         a, b = old.units.get(uid), new.units.get(uid)
         if a is None or b is None:
             continue
-        result[uid] = row if a.pos == b.pos and a.order == b.order else {}
+        if a.pos != b.pos:
+            row = {}
+        elif a.order != b.order:
+            row = {k: row[k] for k in ("face",) if k in row}
+        result[uid] = row
     return result
 
 
@@ -197,20 +232,18 @@ def _row(w, p, u, track):
     if u.builders_needed:
         out["act"] = "renewing" if u.renewing else "foundation"
         return out
-    spec = p.types[u.kind]
     if "act" not in out:
         # Nothing was executed: tell a unit without a task from one that is held up.
         out["act"] = "wait" if u.queue or u.order.verb not in ("idle", "guard") else "idle"
-    if out["act"] in ("idle", "wait") and not spec.footprint:
+    if out["act"] in ("idle", "wait"):
         foe = w.units.get(u.aiming) if u.aiming in p.visible else None
         if foe is not None and not foe.inside:
             wait = max(u.ready, u.windup) - w.tick
-            out.update(act="aim" if 0 < wait <= w.ticks(spec.windup) else "reload", on=foe.kind)
+            out.update(act="aim" if 0 < wait <= w.ticks(p.types[u.kind].windup) else "reload", on=foe.kind)
             if out["act"] == "aim":
                 out["aimIn"] = int(wait)
-            face = heading(foe.x - u.x, foe.y - u.y, out.get("face"))
-            if face is not None:
-                out["face"] = face
+    if out["act"] == "wait" and "struck" in out:
+        out["act"] = "reload"  # it has just attacked, even if that target is gone by now
     if "on" not in out and (kind := _destination(w, p, u)):
         out["on"] = kind
     return out

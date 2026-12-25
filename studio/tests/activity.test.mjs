@@ -97,6 +97,25 @@ test('eight headings are eight pictures for every kind of unit',()=>{
   assert.equal(painted('house',{face:0}),painted('house',{face:5}))
   assert.equal(painted('villager',{}),painted('villager',{face:1}))
 })
+test('a kept heading is drawn alike at every zoom, with or without the earlier frames',()=>{
+  const row=(tick,more)=>({tick,units:[own({kind:'archer',...more})],stats:[],nodes:[]})
+  const aimed=row(1,{act:'aim',aimIn:1,face:2,order:'attack'}),ended=row(2,{act:'idle',face:2})
+  const see=(list,i)=>a.look(list[i].units[0],a.observe(list,i,2,types).get('1:u1'),2,2,2,0)
+  assert.deepEqual(see([aimed,ended],1),see([ended],0))
+  for(const size of [28,56,112]){
+    assert.equal(new Set([0,1,2,3,4,5,6,7].map(face=>painted('archer',{face},size))).size,8,String(size))
+    assert.equal(painted('archer',see([ended],0),size),painted('archer',{face:2},size))
+    assert.notEqual(painted('archer',see([ended],0),size),painted('archer',{},size))
+  }
+})
+test('a building that fires says so and keeps its picture',()=>{
+  const tower=more=>own({kind:'tower',size:1,order:'attack',...more})
+  assert.equal(a.describe(tower({act:'strike',struck:1}),undefined,types).activity,'开火')
+  assert.equal(a.describe(tower({act:'reload',struck:1}),undefined,types).activity,'攻击间隔')
+  assert.equal(a.describe(own({kind:'archer',act:'strike',struck:1}),undefined,types).activity,'攻击')
+  for(const kind of ['tower','castle'])
+    assert.equal(painted(kind,a.look(tower({kind,act:'strike',struck:1}),undefined,1,1,2,0)),painted(kind,{}))
+})
 test('activities differ on the picture and standing holds no tool',()=>{
   const acts=['idle','walk','chop','mine','farm','forage','hunt','fish','gather','build','repair','strike']
   for(const face of [0,1,2,6,7])assert.equal(new Set(acts.map(act=>painted('villager',{face,act,phase:.62}))).size,acts.length,String(face))
