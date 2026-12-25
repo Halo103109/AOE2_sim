@@ -169,9 +169,16 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
     book = openings(book)
     plans = cfg.strategies or (book["default"],) * len(cfg.teams)
     _validate(book, rules, plans)
+    wildlife_ctx = None
     if isinstance(book.get("systems"), dict) and "wildlife" in book["systems"]:
-        from .wildlife import verify_opening
-        verify_opening(book, rules)
+        from .wildlife import _verified_opening_context, verify_opening
+        origin = verify_opening(book, rules)
+        if isinstance(origin, dict) and "release" in origin and "opening" in origin:
+            wildlife_ctx = _verified_opening_context(
+                rules.fingerprint,
+                digest(book["systems"]["wildlife"]),
+                origin["opening"]["verified"] is True,
+            )
     if cfg.ages and max(cfg.ages) > len(book["labor"]):
         raise ValueError("opening does not support requested age")
     if book.get("landscape") is not None:
@@ -197,9 +204,7 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         )
         for i, team in enumerate(cfg.teams, 1)
     ]
-    w = World(
-        grid,
-        slots,
+    world_kwargs = dict(
         seed=seed,
         rules=rules,
         hz=cfg.hz,
@@ -210,6 +215,11 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
         order_origins=origins(len(cfg.teams), cfg.rotation) if book.get("rotate_orders", False) else None,
         public_roster=book.get("public_roster", False),
     )
+    if wildlife_ctx is not None:
+        with wildlife_ctx:
+            w = World(grid, slots, **world_kwargs)
+    else:
+        w = World(grid, slots, **world_kwargs)
     policy = Governor
     shift_water = 0
     if cfg.terrain == "islands":

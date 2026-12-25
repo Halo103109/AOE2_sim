@@ -741,12 +741,17 @@ def preflight(rules, openings, *, wildlife=None, seed: int = 0, limits: Limits |
             loaded_book = wildlife_mod.opening(loaded_book, resolved, rules=loaded_rules)
             wcfg = loaded_book["systems"]["wildlife"]
             prov = wcfg["provenance"]
+            ob = prov.get("opening") if isinstance(prov, dict) else None
+            release_ver = bool(resolved.verified)
+            opening_ver = bool(release_ver and isinstance(ob, dict) and ob.get("verified") is True)
             wildlife_meta = {
                 "ok": True,
                 "label": wcfg["label"],
                 "kind": prov["kind"],
                 "source_kind": resolved.source_kind,
-                "verified": bool(resolved.verified),
+                "verified": opening_ver,
+                "release_verified": release_ver,
+                "opening_verified": opening_ver,
                 "calibrated": False,
                 "training_eligible": False,
                 "config": digest(wcfg),
@@ -757,11 +762,21 @@ def preflight(rules, openings, *, wildlife=None, seed: int = 0, limits: Limits |
                 wildlife_meta["release_sha256"] = resolved.release.release_sha256
                 wildlife_meta["wildlife_sha256"] = resolved.release.wildlife_sha256
                 wildlife_meta["coverage_sha256"] = resolved.release.coverage_sha256
+                wildlife_meta["rms_reference_audit"] = resolved.release.rms_reference_audit
+            elif isinstance(prov.get("release"), dict):
+                rel_bind = prov["release"]
+                wildlife_meta["build"] = rel_bind["build"]
+                wildlife_meta["release_sha256"] = rel_bind["release_sha256"]
+                wildlife_meta["wildlife_sha256"] = rel_bind["wildlife_sha256"]
+                wildlife_meta["coverage_sha256"] = rel_bind["coverage_sha256"]
+                wildlife_meta["rms_reference_audit"] = rel_bind["rms_reference_audit"]
         except (ValueError, KeyError, TypeError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             wildlife_error = _sanitize(str(exc), paths)
             wildlife_meta = {
                 "ok": False,
                 "verified": False,
+                "release_verified": False,
+                "opening_verified": False,
                 "calibrated": False,
                 "training_eligible": False,
                 "reason": wildlife_error,
@@ -774,6 +789,53 @@ def preflight(rules, openings, *, wildlife=None, seed: int = 0, limits: Limits |
         errors = [wildlife_error]
     else:
         errors = [_sanitize(msg, paths) for msg in _validate_cross_refs(loaded_rules, loaded_book)]
+        if (
+            wildlife_meta is None
+            and isinstance(loaded_book.get("systems"), dict)
+            and "wildlife" in loaded_book["systems"]
+        ):
+            if errors:
+                wildlife_meta = {
+                    "ok": False,
+                    "verified": False,
+                    "release_verified": False,
+                    "opening_verified": False,
+                    "calibrated": False,
+                    "training_eligible": False,
+                    "reason": errors[0],
+                }
+            else:
+                wcfg = loaded_book["systems"]["wildlife"]
+                prov = wcfg["provenance"]
+                ob = prov.get("opening") if isinstance(prov, dict) else None
+                rel_bind = prov.get("release") if isinstance(prov, dict) else None
+                release_ver = bool(
+                    prov.get("kind") == "converted" and isinstance(rel_bind, dict) and isinstance(ob, dict)
+                )
+                opening_ver = bool(release_ver and ob.get("verified") is True)
+                wildlife_meta = {
+                    "ok": True,
+                    "label": wcfg["label"],
+                    "kind": prov["kind"],
+                    "source_kind": (
+                        "release"
+                        if release_ver
+                        else ("illustrative" if prov["kind"] == "illustrative" else "file")
+                    ),
+                    "verified": opening_ver,
+                    "release_verified": release_ver,
+                    "opening_verified": opening_ver,
+                    "calibrated": False,
+                    "training_eligible": False,
+                    "config": digest(wcfg),
+                    "rules_sha256": prov.get("rules_sha256"),
+                }
+                if release_ver:
+                    wildlife_meta["build"] = rel_bind["build"]
+                    wildlife_meta["release_sha256"] = rel_bind["release_sha256"]
+                    wildlife_meta["wildlife_sha256"] = rel_bind["wildlife_sha256"]
+                    wildlife_meta["coverage_sha256"] = rel_bind["coverage_sha256"]
+                    wildlife_meta["rms_reference_audit"] = rel_bind["rms_reference_audit"]
     civs = sorted(loaded_rules.civilizations) if loaded_rules.civilizations else [""]
     plans: list[str] = []
     checks: list[dict] = []

@@ -267,6 +267,53 @@ class Branches(Case):
             with self.assertRaises(ReplayError):
                 restore(illus_point, Battle(build(cfg, pair)))
 
+            # Flipping opening_verified / release_verified / verified in a Studio Point -> ReplayError!
+            self.assertTrue(card["release_verified"])
+            self.assertTrue(card["opening_verified"])
+            graph_doc = json.loads(raw_text)
+            flipped = False
+            for node in graph_doc["rows"]:
+                if isinstance(node, list) and len(node) == 4 and node[0] == "object" and node[1] == "wildlife.Wildlife":
+                    idx = node[2].index("opening_verified")
+                    self.assertIs(node[3][idx], True)
+                    node[3][idx] = False
+                    flipped = True
+                    break
+            self.assertTrue(flipped)
+            tampered_open_flag = json.dumps(graph_doc, separators=(",", ":"), ensure_ascii=True).encode("utf8")
+            bad_open_flag = Point(
+                point.tick, sha256(tampered_open_flag).hexdigest(), zlib.compress(tampered_open_flag, 1)
+            )
+            with self.assertRaises(ReplayError):
+                restore(bad_open_flag, Battle(build(cfg, pair)))
+
+        # A release pinned WITHOUT opening_book (derived_opening_sha256=None) separates release_verified=True
+        # from opening_verified=False and NEVER lets Studio claim verified=True!
+        rel_no_open, pin_no_open = standin.write_wildlife_release(
+            self.folder, opening_book=None, relative_path="releases/999113/no-open"
+        )
+        with standin.pinned(wildlife_pin=pin_no_open):
+            pair_no_open = converted.load("match", self.folder, wildlife_dir=rel_no_open)
+            choice_no_open = wildlife_choice(pair_no_open)
+            self.assertTrue(choice_no_open["converted"]["release_verified"])
+            self.assertFalse(choice_no_open["converted"]["opening_verified"])
+            self.assertFalse(choice_no_open["converted"]["verified"])
+            self.assertFalse(choice_no_open["converted"]["available"])
+            self.assertFalse(choice_no_open["verified"])
+            b_no_open = Battle(build(dict(MATCH, wildlife="converted"), pair_no_open))
+            c_no_open = b_no_open.info()["wildlife"]
+            self.assertTrue(c_no_open["release_verified"])
+            self.assertFalse(c_no_open["opening_verified"])
+            self.assertFalse(c_no_open["verified"])
+            # Studio branch restore works on release-only opening and preserves exact separation.
+            b_no_open.advance(24)
+            pt_no_open = freeze(b_no_open)
+            b_no_open_copy = restore(pt_no_open, Battle(build(dict(MATCH, wildlife="converted"), pair_no_open)))
+            self.assertEqual(signature(b_no_open_copy), signature(b_no_open))
+            self.assertTrue(b_no_open_copy.info()["wildlife"]["release_verified"])
+            self.assertFalse(b_no_open_copy.info()["wildlife"]["opening_verified"])
+            self.assertFalse(b_no_open_copy.info()["wildlife"]["verified"])
+
     def test_studio_room_verified_branch_and_release_tampering_refusal(self):
         standin.write(self.folder)
         rel_dir, pin = standin.write_wildlife_release(self.folder)

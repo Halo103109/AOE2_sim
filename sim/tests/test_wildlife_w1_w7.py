@@ -265,25 +265,50 @@ def _write_synthetic_bot_release(
         }
     }
 
-    rms_sha = sha256(b"synthetic-open.rms").hexdigest()
-    inc_sha = sha256(b"synthetic-common.inc").hexdigest()
-    coast_sha = sha256(b"synthetic-coast-table").hexdigest()
+    src_root = parent / "_synthetic_rms_sources"
+    inc_root = src_root / "includes"
+    inc_root.mkdir(parents=True, exist_ok=True)
+    open_rms_path = src_root / "open.rms"
+    coast_rms_path = src_root / "coast.rms"
+    inc_path = inc_root / "shared_consts.inc"
+    open_rms_path.write_text(
+        "/* Synthetic public open.rms without includes */\n"
+        "#const SYN_SHEEP 594\n"
+        "<OBJECTS_GENERATION>\n"
+        "create_object SYN_SHEEP { number_of_objects 4 min_distance_to_players 4 max_distance_to_players 5 "
+        "group_placement_radius 1.5 set_gaia_object_only set_place_for_every_player }\n",
+        encoding="utf8",
+    )
+    inc_path.write_text("#const SYN_HERD 594\n#const SYN_DEER 65\n", encoding="utf8")
+    coast_rms_path.write_text(
+        "/* Synthetic public coast.rms with authorized include */\n"
+        "#include_drs shared_consts.inc\n"
+        "<OBJECTS_GENERATION>\n"
+        "if TINY_MAP\n"
+        "create_object SYN_HERD { number_of_objects 4 min_distance_to_players 4 max_distance_to_players 5 "
+        "group_placement_radius 1.5 set_gaia_object_only set_place_for_every_player }\n"
+        "endif\n",
+        encoding="utf8",
+    )
+    open_rms_sha = sha256(open_rms_path.read_bytes()).hexdigest()
+    coast_rms_sha = sha256(coast_rms_path.read_bytes()).hexdigest()
+    inc_sha = sha256(inc_path.read_bytes()).hexdigest()
     islands_sha = sha256(b"synthetic-islands-table").hexdigest()
 
     maps_audit = {
         "open": {
             "terrain": "open",
             "source_kind": "rms",
-            "source_name": "synthetic_open.rms",
-            "source_sha256": rms_sha,
-            "file_digests": {"synthetic_open.rms": rms_sha, "common.inc": inc_sha},
-            "resolved_includes": [{"directive": "#include", "name": "common.inc", "sha256": inc_sha}],
+            "source_name": "open.rms",
+            "source_sha256": open_rms_sha,
+            "file_digests": {"open.rms": open_rms_sha},
+            "resolved_includes": [],
             "resolved_defines": {},
             "groups": [
                 {
                     "group": g,
-                    "source_ref": f"rms:open:synthetic_open.rms:G{idx}#0",
-                    "source_sha256": rms_sha,
+                    "source_ref": f"rms:open:open.rms:G{idx}#0",
+                    "source_sha256": open_rms_sha,
                     "unit_ids": [594],
                     "species_weights": {"exact_uniform": True},
                     "scaling": None,
@@ -297,41 +322,57 @@ def _write_synthetic_bot_release(
                 for idx, g in enumerate(open_groups)
             ],
             "neutral_wildlife": [],
-            "non_wildlife_objects": [],
+            "non_wildlife_objects": 0,
             "notices": [],
             "blockers": [],
         },
         "coast": {
             "terrain": "coast",
-            "source_kind": "table",
-            "source_name": "synthetic_coast.json",
-            "source_sha256": coast_sha,
-            "evidence": "synthetic-bot-table:coast",
+            "source_kind": "rms",
+            "source_name": "coast.rms",
+            "source_sha256": coast_rms_sha,
+            "file_digests": {"coast.rms": coast_rms_sha, "shared_consts.inc": inc_sha},
+            "resolved_includes": [
+                {
+                    "directive": "#include_drs",
+                    "target": "shared_consts.inc",
+                    "resolved": "shared_consts.inc",
+                    "sha256": inc_sha,
+                }
+            ],
+            "resolved_defines": {"TINY_MAP": True},
             "groups": [
                 {
                     "group": g,
-                    "source_ref": f"table:coast:synthetic_coast.json#{idx}",
-                    "source_sha256": coast_sha,
+                    "source_ref": f"rms:coast:coast.rms:C{idx}#0",
+                    "source_sha256": coast_rms_sha,
+                    "unit_ids": [594],
+                    "species_weights": {"exact_uniform": True},
+                    "scaling": None,
                     "field_origins": {
                         "species": "direct_source", "count": "direct_source",
                         "distance": "direct_source", "spread": "direct_source",
+                        "repeats": "provable_derivation",
                     },
                     "unmodeled_conditions": [],
                 }
                 for idx, g in enumerate(coast_groups)
             ],
+            "neutral_wildlife": [],
+            "non_wildlife_objects": 0,
             "notices": [],
+            "blockers": [],
         },
         "islands": {
             "terrain": "islands",
             "source_kind": "table",
-            "source_name": "synthetic_islands.json",
+            "source_name": "synthetic_islands.rms",
             "source_sha256": islands_sha,
             "evidence": "synthetic-bot-table:islands",
             "groups": [
                 {
                     "group": g,
-                    "source_ref": f"table:islands:synthetic_islands.json#{idx}",
+                    "source_ref": f"table:islands:synthetic_islands.rms#{idx}",
                     "source_sha256": islands_sha,
                     "field_origins": {
                         "species": "direct_source", "count": "direct_source",
@@ -414,7 +455,17 @@ def _write_synthetic_bot_release(
     payload[wildlife.MANIFEST] = enc(meta)
     for name, raw in payload.items():
         (folder / name).write_bytes(raw)
-    pin = converted.pin_for_release(folder, rules, relative_path=rel_sub, label=wildlife_doc["label"])
+    pin = converted.pin_for_release(
+        folder,
+        rules,
+        opening_book=opening_book,
+        rms_sources={
+            "open": open_rms_path,
+            "coast": {"path": coast_rms_path, "includes_dir": inc_root},
+        },
+        relative_path=rel_sub,
+        label=wildlife_doc["label"],
+    )
     return folder, pin
 
 
@@ -814,6 +865,7 @@ class W1VersionedRelease(unittest.TestCase):
                     groups_sha256=pin.groups_sha256,
                     sources_sha256=pin.sources_sha256,
                     replaces_sha256=pin.replaces_sha256,
+                    rms_reference_audit=pin.rms_reference_audit,
                     calibrated=False,
                     training_eligible=False,
                 ),
@@ -1427,22 +1479,31 @@ class W1VersionedRelease(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "规则指纹不符"):
                         wildlife.load_release(bot_dir, rules=REF_RULES, require_verified=False)
 
-                    # Pinned via synthetic pin -> passes end-to-end, verified=True, calibrated/training_eligible=False!
+                    # Pinned via synthetic pin -> release verified; opening_verified only when opening_book is pinned!
+                    expect_open_verified = obook is not None
                     with standin.pinned(wildlife_pin=bot_pin):
                         rel = wildlife.load_release(bot_dir, rules=RULES)
                         self.assertTrue(rel.verified)
+                        self.assertEqual(rel.rms_reference_audit, "source_verified")
+                        self.assertFalse(rel.rms_sources_verified)
                         self.assertFalse(rel.calibrated)
                         self.assertFalse(rel.training_eligible)
                         derived = wildlife.opening(BASE, bot_dir, rules=RULES)
                         w, _ = setup(Match(terrain="open", limit_s=6), seed=5, rules=RULES, book=derived)
                         audit(w)
                         rep = w.systems.wildlife.report(w)
-                        self.assertTrue(rep["verified"])
+                        self.assertTrue(rep["release_verified"])
+                        self.assertEqual(rep["opening_verified"], expect_open_verified)
+                        self.assertEqual(rep["verified"], expect_open_verified)
+                        self.assertEqual(rep["rms_reference_audit"], "source_verified")
                         self.assertFalse(rep["calibrated"])
                         self.assertFalse(rep["training_eligible"])
                         pf = preflight.preflight(RULES, BASE, wildlife=bot_dir)
                         self.assertTrue(pf["ok"], pf)
-                        self.assertTrue(pf["wildlife"]["verified"])
+                        self.assertTrue(pf["wildlife"]["release_verified"])
+                        self.assertEqual(pf["wildlife"]["opening_verified"], expect_open_verified)
+                        self.assertEqual(pf["wildlife"]["verified"], expect_open_verified)
+                        self.assertEqual(pf["wildlife"]["rms_reference_audit"], "source_verified")
                         self.assertFalse(pf["wildlife"]["calibrated"])
                         self.assertFalse(pf["wildlife"]["training_eligible"])
 
@@ -1451,7 +1512,10 @@ class W1VersionedRelease(unittest.TestCase):
                         sess.step({1: [], 2: []})
                         reloaded = Session.loads(sess.dumps()).fork()
                         reloaded.step({1: [], 2: []})
-                        self.assertTrue(reloaded.referee_report()["systems"]["wildlife"]["verified"])
+                        s_rep = reloaded.referee_report()["systems"]["wildlife"]
+                        self.assertTrue(s_rep["release_verified"])
+                        self.assertEqual(s_rep["opening_verified"], expect_open_verified)
+                        self.assertEqual(s_rep["verified"], expect_open_verified)
                         ev = eligibility.export(reloaded.dumps(), family="synthetic-bot-116")
                         self.assertFalse(ev["referee"]["training_eligible"])
                         self.assertEqual(eligibility.verify(ev, reloaded.dumps(), family="synthetic-bot-116"), [])
@@ -1462,6 +1526,614 @@ class W1VersionedRelease(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "摘要"):
                             wildlife.load_release(bot_dir, rules=RULES)
                         (bot_dir / "wildlife.coverage.json").write_bytes(orig)
+
+    def test_derived_opening_independent_evidence_rejects_resealed_tampering_and_preserves_custom_base(self):
+        """Re-sealing tampered pinned derived openings fails closed; different base openings remain usable with explicit separation."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel_dir, pin = standin.write_wildlife_release(root)
+
+            def append_site(book, row, source_name):
+                book["sites"].append(list(row))
+                book["site_sources"].append(source_name)
+                if "site_groups" in book:
+                    book["site_groups"].append(None)
+                if "site_reservations" in book:
+                    book["site_reservations"].append(None)
+                if "site_blocking" in book:
+                    book["site_blocking"].append(False)
+
+            def reseal(book, *, verified_flag=None):
+                ob = book["systems"]["wildlife"]["provenance"]["opening"]
+                if verified_flag is not None:
+                    ob["verified"] = verified_flag
+                ob["harvest_sha256"] = digest(book["systems"]["harvest"])
+                ob["sites_sha256"] = wildlife._opening_sites_digest(book)
+                ob["derived_opening_sha256"] = wildlife._derived_opening_digest(book, ob)
+                return book
+
+            with standin.pinned(wildlife_pin=pin):
+                good_book = wildlife.opening(BASE, rel_dir, rules=RULES)
+                self.assertTrue(good_book["systems"]["wildlife"]["provenance"]["opening"]["verified"])
+
+                # 1. Positive control: legitimate pinned opening verifies cleanly with and without base_opening.
+                wildlife.verify_opening(good_book, RULES)
+                wildlife.verify_opening(good_book, RULES, base_opening=BASE, require_opening_verified=True)
+                w_good, _ = setup(Match(limit_s=4), seed=5, rules=RULES, book=good_book)
+                self.assertTrue(w_good.systems.wildlife.release_verified)
+                self.assertTrue(w_good.systems.wildlife.opening_verified)
+                self.assertTrue(w_good.systems.wildlife.verified)
+
+                # Direct World() without match.setup CANNOT claim release-bound verified opening!
+                with self.assertRaisesRegex(ValueError, "match.setup"):
+                    World(
+                        Grid.plain(24, 18), [Slot(1), Slot(2)], rules=RULES, hz=2,
+                        systems={
+                            "harvest": deepcopy(good_book["systems"]["harvest"]),
+                            "wildlife": deepcopy(good_book["systems"]["wildlife"]),
+                        },
+                    )
+
+                # 2. Construct ALL #118-1 re-sealed attacks starting from good_book.
+                def attack_canonical_boar():
+                    b = deepcopy(good_book)
+                    append_site(b, ["food", -3.5, 2.5, 300], "boar")
+                    return reseal(b)
+
+                def attack_harvest_multiplier():
+                    b = deepcopy(good_book)
+                    b["systems"]["harvest"]["sources"]["hunt"]["gatherer_multipliers"] = {"villager": 2.5}
+                    for sp_k in ("deer", "boar"):
+                        b["systems"]["harvest"]["sources"][sp_k] = deepcopy(b["systems"]["harvest"]["sources"]["hunt"])
+                        b["systems"]["harvest"]["sources"][sp_k]["prep_seconds"] = 0
+                    return reseal(b)
+
+                def attack_berry_rate():
+                    b = deepcopy(good_book)
+                    b["systems"]["harvest"]["sources"]["berry"]["rate"] = 9.0
+                    return reseal(b)
+
+                def attack_delete_site():
+                    b = deepcopy(good_book)
+                    for key in wildlife._SITE_ARRAY_KEYS:
+                        if key in b:
+                            b[key].pop()
+                    return reseal(b)
+
+                def attack_add_site():
+                    b = deepcopy(good_book)
+                    append_site(b, ["gold", -5.5, 3.5, 800], "gold")
+                    return reseal(b)
+
+                def attack_zero_base_sha():
+                    b = deepcopy(good_book)
+                    b["systems"]["wildlife"]["provenance"]["opening"]["base_opening_sha256"] = "0" * 64
+                    return reseal(b)
+
+                def attack_derived_sources_custom_boar():
+                    b = deepcopy(good_book)
+                    append_site(b, ["food", -3.5, 2.5, 300], "boar")
+                    b["systems"]["harvest"]["sources"]["boar"]["rate"] = 12.0
+                    ob = b["systems"]["wildlife"]["provenance"]["opening"]
+                    ob["derived_sources"] = [s for s in ob["derived_sources"] if s != "boar"]
+                    return reseal(b)
+
+                def attack_downgrade_keeping_pinned_base():
+                    b = deepcopy(good_book)
+                    append_site(b, ["food", -3.5, 2.5, 300], "boar")
+                    return reseal(b, verified_flag=False)
+
+                # Save a valid session & host_snapshot from good_book for tamper-on-restore checks.
+                good_sess = Session.match(Match(limit_s=24), seed=7, rules=RULES, book=good_book, manual=(1, 2))
+                good_sess.step({1: [], 2: []})
+                good_blob = good_sess.dumps()
+                pkg = Package(MappingSource({"ai.per": b"(defrule (true) => (do-nothing))"}), "ai.per")
+                cat = Catalog(RULES)
+                good_sm = ScriptMatch(Match(limit_s=16), {1: pkg, 2: pkg}, catalog=cat, book=good_book, seed=3)
+                good_sm.step()
+
+                resealed_attacks = [
+                    ("append_canonical_boar", attack_canonical_boar()),
+                    ("harvest_multiplier", attack_harvest_multiplier()),
+                    ("berry_rate", attack_berry_rate()),
+                    ("delete_site", attack_delete_site()),
+                    ("add_site", attack_add_site()),
+                    ("zero_base_sha", attack_zero_base_sha()),
+                    ("derived_sources_custom_boar", attack_derived_sources_custom_boar()),
+                    ("downgrade_keeping_pinned_base", attack_downgrade_keeping_pinned_base()),
+                ]
+                cfg_batch = dict(limit_s=4, hz=2, interval=2)
+                limits = Limits()
+
+                for name, bad_book in resealed_attacks:
+                    with self.subTest(resealed_attack=name):
+                        bad_path = root / f"resealed_{name}.json"
+                        bad_path.write_text(json.dumps(bad_book), encoding="utf8")
+
+                        # Direct API (both with and without base_opening).
+                        with self.assertRaises(ValueError):
+                            wildlife.verify_opening(bad_book, RULES)
+                        with self.assertRaises(ValueError):
+                            wildlife.verify_opening(bad_book, RULES, base_opening=BASE)
+                        with self.assertRaises(ValueError):
+                            setup(Match(limit_s=4), seed=5, rules=RULES, book=bad_book)
+                        with self.assertRaises(ValueError):
+                            play(Match(limit_s=4), seed=5, rules=RULES, book=bad_book)
+
+                        # CLI match, viewer, session new.
+                        with self.assertRaises(ValueError):
+                            cli_execute(cli_parser().parse_args([
+                                "match", "--rules", str(SIM / "standard.json"),
+                                "--openings", str(bad_path), "--seconds", "2", "--seed", "1",
+                            ]))
+                        with self.assertRaises(ValueError):
+                            viewer_generate(viewer_parser().parse_args([
+                                "match", "--rules", str(SIM / "standard.json"),
+                                "--openings", str(bad_path), "--seconds", "2", "--seed", "1",
+                            ]))
+                        out_bad_s = root / f"sess_resealed_{name}.json"
+                        with redirect_stdout(StringIO()), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as ctx:
+                            session_cli([
+                                "new", "match", str(out_bad_s), "--rules", str(SIM / "standard.json"),
+                                "--book", str(bad_path), "--seed", "1",
+                            ])
+                        self.assertEqual(ctx.exception.code, 2)
+                        self.assertFalse(out_bad_s.exists())
+
+                        # Batch & Preflight.
+                        b_res = batch.run_batch(
+                            [dict(id=f"r_{name}", mode="match", seed=1, config=cfg_batch, book=bad_book)],
+                            rules=RULES,
+                        )
+                        self.assertEqual(b_res["rows"][0]["status"], "unsupported")
+                        pf = preflight.preflight(RULES, bad_book)
+                        self.assertFalse(pf["ok"], pf)
+                        self.assertFalse(pf["wildlife"]["verified"])
+                        self.assertFalse(pf["wildlife"]["opening_verified"])
+
+                        # Session create & re-signed Session archive tampering.
+                        with self.assertRaises(ValueError):
+                            Session.match(Match(limit_s=12), seed=1, rules=RULES, book=bad_book)
+                        env = session_decode(good_blob, limits)
+                        tampered_payload = deepcopy(env["payload"])
+                        tampered_payload["start"]["book"] = deepcopy(bad_book)
+                        with self.assertRaises(ReplayError):
+                            Session.loads(session_document(tampered_payload, limits))
+
+                        # ScriptMatch rejects tampered book.
+                        with self.assertRaises(ValueError):
+                            ScriptMatch(Match(limit_s=16), {1: pkg, 2: pkg}, catalog=cat, book=bad_book, seed=3)
+
+                # 3. Downgrading verified=False + zero base_opening_sha256 + extra boar site:
+                #    NEVER claims opening verified anywhere, and fails base_opening re-derivation + snapshot restore!
+                downgraded_boar = deepcopy(good_book)
+                append_site(downgraded_boar, ["food", -3.5, 2.5, 300], "boar")
+                downgraded_boar["systems"]["wildlife"]["provenance"]["opening"]["base_opening_sha256"] = "0" * 64
+                reseal(downgraded_boar, verified_flag=False)
+
+                with self.assertRaises(ValueError):
+                    wildlife.verify_opening(downgraded_boar, RULES, require_opening_verified=True)
+                with self.assertRaises(ValueError):
+                    wildlife.verify_opening(downgraded_boar, RULES, base_opening=BASE)
+                w_down, _ = setup(Match(limit_s=4), seed=5, rules=RULES, book=downgraded_boar)
+                # Both mirrored seats actually got the extra boar, AND opening_verified/verified are strictly False!
+                self.assertEqual(w_down.systems.wildlife.tally["boar/placed"], w_good.systems.wildlife.tally["boar/placed"] + 2)
+                self.assertTrue(w_down.systems.wildlife.release_verified)
+                self.assertFalse(w_down.systems.wildlife.opening_verified)
+                self.assertFalse(w_down.systems.wildlife.verified)
+                pf_down = preflight.preflight(RULES, downgraded_boar)
+                self.assertTrue(pf_down["wildlife"]["release_verified"])
+                self.assertFalse(pf_down["wildlife"]["opening_verified"])
+                self.assertFalse(pf_down["wildlife"]["verified"])
+                # Replacing start.book in good_blob with downgraded_boar -> ReplayError!
+                env_d = session_decode(good_blob, limits)
+                tp_d = deepcopy(env_d["payload"])
+                tp_d["start"]["book"] = deepcopy(downgraded_boar)
+                with self.assertRaises(ReplayError):
+                    Session.loads(session_document(tp_d, limits))
+                # Swapping host_snapshot from downgraded_boar into good_book template -> ReplayError!
+                sm_down = ScriptMatch(Match(limit_s=16), {1: pkg, 2: pkg}, catalog=cat, book=downgraded_boar, seed=3)
+                sm_down.step()
+                with self.assertRaises(ReplayError):
+                    host_snapshot.loads(
+                        ScriptMatch(Match(limit_s=16), {1: pkg, 2: pkg}, catalog=cat, book=good_book, seed=3),
+                        host_snapshot.dumps(sm_down),
+                    )
+
+                # 4. Legitimate DIFFERENT base opening converted via wildlife.opening remains usable across ALL paths
+                #    with explicit separation (release_verified=True, opening_verified=False, verified=False) AND
+                #    exact re-derivation verification when base_opening=other_base is supplied!
+                other_base = deepcopy(BASE)
+                other_base["stock"] = [250, 250, 120, 180]
+                append_site(other_base, ["food", -6.5, 4.5, 125], "berry")
+                other_base_path = root / "other_base.json"
+                other_base_path.write_text(json.dumps(other_base), encoding="utf8")
+
+                other_book = wildlife.opening(other_base, rel_dir, rules=RULES)
+                self.assertFalse(other_book["systems"]["wildlife"]["provenance"]["opening"]["verified"])
+                wildlife.verify_opening(other_book, RULES)
+                wildlife.verify_opening(other_book, RULES, base_opening=other_base)
+                with self.assertRaises(ValueError):
+                    wildlife.verify_opening(other_book, RULES, require_opening_verified=True)
+                with self.assertRaises(ValueError):
+                    wildlife.verify_opening(other_book, RULES, base_opening=BASE)
+                # Tampering other_book (extra boar / multiplier / zero base sha) fails base_opening re-derivation!
+                tampered_other = deepcopy(other_book)
+                append_site(tampered_other, ["food", -3.5, 2.5, 300], "boar")
+                reseal(tampered_other, verified_flag=False)
+                with self.assertRaisesRegex(ValueError, "重算不符"):
+                    wildlife.verify_opening(tampered_other, RULES, base_opening=other_base)
+                # Forging verified=True on other_book fails closed even without base_opening!
+                forged_other_true = reseal(deepcopy(other_book), verified_flag=True)
+                with self.assertRaises(ValueError):
+                    wildlife.verify_opening(forged_other_true, RULES)
+
+                # Direct API, CLI, batch, preflight, Session save/load/fork, host_snapshot all work on other_book!
+                w_other, _ = setup(Match(limit_s=4), seed=5, rules=RULES, book=other_book)
+                audit(w_other)
+                self.assertTrue(w_other.systems.wildlife.release_verified)
+                self.assertFalse(w_other.systems.wildlife.opening_verified)
+                self.assertFalse(w_other.systems.wildlife.verified)
+                rep_other = w_other.systems.wildlife.report(w_other)
+                self.assertTrue(rep_other["release_verified"])
+                self.assertFalse(rep_other["opening_verified"])
+                self.assertFalse(rep_other["verified"])
+
+                cli_other = cli_execute(cli_parser().parse_args([
+                    "match", "--rules", str(SIM / "standard.json"),
+                    "--openings", str(other_base_path), "--wildlife", str(rel_dir),
+                    "--seconds", "4", "--seed", "5",
+                ]))
+                self.assertTrue(cli_other["systems"]["wildlife"]["release_verified"])
+                self.assertFalse(cli_other["systems"]["wildlife"]["opening_verified"])
+                self.assertFalse(cli_other["systems"]["wildlife"]["verified"])
+
+                b_other = batch.run_batch(
+                    [dict(id="other_ok", mode="match", seed=5, config=cfg_batch, book=other_base, wildlife=str(rel_dir))],
+                    rules=RULES,
+                )
+                self.assertEqual(b_other["rows"][0]["status"], "ok")
+                bw = b_other["rows"][0]["result"]["systems"]["wildlife"]
+                self.assertTrue(bw["release_verified"])
+                self.assertFalse(bw["opening_verified"])
+                self.assertFalse(bw["verified"])
+
+                pf_other = preflight.preflight(RULES, other_base, wildlife=rel_dir)
+                self.assertTrue(pf_other["ok"], pf_other)
+                self.assertTrue(pf_other["wildlife"]["release_verified"])
+                self.assertFalse(pf_other["wildlife"]["opening_verified"])
+                self.assertFalse(pf_other["wildlife"]["verified"])
+
+                s_other = Session.match(Match(limit_s=24), seed=5, rules=RULES, book=other_book, manual=(1, 2))
+                s_other.step({1: [], 2: []})
+                s_other_reload = Session.loads(s_other.dumps()).fork()
+                s_other.step({1: [], 2: []})
+                s_other_reload.step({1: [], 2: []})
+                self.assertEqual(s_other_reload.checksum, s_other.checksum)
+                s_other_w = s_other_reload.referee_report()["systems"]["wildlife"]
+                self.assertTrue(s_other_w["release_verified"])
+                self.assertFalse(s_other_w["opening_verified"])
+                self.assertFalse(s_other_w["verified"])
+
+                sm_other = ScriptMatch(Match(limit_s=16), {1: pkg, 2: pkg}, catalog=cat, book=other_book, seed=3)
+                sm_other.step()
+                snap_other = host_snapshot.dumps(sm_other)
+                sm_other_restored = host_snapshot.loads(
+                    ScriptMatch(Match(limit_s=16), {1: pkg, 2: pkg}, catalog=cat, book=other_book, seed=3),
+                    snap_other,
+                )
+                sm_other.step()
+                sm_other_restored.step()
+                self.assertEqual(sm_other_restored._game.checksum, sm_other._game.checksum)
+                self.assertTrue(sm_other_restored._game._world.systems.wildlife.release_verified)
+                self.assertFalse(sm_other_restored._game._world.systems.wildlife.opening_verified)
+                self.assertFalse(sm_other_restored._game._world.systems.wildlife.verified)
+
+    def test_rms_reference_integrity_audit_scope_and_pin_admission(self):
+        """Deleting or corrupting RMS resolved_includes/file_digests fails pin admission even after recomputing summary/release."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bot_dir, _ = _write_synthetic_bot_release(root / "base", rules=RULES, opening_book=BASE)
+            src_root = root / "base" / "_synthetic_rms_sources"
+            rms_sources = {
+                "open": src_root / "open.rms",
+                "coast": {"path": src_root / "coast.rms", "includes_dir": src_root / "includes"},
+            }
+
+            # 1. Positive controls: no-include RMS (open), RMS with #include_drs (coast), and table (islands) pass!
+            rel_report = wildlife.load_release(bot_dir, rules=RULES, require_verified=False)
+            self.assertEqual(rel_report.rms_reference_audit, "report_only")
+            self.assertFalse(rel_report.rms_sources_verified)
+            self.assertFalse(rel_report.verified)
+            # Without raw RMS sources, pin_for_release refuses by default (cannot mask pin admission behind a self-sealed report).
+            with self.assertRaisesRegex(ValueError, "RMS 源未独立核验"):
+                converted.pin_for_release(bot_dir, RULES, opening_book=BASE)
+            # Opting into require_rms_source_check=False yields an explicitly restricted report_only pin
+            # that cannot pin derived_opening_sha256 and cannot pass require_verified=True!
+            pin_restricted = converted.pin_for_release(
+                bot_dir, RULES, opening_book=BASE, require_rms_source_check=False
+            )
+            self.assertEqual(pin_restricted.rms_reference_audit, "report_only")
+            self.assertIsNone(pin_restricted.derived_opening_sha256)
+            with self.assertRaisesRegex(ValueError, "RMS 引用审核受限"):
+                wildlife.load_release(bot_dir, rules=RULES, pin=pin_restricted, require_verified=True)
+            rel_restricted = wildlife.load_release(bot_dir, rules=RULES, pin=pin_restricted, require_verified=False)
+            self.assertFalse(rel_restricted.verified)
+            self.assertEqual(rel_restricted.rms_reference_audit, "report_only")
+
+            # With independent raw RMS sources, full source verification passes by default!
+            rel_src = wildlife.load_release(bot_dir, rules=RULES, require_verified=False, rms_sources=rms_sources)
+            self.assertEqual(rel_src.rms_reference_audit, "source_verified")
+            self.assertTrue(rel_src.rms_sources_verified)
+            pin_src = converted.pin_for_release(
+                bot_dir, RULES, opening_book=BASE, rms_sources=rms_sources
+            )
+            self.assertEqual(pin_src.rms_reference_audit, "source_verified")
+            self.assertEqual(pin_src.opening_sha256, digest(BASE))
+            self.assertIsNotNone(pin_src.derived_opening_sha256)
+            # At runtime without raw RMS files, the source_verified pin validates cleanly.
+            rel_runtime = wildlife.load_release(bot_dir, rules=RULES, pin=pin_src, require_verified=True)
+            self.assertTrue(rel_runtime.verified)
+            self.assertEqual(rel_runtime.rms_reference_audit, "source_verified")
+            self.assertFalse(rel_runtime.rms_sources_verified)
+
+            # Pure no-include RMS source positive control (open.rms without any #include directives).
+            no_inc_root = root / "pure_no_include_rms"
+            no_inc_dir, _ = _write_synthetic_bot_release(no_inc_root, rules=RULES, opening_book=BASE)
+            no_inc_src = no_inc_root / "_synthetic_rms_sources"
+            no_inc_cov_p = no_inc_dir / "wildlife.coverage.json"
+            no_inc_cov = json.loads(no_inc_cov_p.read_text(encoding="utf8"))
+            # Replace coast map with a table source so the only RMS map is no-include open.rms.
+            coast_tbl_sha = sha256(b"synthetic-coast-table").hexdigest()
+            no_inc_cov["maps"]["coast"] = {
+                "terrain": "coast",
+                "source_kind": "table",
+                "source_name": "synthetic_coast.json",
+                "source_sha256": coast_tbl_sha,
+                "evidence": "synthetic-table:coast",
+                "groups": [
+                    {
+                        "group": row["group"],
+                        "source_ref": f"table:coast:synthetic_coast.json#{idx}",
+                        "source_sha256": coast_tbl_sha,
+                        "field_origins": {
+                            "species": "direct_source", "count": "direct_source",
+                            "distance": "direct_source", "spread": "direct_source",
+                        },
+                        "unmodeled_conditions": [],
+                    }
+                    for idx, row in enumerate(no_inc_cov["maps"]["coast"]["groups"])
+                ],
+                "notices": [],
+            }
+            no_inc_cov_p.write_bytes(
+                (json.dumps(no_inc_cov, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+            )
+            (no_inc_dir / "wildlife.summary.json").write_bytes(
+                (json.dumps(wildlife._recompute_summary(no_inc_cov, digest(no_inc_cov)), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+            )
+            _resign_release(no_inc_dir)
+            rel_no_inc_rep = wildlife.load_release(no_inc_dir, rules=RULES, require_verified=False)
+            self.assertEqual(rel_no_inc_rep.rms_reference_audit, "report_only")
+            self.assertEqual(rel_no_inc_rep.summary["map_summary"]["resolved_include_files"], 0)
+            pin_no_inc = converted.pin_for_release(
+                no_inc_dir, RULES, opening_book=BASE, rms_sources={"open": no_inc_src / "open.rms"}
+            )
+            self.assertEqual(pin_no_inc.rms_reference_audit, "source_verified")
+            rel_no_inc_ver = wildlife.load_release(no_inc_dir, rules=RULES, pin=pin_no_inc, require_verified=True)
+            self.assertTrue(rel_no_inc_ver.verified)
+            self.assertEqual(rel_no_inc_ver.rms_reference_audit, "source_verified")
+
+            # Table-only release reports table_only and passes default pin_for_release without rms_sources.
+            table_dir, table_pin = standin.write_wildlife_release(root / "table_only")
+            self.assertEqual(table_pin.rms_reference_audit, "table_only")
+            rel_table = wildlife.load_release(table_dir, rules=RULES, pin=table_pin, require_verified=True)
+            self.assertTrue(rel_table.verified)
+            self.assertEqual(rel_table.rms_reference_audit, "table_only")
+            self.assertFalse(rel_table.rms_sources_verified)
+            # Cross-kind pin audit mode mismatch is rejected.
+            bad_table_pin = converted.WildlifePin(
+                **{f: getattr(table_pin, f) for f in converted.WildlifePin.__dataclass_fields__ if f != "rms_reference_audit"},
+                rms_reference_audit="source_verified",
+            )
+            with self.assertRaisesRegex(ValueError, "table_only"):
+                wildlife.load_release(table_dir, rules=RULES, pin=bad_table_pin, require_verified=False)
+            bad_rms_pin = converted.WildlifePin(
+                **{f: getattr(pin_src, f) for f in converted.WildlifePin.__dataclass_fields__ if f != "rms_reference_audit"},
+                rms_reference_audit="table_only",
+            )
+            with self.assertRaisesRegex(ValueError, "table_only"):
+                wildlife.load_release(bot_dir, rules=RULES, pin=bad_rms_pin, require_verified=False)
+
+            def copy_and_resign_cov(name, cov_mutator):
+                case_root = root / f"rms_case_{name}"
+                cdir, _ = _write_synthetic_bot_release(case_root, rules=RULES, opening_book=BASE)
+                cov_p = cdir / "wildlife.coverage.json"
+                sum_p = cdir / "wildlife.summary.json"
+                meta_p = cdir / "release.json"
+                cov = json.loads(cov_p.read_text(encoding="utf8"))
+                cov_mutator(cov)
+                cov_raw = (json.dumps(cov, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+                cov_p.write_bytes(cov_raw)
+                # Recompute summary identically to BOT summarize(coverage), handling null resolved_includes in test mutator.
+                cov_for_sum = deepcopy(cov)
+                for m_val in cov_for_sum.get("maps", {}).values():
+                    if isinstance(m_val, dict) and m_val.get("resolved_includes") is None:
+                        m_val["resolved_includes"] = []
+                summ = wildlife._recompute_summary(cov_for_sum, digest(cov))
+                sum_raw = (json.dumps(summ, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+                sum_p.write_bytes(sum_raw)
+                meta = json.loads(meta_p.read_text(encoding="utf8"))
+                meta["files"] = {
+                    fname: sha256((cdir / fname).read_bytes()).hexdigest()
+                    for fname in sorted(wildlife.RELEASE_FILES)
+                }
+                meta_p.write_bytes(
+                    (json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+                )
+                return cdir, case_root / "_synthetic_rms_sources"
+
+            # 2. Exact #118-2 repro & semantic negative cases: ALL MUST fail load_release AND pin_for_release!
+            neg_rms_cases = [
+                ("drop_both_resolved_includes_and_file_digests", lambda c: (
+                    c["maps"]["coast"].pop("resolved_includes"),
+                    c["maps"]["coast"].pop("file_digests"),
+                )),
+                ("drop_resolved_includes_only", lambda c: c["maps"]["coast"].pop("resolved_includes")),
+                ("drop_file_digests_only", lambda c: c["maps"]["coast"].pop("file_digests")),
+                ("null_resolved_includes", lambda c: c["maps"]["coast"].update(resolved_includes=None)),
+                ("null_file_digests", lambda c: c["maps"]["coast"].update(file_digests=None)),
+                ("empty_file_digests", lambda c: c["maps"]["coast"].update(file_digests={})),
+                ("empty_resolved_includes_leaving_extra_file_digest", lambda c: c["maps"]["coast"].update(
+                    resolved_includes=[]
+                )),
+                ("drop_include_from_file_digests_keeping_resolved_includes", lambda c: c["maps"]["coast"]["file_digests"].pop(
+                    "shared_consts.inc"
+                )),
+                ("include_sha256_disagrees_with_file_digests", lambda c: c["maps"]["coast"]["resolved_includes"][0].update(
+                    sha256="a" * 64
+                )),
+                ("root_file_digest_disagrees_with_source_sha256", lambda c: c["maps"]["coast"]["file_digests"].update(
+                    {"coast.rms": "b" * 64}
+                )),
+                ("include_uses_legacy_name_field", lambda c: c["maps"]["coast"].update(
+                    resolved_includes=[{"directive": "#include_drs", "name": "shared_consts.inc",
+                                        "sha256": c["maps"]["coast"]["file_digests"]["shared_consts.inc"]}]
+                )),
+                ("include_bad_directive", lambda c: c["maps"]["coast"]["resolved_includes"][0].update(
+                    directive="#define"
+                )),
+                ("include_drs_id_on_plain_include", lambda c: c["maps"]["coast"]["resolved_includes"][0].update(
+                    directive="#include", drs_id=54321
+                )),
+                ("include_bool_drs_id", lambda c: c["maps"]["coast"]["resolved_includes"][0].update(
+                    drs_id=True
+                )),
+                ("include_target_disagrees_with_resolved", lambda c: c["maps"]["coast"]["resolved_includes"][0].update(
+                    target="other.inc"
+                )),
+                ("include_parent_traversal", lambda c: c["maps"]["coast"]["resolved_includes"][0].update(
+                    target="../shared_consts.inc"
+                )),
+                ("group_source_sha_mismatch", lambda c: c["maps"]["coast"]["groups"][0].update(
+                    source_sha256="c" * 64
+                )),
+                ("group_source_ref_wrong_kind", lambda c: c["maps"]["coast"]["groups"][0].update(
+                    source_ref="table:coast:coast.rms#0"
+                )),
+                ("table_group_source_ref_wrong_kind", lambda c: c["maps"]["islands"]["groups"][0].update(
+                    source_ref="rms:islands:synthetic_islands.rms:G0#0"
+                )),
+                ("table_polluted_with_resolved_includes", lambda c: c["maps"]["islands"].update(
+                    resolved_includes=[]
+                )),
+                ("rms_disguised_as_table_with_rms_fields", lambda c: (
+                    c["maps"]["coast"].update(source_kind="table", evidence="fake"),
+                )),
+                ("rms_unresolved_include_notice", lambda c: (
+                    c["maps"]["coast"]["notices"].append("unresolved_include:coast:missing.inc"),
+                    c["notices"].append("unresolved_include:coast:missing.inc"),
+                )),
+                ("rms_missing_resolved_defines", lambda c: c["maps"]["coast"].pop("resolved_defines")),
+                ("rms_non_wildlife_objects_bool", lambda c: c["maps"]["coast"].update(non_wildlife_objects=False)),
+            ]
+            for label, mut in neg_rms_cases:
+                with self.subTest(rms_neg=label):
+                    cdir, _ = copy_and_resign_cov(label, mut)
+                    with self.assertRaises(ValueError):
+                        wildlife.load_release(cdir, rules=RULES, require_verified=False)
+                    with self.assertRaises(ValueError):
+                        converted.pin_for_release(cdir, RULES)
+                    with self.assertRaises(ValueError):
+                        converted.pin_for_release(cdir, RULES, require_rms_source_check=False)
+
+            # 3. Valid #include_drs with integer drs_id AND nested include path pass BOTH report & source checks!
+            nested_root = root / "nested_valid"
+            ndir, _ = _write_synthetic_bot_release(nested_root, rules=RULES, opening_book=BASE)
+            nsrc = nested_root / "_synthetic_rms_sources"
+            ninc = nsrc / "includes"
+            (ninc / "nested").mkdir(parents=True, exist_ok=True)
+            deep_p = ninc / "nested" / "deep.inc"
+            deep_p.write_text("#const DEEP_FLAG 1\n", encoding="utf8")
+            chain_p = ninc / "chain.inc"
+            chain_p.write_text("#include\tnested/deep.inc\n#const SYN_HERD 594\n", encoding="utf8")
+            coast_nested_p = nsrc / "coast.rms"
+            coast_nested_p.write_text(
+                "#include_drs\tchain.inc\t54321\n<OBJECTS_GENERATION>\n",
+                encoding="utf8",
+            )
+            deep_sha = sha256(deep_p.read_bytes()).hexdigest()
+            chain_sha = sha256(chain_p.read_bytes()).hexdigest()
+            cn_sha = sha256(coast_nested_p.read_bytes()).hexdigest()
+            cov_p = ndir / "wildlife.coverage.json"
+            cov = json.loads(cov_p.read_text(encoding="utf8"))
+            cov["maps"]["coast"]["source_sha256"] = cn_sha
+            cov["maps"]["coast"]["file_digests"] = {
+                "coast.rms": cn_sha,
+                "chain.inc": chain_sha,
+                "nested/deep.inc": deep_sha,
+            }
+            cov["maps"]["coast"]["resolved_includes"] = [
+                {"directive": "#include", "target": "nested/deep.inc", "resolved": "nested/deep.inc", "sha256": deep_sha},
+                {"directive": "#include_drs", "target": "chain.inc", "resolved": "chain.inc", "sha256": chain_sha, "drs_id": 54321},
+            ]
+            for g_row in cov["maps"]["coast"]["groups"]:
+                g_row["source_sha256"] = cn_sha
+            cov_p.write_bytes((json.dumps(cov, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8"))
+            (ndir / "wildlife.summary.json").write_bytes(
+                (json.dumps(wildlife._recompute_summary(cov, digest(cov)), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+            )
+            _resign_release(ndir)
+            rel_nested = wildlife.load_release(
+                ndir,
+                rules=RULES,
+                require_verified=False,
+                rms_sources={"open": nsrc / "open.rms", "coast": {"path": coast_nested_p, "includes_dir": ninc}},
+            )
+            self.assertEqual(rel_nested.rms_reference_audit, "source_verified")
+            self.assertTrue(rel_nested.rms_sources_verified)
+
+            # 4. Self-sealed report lying that coast.rms had NO includes (resolved_includes=[], file_digests={coast.rms})
+            #    is refused by default pin_for_release, restricted to report_only if forced (cannot become verified=True),
+            #    and REJECTED immediately when real coast.rms is checked!
+            lied_dir, lied_src = copy_and_resign_cov(
+                "self_sealed_hidden_include",
+                lambda c: (
+                    c["maps"]["coast"].update(
+                        resolved_includes=[],
+                        file_digests={"coast.rms": c["maps"]["coast"]["source_sha256"]},
+                    ),
+                ),
+            )
+            rel_lied = wildlife.load_release(lied_dir, rules=RULES, require_verified=False)
+            self.assertEqual(rel_lied.rms_reference_audit, "report_only")
+            self.assertFalse(rel_lied.rms_sources_verified)
+            self.assertFalse(rel_lied.verified)
+            with self.assertRaisesRegex(ValueError, "RMS 源未独立核验"):
+                converted.pin_for_release(lied_dir, RULES)
+            lied_pin = converted.pin_for_release(lied_dir, RULES, require_rms_source_check=False)
+            self.assertEqual(lied_pin.rms_reference_audit, "report_only")
+            with self.assertRaisesRegex(ValueError, "RMS 引用审核受限"):
+                wildlife.load_release(lied_dir, rules=RULES, pin=lied_pin, require_verified=True)
+            with self.assertRaisesRegex(ValueError, "引用完整性不符"):
+                wildlife.load_release(
+                    lied_dir,
+                    rules=RULES,
+                    require_verified=False,
+                    rms_sources={
+                        "open": lied_src / "open.rms",
+                        "coast": {"path": lied_src / "coast.rms", "includes_dir": lied_src / "includes"},
+                    },
+                )
+            with self.assertRaisesRegex(ValueError, "引用完整性不符"):
+                converted.pin_for_release(
+                    lied_dir,
+                    RULES,
+                    rms_sources={
+                        "open": lied_src / "open.rms",
+                        "coast": {"path": lied_src / "coast.rms", "includes_dir": lied_src / "includes"},
+                    },
+                )
 
     def test_studio_cli_refuses_empty_or_unverified_wildlife_before_listening(self):
         with TemporaryDirectory() as tmp:

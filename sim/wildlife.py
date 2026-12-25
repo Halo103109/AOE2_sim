@@ -11,6 +11,8 @@ not a claim about the original game's rules.
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
@@ -18,7 +20,9 @@ from hashlib import sha256
 import json
 from math import cos, dist, floor, hypot, pi, sin
 from pathlib import Path
+import posixpath
 from random import Random
+import re
 
 from .livestock import Livestock
 from .map import CARDINAL
@@ -101,12 +105,15 @@ _RELEASE_BINDING_KEYS = frozenset({
     "groups_sha256",
     "sources_sha256",
     "replaces_sha256",
+    "rms_reference_audit",
     "calibrated",
     "training_eligible",
 })
+_VERIFIED_RMS_AUDIT_MODES = frozenset({"table_only", "source_verified"})
 _OPENING_BINDING_KEYS = frozenset({
     "schema",
     "rule",
+    "verified",
     "base_opening_sha256",
     "wildlife_sha256",
     "groups_sha256",
@@ -119,6 +126,61 @@ _OPENING_BINDING_KEYS = frozenset({
     "sites_sha256",
     "derived_opening_sha256",
 })
+_RMS_MAP_KEYS = frozenset({
+    "terrain",
+    "source_kind",
+    "source_name",
+    "source_sha256",
+    "file_digests",
+    "resolved_includes",
+    "resolved_defines",
+    "groups",
+    "neutral_wildlife",
+    "non_wildlife_objects",
+    "notices",
+    "blockers",
+})
+_TABLE_MAP_KEYS = frozenset({
+    "terrain",
+    "source_kind",
+    "source_name",
+    "source_sha256",
+    "evidence",
+    "groups",
+    "notices",
+})
+_RMS_GROUP_AUDIT_KEYS = frozenset({
+    "group",
+    "source_ref",
+    "source_sha256",
+    "unit_ids",
+    "species_weights",
+    "scaling",
+    "field_origins",
+    "unmodeled_conditions",
+})
+_TABLE_GROUP_AUDIT_KEYS = frozenset({
+    "group",
+    "source_ref",
+    "source_sha256",
+    "field_origins",
+    "unmodeled_conditions",
+})
+_RMS_INCLUDE_KEYS = frozenset({"directive", "target", "resolved", "sha256", "drs_id"})
+_RMS_INCLUDE_REQUIRED_KEYS = frozenset({"directive", "target", "resolved", "sha256"})
+_RMS_INCLUDE_DIRECTIVES = frozenset({"#include", "#include_drs"})
+_RMS_BAD_NOTICE_PREFIXES = (
+    "unresolved_include",
+    "unverified_include",
+    "missing_include",
+    "unmodeled_include",
+    "external_dependency_unverified",
+)
+_RMS_INT_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
+_RMS_TOKEN_RE = re.compile(r"<[A-Z_]+>|\{|\}|[^\s\{\}]+")
+_VERIFIED_OPENING_CONTEXT: ContextVar[tuple[str, str, bool] | None] = ContextVar(
+    "sim_wildlife_verified_opening", default=None
+)
 _SUPPLEMENT_BINDING_KEYS = frozenset({
     "status",
     "matched",
@@ -179,6 +241,9 @@ class WildlifeRelease:
     sources_sha256: str
     replaces_sha256: str
     verified: bool
+    opening_sha256: str | None = None
+    rms_reference_audit: str = "table_only"     # "table_only", "report_only", or "source_verified"
+    rms_sources_verified: bool = False
     calibrated: bool = False
     training_eligible: bool = False
     summary: dict | None = None
@@ -360,19 +425,81 @@ def _full_profile_digest(doc):
     return digest(cleaned)
 
 
+@contextmanager
+def _verified_opening_context(rules_sha256: str, config_sha256: str, opening_verified: bool):
+    """Internal context token granted exclusively by ``sim.match.setup`` after ``verify_opening``."""
+    token = _VERIFIED_OPENING_CONTEXT.set((rules_sha256, config_sha256, bool(opening_verified)))
+    try:
+        yield
+    finally:
+        _VERIFIED_OPENING_CONTEXT.reset(token)
+
+
 def _opening_sites_digest(book):
     return digest({k: book[k] for k in _SITE_ARRAY_KEYS if k in book})
 
 
-def _derived_opening_digest(book):
-    """Canonical digest of a derived opening book excluding ``systems.wildlife.provenance.opening``."""
+def _opening_digest_meta(ob):
+    return {
+        k: deepcopy(ob[k])
+        for k in (
+            "schema",
+            "rule",
+            "base_opening_sha256",
+            "wildlife_sha256",
+            "groups_sha256",
+            "sources_sha256",
+            "replaces_sha256",
+            "sources",
+            "replaces",
+            "derived_sources",
+            "harvest_sha256",
+            "sites_sha256",
+        )
+    }
+
+
+def _derived_opening_digest(book, opening_meta=None):
+    """Canonical digest of a derived opening book and its deterministic opening metadata.
+
+    Covers the entire derived opening (excluding ``provenance.opening``) together with all
+    deterministic derivation metadata (excluding ``verified`` and ``derived_opening_sha256``),
+    so any change to sites, harvest, groups, base digest, sources, replaces, or
+    ``derived_sources`` changes the digest.
+    """
     cleaned = deepcopy(book)
+    ob = opening_meta
     raw_sys = cleaned.get("systems")
     if isinstance(raw_sys, dict) and isinstance(raw_sys.get("wildlife"), dict):
         prov = raw_sys["wildlife"].get("provenance")
         if isinstance(prov, dict):
-            prov.pop("opening", None)
+            popped = prov.pop("opening", None)
+            if ob is None:
+                ob = popped
+    if isinstance(ob, dict):
+        return digest({"book": cleaned, "opening": _opening_digest_meta(ob)})
     return digest(cleaned)
+
+
+def _build_release_binding(rel: WildlifeRelease) -> dict:
+    return dict(
+        schema=RELEASE_SCHEMA,
+        build=rel.build,
+        release_sha256=rel.release_sha256,
+        wildlife_sha256=rel.wildlife_sha256,
+        wildlife_file_sha256=rel.wildlife_file_sha256,
+        coverage_sha256=rel.coverage_sha256,
+        coverage_file_sha256=rel.coverage_file_sha256,
+        summary_file_sha256=rel.summary_file_sha256,
+        dat_sha256=rel.dat_sha256,
+        source_sha256=rel.source_sha256,
+        groups_sha256=rel.groups_sha256,
+        sources_sha256=rel.sources_sha256,
+        replaces_sha256=rel.replaces_sha256,
+        rms_reference_audit=rel.rms_reference_audit,
+        calibrated=False,
+        training_eligible=False,
+    )
 
 
 def _check_release_binding_dict(raw, *, build_str=None):
@@ -387,6 +514,10 @@ def _check_release_binding_dict(raw, *, build_str=None):
         raise ValueError("provenance.release.build must be a positive integer")
     if build_str is not None and str(build) != build_str:
         raise ValueError("provenance.release.build disagrees with provenance.build")
+    if rel.get("rms_reference_audit") not in _VERIFIED_RMS_AUDIT_MODES:
+        raise ValueError(
+            "provenance.release.rms_reference_audit must be 'table_only' or 'source_verified' (RMS 引用审核受限)"
+        )
     if rel.get("calibrated") is not False or rel.get("training_eligible") is not False:
         raise ValueError("converted wildlife release must state calibrated=false and training_eligible=false")
     for field in (
@@ -416,6 +547,8 @@ def _check_opening_binding_dict(raw, *, release=None):
         raise ValueError(f"provenance.opening.schema must be {OPENING_SCHEMA}")
     if ob.get("rule") != OPENING_RULE:
         raise ValueError(f"provenance.opening.rule must be {OPENING_RULE}")
+    if type(ob.get("verified")) is not bool:
+        raise ValueError("provenance.opening.verified must be a boolean")
     for field in (
         "base_opening_sha256",
         "wildlife_sha256",
@@ -506,6 +639,11 @@ def _verify_release_binding(
         raise ValueError(
             "未核验的野生动物发布档：当前规则没有已核验的固定摘要，不能标记为已核验 (未核验发布档)"
         )
+    if pin.rms_reference_audit not in _VERIFIED_RMS_AUDIT_MODES:
+        raise ValueError(
+            "当前野生动物固定摘要的 RMS 引用仅经过自封报告核对 (report_only)，"
+            "未独立核验原始 RMS 源文件，资格受限不能作为完整已核验发布档启用 (RMS 引用审核受限)"
+        )
     checks = (
         ("rules_sha256", origin["rules_sha256"], pin.rules_sha256),
         ("build", rel["build"], pin.build),
@@ -520,6 +658,7 @@ def _verify_release_binding(
         ("groups_sha256", rel["groups_sha256"], pin.groups_sha256),
         ("sources_sha256", rel["sources_sha256"], pin.sources_sha256),
         ("replaces_sha256", rel["replaces_sha256"], pin.replaces_sha256),
+        ("rms_reference_audit", rel["rms_reference_audit"], pin.rms_reference_audit),
     )
     for field, actual, expected in checks:
         if actual != expected:
@@ -548,6 +687,23 @@ def _verify_release_binding(
         ):
             if ob[field] != expected:
                 raise ValueError(f"派生开局绑定 {field} 与已核验固定摘要不符 (摘要不符)")
+        if ob["verified"] is True:
+            if pin.opening_sha256 is None or pin.derived_opening_sha256 is None:
+                raise ValueError(
+                    "当前野生动物固定摘要未绑定原始开局与派生开局摘要，不能声称派生开局已核验 (开局未核验)"
+                )
+            if ob["base_opening_sha256"] != pin.opening_sha256:
+                raise ValueError("派生开局 base_opening_sha256 与已核验固定原始开局摘要不符 (摘要不符)")
+            if ob["derived_opening_sha256"] != pin.derived_opening_sha256:
+                raise ValueError("派生开局 derived_opening_sha256 与已核验固定派生开局摘要不符 (摘要不符)")
+        elif (
+            pin.opening_sha256 is not None
+            and pin.derived_opening_sha256 is not None
+            and ob["base_opening_sha256"] == pin.opening_sha256
+        ):
+            if ob["derived_opening_sha256"] != pin.derived_opening_sha256:
+                raise ValueError("派生开局声明源自已核验固定原始开局，但派生结果与固定摘要不符 (摘要不符)")
+            raise ValueError("派生开局与已核验固定开局一致，但 opening.verified 标记不一致")
     return True
 
 
@@ -683,12 +839,32 @@ def _verify_full_profile(doc, rules, *, expect_verified=None, release_obj=None):
     return origin, True
 
 
-def verify_opening(book, rules):
-    """Verify a wildlife-enabled opening book, including deterministic release derivation binding."""
+def verify_opening(book, rules, *, base_opening=None, require_opening_verified=False):
+    """Verify a wildlife-enabled opening book against release pins and optional independent base evidence.
+
+    - Never trusts a self-sealed ``provenance.opening`` to claim ``verified=True``: when
+      ``provenance.opening.verified`` is ``True``, both ``base_opening_sha256`` and
+      ``derived_opening_sha256`` must match the independently pinned ``WildlifePin``
+      in ``converted.WILDLIFE_DIGESTS[rules.fingerprint]``.
+    - When ``base_opening`` is supplied, independently re-executes the deterministic
+      conversion on ``(base_opening, reconstructed_release_profile)`` and requires exact
+      equality with ``book`` (catching appended/removed sites, altered harvest multipliers,
+      altered ``derived_sources``, zeroed ``base_opening_sha256``, and re-sealed digests).
+    - When derived from a different unpinned base opening (or a pin without a pinned opening),
+      ``provenance.opening.verified`` is ``False``, separating ``release_verified=True`` from
+      ``opening_verified=False``. Pass ``require_opening_verified=True`` to reject unverified
+      openings.
+    """
+    from . import converted
+
     if not isinstance(book, dict):
         raise ValueError("opening book must be an object")
     raw_sys = book.get("systems")
     if not isinstance(raw_sys, dict) or "wildlife" not in raw_sys:
+        if base_opening is not None:
+            raise ValueError("该开局未启用野生动物系统，无法与原始开局重算核验")
+        if require_opening_verified:
+            raise ValueError("该开局未启用已核验野生动物系统")
         return None
     wcfg = raw_sys["wildlife"]
     if not isinstance(wcfg, dict):
@@ -698,6 +874,10 @@ def verify_opening(book, rules):
     if "release" not in origin and "opening" not in origin:
         if rules is not None:
             verify_rules(origin, rules)
+        if base_opening is not None:
+            raise ValueError("该开局不包含发布档派生绑定信息，无法与原始开局重算核验")
+        if require_opening_verified:
+            raise ValueError("当前野生动物开局未经核验 (开局未核验)")
         return origin
 
     if not isinstance(rules, Rules):
@@ -708,6 +888,7 @@ def verify_opening(book, rules):
         base_config_digest=_base_config_digest(wcfg),
         require_opening=True,
     )
+    pin = converted.wildlife_pin(rules.fingerprint)
     if "livestock" in raw_sys:
         raise ValueError("已核验野生动物开局不得同时保留 systems.livestock")
     ob = origin["opening"]
@@ -725,6 +906,23 @@ def verify_opening(book, rules):
     if digest(raw_wild["groups"]) != ob["groups_sha256"]:
         raise ValueError("派生开局 wildlife.groups 与已核验发布档不符 (摘要不符)")
 
+    # Reconstruct the full sim.wildlife.v1 release profile from book + ob and bind it to pin.wildlife_sha256.
+    clean_prov = deepcopy(wcfg["provenance"])
+    clean_prov.pop("release", None)
+    clean_prov.pop("opening", None)
+    reconstructed = {
+        "schema": wcfg["schema"],
+        "label": wcfg["label"],
+        "provenance": clean_prov,
+        "species": deepcopy(wcfg["species"]),
+        "hunters": deepcopy(wcfg["hunters"]),
+        "sources": deepcopy(ob["sources"]),
+        "replaces": deepcopy(ob["replaces"]),
+        "groups": deepcopy(raw_wild["groups"]),
+    }
+    if digest(reconstructed) != pin.wildlife_sha256:
+        raise ValueError("派生开局还原的完整野生动物配置与已核验发布档不符 (摘要不符)")
+
     if _opening_sites_digest(book) != ob["sites_sha256"]:
         raise ValueError("派生开局站点列表与已核验绑定摘要不符 (摘要不符)")
     if "site_sources" in book and book["site_sources"] is not None:
@@ -738,8 +936,40 @@ def verify_opening(book, rules):
         if any(src in replaced for src in named):
             raise ValueError("派生开局仍包含已被 replaces 移除的采集来源 (派生规则不符)")
 
-    if _derived_opening_digest(book) != ob["derived_opening_sha256"]:
-        raise ValueError("派生开局内容已被修改，与已核验开局绑定摘要不符 (摘要不符)")
+    actual_derived_sha = _derived_opening_digest(book, ob)
+    if actual_derived_sha != ob["derived_opening_sha256"]:
+        raise ValueError("派生开局内容已被修改，与开局绑定摘要不符 (摘要不符)")
+    if ob["verified"] is True and actual_derived_sha != pin.derived_opening_sha256:
+        raise ValueError("派生开局内容与已核验固定派生开局摘要不符 (摘要不符)")
+
+    if base_opening is not None:
+        if not isinstance(base_opening, dict):
+            raise ValueError("base_opening must be a JSON object")
+        if digest(base_opening) != ob["base_opening_sha256"]:
+            raise ValueError("派生开局 base_opening_sha256 与独立原始开局摘要不符 (摘要不符)")
+        expected_book, expected_ob_core, expected_derived_sha = _derive_opening_core(
+            base_opening,
+            reconstructed,
+            rules=rules,
+            attach_release=origin["release"],
+            check_pin=True,
+        )
+        expected_verified = bool(
+            pin.opening_sha256 is not None
+            and pin.derived_opening_sha256 is not None
+            and expected_ob_core["base_opening_sha256"] == pin.opening_sha256
+            and expected_derived_sha == pin.derived_opening_sha256
+        )
+        expected_book["systems"]["wildlife"]["provenance"]["opening"] = dict(
+            **expected_ob_core,
+            verified=expected_verified,
+            derived_opening_sha256=expected_derived_sha,
+        )
+        if not _strict_equal(book, expected_book):
+            raise ValueError("派生开局与独立原始开局的确定性重算结果不符，开局可能已被修改 (重算不符)")
+
+    if require_opening_verified and ob["verified"] is not True:
+        raise ValueError("当前派生开局未核验：仅发布档已核验，当前开局未绑定已核验固定原始开局 (开局未核验)")
     return origin
 
 
@@ -805,6 +1035,8 @@ class Wildlife(Livestock):
         self.label = config["label"]
         self.config = digest(config)     # part of the world checksum: other numbers, other world
         self._base_config = _base_config_digest(config)
+        self.release_verified = False
+        self.opening_verified = False
         self.verified = False
         self.animals = {}       # site id -> Wild, including carcasses
         self.predators = {}     # own number -> Roamer, living ones only
@@ -814,7 +1046,7 @@ class Wildlife(Livestock):
         self._next = 1
 
     # ----- hooks shared with sim.livestock --------------------------------------------
-    def verify_rules(self, rules):
+    def verify_rules(self, rules, *, opening_verified=None):
         has_release = isinstance(self.provenance, dict) and "release" in self.provenance
         origin = verify_rules(
             self.provenance,
@@ -822,14 +1054,34 @@ class Wildlife(Livestock):
             base_config_digest=self._base_config,
             require_opening=has_release,
         )
-        self.verified = origin["kind"] == "converted" and "release" in origin and "opening" in origin
+        rel_ok = origin["kind"] == "converted" and "release" in origin and "opening" in origin
+        claimed_open = bool(rel_ok and origin["opening"]["verified"] is True)
+        if opening_verified is None:
+            open_ok = bool(claimed_open and self.opening_verified)
+        else:
+            open_ok = bool(claimed_open and opening_verified)
+        self.release_verified = rel_ok
+        self.opening_verified = open_ok
+        self.verified = bool(rel_ok and open_ok)
         return origin
 
     def bind(self, w):
-        self.verify_rules(w.rules)
+        has_release = isinstance(self.provenance, dict) and "release" in self.provenance
+        ctx = _VERIFIED_OPENING_CONTEXT.get()
+        if has_release:
+            if ctx is None or ctx[0] != w.rules.fingerprint or ctx[1] != self.config:
+                raise ValueError(
+                    "包含发布档绑定的野生动物系统必须经 match.setup 完整核验开局后创建，不能直接构造 World 绕过开局校验"
+                )
+            self.verify_rules(w.rules, opening_verified=ctx[2])
+            expected_open = bool(self.provenance["opening"]["verified"])
+            if self.opening_verified is not expected_open:
+                raise ValueError("野生动物开局核验状态与开局上下文不一致")
+        else:
+            self.verify_rules(w.rules, opening_verified=False)
         if w.harvest is None:
             raise ValueError("wildlife requires harvest")
-        if self.verified:
+        if self.release_verified:
             if w.systems is None or not isinstance(w.systems.settings, dict):
                 raise ValueError("已核验野生动物缺少系统绑定配置")
             if digest(w.systems.settings.get("wildlife")) != self.config:
@@ -1201,9 +1453,14 @@ class Wildlife(Livestock):
 
     def card(self):
         """What a page must say about these animals: where the numbers come from."""
+        rel = self.provenance.get("release") if isinstance(self.provenance, dict) else None
+        extra = {"rms_reference_audit": rel["rms_reference_audit"]} if isinstance(rel, dict) and "rms_reference_audit" in rel else {}
         return dict(label=self.label, provenance=deepcopy(self.provenance), config=self.config,
-                    verified=bool(self.verified), calibrated=False, training_eligible=False,
-                    unplaced=list(self.unplaced), species={name: sp.behavior for name, sp in self.species.items()})
+                    verified=bool(self.verified), release_verified=bool(self.release_verified),
+                    opening_verified=bool(self.opening_verified),
+                    calibrated=False, training_eligible=False,
+                    unplaced=list(self.unplaced), species={name: sp.behavior for name, sp in self.species.items()},
+                    **extra)
 
     def report(self, w):
         """Counts per species for the referee, with the origin of the numbers."""
@@ -1222,12 +1479,18 @@ class Wildlife(Livestock):
                                   food_left=sum(w.nodes[uid].amount for uid, _ in own),
                                   food_collected=sum(e.collected for e in entries),
                                   food_decayed=sum(e.decayed for e in entries))
+        rel = self.provenance.get("release") if isinstance(self.provenance, dict) else None
+        extra = {"rms_reference_audit": rel["rms_reference_audit"]} if isinstance(rel, dict) and "rms_reference_audit" in rel else {}
         return dict(label=self.label, provenance=deepcopy(self.provenance), config=self.config,
-                    verified=bool(self.verified), calibrated=False, training_eligible=False,
-                    species=rows, unplaced=list(self.unplaced))
+                    verified=bool(self.verified), release_verified=bool(self.release_verified),
+                    opening_verified=bool(self.opening_verified),
+                    calibrated=False, training_eligible=False,
+                    species=rows, unplaced=list(self.unplaced), **extra)
 
     def audit(self, w):
-        prior = self.verified
+        prior_rel = self.release_verified
+        prior_open = self.opening_verified
+        prior_ver = self.verified
         has_release = isinstance(self.provenance, dict) and "release" in self.provenance
         try:
             origin = verify_rules(
@@ -1236,10 +1499,12 @@ class Wildlife(Livestock):
                 base_config_digest=self._base_config,
                 require_opening=has_release,
             )
-            expected_verified = origin["kind"] == "converted" and "release" in origin and "opening" in origin
-            if prior is not expected_verified:
+            expected_rel = origin["kind"] == "converted" and "release" in origin and "opening" in origin
+            expected_open = bool(expected_rel and origin["opening"]["verified"] is True)
+            expected_ver = bool(expected_rel and expected_open)
+            if prior_rel is not expected_rel or prior_open is not expected_open or prior_ver is not expected_ver:
                 raise ValueError("inconsistent wildlife verification status")
-            if expected_verified:
+            if expected_rel:
                 if w.systems is None or not isinstance(w.systems.settings, dict):
                     raise ValueError("missing systems settings for verified wildlife")
                 if digest(w.systems.settings.get("wildlife")) != self.config:
@@ -1427,6 +1692,202 @@ def _recompute_summary(coverage, cov_digest):
             terrains_checked=len(sim_v.get("terrains_checked", ())),
         ),
     )
+
+
+def _safe_rel_posix(raw, label):
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        raise ValueError(f"{label} must be a non-empty relative path")
+    if any(ch in raw for ch in ("\x00", "\r", "\n", "\\")):
+        raise ValueError(f"{label} contains illegal path characters")
+    if raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError(f"{label} must be a relative path")
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts) or posixpath.normpath(raw) != raw:
+        raise ValueError(f"{label} must be a normalized relative POSIX path")
+    return raw
+
+
+def _normalize_rms_target(raw, label):
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label} must be a non-empty include target")
+    name = raw.strip()
+    if any(ch in name for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"{label} contains illegal characters")
+    if name.startswith(("/", "\\")) or (len(name) >= 2 and name[1] == ":"):
+        raise ValueError(f"{label} must be a relative include path")
+    slashed = name.replace("\\", "/")
+    if ".." in slashed.split("/"):
+        raise ValueError(f"{label} cannot traverse parent directories")
+    norm = posixpath.normpath(slashed)
+    if norm in ("", ".", "..") or norm.startswith("../"):
+        raise ValueError(f"{label} is not a valid relative include path")
+    return norm
+
+
+def _strip_rms_comments(text):
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i:i + 2] == "/*":
+            end = text.find("*/", i + 2)
+            if end < 0:
+                raise ValueError("RMS 源文件存在未闭合 /* 注释")
+            out.append("\n" * text[i:end + 2].count("\n"))
+            i = end + 2
+        elif text[i:i + 2] == "*/":
+            raise ValueError("RMS 源文件存在多余 */ 注释结束符")
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _parse_rms_include_args(directive, rest, raw_line):
+    if not rest or not rest[0].isspace():
+        raise ValueError(f"畸形 {directive} 指令: {raw_line!r}")
+    tail = rest.strip()
+    if not tail:
+        raise ValueError(f"{directive} 指令缺少目标文件: {raw_line!r}")
+    if tail[0] in ('"', "'"):
+        quote = tail[0]
+        end = tail.find(quote, 1)
+        if end < 0:
+            raise ValueError(f"{directive} 指令引号未闭合: {raw_line!r}")
+        target = tail[1:end]
+        after = tail[end + 1:]
+        if after and not after[0].isspace():
+            raise ValueError(f"畸形 {directive} 指令: {raw_line!r}")
+        extra = after.split()
+    else:
+        parts = tail.split()
+        target = parts[0]
+        extra = parts[1:]
+    if not target or not target.strip():
+        raise ValueError(f"{directive} 指令目标为空: {raw_line!r}")
+    if directive == "#include":
+        if extra:
+            raise ValueError(f"#include 指令包含多余参数 {extra!r}")
+        return target, None
+    if len(extra) > 1 or (len(extra) == 1 and not _RMS_INT_RE.match(extra[0])):
+        raise ValueError(f"畸形 #include_drs 指令: {raw_line!r}")
+    return target, (int(extra[0]) if extra else None)
+
+
+def _resolve_rms_include_path(target, includes_dir):
+    if includes_dir is None:
+        raise ValueError(f"未提供 includes_dir，无法核验 RMS 引用 {target!r}")
+    base_raw = Path(includes_dir)
+    if base_raw.is_symlink() or not base_raw.is_dir():
+        raise ValueError("RMS includes_dir 必须是非符号链接目录")
+    base = base_raw.resolve(strict=True)
+    norm = _normalize_rms_target(target, "RMS include target")
+    candidate = base
+    for part in norm.split("/"):
+        candidate = candidate / part
+        if candidate.is_symlink():
+            raise ValueError(f"RMS 引用 {target!r} 不能经过符号链接")
+    resolved = candidate.resolve()
+    if base not in resolved.parents or not resolved.is_file():
+        raise ValueError(f"无法在 includes_dir 内解析 RMS 引用 {target!r}")
+    return resolved, resolved.relative_to(base).as_posix()
+
+
+def _scan_rms_includes(path, *, includes_dir=None, _stack=(), _display_name=None, _records=None):
+    raw_path = Path(path)
+    if raw_path.is_symlink() or not raw_path.is_file():
+        raise ValueError("RMS 源文件必须是非符号链接普通文件")
+    resolved = raw_path.resolve(strict=True)
+    if resolved in _stack:
+        raise ValueError(f"检测到循环 RMS 引用: {resolved.name}")
+    raw = resolved.read_bytes()
+    file_sha = sha256(raw).hexdigest()
+    digests = {_display_name or resolved.name: file_sha}
+    text = _strip_rms_comments(raw.decode("utf-8-sig"))
+    records = _records if _records is not None else []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            m = re.match(r"^(#[A-Za-z0-9_]*)(.*)$", stripped)
+            directive = m.group(1) if m else "#"
+            rest = m.group(2) if m else stripped[1:]
+            dlow = directive.lower()
+            if dlow in _RMS_INCLUDE_DIRECTIVES:
+                target, drs_id = _parse_rms_include_args(dlow, rest, stripped)
+                inc_path, inc_rel = _resolve_rms_include_path(target, includes_dir)
+                inc_digests, _ = _scan_rms_includes(
+                    inc_path,
+                    includes_dir=includes_dir,
+                    _stack=(*_stack, resolved),
+                    _display_name=inc_rel,
+                    _records=records,
+                )
+                digests.update(inc_digests)
+                rec = dict(
+                    directive=dlow,
+                    target=target,
+                    resolved=inc_rel,
+                    sha256=inc_digests[inc_rel],
+                )
+                if drs_id is not None:
+                    rec["drs_id"] = drs_id
+                records.append(rec)
+                continue
+            if directive in ("#const", "#define"):
+                if rest and not rest[0].isspace():
+                    raise ValueError(f"畸形 {directive} 指令: {stripped!r}")
+                for extra_tok in _RMS_TOKEN_RE.findall(rest):
+                    if extra_tok.startswith("#") and extra_tok != "#const":
+                        raise ValueError(f"RMS 源文件存在不支持或错位的指令 {extra_tok!r}")
+                continue
+            raise ValueError(f"RMS 源文件存在不支持或未知指令 {directive!r}")
+        for tok in _RMS_TOKEN_RE.findall(stripped):
+            if tok.startswith("#") and tok != "#const":
+                raise ValueError(f"RMS 源文件存在不支持或错位的指令 {tok!r}")
+    return digests, records
+
+
+def _verify_rms_sources(cov_maps, rms_sources):
+    """Independently hash and recursively scan raw ``.rms`` files and includes against ``cov_maps``."""
+    rms_terrains = {t for t, m in cov_maps.items() if m["source_kind"] == "rms"}
+    if not isinstance(rms_sources, dict):
+        raise ValueError("rms_sources must map terrain names to RMS source descriptors or file paths")
+    if set(rms_sources) != rms_terrains:
+        raise ValueError(
+            f"rms_sources terrains {sorted(rms_sources)} must match RMS terrains {sorted(rms_terrains)}"
+        )
+    for terrain in sorted(rms_terrains):
+        m_entry = cov_maps[terrain]
+        spec = rms_sources[terrain]
+        if isinstance(spec, (str, Path)):
+            rms_path = Path(spec)
+            inc_dir = None
+        elif isinstance(spec, dict):
+            _keys(spec, ("path", "includes_dir"), f"rms_sources.{terrain}")
+            if "path" not in spec or spec["path"] is None:
+                raise ValueError(f"rms_sources.{terrain} requires path")
+            rms_path = Path(spec["path"])
+            inc_dir = Path(spec["includes_dir"]) if spec.get("includes_dir") is not None else None
+        else:
+            raise ValueError(f"rms_sources.{terrain} must be a path or {{path, includes_dir}} mapping")
+        if rms_path.is_symlink() or not rms_path.is_file():
+            raise ValueError(f"rms_sources.{terrain} path must be a regular non-symlink file")
+        if rms_path.name != m_entry["source_name"]:
+            raise ValueError(
+                f"rms_sources.{terrain} filename {rms_path.name!r} disagrees with coverage source_name {m_entry['source_name']!r}"
+            )
+        raw_sha = sha256(rms_path.read_bytes()).hexdigest()
+        if raw_sha != m_entry["source_sha256"]:
+            raise ValueError(f"rms_sources.{terrain} SHA-256 disagrees with coverage source_sha256 (摘要不符)")
+        actual_digests, actual_includes = _scan_rms_includes(rms_path, includes_dir=inc_dir)
+        if not _strict_equal(actual_digests, m_entry["file_digests"]):
+            raise ValueError(
+                f"rms_sources.{terrain} 实际文件映射 file_digests 与发布报告不符，可能隐匿外部引用 (引用完整性不符)"
+            )
+        if not _strict_equal(actual_includes, m_entry["resolved_includes"]):
+            raise ValueError(
+                f"rms_sources.{terrain} 实际解析引用 resolved_includes 与发布报告不符 (引用完整性不符)"
+            )
 
 
 def _validate_coverage_and_summary(meta, wildlife_doc, coverage, summary, *, species):
@@ -1636,65 +2097,165 @@ def _validate_coverage_and_summary(meta, wildlife_doc, coverage, summary, *, spe
         if not _hex64(src_sha):
             raise ValueError(f"wildlife.coverage.json maps.{terrain}.source_sha256 must be 64 lowercase hex chars")
         if src_kind == "table":
-            ev = m_entry.get("evidence")
+            _keys(m_entry, _TABLE_MAP_KEYS, f"wildlife.coverage.json maps.{terrain}")
+            if set(m_entry) != _TABLE_MAP_KEYS:
+                missing = sorted(_TABLE_MAP_KEYS - set(m_entry))
+                raise ValueError(f"wildlife.coverage.json maps.{terrain} missing required table fields: {missing}")
+            ev = m_entry["evidence"]
             if not isinstance(ev, str) or not ev.strip():
                 raise ValueError(f"wildlife.coverage.json maps.{terrain}.evidence must be a non-empty string")
         else:
-            if "blockers" in m_entry and (type(m_entry["blockers"]) is not list or m_entry["blockers"] != []):
+            _keys(m_entry, _RMS_MAP_KEYS, f"wildlife.coverage.json maps.{terrain}")
+            if set(m_entry) != _RMS_MAP_KEYS:
+                missing = sorted(_RMS_MAP_KEYS - set(m_entry))
+                raise ValueError(
+                    f"wildlife.coverage.json maps.{terrain} missing required RMS reference integrity fields: {missing}"
+                )
+            _safe_rel_posix(src_name, f"wildlife.coverage.json maps.{terrain}.source_name")
+            if type(m_entry["blockers"]) is not list or m_entry["blockers"] != []:
                 raise ValueError(f"wildlife.coverage.json maps.{terrain} still has unresolved blockers")
-            if "resolved_includes" in m_entry and type(m_entry["resolved_includes"]) is not list:
-                raise ValueError(f"wildlife.coverage.json maps.{terrain}.resolved_includes must be a list")
-            if "file_digests" in m_entry:
-                fdig = m_entry["file_digests"]
-                if (
-                    not isinstance(fdig, dict)
-                    or not fdig
-                    or any(not isinstance(k, str) or not k or not _hex64(v) for k, v in fdig.items())
-                    or fdig.get(src_name) != src_sha
-                ):
-                    raise ValueError(f"wildlife.coverage.json maps.{terrain}.file_digests is inconsistent")
-        if "notices" in m_entry:
-            m_notices = m_entry["notices"]
-            if type(m_notices) is not list or any(not isinstance(n, str) or not n.strip() for n in m_notices):
-                raise ValueError(f"wildlife.coverage.json maps.{terrain}.notices must be a list of strings")
+            rdef = m_entry["resolved_defines"]
+            if not isinstance(rdef, dict) or any(
+                not isinstance(k, str) or not k.strip() or type(v) is not bool for k, v in rdef.items()
+            ):
+                raise ValueError(f"wildlife.coverage.json maps.{terrain}.resolved_defines must map flags to booleans")
+            nw = m_entry["neutral_wildlife"]
+            if type(nw) is not list or any(not isinstance(item, dict) for item in nw):
+                raise ValueError(f"wildlife.coverage.json maps.{terrain}.neutral_wildlife must be a list of objects")
+            nwo = m_entry["non_wildlife_objects"]
+            if type(nwo) is not int or nwo < 0:
+                raise ValueError(f"wildlife.coverage.json maps.{terrain}.non_wildlife_objects must be a non-negative integer")
 
-        m_groups = m_entry.get("groups")
+            fdig = m_entry["file_digests"]
+            if not isinstance(fdig, dict) or not fdig:
+                raise ValueError(f"wildlife.coverage.json maps.{terrain}.file_digests must be a non-empty mapping")
+            for fkey, fval in fdig.items():
+                _safe_rel_posix(fkey, f"wildlife.coverage.json maps.{terrain}.file_digests key")
+                if not _hex64(fval):
+                    raise ValueError(f"wildlife.coverage.json maps.{terrain}.file_digests[{fkey!r}] must be 64 lowercase hex chars")
+            if fdig.get(src_name) != src_sha:
+                raise ValueError(
+                    f"wildlife.coverage.json maps.{terrain}.file_digests[{src_name!r}] does not match source_sha256"
+                )
+
+            rinc = m_entry["resolved_includes"]
+            if type(rinc) is not list:
+                raise ValueError(f"wildlife.coverage.json maps.{terrain}.resolved_includes must be a list")
+            seen_includes = {}
+            for inc_idx, inc in enumerate(rinc):
+                inc_label = f"wildlife.coverage.json maps.{terrain}.resolved_includes[{inc_idx}]"
+                _keys(inc, _RMS_INCLUDE_KEYS, inc_label)
+                if not (_RMS_INCLUDE_REQUIRED_KEYS <= set(inc)):
+                    missing_inc = sorted(_RMS_INCLUDE_REQUIRED_KEYS - set(inc))
+                    raise ValueError(f"{inc_label} missing required fields: {missing_inc}")
+                directive = inc["directive"]
+                if directive not in _RMS_INCLUDE_DIRECTIVES:
+                    raise ValueError(f"{inc_label}.directive must be one of {sorted(_RMS_INCLUDE_DIRECTIVES)}")
+                if "drs_id" in inc:
+                    if directive != "#include_drs" or type(inc["drs_id"]) is not int:
+                        raise ValueError(f"{inc_label}.drs_id requires directive='#include_drs' and an integer value")
+                resolved_rel = _safe_rel_posix(inc["resolved"], f"{inc_label}.resolved")
+                norm_target = _normalize_rms_target(inc["target"], f"{inc_label}.target")
+                if norm_target != resolved_rel:
+                    raise ValueError(
+                        f"{inc_label}.target {inc['target']!r} disagrees with resolved path {resolved_rel!r}"
+                    )
+                if resolved_rel == src_name:
+                    raise ValueError(f"{inc_label}.resolved cannot collide with root source_name {src_name!r}")
+                inc_sha = inc["sha256"]
+                if not _hex64(inc_sha):
+                    raise ValueError(f"{inc_label}.sha256 must be 64 lowercase hex chars")
+                if resolved_rel not in fdig:
+                    raise ValueError(f"{inc_label}.resolved {resolved_rel!r} is missing from file_digests")
+                if fdig[resolved_rel] != inc_sha:
+                    raise ValueError(f"{inc_label}.sha256 disagrees with file_digests[{resolved_rel!r}] (摘要不符)")
+                if resolved_rel in seen_includes and seen_includes[resolved_rel] != inc_sha:
+                    raise ValueError(f"{inc_label}.sha256 conflicts with earlier include digest for {resolved_rel!r}")
+                seen_includes[resolved_rel] = inc_sha
+
+            expected_files = {src_name, *seen_includes}
+            if set(fdig) != expected_files:
+                raise ValueError(
+                    f"wildlife.coverage.json maps.{terrain}.file_digests keys {sorted(fdig)} "
+                    f"do not match root + resolved_includes {sorted(expected_files)} (引用完整性不符)"
+                )
+
+        m_notices = m_entry["notices"]
+        if type(m_notices) is not list or any(not isinstance(n, str) or not n.strip() for n in m_notices):
+            raise ValueError(f"wildlife.coverage.json maps.{terrain}.notices must be a list of non-empty strings")
+        if src_kind == "rms":
+            for notice in m_notices:
+                if notice.strip().lower().startswith(_RMS_BAD_NOTICE_PREFIXES):
+                    raise ValueError(
+                        f"wildlife.coverage.json maps.{terrain}.notices reports unverified external dependency: {notice!r}"
+                    )
+
+        m_groups = m_entry["groups"]
         if type(m_groups) is not list:
             raise ValueError(f"wildlife.coverage.json maps.{terrain}.groups must be a list")
         actual_t_groups = []
         for g_idx, g_item in enumerate(m_groups):
+            g_label = f"wildlife.coverage.json maps.{terrain}.groups[{g_idx}]"
             if not isinstance(g_item, dict):
-                raise ValueError(f"wildlife.coverage.json maps.{terrain}.groups[{g_idx}] must be an object")
-            g_doc = g_item.get("group")
+                raise ValueError(f"{g_label} must be an object")
+            expected_g_keys = _RMS_GROUP_AUDIT_KEYS if src_kind == "rms" else _TABLE_GROUP_AUDIT_KEYS
+            _keys(g_item, expected_g_keys, g_label)
+            if set(g_item) != expected_g_keys:
+                missing_gk = sorted(expected_g_keys - set(g_item))
+                raise ValueError(f"{g_label} missing required fields: {missing_gk}")
+            g_doc = g_item["group"]
             if not isinstance(g_doc, dict):
-                raise ValueError(f"wildlife.coverage.json maps.{terrain}.groups[{g_idx}].group must be an object")
+                raise ValueError(f"{g_label}.group must be an object")
             _groups({"groups": [g_doc]}, species)
             if g_doc.get("terrains") is not None and terrain not in g_doc["terrains"]:
-                raise ValueError(
-                    f"wildlife.coverage.json maps.{terrain}.groups[{g_idx}] does not apply to terrain {terrain!r}"
-                )
-            g_ref = g_item.get("source_ref")
+                raise ValueError(f"{g_label} does not apply to terrain {terrain!r}")
+            g_ref = g_item["source_ref"]
             if not isinstance(g_ref, str) or not g_ref.strip():
-                raise ValueError(f"wildlife.coverage.json maps.{terrain}.groups[{g_idx}].source_ref must be non-empty")
-            if not _hex64(g_item.get("source_sha256")):
-                raise ValueError(
-                    f"wildlife.coverage.json maps.{terrain}.groups[{g_idx}].source_sha256 must be 64 lowercase hex chars"
-                )
-            f_origins = g_item.get("field_origins")
+                raise ValueError(f"{g_label}.source_ref must be non-empty")
+            if g_item["source_sha256"] != src_sha:
+                raise ValueError(f"{g_label}.source_sha256 disagrees with maps.{terrain}.source_sha256 (摘要不符)")
+            if src_kind == "rms":
+                prefix = f"rms:{terrain}:{src_name}:"
+                if not g_ref.startswith(prefix):
+                    raise ValueError(f"{g_label}.source_ref must start with {prefix!r}")
+                target_part, sep, idx_part = g_ref[len(prefix):].rpartition("#")
+                if (
+                    not sep
+                    or not target_part
+                    or any(ch.isspace() for ch in target_part)
+                    or not (idx_part.isascii() and idx_part.isdigit() and str(int(idx_part)) == idx_part)
+                ):
+                    raise ValueError(f"{g_label}.source_ref is malformed for an RMS group: {g_ref!r}")
+                uids = g_item["unit_ids"]
+                if (
+                    type(uids) is not list
+                    or not uids
+                    or any(type(u) is not int or u <= 0 for u in uids)
+                    or len(set(uids)) != len(uids)
+                ):
+                    raise ValueError(f"{g_label}.unit_ids must be a non-empty list of unique positive integers")
+                sw_info = g_item["species_weights"]
+                if not isinstance(sw_info, dict) or type(sw_info.get("exact_uniform")) is not bool:
+                    raise ValueError(f"{g_label}.species_weights must be an object with boolean exact_uniform")
+                if g_item["scaling"] is not None and not isinstance(g_item["scaling"], dict):
+                    raise ValueError(f"{g_label}.scaling must be null or an object")
+                req_origin_keys = {"species", "count", "distance", "spread", "repeats"}
+            else:
+                expected_ref = f"table:{terrain}:{src_name}#{g_idx}"
+                if g_ref != expected_ref:
+                    raise ValueError(f"{g_label}.source_ref must be {expected_ref!r}, got {g_ref!r}")
+                req_origin_keys = {"species", "count", "distance", "spread"}
+            f_origins = g_item["field_origins"]
             if (
                 not isinstance(f_origins, dict)
-                or not {"species", "count", "distance", "spread"} <= set(f_origins)
+                or not req_origin_keys <= set(f_origins)
                 or set(f_origins) - _GROUP_KEYS
                 or any(v not in NON_UNKNOWN_ORIGINS for v in f_origins.values())
             ):
-                raise ValueError(
-                    f"wildlife.coverage.json maps.{terrain}.groups[{g_idx}].field_origins has missing or invalid origins"
-                )
-            unm = g_item.get("unmodeled_conditions")
+                raise ValueError(f"{g_label}.field_origins has missing or invalid origins")
+            unm = g_item["unmodeled_conditions"]
             if type(unm) is not list or any(not isinstance(c, str) for c in unm):
-                raise ValueError(
-                    f"wildlife.coverage.json maps.{terrain}.groups[{g_idx}].unmodeled_conditions must be a list of strings"
-                )
+                raise ValueError(f"{g_label}.unmodeled_conditions must be a list of strings")
             actual_t_groups.append(g_doc)
 
         expected_t_groups = [
@@ -1734,13 +2295,16 @@ def _validate_coverage_and_summary(meta, wildlife_doc, coverage, summary, *, spe
     return cov_digest
 
 
-def load_release(source, *, rules, pin=None, require_verified=True) -> WildlifeRelease:
+def load_release(source, *, rules, pin=None, require_verified=True, rms_sources=None) -> WildlifeRelease:
     """Load and verify a write-once converter wildlife release directory (``ab.release.wildlife.v1``).
 
     Checks exact file membership, symlink absence, strict JSON, raw file SHA-256 digests,
-    coverage/summary semantic completeness and cross-checks, ``calibrated=false`` /
-    ``training_eligible=false``, and rule fingerprint binding. Only marks ``verified=True``
-    when the release digests match ``pin`` or ``converted.WILDLIFE_DIGESTS[rules.fingerprint]``.
+    coverage/summary semantic completeness and cross-checks (including RMS ``file_digests``
+    and ``resolved_includes`` integrity), ``calibrated=false`` / ``training_eligible=false``,
+    and rule fingerprint binding. When ``rms_sources`` is supplied, also hashes and scans
+    every raw ``.rms`` file and recursive include against the report. Only marks
+    ``verified=True`` when the release digests match ``pin`` or
+    ``converted.WILDLIFE_DIGESTS[rules.fingerprint]``.
     """
     from . import converted
 
@@ -1842,12 +2406,23 @@ def load_release(source, *, rules, pin=None, require_verified=True) -> WildlifeR
     _groups({"groups": raw_groups}, species)
 
     coverage_sha = _validate_coverage_and_summary(meta, wildlife_doc, coverage, summary, species=species)
+    has_rms = any(m["source_kind"] == "rms" for m in coverage["maps"].values())
+    if rms_sources is not None:
+        _verify_rms_sources(coverage["maps"], rms_sources)
+        observed_rms_audit = "source_verified" if has_rms else "table_only"
+        rms_checked = has_rms
+    else:
+        observed_rms_audit = "report_only" if has_rms else "table_only"
+        rms_checked = False
+
     base_config_sha = _base_config_digest(wildlife_doc)
     groups_sha = digest(raw_groups)
     sources_sha = digest(raw_sources)
     replaces_sha = digest(raw_replaces)
+    cov_opening_sha = coverage["opening_sha256"]
 
     expected_pin = pin if pin is not None else converted.wildlife_pin(rules.fingerprint)
+    rms_audit = observed_rms_audit
     is_verified = False
     if expected_pin is not None:
         if not isinstance(expected_pin, converted.WildlifePin):
@@ -1871,34 +2446,33 @@ def load_release(source, *, rules, pin=None, require_verified=True) -> WildlifeR
         for field, actual, expected in pin_checks:
             if actual != expected:
                 raise ValueError(f"野生动物发布档 {field} 与已核验固定摘要不符 (摘要不符)")
-        is_verified = True
+        if cov_opening_sha is not None and expected_pin.opening_sha256 is not None and cov_opening_sha != expected_pin.opening_sha256:
+            raise ValueError("野生动物发布档 opening_sha256 与已核验固定摘要不符 (摘要不符)")
+        if not has_rms and expected_pin.rms_reference_audit != "table_only":
+            raise ValueError("table 来源发布档的固定摘要 rms_reference_audit 必须为 'table_only'")
+        if has_rms and expected_pin.rms_reference_audit == "table_only":
+            raise ValueError("包含 RMS 来源的发布档不能匹配 rms_reference_audit='table_only' 的固定摘要")
+        if not has_rms:
+            rms_audit = "table_only"
+            is_verified = True
+        elif expected_pin.rms_reference_audit == "source_verified":
+            rms_audit = "source_verified"
+            is_verified = True
+        else:
+            rms_audit = observed_rms_audit
+            is_verified = False
+            if require_verified:
+                raise ValueError(
+                    "该野生动物固定摘要的 RMS 引用仅经过自封报告核对 (report_only)，"
+                    "未独立核验原始 RMS 源文件，资格受限不能作为已核验发布档启用 (RMS 引用审核受限)"
+                )
     elif require_verified:
         raise ValueError(
             "未核验的野生动物发布档：当前规则没有已核验的固定摘要，候选版本不会静默启用 (未核验发布档)"
         )
 
-    bound_profile = deepcopy(wildlife_doc)
-    if is_verified:
-        bound_profile["provenance"]["release"] = dict(
-            schema=RELEASE_SCHEMA,
-            build=build,
-            release_sha256=release_sha,
-            wildlife_sha256=actual_wildlife_sha,
-            wildlife_file_sha256=file_hashes["wildlife.json"],
-            coverage_sha256=coverage_sha,
-            coverage_file_sha256=file_hashes["wildlife.coverage.json"],
-            summary_file_sha256=file_hashes["wildlife.summary.json"],
-            dat_sha256=meta["dat_sha256"],
-            source_sha256=meta["source_sha256"],
-            groups_sha256=groups_sha,
-            sources_sha256=sources_sha,
-            replaces_sha256=replaces_sha,
-            calibrated=False,
-            training_eligible=False,
-        )
-
-    return WildlifeRelease(
-        profile=bound_profile,
+    rel_obj = WildlifeRelease(
+        profile=deepcopy(wildlife_doc),
         build=build,
         rules_sha256=meta["rules_sha256"],
         release_sha256=release_sha,
@@ -1914,10 +2488,16 @@ def load_release(source, *, rules, pin=None, require_verified=True) -> WildlifeR
         sources_sha256=sources_sha,
         replaces_sha256=replaces_sha,
         verified=is_verified,
+        opening_sha256=cov_opening_sha,
+        rms_reference_audit=rms_audit,
+        rms_sources_verified=rms_checked,
         calibrated=False,
         training_eligible=False,
         summary=deepcopy(summary),
     )
+    if is_verified:
+        rel_obj.profile["provenance"]["release"] = _build_release_binding(rel_obj)
+    return rel_obj
 
 
 def resolve(source=None, *, rules=None, require_verified=False, allow_demo=True, root=None) -> ResolvedWildlife:
@@ -2047,20 +2627,12 @@ def load(source=None):
     return _strict_loads(path.read_text(encoding="utf8"), "wildlife profile")
 
 
-def opening(book, profile=None, *, rules=None, require_verified=False):
-    """A new opening with separate animals in place of the generic animal sites.
-
-    ``book`` is not modified. The result has its own digest, so no result, archive or
-    frozen opening can be mistaken for it. When derived from a verified versioned release,
-    the opening carries a deterministic ``provenance.opening`` derivation binding covering
-    the source book, release digests, harvest derivation, site replacement, and groups.
-    """
+def _derive_opening_core(book, profile, *, rules=None, attach_release=None, check_pin=True):
+    """Deterministic core derivation from ``(base_book, full_profile)``."""
     from .harvest import default_config
 
     if not isinstance(book, dict):
         raise ValueError("opening book must be an object")
-    resolved = resolve(profile, rules=rules, require_verified=require_verified, allow_demo=not require_verified)
-    profile = resolved.profile
     _keys(profile, _PROFILE_KEYS, "wildlife profile")
     systems = book.get("systems") or {}
     if "harvest" not in systems:
@@ -2072,7 +2644,9 @@ def opening(book, profile=None, *, rules=None, require_verified=False):
     systems = new["systems"]
     herd = systems.pop("livestock", None) or {}
     config = deepcopy({k: v for k, v in profile.items() if k not in ("sources", "replaces", "groups")})
-    if rules is not None:
+    if attach_release is not None:
+        config["provenance"]["release"] = deepcopy(attach_release)
+    if rules is not None and check_pin:
         verify_rules(config.get("provenance"), rules, base_config_digest=_base_config_digest(config))
     for row in config.get("species", {}).values():
         if isinstance(row, dict) and row.get("behavior") == "herd":
@@ -2115,9 +2689,12 @@ def opening(book, profile=None, *, rules=None, require_verified=False):
     systems["wildlife"] = config
     new["wildlife"] = {"groups": deepcopy(profile.get("groups", []))}
     _groups(new["wildlife"], species)
-    if resolved.verified:
-        rel = config["provenance"]["release"]
-        config["provenance"]["opening"] = dict(
+
+    ob_core = None
+    derived_sha = None
+    rel = config["provenance"].get("release")
+    if isinstance(rel, dict):
+        ob_core = dict(
             schema=OPENING_SCHEMA,
             rule=OPENING_RULE,
             base_opening_sha256=base_opening_sha,
@@ -2130,9 +2707,56 @@ def opening(book, profile=None, *, rules=None, require_verified=False):
             derived_sources=sorted(derived_sources),
             harvest_sha256=digest(systems["harvest"]),
             sites_sha256=_opening_sites_digest(new),
-            derived_opening_sha256=_derived_opening_digest(new),
         )
-        verify_opening(new, rules)
+        derived_sha = _derived_opening_digest(new, ob_core)
+    return new, ob_core, derived_sha
+
+
+def _pinned_derived_opening_digest(opening_book, release_obj: WildlifeRelease, *, rules) -> str:
+    """Compute the exact pinned ``derived_opening_sha256`` for ``(opening_book, release_obj)``."""
+    rel_binding = _build_release_binding(release_obj)
+    _, _, derived_sha = _derive_opening_core(
+        opening_book,
+        release_obj.profile,
+        rules=rules,
+        attach_release=rel_binding,
+        check_pin=False,
+    )
+    return derived_sha
+
+
+def opening(book, profile=None, *, rules=None, require_verified=False):
+    """A new opening with separate animals in place of the generic animal sites.
+
+    ``book`` is not modified. The result has its own digest, so no result, archive or
+    frozen opening can be mistaken for it. When derived from a verified versioned release,
+    ``provenance.opening.verified`` is ``True`` only when ``book`` and its deterministic
+    derivation match the independently pinned ``opening_sha256`` and
+    ``derived_opening_sha256``; different legitimate base openings remain usable with
+    ``provenance.opening.verified=False`` (separating release verification from opening
+    verification).
+    """
+    from . import converted
+
+    if not isinstance(book, dict):
+        raise ValueError("opening book must be an object")
+    resolved = resolve(profile, rules=rules, require_verified=require_verified, allow_demo=not require_verified)
+    new, ob_core, derived_sha = _derive_opening_core(book, resolved.profile, rules=rules, check_pin=True)
+    if resolved.verified:
+        pin = converted.wildlife_pin(rules.fingerprint)
+        is_pinned_opening = bool(
+            pin is not None
+            and pin.opening_sha256 is not None
+            and pin.derived_opening_sha256 is not None
+            and ob_core["base_opening_sha256"] == pin.opening_sha256
+            and derived_sha == pin.derived_opening_sha256
+        )
+        new["systems"]["wildlife"]["provenance"]["opening"] = dict(
+            **ob_core,
+            verified=is_pinned_opening,
+            derived_opening_sha256=derived_sha,
+        )
+        verify_opening(new, rules, base_opening=book)
     return new
 
 
@@ -2437,7 +3061,11 @@ def populate(w, cfg, homes, section, seed):
     if not isinstance(module, Wildlife):
         raise ValueError("opening wildlife requires the wildlife system")
     groups = _groups(section, module.species)
-    if module.verified or (isinstance(module.provenance, dict) and "release" in module.provenance):
+    if (
+        module.release_verified
+        or module.verified
+        or (isinstance(module.provenance, dict) and "release" in module.provenance)
+    ):
         verify_rules(
             module.provenance,
             w.rules,

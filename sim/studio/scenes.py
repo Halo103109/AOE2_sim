@@ -148,6 +148,8 @@ def wildlife_choice(pair: Converted):
     illus_info = dict(
         available=True,
         verified=False,
+        release_verified=False,
+        opening_verified=False,
         calibrated=False,
         training_eligible=False,
         label=illus_cfg["label"],
@@ -159,31 +161,58 @@ def wildlife_choice(pair: Converted):
         resolved = resolve_wildlife(pair, mode="converted")
         conv_book = wildlife_mod.opening(pair.options, resolved, rules=pair.rules)
         conv_cfg = conv_book["systems"]["wildlife"]
+        conv_ob = conv_cfg["provenance"].get("opening")
         rel = resolved.release
+        release_ver = bool(resolved.verified)
+        opening_ver = bool(release_ver and isinstance(conv_ob, dict) and conv_ob.get("verified") is True)
         conv_info = dict(
-            available=True,
-            verified=bool(resolved.verified),
+            available=opening_ver,
+            verified=opening_ver,
+            release_verified=release_ver,
+            opening_verified=opening_ver,
             calibrated=False,
             training_eligible=False,
-            reason="",
+            reason="" if opening_ver else "已核验野生动物发布档尚未绑定当前开局摘要，当前开局未核验",
             label=conv_cfg["label"],
             build=str(rel.build) if rel is not None else conv_cfg["provenance"].get("build", ""),
             rules_sha256=rel.rules_sha256 if rel is not None else conv_cfg["provenance"].get("rules_sha256", ""),
             release_sha256=rel.release_sha256 if rel is not None else "",
             wildlife_sha256=rel.wildlife_sha256 if rel is not None else "",
             coverage_sha256=rel.coverage_sha256 if rel is not None else "",
+            rms_reference_audit=(
+                rel.rms_reference_audit
+                if rel is not None
+                else conv_cfg["provenance"].get("release", {}).get("rms_reference_audit", "")
+            ),
             config=digest(conv_cfg),
             provenance=conv_cfg["provenance"],
         )
+        if opening_ver:
+            return dict(
+                available=True,
+                verified=True,
+                release_verified=True,
+                opening_verified=True,
+                calibrated=False,
+                training_eligible=False,
+                mode="converted",
+                label=conv_cfg["label"],
+                provenance=conv_cfg["provenance"],
+                config=digest(conv_cfg),
+                converted=conv_info,
+                illustrative=illus_info,
+            )
         return dict(
             available=True,
-            verified=bool(resolved.verified),
+            verified=False,
+            release_verified=False,
+            opening_verified=False,
             calibrated=False,
             training_eligible=False,
-            mode="converted",
-            label=conv_cfg["label"],
-            provenance=conv_cfg["provenance"],
-            config=digest(conv_cfg),
+            mode="illustrative",
+            label=illus_cfg["label"],
+            provenance=illus_cfg["provenance"],
+            config=digest(illus_cfg),
             converted=conv_info,
             illustrative=illus_info,
         )
@@ -191,6 +220,8 @@ def wildlife_choice(pair: Converted):
         conv_info = dict(
             available=False,
             verified=False,
+            release_verified=False,
+            opening_verified=False,
             calibrated=False,
             training_eligible=False,
             reason=str(exc)[:300],
@@ -202,6 +233,8 @@ def wildlife_choice(pair: Converted):
         return dict(
             available=False,
             verified=False,
+            release_verified=False,
+            opening_verified=False,
             calibrated=False,
             training_eligible=False,
             reason=str(exc)[:300],
@@ -211,6 +244,8 @@ def wildlife_choice(pair: Converted):
     return dict(
         available=True,
         verified=False,
+        release_verified=False,
+        opening_verified=False,
         calibrated=False,
         training_eligible=False,
         mode="illustrative",

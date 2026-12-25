@@ -158,6 +158,8 @@ def _restore(template, envelope, expected):
             require(
                 restored_w.config == fresh_w.config
                 and restored_w.provenance == fresh_w.provenance
+                and restored_w.release_verified == fresh_w.release_verified
+                and restored_w.opening_verified == fresh_w.opening_verified
                 and restored_w.verified == fresh_w.verified,
                 "snapshot wildlife configuration differs from template",
             )

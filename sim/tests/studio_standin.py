@@ -95,10 +95,13 @@ def write_wildlife_release(
     supplement_sha = sha256(supplement_tag.encode("utf8")).hexdigest()
     bindings_sha = sha256(bindings_tag.encode("utf8")).hexdigest()
     if opening_book is _DEFAULT_OPENING:
+        actual_opening_book = BOOK
         opening_sha = digest(BOOK)
     elif opening_book is None:
+        actual_opening_book = None
         opening_sha = None
     else:
+        actual_opening_book = opening_book
         opening_sha = digest(opening_book)
     wildlife_sha = digest(doc)
 
@@ -165,13 +168,14 @@ def write_wildlife_release(
         ]
         terrain_sha = sha256(f"standin:{terrain}".encode("utf8")).hexdigest()
         group_rows = []
+        src_file = f"standin_{terrain}.json"
         for idx, g in enumerate(t_groups):
             f_origins = {k: "direct_source" for k in ("species", "count", "distance", "spread")}
             for o in f_origins.values():
                 map_origins[o] += 1
             group_rows.append(dict(
                 group=deepcopy(g),
-                source_ref=f"standin:{terrain}#{idx}",
+                source_ref=f"table:{terrain}:{src_file}#{idx}",
                 source_sha256=terrain_sha,
                 field_origins=f_origins,
                 unmodeled_conditions=[],
@@ -179,7 +183,7 @@ def write_wildlife_release(
         maps_audit[terrain] = dict(
             terrain=terrain,
             source_kind="table",
-            source_name=f"standin_{terrain}.json",
+            source_name=src_file,
             source_sha256=terrain_sha,
             evidence=f"public-standin-table:{terrain}",
             groups=group_rows,
@@ -300,7 +304,13 @@ def write_wildlife_release(
     for name, raw in payload.items():
         (folder / name).write_bytes(raw)
 
-    pin = converted.pin_for_release(folder, rules_obj, relative_path=rel_sub, label=doc["label"])
+    pin = converted.pin_for_release(
+        folder,
+        rules_obj,
+        opening_book=actual_opening_book,
+        relative_path=rel_sub,
+        label=doc["label"],
+    )
     return folder, pin
 
 

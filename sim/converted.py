@@ -19,6 +19,9 @@ TITLES = {LIVE: "DAT 188329 · 联合转换档"}
 _HEX = frozenset("0123456789abcdef")
 
 
+RMS_AUDIT_MODES = ("table_only", "source_verified", "report_only")
+
+
 def _hex64(value):
     return type(value) is str and len(value) == 64 and all(c in _HEX for c in value)
 
@@ -44,6 +47,9 @@ class WildlifePin:
     groups_sha256: str
     sources_sha256: str
     replaces_sha256: str
+    opening_sha256: str | None = None
+    derived_opening_sha256: str | None = None
+    rms_reference_audit: str = "report_only"
     relative_path: str = ""
     label: str = ""
 
@@ -65,6 +71,19 @@ class WildlifePin:
         ):
             if not _hex64(getattr(self, field)):
                 raise ValueError(f"WildlifePin.{field} must be 64 lowercase hex chars")
+        if self.opening_sha256 is not None and not _hex64(self.opening_sha256):
+            raise ValueError("WildlifePin.opening_sha256 must be null or 64 lowercase hex chars")
+        if self.derived_opening_sha256 is not None:
+            if not _hex64(self.derived_opening_sha256):
+                raise ValueError("WildlifePin.derived_opening_sha256 must be null or 64 lowercase hex chars")
+            if self.opening_sha256 is None:
+                raise ValueError("WildlifePin.derived_opening_sha256 requires opening_sha256")
+            if self.derived_opening_sha256 == self.opening_sha256:
+                raise ValueError("WildlifePin.derived_opening_sha256 must differ from opening_sha256")
+        if self.rms_reference_audit not in RMS_AUDIT_MODES:
+            raise ValueError(f"WildlifePin.rms_reference_audit must be one of {RMS_AUDIT_MODES}")
+        if self.rms_reference_audit == "report_only" and self.derived_opening_sha256 is not None:
+            raise ValueError("WildlifePin with rms_reference_audit='report_only' cannot pin derived_opening_sha256")
         if type(self.build) is not int or self.build <= 0:
             raise ValueError("WildlifePin.build must be a positive integer")
         if type(self.relative_path) is not str:
@@ -132,14 +151,53 @@ def wildlife_pin(rules_sha256: str) -> WildlifePin | None:
     return pin
 
 
-def pin_for_release(folder, rules, *, relative_path: str = "", label: str = "") -> WildlifePin:
+def pin_for_release(
+    folder,
+    rules,
+    *,
+    opening_book=None,
+    rms_sources=None,
+    require_rms_source_check: bool = True,
+    relative_path: str = "",
+    label: str = "",
+) -> WildlifePin:
     """Inspect a valid converter release folder and derive its exact WildlifePin.
 
     Read-only helper for public stand-in tests and post-audit pinning. Never mutates
-    ``WILDLIFE_DIGESTS``.
+    ``WILDLIFE_DIGESTS``. Releases containing ``source_kind="rms"`` maps require
+    ``rms_sources`` by default (``require_rms_source_check=True``) so self-sealed JSON
+    reports cannot mask new-pin admission; passing ``require_rms_source_check=False``
+    produces an explicitly restricted ``rms_reference_audit="report_only"`` pin that
+    cannot be promoted to full verified status. Table-only releases need no
+    ``rms_sources`` (``rms_reference_audit="table_only"``). When ``opening_book`` is
+    supplied for a qualified release, pins both ``opening_sha256`` and the deterministic
+    ``derived_opening_sha256`` so runtime opening verification does not rely on
+    self-sealed opening digests.
     """
     from . import wildlife
-    rel = wildlife.load_release(folder, rules=rules, require_verified=False)
+    rel = wildlife.load_release(
+        folder,
+        rules=rules,
+        require_verified=False,
+        rms_sources=rms_sources,
+    )
+    if require_rms_source_check and rel.rms_reference_audit == "report_only":
+        raise ValueError(
+            "该野生动物发布档包含 RMS 地图来源，仅凭自封报告无法独立核验外部引用依赖；"
+            "请提供 rms_sources 核验原始 .rms 与引用文件，或显式设置 require_rms_source_check=False "
+            "生成受限的 report_only 固定摘要 (RMS 源未独立核验)"
+        )
+    opening_sha = rel.opening_sha256
+    derived_opening_sha = None
+    if opening_book is not None:
+        if not isinstance(opening_book, dict):
+            raise ValueError("opening_book must be a JSON object")
+        base_sha = digest(opening_book)
+        if opening_sha is not None and opening_sha != base_sha:
+            raise ValueError("opening_book 摘要与 wildlife.coverage.json 的 opening_sha256 不符 (摘要不符)")
+        opening_sha = base_sha
+        if rel.rms_reference_audit != "report_only":
+            derived_opening_sha = wildlife._pinned_derived_opening_digest(opening_book, rel, rules=rules)
     return WildlifePin(
         rules_sha256=rel.rules_sha256,
         build=rel.build,
@@ -155,6 +213,9 @@ def pin_for_release(folder, rules, *, relative_path: str = "", label: str = "") 
         groups_sha256=rel.groups_sha256,
         sources_sha256=rel.sources_sha256,
         replaces_sha256=rel.replaces_sha256,
+        opening_sha256=opening_sha,
+        derived_opening_sha256=derived_opening_sha,
+        rms_reference_audit=rel.rms_reference_audit,
         relative_path=relative_path,
         label=label or rel.profile["label"],
     )

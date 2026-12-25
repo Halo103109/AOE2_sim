@@ -102,12 +102,17 @@ Studio 在「常规对局」勾选「野生动物」后可按挂载状态选择�
 | --- | --- | --- |
 | `release.json` | `ab.release.wildlife.v1` | 精确字段集合、正整数 `build`、`calibrated=false`、`training_eligible=false`、64 位小写十六进制 `rules_sha256`/`source_sha256`/`dat_sha256`/`wildlife_sha256`，以及 `files` 中其余 3 个文件的原始字节 SHA-256 精确匹配磁盘字节 |
 | `wildlife.json` | `sim.wildlife.v1` | 完整 8 字段、`provenance.kind="converted"`、`provenance.build=str(build)`、`provenance.rules_sha256 == release.rules_sha256 == Rules.fingerprint`、不得预填 `provenance.release`/`provenance.opening`、`sim.rules.digest(wildlife.json) == release.wildlife_sha256`、`sources`/`replaces`/非空 `groups` 与绑定规则一致 |
-| `wildlife.coverage.json` | `ab.wildlife.coverage.v1` | 精确字段集合、`build` 一致、`publishable=true`、`version_matched=true`、`calibrated=false`、`training_eligible=false`、`meaning` 枚举精确匹配、`blockers=[]`、`missing_terrains=[]`、**必需** `supplement_rules_binding` 且 `status="matched"`/`matched=true` 与双边 `rules_sha256` 一致、`required_terrains` 中每个地形均在 `maps` 中有合法 `rms`/`table` 证据且无错误/未知来源，物种/猎手/地形生成组与 `wildlife.json` 严格交叉一致 |
-| `wildlife.summary.json` | `ab.wildlife.summary.v1` | 从 `wildlife.coverage.json` 按确定性汇总规则完整重算并逐字段严格类型相等（包含 `coverage_sha256`、物种计数、来源统计、地图汇总、`covered_terrains`、`blocker_count=0`、`sim_verification` 与资格标记） |
+| `wildlife.coverage.json` | `ab.wildlife.coverage.v1` | 精确字段集合、`build` 一致、`publishable=true`、`version_matched=true`、`calibrated=false`、`training_eligible=false`、`meaning` 枚举精确匹配、`blockers=[]`、`missing_terrains=[]`、**必需** `supplement_rules_binding` 且 `status="matched"`/`matched=true` 与双边 `rules_sha256` 一致、`required_terrains` 中每个地形均在 `maps` 中有合法 `rms`/`table` 证据且无错误/未知来源；`source_kind="rms"` **必须**给出完整的 `file_digests`、`resolved_includes`（逐项核验 `directive`/`target`/`resolved`/`sha256` 及可选 `drs_id` 与 `file_digests` 的双向完全对应）、`resolved_defines`、`blockers=[]` 与匹配 `source_sha256`/`source_ref` 的组审计；`source_kind="table"` 须给出 `evidence` 且不得混入 RMS 引用字段；物种/猎手/地形生成组与 `wildlife.json` 严格交叉一致 |
+| `wildlife.summary.json` | `ab.wildlife.summary.v1` | 从 `wildlife.coverage.json` 按确定性汇总规则完整重算并逐字段严格类型相等（包含 `coverage_sha256`、物种计数、来源统计、地图汇总、`covered_terrains`、`resolved_include_files`、`blocker_count=0`、`sim_verification` 与资格标记） |
 
-只有上述全部校验通过 **且** 全部摘要（`rules_sha256`、`build`、`release_sha256`、三个文件原始字节 SHA-256、完整配置 `wildlife_sha256`、`groups_sha256`、`sources_sha256`、`replaces_sha256`、`coverage_sha256`、`dat_sha256`、`source_sha256` 与运行时参数摘要 `config_sha256`）精确匹配 `WILDLIFE_DIGESTS[rules.fingerprint]` 时，报告和界面才标记 `verified=true`；即便已核验，`calibrated` 与 `training_eligible` 仍固定为 `false`。仅改动已解析配置的 `groups`（含清空）、`sources` 或 `replaces` 一律拒绝，不能保留原 `verified` 状态。
+只有上述全部校验通过 **且** 全部摘要（`rules_sha256`、`build`、`release_sha256`、三个文件原始字节 SHA-256、完整配置 `wildlife_sha256`、`groups_sha256`、`sources_sha256`、`replaces_sha256`、`coverage_sha256`、`dat_sha256`、`source_sha256` 与运行时参数摘要 `config_sha256`）精确匹配 `WILDLIFE_DIGESTS[rules.fingerprint]` 时，发布档本身才标记为已核验（`release_verified=true`）；即便已核验，`calibrated` 与 `training_eligible` 仍固定为 `false`。仅改动已解析配置的 `groups`（含清空）、`sources` 或 `replaces` 一律拒绝，不能保留原核验状态。
 
-经 `wildlife.opening(book, release, rules=rules)` 派生已核验开局时，内核在 `systems.wildlife.provenance.opening`（`sim.wildlife.opening.v1`）中绑定基础开局摘要、完整发布摘要、`groups`/`sources`/`replaces` 摘要与确定性派生结果（`systems.harvest`、替换后的站点列表与完整派生开局摘要）。在直接 API、CLI、查看器、预检、批处理、Session 保存/恢复/分支、PER 状态快照与 Studio 恢复点加载时均会重新核验 `provenance.release`、`provenance.opening` 与完整派生规则；直接修改派生 `book` 的 `wildlife.groups`、采集来源或站点，或篡改存档/恢复点均会失败关闭，不会将新内容认作原已核验版本。未启用或演示/未核验开局不写入上述字段，保持原有摘要与校验和不变。
+对包含 `source_kind="rms"` 的发布档，仅检查发布目录本身（未提供原始 `.rms`/include 源文件）时，`WildlifeRelease.rms_reference_audit` 明确标为 `"report_only"`（`rms_sources_verified=false`），不会声称已从源脚本独立核验全部外部依赖；新 pin 准入入口 `converted.pin_for_release(...)` 默认要求 `require_rms_source_check=True`，拒绝仅凭自封报告签发新的 RMS 固定摘要。在 `load_release(..., rms_sources=...)` 或 `converted.pin_for_release(..., rms_sources=...)` 提供原始 `.rms` 与 `includes_dir` 后，内核会对源脚本及递归 `#include`/`#include_drs` 文件重算摘要并与 `file_digests`/`resolved_includes` 精确比对，生成 `rms_reference_audit="source_verified"` 的 `WildlifePin`（运行时加载该固定摘要无需携带私有 `.rms` 源文件）。显式传入 `require_rms_source_check=False`（或手工构造省略该字段的 `WildlifePin`）仅能产出受限的 `rms_reference_audit="report_only"` 固定摘要，既不能固定 `derived_opening_sha256`，也不能通过 `require_verified=True` 晋升为完整已核验状态。缺失 `resolved_includes` 或 `file_digests` 的 RMS 证据一律拒绝，不会默认完整。无引用的合法 RMS（`resolved_includes=[]` 且 `file_digests={source_name: source_sha256}`）在提供源脚本后通过 `source_verified`，合法 `table` 来源无需 `rms_sources` 直接通过 `rms_reference_audit="table_only"`。
+
+经 `wildlife.opening(book, release, rules=rules)` 派生开局时，内核严格区分 **发布档核验（`release_verified`）** 与 **当前开局核验（`opening_verified`）**，不得混用：
+
+- 只有当 `WildlifePin` 独立固定了经审核的 `opening_sha256` 与确定性 `derived_opening_sha256`（由 `converted.pin_for_release(..., opening_book=...)` 离线计算写入固定表），且当前开局与之精确匹配时，`provenance.opening.verified`、`opening_verified` 与总标志 `verified` 才为 `true`。任何自封重签（例如追加 canonical boar 站点、修改采集倍率、增删资源点、将 `base_opening_sha256` 置零或修改 `derived_sources` 后重算 `harvest_sha256`/`sites_sha256`/`derived_opening_sha256`）均无法通过 `verify_opening`、`match.setup`、`preflight`、`batch`、CLI、`Session`、`host_snapshot` 或 Studio 核验。
+- 对其他合法基础开局执行 `wildlife.opening(other_book, release, rules=rules)` 仍保留可用性，但 `provenance.opening.verified`、`opening_verified` 与 `verified` 固定为 `false`，仅 `release_verified` 为 `true`；持有独立原始开局时可调用 `wildlife.verify_opening(derived_book, rules, base_opening=other_book)` 重新执行确定性转换并逐字段核对。直接构造 `World` 或 `scenario.reset` 均不能绕过 `match.setup` 声称发布档绑定。未启用或演示/未核验开局不写入上述字段，保持原有摘要与校验和不变。
 
 ### 公开替身支持
 
@@ -117,7 +122,7 @@ Studio 在「常规对局」勾选「野生动物」后可按挂载状态选择�
 
 1. 在本机合法环境运行 `AOE2_BOT` 转换器生成完整的写一次版本目录 `releases/<Build>/wildlife-<rules_sha前12位>/`（不得覆盖 `live-v1/`）。
 2. 独立审阅 `wildlife.coverage.json`、`wildlife.summary.json` 并执行短局与长局实机核对。
-3. 核对确认后，使用 `sim.converted.pin_for_release(folder, rules, relative_path=...)` 计算真实 `WildlifePin` 登记到 `sim/converted.py` 的 `WILDLIFE_DIGESTS`，并补充对照记录。
+3. 核对确认后，使用 `sim.converted.pin_for_release(folder, rules, opening_book=..., rms_sources=..., relative_path=...)` 计算真实 `WildlifePin`（默认 `require_rms_source_check=True`）登记到 `sim/converted.py` 的 `WILDLIFE_DIGESTS`，并补充对照记录。
 
 ## 已知近似和未实现
 

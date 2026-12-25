@@ -115,6 +115,8 @@ def restore(point, battle):
             require(
                 restored_w.config == fresh_w.config
                 and restored_w.provenance == fresh_w.provenance
+                and restored_w.release_verified == fresh_w.release_verified
+                and restored_w.opening_verified == fresh_w.opening_verified
                 and restored_w.verified == fresh_w.verified,
                 "恢复点的野生动物配置与当前开局绑定不符",
             )
