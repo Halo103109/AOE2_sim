@@ -19,7 +19,7 @@ from sim.tests import studio_standin as standin
 from sim.tests.studio_roster import CEASE, LEG, SCENES, STILL, Script, roster
 
 ROOT = Path(__file__).resolve().parents[2]
-TICKS = dict(parade=40, fight=60, economy=240, service=100, pace=40)
+TICKS = dict(parade=40, fight=60, economy=240, service=100, pace=40, recall=60)
 CONTACT = {"id", "owner", "kind", "pos", "hp", "size", "group", "finished"}
 
 
