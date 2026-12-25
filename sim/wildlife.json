@@ -1,0 +1,33 @@
+{
+  "schema": "sim.wildlife.v1",
+  "label": "research-wildlife-1 (illustrative, uncalibrated)",
+  "provenance": {
+    "kind": "illustrative",
+    "note": "公开演示参数，不是原版数值。真实物种参数须由本机转换资料提供。"
+  },
+  "hunters": {"villager": {"range": 3}},
+  "species": {
+    "sheep": {"behavior": "herd", "food": 120, "speed": 0.7, "capture_radius": 4},
+    "goat": {"as": "sheep"},
+    "turkey": {"as": "sheep"},
+    "deer": {"behavior": "prey", "food": 150, "hp": 6, "speed": 1.2, "flee_distance": 3},
+    "boar": {"behavior": "defensive", "food": 300, "hp": 60, "speed": 0.9, "attack": 6, "reload": 2,
+             "reach": 0.6, "leash": 12},
+    "javelina": {"as": "boar"},
+    "wolf": {"behavior": "predator", "hp": 20, "speed": 1.0, "attack": 3, "reload": 2, "reach": 0.5,
+             "leash": 8, "sight": 5},
+    "jaguar": {"as": "wolf"}
+  },
+  "sources": {"sheep": "herd", "deer": "hunt", "boar": "hunt"},
+  "replaces": ["herd", "hunt"],
+  "groups": [
+    {"species": ["sheep", "goat", "turkey"], "count": 4, "distance": [4, 5], "spread": 1.5},
+    {"species": ["sheep", "goat", "turkey"], "count": 2, "distance": [10, 14], "spread": 1, "terrains": ["open", "coast"]},
+    {"species": ["sheep", "goat", "turkey"], "count": 2, "distance": [7, 9], "spread": 1, "terrains": ["islands"]},
+    {"species": "deer", "count": 4, "distance": [11, 16], "spread": 2, "terrains": ["open", "coast"]},
+    {"species": "deer", "count": 3, "distance": [7, 10], "spread": 2, "terrains": ["islands"]},
+    {"species": ["boar", "javelina"], "count": 1, "distance": [10, 14], "spread": 0, "terrains": ["open", "coast"]},
+    {"species": ["boar", "javelina"], "count": 1, "distance": [10, 14], "spread": 0, "terrains": ["open"]},
+    {"species": ["wolf", "jaguar"], "count": 2, "distance": [16, 21], "spread": 2, "terrains": ["open"]}
+  ]
+}

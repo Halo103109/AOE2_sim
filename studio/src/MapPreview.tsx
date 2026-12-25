@@ -1,9 +1,10 @@
 import React,{useEffect,useRef,useState} from 'react'
+import {drawBeast} from './art/animals'
 import type {Point,Setup} from './model'
 
 type Terrain = {
   rules:string; rows:string[]; forest:Point[]
-  resources:[string,Point][]; spawns:[string,Point][]
+  resources:[string,Point][]; spawns:[string,Point][]; wildlife?:[string,string,Point][]
 }
 const minerals:Record<string,string>={wood:'#31573b',gold:'#f4c855',stone:'#d6d3bb',food:'#d87a49'}
 
@@ -39,6 +40,7 @@ export function MapPreview({cfg,rules}:{cfg:Setup;rules:string}){
       c.fillStyle=minerals[kind]||'#c9d6d7'
       c.beginPath();c.arc(a*x,b*y,3.4,0,Math.PI*2);c.fill()
     }
+    for(const [species,,[a,b]] of land.wildlife||[])drawBeast(c,species,a*x,b*y,13)
     for(const [owner,[a,b]] of land.spawns){
       const id=Number(owner),color=cfg.seats[id-1].color
       const size=land.spawns.length>16?9:land.spawns.length>8?13:17

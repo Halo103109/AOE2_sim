@@ -42,13 +42,42 @@ class Livestock:
         if kind != "food" or medium != "land" or farm or blocks:
             raise ValueError("livestock needs a nonblocking land food source")
 
-    def register(self, uid):
+    def tracks(self, source):
+        """Whether a new site of this harvest source is an animal of this module."""
+        return source == self.source
+
+    def register(self, uid, source):
         self.animals[uid] = Animal()
+
+    def reach(self, uid):
+        """Capture distance, or None for an animal that nobody can own."""
+        return self.radius
+
+    def pace(self, uid):
+        """Walking speed of one animal."""
+        return self.speed
+
+    def holds(self, uid):
+        """Whether the animal still has to be killed before its food can be collected."""
+        return False
+
+    def ready_in(self, w, unit):
+        """Ticks until a hunting unit strikes again, 0 if it is not between two strikes."""
+        return 0
+
+    def view(self, cls):
+        """Observation schema of a seat, given the one for plain livestock."""
+        return cls
+
+    def fields(self, w, owner):
+        """What this module adds to a seat's observation."""
+        return {"livestock": self.public(w, owner)}
 
     def capture(self, w):
         """Keep a nearby owner. On an exact tie do not pick by slot number."""
         for uid, animal in self.animals.items():
-            if not animal.live:
+            radius = self.reach(uid)
+            if not animal.live or radius is None:
                 continue
             node = w.nodes[uid]
             nearby = {}
@@ -56,8 +85,8 @@ class Livestock:
                 if unit.inside or unit.builders_needed or w.players[unit.owner].defeated:
                     continue
                 distance = dist(unit.pos, node.pos)
-                if distance <= self.radius and distance <= w.spec(unit).sight:
-                    nearby[unit.owner] = min(distance, nearby.get(unit.owner, self.radius))
+                if distance <= radius and distance <= w.spec(unit).sight:
+                    nearby[unit.owner] = min(distance, nearby.get(unit.owner, radius))
             old = animal.keeper
             if old in nearby:
                 continue
@@ -80,7 +109,7 @@ class Livestock:
         rows = []
         for i, (uid, entry) in enumerate(w.players[owner].resources.items(), 1):
             a = self.animals.get(uid)
-            if a and entry[-1] == w.tick and entry[3] > 0:
+            if a and self.reach(uid) is not None and entry[-1] == w.tick and entry[3] > 0:
                 rows.append((-i, a.keeper, a.live, a.destination if owner == a.keeper else None))
         return tuple(rows)
 
@@ -126,7 +155,12 @@ class Livestock:
                 radius = 0 if grid.allows(end, "land") else 3
                 facing = w.players[animal.keeper].slot.facing or 1
                 animal.path = tuple(grid.route(node.pos, end, "land", radius, facing))
-        remaining = self.speed / w.hz
+        self._walk(w, node, animal, physical, self.pace(node.id))
+
+    @staticmethod
+    def _walk(w, node, animal, physical, speed):
+        """One tick along the planned path, never through a cell that is closed by now."""
+        remaining = speed / w.hz
         while animal.path and remaining > 1e-10:
             step = animal.path[0]
             gap = dist(node.pos, step)

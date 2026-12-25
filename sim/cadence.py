@@ -39,6 +39,7 @@ SYSTEM_MODULE_VERBS = {
     "battlefield": frozenset((HEAL,)),
     "harvest": frozenset(),
     "livestock": frozenset(),
+    "wildlife": frozenset(),
     "arrival": frozenset(),
     "navigation": frozenset(),
     "incoming": frozenset(),

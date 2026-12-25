@@ -1024,6 +1024,9 @@ class Harvest:
         entry = self._nodes.get(node.id)
         if entry is None:
             return base
+        animals = getattr(w, "livestock", None)
+        if animals and animals.holds(node.id):
+            return 0            # nothing to collect, prepare or spoil before the kill
         spec = self.sources[entry.source]
         if entry.tick_work_tick != w.tick:
             entry.tick_work_tick = w.tick

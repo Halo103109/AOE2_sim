@@ -323,7 +323,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
           <Board rows={meta?.rows||cfg.rows} seed={cfg.seed} types={types} colors={colors} frame={frame} selection={selection} select={setKeys}
             brush={allowed?brush:null} mark={mark} interactive={allowed} inEditor={isDraft} count={count} owner={owner}
             cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} exact={replaying} seen={seen} clock={line.clock} speed={pace} hz={hz}
-            fog={!!live?.seat} label={title} status={badge} resetId={meta?.run?.id||meta?.initial||'draft'} follow={follow}
+            fog={!!live?.seat} names={names} label={title} status={badge} resetId={meta?.run?.id||meta?.initial||'draft'} follow={follow}
             undo={past.current.length?()=>historyMove():undefined} redo={future.current.length?()=>historyMove(true):undefined}/>
           {state?.error?<div className="errorBar"><CircleAlert/>{state.error}</div>:result&&(record||line.live)?<div className="resultBar"><Flag/>{resultText}<button onClick={()=>show('stats')}>查看统计 <ChevronRight/></button></div>:null}
           <div className="sceneFoot">

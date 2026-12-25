@@ -44,7 +44,9 @@ class Battle:
         return bool(self.world.outcome or self.error)
 
     def info(self):
-        return dict(config=self.s.source, rows=list(self.world.grid.rows), hz=self.world.hz,
+        beasts = self.world.systems.wildlife if self.world.systems else None
+        return dict(**({"wildlife": beasts.card()} if beasts else {}),
+                    config=self.s.source, rows=list(self.world.grid.rows), hz=self.world.hz,
                     limit=self.world.limit, initial=self._initial, run=self.run, periods=self.s.periods,
                     scripts=self.s.scripts, rules=self.world.rules.fingerprint,
                     provenance=TITLES[self.world.rules.fingerprint],

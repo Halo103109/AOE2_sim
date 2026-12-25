@@ -8,7 +8,7 @@ from math import ceil, isfinite, sin, tau
 import re
 
 from .. import armies, match
-from ..converted import Converted, verified
+from ..converted import Converted, verified, wildlife_opening
 from ..session import Limits
 
 # Only the decision interval changes for built-in economy governors.
@@ -154,7 +154,7 @@ def extent(cfg, book):
 
 def build(config, profile: Converted, *, scripts=None, preview=False):
     """Create a complete candidate before replacing the current local battle."""
-    fields(config, "version mode seed reverse limit_s seats rows units victory terrain spacing cap stock")
+    fields(config, "version mode seed reverse limit_s seats rows units victory terrain spacing cap stock wildlife")
     cfg = deepcopy(config)
     integer(cfg.get("version", 1), 1, 1, "版本")
     mode = choice(cfg.get("mode"), ("match", "arena"), "模式")
@@ -172,6 +172,10 @@ def build(config, profile: Converted, *, scripts=None, preview=False):
         if preview:
             raise ValueError("只能预览常规对局地图")
         return _arena(cfg, seats, rules, seed, reverse, duration, profile.options)
+    if type(cfg.get("wildlife", False)) is not bool:
+        raise ValueError("野生动物选项无效")
+    if cfg.get("wildlife"):
+        book = wildlife_opening(profile)
     if cfg.get("victory", "conquest") != "conquest":
         raise ValueError("常规对局使用征服胜利")
     terrain = choice(cfg.get("terrain", "open"), match.TERRAINS, "地图")
@@ -198,7 +202,9 @@ def build(config, profile: Converted, *, scripts=None, preview=False):
         from ..viewer import frame
         view = frame(world, None)["views"]["ref"]
         return dict(rows=list(world.grid.rows), forest=view.get("forest", []),
-                    resources=[(n["kind"], n["pos"]) for n in view["nodes"]],
+                    resources=[(n["kind"], n["pos"]) for n in view["nodes"] if "species" not in n],
+                    **({"wildlife": [(a["species"], a["behavior"], a["pos"]) for a in view["wildlife"]]}
+                       if "wildlife" in view else {}),
                     civs=[world.players[k].slot.civ for k in sorted(world.players)],
                     spawns=[(u["owner"], u["pos"]) for u in view["units"] if u["kind"] == book["base"]],
                     rules=rules.fingerprint)

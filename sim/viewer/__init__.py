@@ -104,13 +104,31 @@ def _resources(items):
     # Internal resource IDs can encode creation order and farm owners. Use visible geometry only.
     result = []
     occurrences = Counter()
-    for kind, pos, amount in items:
+    for kind, pos, amount, *species in items:
         if amount <= 0:
             continue
         x, y = _point(pos)
         stem = f'n:{kind}:{x}:{y}'
         occurrences[stem] += 1
-        result.append(dict(id=stem+':'+str(occurrences[stem]), kind=kind, pos=[x, y], amount=amount))
+        result.append(dict(id=stem+':'+str(occurrences[stem]), kind=kind, pos=[x, y], amount=amount,
+                           **(dict(species=species[0]) if species and species[0] else {})))
+    return result
+
+
+def _animals(rows):
+    """Animal rows of ``sim.wildlife``: seat rows for a seat, all of them for the referee."""
+    result = []
+    for key, food, (_, species, behavior, act, pos, hp, full, keeper) in rows:
+        item = dict(species=species, behavior=behavior, act=act, pos=_point(pos))
+        if key:
+            item['id'] = key
+        if full:
+            item.update(hp=hp, maxHp=full)
+        if food:
+            item['food'] = food
+        if keeper:
+            item['owner'] = str(keeper)
+        result.append(item)
     return result
 
 
@@ -122,8 +140,14 @@ def frame(world, seat=None):
     """All views for a local referee, or a single projection with no referee payload."""
     perspectives = {}
     if seat is None:
+        beasts = getattr(getattr(world, 'systems', None), 'wildlife', None)
         referee = dict(units=[], stats=[], nodes=_resources(
-            (n.kind, n.pos, n.amount) for n in world.nodes.values()))
+            (n.kind, n.pos, n.amount, *((beasts.animals[n.id].species,)
+             if beasts and n.id in beasts.animals else ())) for n in world.nodes.values()))
+        if beasts:
+            referee['wildlife'] = _animals(
+                (f'a{-uid}' if uid else '', world.nodes[uid].amount if uid else 0, row)
+                for uid, row in beasts.referee(world))
         perspectives['ref'] = referee
         modules = getattr(world, 'systems', None)
         if modules and getattr(modules, 'projectiles', None):
@@ -149,9 +173,16 @@ def frame(world, seat=None):
             referee['stats'].append(stats)
         # Contact.id is a per-view handle. Never index world.units using a contact ID.
         contacts = [_piece(c, c.owner, f'c{c.id}', world.rules.types[c.kind]) for c in view.visible]
-        nodes = _resources((kind, pos, count) for _, kind, pos, count, _, tick in view.resources
-                           if tick == view.tick)
+        # Only worlds with separate animals have these rows, and only for animals in sight.
+        beasts = getattr(view, 'wildlife', None)
+        species = {row[0]: row[1] for row in beasts or () if row[0]}
+        nodes = _resources((kind, pos, count, species.get(key))
+                           for key, kind, pos, count, _, tick in view.resources if tick == view.tick)
         entry = dict(units=mine+contacts, stats=[stats], nodes=nodes)
+        if beasts is not None:
+            food = {row[0]: row[3] for row in view.resources}
+            entry['wildlife'] = _animals((f'a{-row[0]}' if row[0] else '', food.get(row[0], 0), row)
+                                         for row in beasts)
         # The frozen campaign runner predates dynamic trees.
         if forest := getattr(world.routes[owner], 'forest', None):
             entry['forest'] = _forest(forest)

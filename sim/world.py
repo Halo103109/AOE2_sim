@@ -223,7 +223,7 @@ class World:
             if harvest is None:
                 raise ValueError("a resource source needs the harvest system")
             harvest.check(source, kind, medium)
-        animal = self.livestock and source == self.livestock.source
+        animal = self.livestock and self.livestock.tracks(source)
         if animal:
             self.livestock.check(kind, medium, farm, blocks)
         node = self.nodes[uid] = Node(uid, kind, tuple(pos), amount, medium, farm)
@@ -234,7 +234,7 @@ class World:
                 del self.nodes[uid]
                 raise
         if animal:
-            self.livestock.register(uid)
+            self.livestock.register(uid, source)
         if not farm:
             self._next_node += 1
         else:
@@ -471,12 +471,13 @@ class World:
             if self.livestock:
                 cls = (LivestockReactionView if "warnings" in extra else
                        LivestockThreatView if alerts else LivestockIncomingView)
-                return cls(**base, **extra, incoming=launches, livestock=self.livestock.public(self, owner))
+                return self.livestock.view(cls)(**base, **extra, incoming=launches,
+                                                **self.livestock.fields(self, owner))
             cls = (ReactionView if "warnings" in extra else
                    ThreatView if alerts else IncomingView)
             return cls(**base, **extra, incoming=launches)
         if self.livestock:
-            return LivestockView(**base, **extra, livestock=self.livestock.public(self, owner))
+            return self.livestock.view(LivestockView)(**base, **extra, **self.livestock.fields(self, owner))
         return SystemsView(**base, **extra)
 
     def _install(self, owner, order):

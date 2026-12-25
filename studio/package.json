@@ -6,7 +6,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "npm run check && node build.mjs",
-    "test": "node --test tests/model.test.mjs tests/imports.test.mjs tests/combat.test.mjs tests/playback.test.mjs tests/activity.test.mjs",
+    "test": "node --test tests/model.test.mjs tests/imports.test.mjs tests/combat.test.mjs tests/playback.test.mjs tests/activity.test.mjs tests/animals.test.mjs",
     "test:e2e": "node tests/browser.mjs",
     "test:imports": "node tests/imports.browser.mjs",
     "test:e2e:combat": "node tests/combat.browser.mjs",

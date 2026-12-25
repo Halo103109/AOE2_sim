@@ -83,6 +83,8 @@ def witness(world, tracks):
 
     def event(original):
         def listen(kind, actor, **data):
+            if kind == "hunt_strike":
+                did(actor, "hunt", data["pos"], "food")
             if kind == "fire":
                 target = w.units.get(data["target"])
                 did(actor, "strike", data["aim"], target.kind if target else None)
@@ -235,6 +237,8 @@ def _row(w, p, u, track):
     if "act" not in out:
         # Nothing was executed: tell a unit without a task from one that is held up.
         out["act"] = "wait" if u.queue or u.order.verb not in ("idle", "guard") else "idle"
+        if w.livestock and u.order.verb == "gather" and w.livestock.ready_in(w, u):
+            out.update(act="reload", on="food")     # between two strikes at a living animal
     if out["act"] in ("idle", "wait"):
         foe = w.units.get(u.aiming) if u.aiming in p.visible else None
         if foe is not None and not foe.inside:

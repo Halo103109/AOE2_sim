@@ -11,7 +11,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from ..converted import verified, TITLES, load_index, BOOK, WEAPONS
+from ..converted import verified, wildlife_opening, TITLES, load_index, BOOK, WEAPONS
 from .archive import Store, encoded
 from .catalog import catalog, local_names
 from .imports import MAX_HEAD, MAX_UPLOAD, Conflict
@@ -126,6 +126,15 @@ def script_rows(scripts, rules):
                  playable=ai.choices(rules)) for k, ai in scripts.items()]
 
 
+def wildlife_choice(pair):
+    """Whether separate animals can be chosen, and where their numbers come from."""
+    try:
+        config = wildlife_opening(pair)["systems"]["wildlife"]
+    except (OSError, ValueError) as exc:
+        return dict(available=False, reason=str(exc)[:300])
+    return dict(available=True, label=config["label"], provenance=config["provenance"])
+
+
 def metadata_for(mode, pair, scripts):
     rules = pair.rules
     verified(mode, rules, pair.options)
@@ -144,6 +153,8 @@ def metadata_for(mode, pair, scripts):
                 provenance=TITLES[rules.fingerprint],
                 levels=[dict(kind=k, label=name, seconds=t) for k, (name, t) in DIFFICULTIES.items()],
                 scripts=script_rows(scripts, rules))
+    if mode == "match":
+        info["wildlife"] = wildlife_choice(pair)
     return info
 
 

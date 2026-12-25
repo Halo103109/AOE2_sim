@@ -19,6 +19,7 @@
 | 使用方式 | 入口 |
 |---|---|
 | 完整开局、资源消耗、施工、科研、组队和终局 | [常规对局](#常规对局)和[综合开局](combined.json) |
+| 羊、鹿、野猪、狼等独立动物（可选） | [野生动物](wildlife.md) |
 | 两军对战或任意人数、队伍、编成和初始阵地 | [竞技场](arena.py)、[多方战斗](armies.md)、[编队](formations.md) |
 | 墙、前置城镇中心、固定地形和指定命令 | [攻城案例](breach.md)、[自定义场景](scenario.py) |
 | 多人输入、席位交接、分支与故障复现 | [会话](session/README.md)、[逐席导出](perspectives.md)、[比较存档](reproduce.md) |
@@ -47,6 +48,8 @@ py -3.11 -E -S -B -m sim match --rules sim/standard.json --openings sim/combined
 ```
 
 `site_sources` 依次对应 `sites` 中的资源点，`landscape_sources` 把生成的资源类型映射到来源。森林通过 `World.resource("wood", pos, amount, blocks=True)` 注册。砍完后物理障碍立即消失，其他席位要重新侦察才知道通道已打开。城门依通行权和锁定状态分别处理路径和碰撞。
+
+加 `--wildlife` 可把通用动物食物点换成可驯养、可狩猎和有攻击性的[独立动物](wildlife.md)。自带参数是公开演示值，不是原版数值。
 
 手写场景可用 `map: {"rows": [...], "heights": [[...]]}` 设地势。初始命令用标签引用本方实体、已知资源和可见目标，解析时按本席观察换算。外交、贡品、遗物和队列序号使用对应的数字标识。示例见[初始命令测试](tests/test_scene_inputs.py)。
 

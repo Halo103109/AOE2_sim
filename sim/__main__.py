@@ -54,6 +54,9 @@ def parser():
     game.add_argument("--spacing", type=int, default=36)
     game.add_argument("--rotation", type=int, default=0, help="cyclically move seats along the map")
     game.add_argument("--reverse", action="store_true", help="mirror initial map and armies")
+    game.add_argument("--wildlife", nargs="?", const="", metavar="PROFILE",
+                      help="replace generic animal sites by separate animals, from a sim.wildlife.v1 "
+                           "file or the bundled demonstration values")
     for cmd in (arena, game):
         cmd.add_argument("--systems", type=Path, help="JSON mapping of optional sim.systems modules")
     for cmd in (catalog, arena, scenario, game):
@@ -99,6 +102,9 @@ def execute(args):
         book = system_options.merge_openings(
             args.openings, system_options.load(getattr(args, "systems", None))
         )
+        if args.wildlife is not None:
+            from . import wildlife
+            book = wildlife.opening(match.openings(book), args.wildlife or None)
         return match.play(
             config,
             seed=args.seed,
