@@ -9,9 +9,10 @@ import {Palette, draftFrame} from './Palette'
 import {Lobby,Modal,ArmySettings,FieldSettings,Pick} from './forms'
 import {Rail,SeatStats} from './Rail'
 import Trends from './Trends'
+import {Scripts} from './Scripts'
 import './theme.css'
 
-type Dialog='army'|'field'|'stats'|'files'|'examples'|'replays'|'help'|'clear'|null
+type Dialog='army'|'field'|'stats'|'files'|'examples'|'replays'|'help'|'clear'|'scripts'|null
 const examples=[
   ['pass','塔前交锋','弩兵、骑士和冲车迎战长枪兵、掷矛手与箭塔',Castle],
   ['duel','远程对射','32 名步弓手迎战 32 名掷矛手',Crosshair],
@@ -279,7 +280,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         {editing&&<button className="primary launch" disabled={busy||!ready} onClick={()=>void begin()}><Play fill="currentColor"/>{busy?'正在加载…':'开始演练'}</button>}
       </div>
     </header>
-    {standard&&editing?<Lobby cfg={lobby} catalog={profiles.match} change={change} start={()=>void begin()} ready={ready&&!busy}/>:<>
+    {standard&&editing?<Lobby cfg={lobby} catalog={profiles.match} change={change} start={()=>void begin()} ready={ready&&!busy} manage={()=>show('scripts')}/>:<>
       <div className="content">
         {bodyLeft}
         <main className="central">
@@ -349,6 +350,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         onSeek={(tick:number)=>{const at=frames.findIndex(f=>f.tick>=tick);scrub(at>=0?at:frames.length-1);show(null)}}/>
       <p className="hint">{record?'按存档采样帧显示走势。':'显示当前视角最近的观测。完整走势请在回放库查看。'}{manual?' 本场含人工干预。':''}</p>
     </Modal>}
+    {dialog==='scripts'&&<Scripts catalog={profiles.match} reload={api.reload} toast={toast} close={()=>show(null)}/>}
     {dialog==='help'&&<Modal title="演练指南" close={()=>show(null)}>
       <div className="guide"><p><b>自由布兵</b>　选阵营，再点兵种和地图。框选部队后可以拖动、修改属性、复制或删除。用阵营设置调整队伍、科技和阵型。</p>
       <p><b>操控</b>　空格开始或暂停。滚轮缩放，Alt 拖动平移。右键或 Esc 取消放置。Ctrl + D 复制，Ctrl + Z 撤销，Ctrl + Y 重做。</p>

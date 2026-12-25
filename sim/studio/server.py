@@ -1,4 +1,7 @@
-"""Loopback-only HTTP and WebSocket adapter. No paths come from a browser except replay IDs."""
+"""Loopback-only HTTP and WebSocket adapter.
+
+No filesystem path comes from a browser. Replays use IDs, imported scripts arrive as bytes.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -11,10 +14,12 @@ from aiohttp import WSMsgType, web
 from ..converted import verified, TITLES, load_index, BOOK, WEAPONS
 from .archive import Store, encoded
 from .catalog import catalog, local_names
+from .imports import MAX_HEAD, MAX_UPLOAD, Conflict
 from .room import Room
 from .scenes import DIFFICULTIES, build
 
 LOG = logging.getLogger(__name__)
+OFF = "本次以 --builtin-only 启动，未启用外部 AI"
 ASSETS = Path(__file__).with_name("static")
 FILES = {"/": "index.html", "/studio.js": "studio.js", "/studio.css": "studio.css",
          "/notices.txt": "notices.txt"}
@@ -115,6 +120,11 @@ async def serve_channel(req, room):
     return ws
 
 
+def script_rows(scripts, rules):
+    return [dict(kind=k, label=ai.label, approximate=ai.approximate, gather=ai.gather,
+                 playable=ai.choices(rules)) for k, ai in scripts.items()]
+
+
 def metadata_for(mode, pair, scripts):
     rules = pair.rules
     verified(mode, rules, pair.options)
@@ -130,15 +140,101 @@ def metadata_for(mode, pair, scripts):
                 mechanics=BOOK if mode == "match" else WEAPONS,
                 provenance=TITLES[rules.fingerprint],
                 levels=[dict(kind=k, label=name, seconds=t) for k, (name, t) in DIFFICULTIES.items()],
-                scripts=[dict(kind=k, label=ai.label, approximate=ai.approximate,
-                                   gather=ai.gather, playable=ai.choices(rules))
-                         for k, ai in scripts.items()])
+                scripts=script_rows(scripts, rules))
     return info
 
 
-def application(profiles, data_dir=None, scripts=None):
-    room = Room(profiles, Store(data_dir), scripts)
+async def upload(req):
+    """The selected bytes, refused as soon as they exceed the budget."""
+    limit = MAX_UPLOAD + MAX_HEAD
+    body = bytearray()
+    if (req.content_length or 0) <= limit:
+        async for chunk in req.content.iter_chunked(1 << 16):
+            body += chunk
+            if len(body) > limit:
+                break
+        else:
+            return bytes(body)
+    raise ValueError(f"所选内容超过 {MAX_UPLOAD // 1024**2} MB")
+
+
+def import_routes(app, room, library, refresh):
+    """Manage external AIs. Every change needs the page's own Origin (see local_only)."""
+    def guarded(action):
+        async def handler(req):
+            try:
+                if library is None:
+                    raise ValueError(OFF)
+                return response(await action(req))
+            except Conflict as exc:
+                return web.json_response(dict(message=str(exc), conflict=dict(key=exc.key, label=exc.label)),
+                                         status=409, headers=HEADERS)
+            except (KeyError, ValueError, TypeError, ArithmeticError, OSError, RecursionError) as exc:
+                return web.json_response(dict(message=str(exc)[:600] or "导入失败"), status=400, headers=HEADERS)
+            except Exception:
+                LOG.exception("Studio import failed")
+                return web.json_response(dict(message="导入失败，详情见本机服务日志"), status=500, headers=HEADERS)
+        return handler
+
+    def idle():
+        if room.battle:
+            raise ValueError("正在演练，请先返回配置")
+
+    async def data(req):
+        doc = await req.json()
+        if not isinstance(doc, dict):
+            raise ValueError("导入请求格式错误")
+        return doc
+
+    async def listing(req):
+        if library is None:
+            return response(dict(enabled=False, reason=OFF, packages=[], civ_numbers=False, provenance=""))
+        return response(await asyncio.to_thread(library.listing))
+
+    async def select(req):
+        idle()
+        return await asyncio.to_thread(library.select, await upload(req))
+
+    async def roots(req):
+        doc = await data(req)
+        return await asyncio.to_thread(library.roots, doc.get("token"), doc.get("entry"))
+
+    async def check(req):
+        idle()
+        return await asyncio.to_thread(library.check, await data(req))
+
+    def change(method, *args):
+        # In one thread call, so a page that disconnects cannot leave a stale controller list.
+        with library.lock:
+            idle()
+            result = method(*args)
+            room.scripts = library.scripts()
+            refresh()
+        return dict(key=result)
+
+    async def commit(req):
+        return await asyncio.to_thread(change, library.commit, await data(req))
+
+    async def remove(req):
+        return await asyncio.to_thread(change, library.remove, (await data(req)).get("key"))
+
+    async def cancel(req):
+        library.cancel((await data(req)).get("token"))
+        return {}
+
+    app.router.add_get("/api/ai", listing)
+    for name, action in dict(select=select, roots=roots, check=check, commit=commit,
+                             remove=remove, cancel=cancel).items():
+        app.router.add_post("/api/ai/" + name, guarded(action))
+
+
+def application(profiles, data_dir=None, scripts=None, library=None):
+    room = Room(profiles, Store(data_dir), library.scripts() if library else scripts)
     info = {mode: metadata_for(mode, profiles[mode], room.scripts) for mode in ("match", "arena")}
+
+    def refresh():
+        for mode, data in info.items():
+            info[mode] = dict(data, scripts=script_rows(room.scripts, profiles[mode].rules))
 
     async def metadata(req):
         return response(info)
@@ -180,4 +276,5 @@ def application(profiles, data_dir=None, scripts=None):
     app.router.add_get("/api/replays", archives)
     app.router.add_get("/api/replays/{name}", replay)
     app.router.add_get("/control", control)
+    import_routes(app, room, library, refresh)
     return app

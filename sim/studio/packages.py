@@ -61,7 +61,8 @@ class LocalAI:
         if self.playable and civ not in self.playable:
             raise ValueError(f"脚本「{self.label}」需要明确文明，请选择已核验特色单位和科技编号的文明")
 
-    def bind(self, cfg, owner, difficulty, rules, **settings):
+    def load(self, cfg, owner, difficulty):
+        """Expand for one seat. No world and no controller."""
         civ = cfg.civs[owner-1] if cfg.civs else ""
         self.check_civ(civ)
         defines = [*self.defines, DIFFICULTY_SYMBOLS[difficulty]]
@@ -74,14 +75,54 @@ class LocalAI:
                            "medium-map" if n <= 6 else "normal-map" if n <= 8 else "large-map")
         if not any(d.endswith("-resources-start") for d in defines):
             defines.append("low-resources-start")
-        script = load_for_match(self.source, self.entry, cfg, owner, defines=defines,
-                                per_root=self.per_root, xs_root=self.xs_root, civ=civ)
+        return load_for_match(self.source, self.entry, cfg, owner, defines=defines,
+                              per_root=self.per_root, xs_root=self.xs_root, civ=civ)
+
+    def bind(self, cfg, owner, difficulty, rules, **settings):
+        script = self.load(cfg, owner, difficulty)
+        civ = cfg.civs[owner-1] if cfg.civs else ""
         ai = for_match(script, cfg, owner, catalog=self.catalog or Catalog(rules=rules),
                        allow_approximate=self.approximate, auto_gather=self.gather,
                        civ=civ, **settings)
         identity = dict(label=self.label, civ=civ, digest=script.digest, defines=sorted(script.defines),
                         rules=len(script.rules), approximate=self.approximate, gather=self.gather)
         return ai, cfg.hz, identity
+
+
+def package(data, folder, catalog, labels=(), *, source=None):
+    """One manifest entry, with its root relative to folder. A given source replaces the root."""
+    fields(data, "label root entry per_root xs_root defines approximate gather sha256 civ require_civ")
+    if not all(isinstance(data.get(k), str) and data[k] for k in ("root", "label", "entry")):
+        raise ValueError("a package requires root, label and entry")
+    if any(type(data.get(k, False)) is not bool for k in ("approximate", "gather", "require_civ")):
+        raise ValueError("invalid script options")
+    if not all(isinstance(data.get(k, ""), str) for k in ("xs_root", "per_root", "civ")):
+        raise ValueError("invalid local script root or civilization")
+    spec = data.copy()
+    if spec.pop("require_civ", False):
+        if not labels:
+            raise ValueError("该脚本需转换档的 civilizations.json，请补齐文明编号或使用 --builtin-only")
+        spec["playable"] = tuple(labels)
+    base = folder / spec.pop("root")
+    sha = spec.pop("sha256", None)
+    if source is not None:
+        pass
+    elif base.is_dir():
+        if sha is not None:
+            raise ValueError("only archives can be pinned by sha256")
+        source = Directory(base)
+    else:
+        source = Archive(base, sha256=sha)
+    if "defines" in spec:
+        defs = spec["defines"]
+        if (not isinstance(defs, list) or any(not isinstance(d, str) or
+                d.lower().startswith("difficulty-") for d in defs)):
+            raise ValueError("select difficulty in the lobby")
+        spec["defines"] = tuple(defs)
+    script = LocalAI(source=source, catalog=catalog, **spec)
+    if script.required and not script.choices(catalog.rules):
+        raise ValueError(f"脚本「{script.label}」指定的文明 {script.required} 不在当前转换档的可用文明内")
+    return script
 
 
 def registry(path, catalog=None, labels=()):
@@ -97,34 +138,5 @@ def registry(path, catalog=None, labels=()):
     for key, data in doc.items():
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", key) or key == "builtin":
             raise ValueError("invalid package key")
-        fields(data, "label root entry per_root xs_root defines approximate gather sha256 civ require_civ")
-        if not all(isinstance(data.get(k), str) and data[k] for k in ("root", "label", "entry")):
-            raise ValueError("a package requires root, label and entry")
-        if any(type(data.get(k, False)) is not bool for k in ("approximate", "gather", "require_civ")):
-            raise ValueError("invalid script options")
-        if not all(isinstance(data.get(k, ""), str) for k in ("xs_root", "per_root", "civ")):
-            raise ValueError("invalid local script root or civilization")
-        spec = data.copy()
-        if spec.pop("require_civ", False):
-            if not labels:
-                raise ValueError("该脚本需转换档的 civilizations.json，请补齐文明编号或使用 --builtin-only")
-            spec["playable"] = tuple(labels)
-        base = path.parent / spec.pop("root")
-        sha = spec.pop("sha256", None)
-        if base.is_dir():
-            if sha is not None:
-                raise ValueError("only archives can be pinned by sha256")
-            source = Directory(base)
-        else:
-            source = Archive(base, sha256=sha)
-        if "defines" in spec:
-            defs = spec["defines"]
-            if (not isinstance(defs, list) or any(not isinstance(d, str) or
-                    d.lower().startswith("difficulty-") for d in defs)):
-                raise ValueError("select difficulty in the lobby")
-            spec["defines"] = tuple(defs)
-        script = LocalAI(source=source, catalog=catalog, **spec)
-        if script.required and not script.choices(catalog.rules):
-            raise ValueError(f"脚本「{script.label}」指定的文明 {script.required} 不在当前转换档的可用文明内")
-        scripts[key] = script
+        scripts[key] = package(data, path.parent, catalog, labels)
     return scripts

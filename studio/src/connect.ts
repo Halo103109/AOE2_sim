@@ -13,6 +13,7 @@ export const readReplay=(name:string)=>request<Replay>('/api/replays/'+encodeURI
 export function useStudio(alert:(msg:string)=>void){
   const [catalog,setCatalog]=useState<{match:Catalog;arena:Catalog}>()
   const [live,setLive]=useState<Live|null>(null), [ready,setReady]=useState(false)
+  const reload=()=>request<{match:Catalog;arena:Catalog}>('/api/catalog').then(setCatalog)
   const history=useRef<Frame[]>([]),ws=useRef<WebSocket>(), state=useRef<Live|null>(null)
   const tasks=useRef(new Map<number,Request>()), seq=useRef(0)
   useEffect(()=>{
@@ -66,7 +67,7 @@ export function useStudio(alert:(msg:string)=>void){
       socket.send(JSON.stringify({id,op,...data}))
     })
   }
-  return {live,ready,catalog,history,send}
+  return {live,ready,catalog,history,send,reload}
 }
 
 export function saveFile(value:unknown, filename:string){
