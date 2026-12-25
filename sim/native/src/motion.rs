@@ -437,7 +437,7 @@ fn fast_two_sum(u: f64, v: f64) -> (f64, f64) {
 /// compensated square-root step (`r + ((s - r^2) / (2 * r))`) and exact
 /// power-of-two scaling when `max(|x|, |y|)` lies outside `[2^-400, 2^450]`.
 #[inline]
-fn hypot2(x: f64, y: f64) -> f64 {
+pub(crate) fn hypot2(x: f64, y: f64) -> f64 {
     let mut a = x.abs();
     let mut b = y.abs();
     if a.is_infinite() || b.is_infinite() {

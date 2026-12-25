@@ -22,6 +22,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod combat;
 pub mod command;
 pub mod motion;
 pub mod routing;
