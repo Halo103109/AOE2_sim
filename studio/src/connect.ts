@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {Catalog, Frame, Live, Replay} from './model'
+import {remember} from './playback'
 
 type Request = {resolve:(data:Live|null)=>void;reject:(err:Error)=>void;timeout:number}
 async function request<T>(path:string):Promise<T>{
@@ -8,6 +9,7 @@ async function request<T>(path:string):Promise<T>{
   return res.json()
 }
 export const listReplays=()=>request<string[]>('/api/replays')
+export const readPoints=(name:string)=>request<{points:number[];reason:string}>('/api/points/'+encodeURIComponent(name))
 export const readReplay=(name:string)=>request<Replay>('/api/replays/'+encodeURIComponent(name))
 
 export function useStudio(alert:(msg:string)=>void){
@@ -37,11 +39,7 @@ export function useStudio(alert:(msg:string)=>void){
           const old=state.current
           const next:Live={...old,...msg,meta:msg.meta||old?.meta}
           if(!next.meta)return
-          if(msg.meta||old?.seat!==next.seat)history.current=[]
-          const frames=history.current
-          if(frames.length&&frames[frames.length-1].tick===next.frame.tick)frames.pop()
-          frames.push(next.frame)
-          if(frames.length>Math.min(1800,Math.max(80,Math.floor(180000/Math.max(1,next.frame.units.length)))))frames.shift()
+          history.current=remember(history.current,old,next)
           state.current=next;setLive(next);pending?.resolve(next)
         }
       }
@@ -67,7 +65,7 @@ export function useStudio(alert:(msg:string)=>void){
       socket.send(JSON.stringify({id,op,...data}))
     })
   }
-  return {live,ready,catalog,history,send,reload}
+  return {live,latest:state,ready,catalog,history,send,reload}
 }
 
 export function saveFile(value:unknown, filename:string){

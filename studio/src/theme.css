@@ -129,6 +129,7 @@ button.unitTile.armed{background:linear-gradient(140deg,#464338,#33322b);color:#
 .vertical{height:16px;width:1px;background:#38515f}
 .row button{font-size:12px;padding:0 7px;color:#bbcad1}
 .row button svg{width:15px}
+.row button.branch{border:1px solid #8d7650;color:var(--gold);height:30px;min-height:30px;padding:0 10px}
 .board{flex:1;min-height:0;position:relative;isolation:isolate;user-select:none;touch-action:none;
   background-color:#0f1b22;background-image:linear-gradient(45deg,#26384235 25%,transparent 25%,transparent 75%,#26384235 75%),linear-gradient(45deg,#26384235 25%,transparent 25%,transparent 75%,#26384235 75%);background-position:0 0,5px 5px;background-size:10px 10px}
 .board>canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:default;display:block}

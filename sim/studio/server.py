@@ -269,6 +269,17 @@ def application(profiles, data_dir=None, scripts=None, library=None):
             raise web.HTTPNotFound() from None
         return response(raw)
 
+    def listed(name):
+        with room.store.points(name) as (_, body):
+            return [row[0] for row in body["points"]]
+
+    async def points(req):
+        """Exact restore points of a saved replay. An unusable file gives a reason, not a guess."""
+        try:
+            return response(dict(points=await asyncio.to_thread(listed, req.match_info["name"]), reason=""))
+        except (OSError, ValueError) as exc:
+            return response(dict(points=[], reason=str(exc)[:300]))
+
     async def control(req):
         return await serve_channel(req, room)
 
@@ -279,6 +290,7 @@ def application(profiles, data_dir=None, scripts=None, library=None):
     app.router.add_post("/api/preview", preview)
     app.router.add_get("/api/replays", archives)
     app.router.add_get("/api/replays/{name}", replay)
+    app.router.add_get("/api/points/{name}", points)
     app.router.add_get("/control", control)
     import_routes(app, room, library, refresh)
     return app
