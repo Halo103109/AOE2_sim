@@ -248,6 +248,7 @@ class Controller:
         self.fired = self.outbox = self.blocked = self._orders = ()
         self._profile = None
         self.last_view = None
+        self.support.attempts = None
 
     def __call__(self, view: View):
         if not isinstance(view, View):
@@ -267,6 +268,7 @@ class Controller:
         self.fired, self.outbox = tuple(scan.fired), tuple(scan.outbox)
         self.blocked = tuple(scan.frame.failures)
         self._profile = scan.profile
+        scan.frame.commit(self.support)
         self.last_view, self._orders = view, orders
         return orders
 

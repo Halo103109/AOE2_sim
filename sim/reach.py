@@ -1,0 +1,339 @@
+"""Which gathering sites a worker can walk to, judged only by what its own seat knows.
+
+The seat's View gives the public terrain, its own structures and every remembered foreign
+one. That is the same set of obstacles the engine plans this seat's routes with. Two things
+are known without knowing whether they block: a wood node (some are trees with a trunk) and
+a partner's gate (its lock is private). So there are two maps:
+
+``wide``    certain obstacles only. A site out of reach here is out of reach for sure.
+``narrow``  possible obstacles closed as well. A site in reach here can surely be reached.
+
+Between the two the policy tries, and learns from a worker that does not get any closer.
+Nothing here asks the referee, and nothing is drawn from a random stream.
+"""
+from __future__ import annotations
+
+from bisect import bisect_right
+from dataclasses import dataclass, field
+from functools import lru_cache
+from math import floor, hypot
+import re
+
+from .map import CARDINAL, Grid
+from .rules import number
+
+DEFAULTS = {"stall_s": 9, "retry_s": 60, "cooldown_s": 9}
+_QUEUE = 1.     # tiles around a site where workers wait for each other
+_RUN = re.compile(rb"\x01+")
+
+
+def settings(economy):
+    """Optional ``gather_access``. Without the key a book keeps the original assignment."""
+    if "gather_access" not in economy:
+        return None
+    raw = economy["gather_access"]
+    if type(raw) is not dict or set(raw) - set(DEFAULTS):
+        raise ValueError(f"gather_access expects only {', '.join(DEFAULTS)}")
+    return {k: number(raw.get(k, v), .001) for k, v in DEFAULTS.items()}
+
+
+def _gap(x, y, point):
+    """Distance from a point to the inside of a cell, as in ``Grid.route``."""
+    return hypot(point[0] - min(x + .999999, max(x + .000001, point[0])),
+                 point[1] - min(y + .999999, max(y + .000001, point[1])))
+
+
+class Regions:
+    """Connected walkable areas. A* takes a diagonal only past two open sides, so two cells
+    have a route exactly when cardinal steps connect them."""
+
+    def __init__(self, rows, closed, medium):
+        grid = Grid(rows)
+        grid.solid = dict.fromkeys(closed, 1)
+        mask, width = bytes(grid.navigation_mask(medium)), grid.width
+        parent, self.rows = [], []
+
+        def root(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        above = []
+        for y in range(grid.height):
+            start = y * width
+            runs = [(m.start() - start, m.end() - start, len(parent) + i)
+                    for i, m in enumerate(_RUN.finditer(mask, start, start + width))]
+            parent.extend(key for _, _, key in runs)
+            i = j = 0
+            while i < len(above) and j < len(runs):
+                a, b = above[i], runs[j]
+                if a[0] < b[1] and b[0] < a[1]:
+                    x, z = sorted((root(a[2]), root(b[2])))
+                    parent[z] = x
+                if a[1] < b[1]:
+                    i += 1
+                else:
+                    j += 1
+            self.rows.append(([r[0] for r in runs], runs))
+            above = runs
+        self.names = [root(i) for i in range(len(parent))]
+        self._near = {}
+
+    def at(self, x, y):
+        """Area of one cell, or None if it is closed or off the map."""
+        if not 0 <= y < len(self.rows):
+            return None
+        starts, runs = self.rows[y]
+        i = bisect_right(starts, x) - 1
+        return self.names[runs[i][2]] if i >= 0 and x < runs[i][1] else None
+
+    def around(self, cells):
+        return frozenset(a for x, y in cells if (a := self.at(x, y)) is not None)
+
+    def start(self, pos):
+        """Areas a walker can step into. It may stand on a cell that has closed since."""
+        x, y = floor(pos[0]), floor(pos[1])
+        here = self.at(x, y)
+        return (frozenset((here,)) if here is not None
+                else self.around((x + dx, y + dy) for dx, dy in CARDINAL))
+
+    def near(self, point, radius):
+        """Areas with a point within ``radius``: the arrival rule of ``Grid.route``."""
+        key = point, radius
+        if key not in self._near:
+            px, py = point
+            cells = []
+            for y in range(floor(py - radius), floor(py + radius) + 1):
+                for x in range(floor(px - radius), floor(px + radius) + 1):
+                    if _gap(x, y, point) <= radius:
+                        cells.append((x, y))
+            self._near[key] = self.around(cells)
+        return self._near[key]
+
+
+@lru_cache(maxsize=48)
+def _covered(places):
+    """Cells below structures, given as (position, dimensions). They rarely change."""
+    return frozenset(cell for pos, size in places for cell in Grid.footprint(pos, size))
+
+
+@lru_cache(maxsize=48)
+def regions(rows, closed, medium):
+    """Pure function of public terrain and known obstacles, shared by seats, forks and steps.
+    ``regions.cache_info().misses`` is the number of maps really scanned."""
+    return Regions(rows, closed, medium)
+
+
+@dataclass(slots=True)
+class Attempts:
+    """A policy's memory between observations. Plain data, so every state table can keep it."""
+    # worker -> (site, x, y, tick since when it stands there without having arrived)
+    still: dict = field(default_factory=dict)
+    # (site, worker) -> (x, y, tick): it could not get there from this position
+    failed: dict = field(default_factory=dict)
+    # worker -> tick of its last move to another site
+    moved: dict = field(default_factory=dict)
+    # worker -> reason, for those left without another site by the last observation
+    waiting: dict = field(default_factory=dict)
+    blocking: bool = False      # a possible obstacle has proved to be a real one
+    # Seen by this policy, cumulative. ``waiting`` counts worker observations.
+    counts: dict = field(default_factory=lambda: dict(unreachable=0, stalled=0, reassigned=0, waiting=0))
+
+    def copy(self):
+        return Attempts(self.still.copy(), self.failed.copy(), self.moved.copy(),
+                        {}, self.blocking, self.counts.copy())
+
+
+class Reach:
+    """One observation. Works on a copy of the memory, which the policy commits afterwards."""
+
+    def __init__(self, gov, view, types, fields):
+        self.view, self.types, self.fields = view, types, fields
+        self.rows = gov.grid.rows
+        self.stall, self.retry, self.cooldown = (
+            gov.gather_access[k] * view.hz for k in ("stall_s", "retry_s", "cooldown_s"))
+        self.memory = gov.attempts.copy() if gov.attempts else Attempts()
+        memory, now, alive = self.memory, view.tick, {u.id for u in view.own}
+        memory.failed = {k: v for k, v in memory.failed.items()
+                         if k[1] in alive and now - v[2] < self.retry}
+        memory.moved = {k: t for k, t in memory.moved.items()
+                        if k in alive and now - t < self.cooldown}
+        self._gov, self._places, self._maps = gov, None, {}     # maps are made on demand
+        self.tried = {}         # site -> [(worker, x, y)] of failures that still count
+        for (site, worker), (x, y, _) in self.memory.failed.items():
+            self.tried.setdefault(site, []).append((worker, x, y))
+        self._starts, self._reasons, self._groups = {}, {}, {}
+
+    def _structures(self):
+        """(sure, possible) obstacles among the structures this seat sees or remembers."""
+        gov, view, kinds = self._gov, self.view, self._gov.rules.types
+        relations = getattr(view, "relations", None)
+        passing = {uid for uid, locked, _ in relations.gates if not locked} if relations else set()
+        partners = getattr(view, "partners", ())
+        config = (gov.book.get("systems") or {}).get("relations") or {}
+        gates = {*config.get("gates", ("gate",)), *(u.kind for u in view.own if u.id in passing)}
+        sure, maybe = set(), set()
+        for u in (*view.own, *view.visible, *view.memory):
+            spec = kinds[u.kind]
+            if not spec.footprint or u.kind in gov.rules.supplies:
+                continue
+            owner = getattr(u, "owner", view.owner)
+            if owner == view.owner:
+                if u.id in passing:
+                    continue
+                shut = sure
+            else:       # ``partners`` includes the seat itself
+                shut = maybe if relations and owner in partners and u.kind in gates else sure
+            shut.add((u.pos, spec.dimensions))
+        return frozenset(sure), frozenset(maybe)
+
+    def _map(self, which, medium):
+        key = which, medium
+        if key not in self._maps:
+            if self._places is None:
+                self._places = self._structures()
+            closed = _covered(self._places[0])
+            if which:
+                closed |= _covered(self._places[1])
+                closed |= {(floor(x), floor(y)) for _, kind, (x, y), amount, on, _ in
+                           self.view.resources if kind == "wood" and amount and on == "land"}
+            self._maps[key] = regions(self.rows, closed, medium)
+        return self._maps[key]
+
+    def wide(self, medium):
+        return self._map(0, medium)
+
+    def narrow(self, medium):
+        return self._map(1, medium)
+
+    def radius(self, node):
+        farm = self.fields.get(node[0])
+        return 1 + (self.types[farm.kind].footprint / 2 if farm else 0)
+
+    def _from(self, areas, u):
+        key = id(areas), u.id       # self._maps keeps both maps alive
+        if key not in self._starts:
+            self._starts[key] = areas.start(u.pos)
+        return self._starts[key]
+
+    def _open(self, areas, u, node):
+        """Exactly when the engine finds a route on a map with these obstacles."""
+        r = self.radius(node)
+        if not self._from(areas, u).isdisjoint(areas.near(node[2], r)):
+            return True
+        x, y = floor(u.pos[0]), floor(u.pos[1])
+        return _gap(x, y, node[2]) <= r
+
+    def certain(self, u, node):
+        return self._open(self.narrow(self.types[u.kind].medium), u, node)
+
+    def note(self, gatherers):
+        """Track workers on their way out. ``gatherers`` holds (worker, node) pairs."""
+        memory, now, still = self.memory, self.view.tick, {}
+        for u, node in gatherers:
+            gap = hypot(u.pos[0] - node[2][0], u.pos[1] - node[2][1]) - self.radius(node)
+            if gap <= 1e-8:
+                continue
+            old = memory.still.get(u.id)
+            same = old and old[:3] == (node[0], *u.pos)
+            still[u.id] = old if same else (node[0], *u.pos, now)
+            if not same or now - old[3] < self.stall or self.reason(u, node):
+                continue
+            # Waiting for a place at a crowded site is normal, and the way there is fine.
+            if gap > _QUEUE or not self.certain(u, node):
+                memory.failed[node[0], u.id] = (*u.pos, now)
+                self.tried.setdefault(node[0], []).append((u.id, *u.pos))
+                memory.counts["stalled"] += 1
+                if not self.certain(u, node):
+                    memory.blocking = True
+        memory.still = still
+        self._reasons.clear()       # a failure of one worker can speak for others
+        self._groups.clear()
+
+    def group(self, u):
+        """Workers in one connected area share every answer until a failure is remembered."""
+        if u.id not in self._groups:
+            medium = self.types[u.kind].medium
+            areas = self._maps.get((0, medium)) or self.wide(medium)
+            area = None if self.tried else areas.at(floor(u.pos[0]), floor(u.pos[1]))
+            self._groups[u.id] = u.id if area is None else (medium, area)
+        return self._groups[u.id]
+
+    def reason(self, u, node):
+        """Why this worker cannot get to this site: ``unreachable``, ``stalled`` or ``""``."""
+        key = self.group(u), node[0]
+        if key not in self._reasons:
+            self._reasons[key] = self._reason(u, node)
+        return self._reasons[key]
+
+    def _reason(self, u, node):
+        medium = self.types[u.kind].medium
+        if not self._open(self.wide(medium), u, node):
+            return "unreachable"
+        tried = self.tried.get(node[0])
+        if not tried:
+            return ""
+        areas = self.narrow(medium)
+        here, sure = self._from(areas, u), self.certain(u, node)
+        for worker, x, y in tried:
+            if sure:
+                # No known cause, so it says nothing about any other worker or position.
+                if worker == u.id and (x, y) == u.pos:
+                    return "stalled"
+            elif not here.isdisjoint(areas.start((x, y))):
+                # Whoever can surely walk to where that worker stood is just as shut out.
+                return "stalled"
+        return ""
+
+    def rank(self, u, node):
+        """After the first real surprise, prefer sites whose way is certain."""
+        return self.memory.blocking and not self.certain(u, node)
+
+    def may_leave(self, u):
+        return u.id not in self.memory.moved
+
+    def leave(self, u, why):
+        self.memory.counts["reassigned"] += 1
+        self.memory.counts["unreachable"] += why == "unreachable"
+        self.memory.moved[u.id] = self.view.tick
+
+    def wait(self, u, why):
+        self.memory.counts["waiting"] += 1
+        self.memory.waiting[u.id] = why
+
+    def unloading(self, u, depots):
+        """True if a finished drop-off for this load can be walked to, as far as known."""
+        medium = self.types[u.kind].medium
+        areas = self.narrow(medium) if self.memory.blocking else self.wide(medium)
+        here = self._from(areas, u)
+        for d in depots:
+            spec = self.types[d.kind]
+            if not d.finished or spec.medium != medium or u.cargo_kind not in spec.accepts:
+                continue
+            cells = Grid.footprint(d.pos, spec.dimensions) if spec.footprint else (
+                (floor(d.pos[0]), floor(d.pos[1])),)
+            if not here.isdisjoint(areas.around(
+                    (x + dx, y + dy) for x, y in cells for dx, dy in ((0, 0), *CARDINAL))):
+                return True
+        return False
+
+
+def held_up(w, u):
+    """What stops one gatherer, from facts its own seat has: its order, load and drop-offs, and
+    whether the route on that seat's known map failed. For reports and displays; it changes
+    nothing, and no policy reads it.
+
+    ``site``      no known way to the resource
+    ``depot``     loaded, no known way to a drop-off
+    ``no_depot``  loaded, and the seat has no finished drop-off for this load
+    """
+    if u.inside or u.order.verb not in ("gather", "drop"):
+        return ""
+    if u.cargo and (u.returning or u.order.verb == "drop"):
+        medium = w.spec(u).medium
+        if not any(v.owner == u.owner and not v.builders_needed and w.spec(v).medium == medium
+                   and u.cargo_kind in w.spec(v).accepts for v in w.units.values()):
+            return "no_depot"
+        return "depot" if u.blocked else ""
+    return "site" if u.blocked and u.order.verb == "gather" else ""

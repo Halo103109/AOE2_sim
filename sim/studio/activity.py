@@ -13,6 +13,7 @@ random stream or plan, and nothing in the engine or in a controller reads it.
 ``on``      unit type or resource kind that ``act`` refers to, only if the seat knows it.
 ``struck``  tick of the last executed shot or blow, while it is still recent.
 ``aimIn``   ticks until the weapon is ready, while ``act`` is ``aim``.
+``why``     what stops a gatherer that has to ``wait``. See ``sim.reach.held_up``.
 
 Everything here comes from the unit's own seat, so both the referee and that seat may see
 the same row. The heading of an enemy can point at something hidden and is not reported.
@@ -25,6 +26,7 @@ import re
 
 from ..combat import separation
 from ..economy import _can_build
+from ..reach import held_up
 
 WORK = ("chop", "mine", "farm", "forage", "hunt", "fish", "gather", "build", "repair", "heal")
 STILL = ("idle", "wait", "aim", "reload")
@@ -244,6 +246,8 @@ def _row(w, p, u, track):
                 out["aimIn"] = int(wait)
     if out["act"] == "wait" and "struck" in out:
         out["act"] = "reload"  # it has just attacked, even if that target is gone by now
+    if out["act"] == "wait" and (why := held_up(w, u)):
+        out["why"] = why
     if "on" not in out and (kind := _destination(w, p, u)):
         out["on"] = kind
     return out
