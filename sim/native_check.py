@@ -1,9 +1,14 @@
-"""Exercise the native kernels in whole matches. Only pass a trusted, local library."""
+"""Exercise the native kernels in whole matches. Only pass a trusted, local library.
+
+Exit status: 0 when the results agree and every required kernel really ran in every
+case, direction and resume phase, 3 when they agree but that proof has gaps, 1 on a
+mismatch or error, 2 for invalid arguments.
+"""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -13,14 +18,61 @@ from platform import machine, python_version, system
 from statistics import median
 from time import perf_counter
 
-from . import arena, match
+from . import arena, match, startup
 from .arena import Arena, Army
 from .economy import audit
 from .match import Match
-from .native import current, use_native
+from .native import current, evidence, use_native
 from .rules import Rules, cost, digest
 from .run import run, report
 from .session import Session
+
+
+# These arenas are open ground or water, so units always walk straight there. Another
+# case in the same direction has to exercise path finding for the run to pass.
+NO_ROUTE = frozenset(("fleet", "mixed"))
+INCOMPLETE = 3      # exit status: results agree, but the evidence has gaps
+
+
+class Coverage:
+    """Record what the library really did in every case, direction and phase."""
+
+    def __init__(self, required=None):
+        self.explicit = required is not None
+        self.required = tuple(k for k in evidence.KERNELS if required is None or k in required)
+        self.scopes = []
+
+    @contextmanager
+    def scope(self, phase, api, *, case=None, reverse=None, steps=None, backend="native"):
+        """Measure a block. Python phases and bookkeeping (required=()) only prove their counts."""
+        required = self.required if backend == "native" else ()
+        exempt = [] if self.explicit or case not in NO_ROUTE else ["route"]
+        row = dict(case=case, reverse=reverse, phase=phase, backend=backend, runs=1, steps=steps,
+                   required=list(required), exempt=exempt, error=None)
+        self.scopes.append(row)
+        before = evidence.measure(api)
+        try:
+            yield row
+        except BaseException as exc:
+            row["error"] = type(exc).__name__
+            raise
+        finally:
+            row.update(evidence.since(api, before))
+            row["uncovered"] = evidence.uncovered(row, row["required"])
+
+    def again(self, phase, api, *, case, reverse):
+        """Fold a repeated run into one scope. A kernel missed by any run stays uncovered."""
+        row = next((r for r in self.scopes if (r["case"], r["reverse"], r["phase"])
+                    == (case, reverse, phase)), None)
+        if row is None:
+            with self.scope(phase, api, case=case, reverse=reverse) as row:
+                pass
+            row.update(evidence.zero(), runs=0, uncovered=[])
+        part = evidence.measure(api)
+        evidence.add(row, part)
+        row["runs"] += 1
+        missed = {*row["uncovered"], *evidence.uncovered(part, row["required"])}
+        row["uncovered"] = [k for k in evidence.KERNELS if k in missed]
 
 
 def _reject_constant(token: str):
@@ -133,11 +185,12 @@ def checkpoints(game, seed, reverse, seconds, options):
         w.step()
 
 
-def compare(path, game, seed, reverse, seconds, options):
+def compare(path, game, seed, reverse, seconds, options, coverage=None, case=None):
     expected = list(checkpoints(game, seed, reverse, seconds, options))
     cumulative = sha256()
     length = 0
-    with use_native(path) as api:
+    coverage = coverage or Coverage()
+    with use_native(path) as api, coverage.scope("trace", api, case=case, reverse=reverse):
         for tick, row in enumerate(checkpoints(game, seed, reverse, seconds, options)):
             if tick >= len(expected):
                 raise AssertionError(f"native continued beyond reference at tick {tick}")
@@ -160,9 +213,11 @@ def run_once(game, seed, reverse, seconds, options):
     return w.tick, w.checksum(), digest(result)
 
 
-def benchmark(path, game, seed, reverse, seconds, options, repeats, expected):
+def benchmark(path, game, seed, reverse, seconds, options, repeats, expected, coverage=None,
+              case=None):
     """Time setup and normal run, including final audit and digest. Exclude dynamic loading."""
     samples = {"python": [], "native": []}
+    coverage = coverage or Coverage()
     # Alternate order to reduce bias from heat and OS scheduling. A warm-up
     # for each backend is excluded from the measurements.
     reference = (expected["ticks"], expected["final"], expected["summary"])
@@ -174,6 +229,7 @@ def benchmark(path, game, seed, reverse, seconds, options, repeats, expected):
                 elapsed = perf_counter() - start
                 if library is not None:
                     calls = dict(library.calls)
+                    coverage.again("timing", library, case=case, reverse=reverse)
             if reference != actual:
                 raise AssertionError(f"{mode} result changed: {reference} vs {actual}")
             if i:
@@ -183,29 +239,50 @@ def benchmark(path, game, seed, reverse, seconds, options, repeats, expected):
                 seconds=samples, median_speedup=round(ratio, 4))
 
 
-def resume(path, seed, options):
-    """A replay from either engine must work on the other one, including forks."""
+def resume(path, seed, options, coverage=None):
+    """A replay from either engine must work on the other one, including forks.
+
+    Reloading replays the whole recording, so its calls say nothing about play
+    after the restore point. Both branches therefore continue until every
+    required kernel has been called, and each phase is counted on its own.
+    """
+    coverage = coverage or Coverage()
     game = Match(teams=(1, 1, 2), terrain="coast", limit_s=300)
     first = Session.match(game, seed=seed, **options)
     for _ in range(12):
         first.step()
     wire = first.dumps()
     with use_native(path) as api:
-        second = Session.loads(wire)
-        if first.checksum != second.checksum:
-            raise AssertionError("checkpoint failed on native reload")
-        fork = second.fork()
-        for _ in range(7):
-            second.step()
-            fork.step()
-        if second.dumps() != fork.dumps():
-            raise AssertionError("fork diverged from original")
-        wire = second.dumps()
-    third = Session.loads(wire)
-    for _ in range(7):
-        first.step()
-    if wire != first.dumps() or third.dumps() != wire:
-        raise AssertionError("session changed after changing engine")
+        with coverage.scope("load", api):
+            second = Session.loads(wire)
+            if first.checksum != second.checksum:
+                raise AssertionError("checkpoint failed on native reload")
+        with coverage.scope("fork", api) as row:
+            row["required"] = []
+            fork = second.fork()
+        with coverage.scope("original", api) as row:
+            before, steps = api.calls, 0
+            while not second.done and (steps < 7 or any(
+                    api.calls[k] == before[k] for k in coverage.required)):
+                second.step()
+                steps += 1
+            row["steps"] = steps
+        with coverage.scope("branch", api, steps=steps):
+            for _ in range(steps):
+                fork.step()
+        with coverage.scope("save", api) as row:
+            row["required"] = []
+            wire = second.dumps()
+            if wire != fork.dumps():
+                raise AssertionError("fork diverged from original")
+    with coverage.scope("reload", api, steps=steps, backend="python") as row:
+        third = Session.loads(wire)
+        for _ in range(steps):
+            first.step()
+        if wire != first.dumps() or third.dumps() != wire:
+            raise AssertionError("session changed after changing engine")
+    if any(row["calls"].values()):
+        raise AssertionError("the Python reference called the native library")
     return dict(ticks=third.tick, checkpoint=third.checksum, calls=dict(api.calls))
 
 
@@ -224,6 +301,9 @@ def main(argv=None):
                         help="external sim.rules.v1 JSON file for matches and resume (requires --openings)")
     parser.add_argument("--openings", type=Path,
                         help="external sim.openings.v1 JSON file for matches and resume (requires --rules)")
+    parser.add_argument("--require", action="append", choices=evidence.KERNELS,
+                        help="kernel that every case and resume phase must complete in Rust, "
+                             "repeat to select several (default: all four)")
     parser.add_argument("--output", type=Path, help="write a new JSON report")
     args = parser.parse_args(argv)
     if args.combined and (args.rules is not None or args.openings is not None):
@@ -250,40 +330,59 @@ def main(argv=None):
             _validate_openings(configured["book"], configured["rules"], sorted(plans))
     except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
         parser.error(str(exc))
-    rows, counts = [], Counter()
-    for name in selected:
-        game = games[name]
-        for reverse in ((False, True) if args.mirror else (False,)):
-            options = configured if isinstance(game, Match) else {}
-            common = (args.library, game, args.seed, reverse, args.seconds, options)
-            row = dict(case=name, reverse=reverse, settings=asdict(game))
-            print(f"Checking {name}, reverse={reverse}", file=sys.stderr, flush=True)
-            row.update(compare(*common))
-            counts.update(row["calls"])
-            if args.repeats:
-                row["timing"] = benchmark(*common, args.repeats, row)
-            rows.append(row)
-    checkpoint = resume(args.library, args.seed, configured)
-    if not counts["visible"] or (not args.seconds and not counts["advance"]):
-        raise AssertionError("simulation did not call the native sight and movement kernels")
-    if not args.case and not args.seconds and any(not counts[k] for k in ("route", "straight")):
-        raise AssertionError("the full suite must exercise path finding and direct movement")
+    rows, counts, coverage = [], Counter(), Coverage(args.require)
+    with use_native(args.library) as api:
+        info = evidence.library(args.library, api)
     result = dict(schema="sim.native-check.v1", platform=system(), machine=machine(),
-                  python=python_version(), library_sha256=sha256(args.library.read_bytes()).hexdigest(),
+                  python=python_version(), library_sha256=info["sha256"],
                   seed=args.seed, limit_s=args.seconds, repeats=args.repeats,
                   combined=args.combined,
                   match_rules=(configured.get("rules") or Rules.load()).fingerprint,
                   openings=digest(configured.get("book") or match.openings()),
-                  counts=dict(counts), cases=rows, session=checkpoint)
+                  cases=rows, session=None, engine=startup.ENGINE, library=info,
+                  required=list(coverage.required), coverage=coverage.scopes)
     if custom:
         result["custom_profile"] = True
-    data = json.dumps(result, allow_nan=False, indent=2, sort_keys=True)
-    if args.output:
-        with args.output.open("x", encoding="utf-8", newline="\n") as out:
-            out.write(data + "\n")
-    else:
-        print(data)
+
+    def finish(error=None):
+        if evidence.file_sha256(args.library) != info["sha256"]:
+            info["problems"].append("the library file changed during the run")
+        result["counts"] = {k: counts[k] for k in evidence.KERNELS}
+        result["status"], result["problems"] = evidence.verdict(
+            coverage.scopes, info, coverage.required)
+        if error is not None:
+            result["status"] = "fail"
+            result["problems"].append(f"stopped by {type(error).__name__}")
+        data = json.dumps(result, allow_nan=False, indent=2, sort_keys=True)
+        if args.output:
+            with args.output.open("x", encoding="utf-8", newline="\n") as out:
+                out.write(data + "\n")
+        else:
+            print(data)
+        print(f"Result: {result['status']}", *result["problems"], sep="\n  ", file=sys.stderr)
+
+    try:
+        for name in selected:
+            game = games[name]
+            for reverse in ((False, True) if args.mirror else (False,)):
+                options = configured if isinstance(game, Match) else {}
+                common = (args.library, game, args.seed, reverse, args.seconds, options)
+                row = dict(case=name, reverse=reverse, settings=asdict(game))
+                print(f"Checking {name}, reverse={reverse}", file=sys.stderr, flush=True)
+                row.update(compare(*common, coverage=coverage, case=name))
+                counts.update(row["calls"])
+                if args.repeats:
+                    row["timing"] = benchmark(*common, args.repeats, row, coverage=coverage, case=name)
+                rows.append(row)
+        print("Checking save, restore and branches", file=sys.stderr, flush=True)
+        result["session"] = resume(args.library, args.seed, configured, coverage=coverage)
+    except Exception as exc:
+        # Keep the evidence gathered so far next to the original error.
+        finish(exc)
+        raise
+    finish()
+    return 0 if result["status"] in ("pass", "partial") else INCOMPLETE
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

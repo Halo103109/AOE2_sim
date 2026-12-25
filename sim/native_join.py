@@ -12,8 +12,10 @@ import json
 from math import ceil, isfinite
 from pathlib import Path
 from statistics import median
+import sys
 
 from . import match, native_check
+from .native import evidence
 from .rules import Rules, digest
 
 SCHEMA = "sim.native-check.v1"
@@ -26,6 +28,14 @@ _TOP_KEYS = frozenset((
     "match_rules", "openings", "counts", "cases", "session",
 ))
 _CUSTOM_TOP_KEYS = _TOP_KEYS | frozenset(("custom_profile",))
+# Written since coverage is tracked per scope. A shard has all of these or none.
+_EVIDENCE_KEYS = frozenset(("engine", "library", "required", "coverage", "status", "problems"))
+_LIBRARY_KEYS = frozenset(("abi", "sha256", "crate", "profile", "target", "source",
+                           "expected_source", "compiler", "problems"))
+_SCOPE_KEYS = frozenset(("case", "reverse", "phase", "backend", "runs", "steps", "required",
+                         "exempt", "error", "uncovered", *evidence.COUNTERS))
+_SESSION_PHASES = ("load", "fork", "original", "branch", "save", "reload")
+_BOOKKEEPING = frozenset(("fork", "save", "reload"))    # no kernel is required here
 _ROW_KEYS = frozenset(("case", "reverse", "settings", "ticks", "trace", "calls", "final", "summary"))
 _TIMING_KEYS = frozenset(("ticks", "final", "calls", "seconds", "median_speedup"))
 _SESSION_KEYS = frozenset(("ticks", "checkpoint", "calls"))
@@ -161,6 +171,85 @@ def _validate_session(session, label: str) -> dict:
     )
 
 
+def _validate_scope(scope, required, explicit, repeats: int, label: str) -> dict:
+    """Recompute what a scope claims from its counters instead of trusting its labels."""
+    _require_dict(scope, _SCOPE_KEYS, label)
+    for group, names in evidence.COUNTERS.items():
+        row = _require_dict(scope[group], frozenset(names), f"{label}.{group}")
+        for k in names:
+            _require_int(row[k], f"{label}.{group}.{k}", minimum=0)
+    for k in evidence.KERNELS:
+        ended = scope["completed"][k] + scope["failed"][k] + scope["retries"].get(k, 0)
+        if ended != scope["calls"][k]:
+            raise ValueError(f"{label} call outcomes for {k} do not add up")
+    phase, case = scope["phase"], scope["case"]
+    phases = ("trace", "timing") if case is not None else _SESSION_PHASES
+    if type(phase) is not str or phase not in phases:
+        raise ValueError(f"{label}.phase is not valid here: {phase!r}")
+    runs = _require_int(scope["runs"], f"{label}.runs", minimum=1)
+    if runs != (repeats + 1 if phase == "timing" else 1):
+        raise ValueError(f"{label}.runs does not match repeats")
+    if scope["backend"] != ("python" if phase == "reload" else "native"):
+        raise ValueError(f"{label}.backend does not match its phase")
+    if scope["error"] is not None:
+        raise ValueError(f"{label} recorded an error: {scope['error']!r}")
+    expected = [] if phase in _BOOKKEEPING else required
+    exempt = ["route"] if case in native_check.NO_ROUTE and not explicit else []
+    if scope["required"] != expected or scope["exempt"] != exempt:
+        raise ValueError(f"{label} changes which kernels are required")
+    missing = evidence.uncovered(scope, expected)
+    if scope["uncovered"] != missing and not (runs > 1 and set(missing) <= set(scope["uncovered"])
+                                              <= set(expected)):
+        raise ValueError(f"{label}.uncovered does not match its counters")
+    if phase == "reload" and any(scope["calls"].values()):
+        raise ValueError(f"{label} is a Python phase with native calls")
+    return deepcopy(scope)
+
+
+def _validate_evidence(report, clean_session, repeats: int, tag: str):
+    """Return (shared header, case scopes, session scopes) of a shard with coverage records."""
+    info = _require_dict(report["library"], _LIBRARY_KEYS, f"{tag}.library")
+    if info["sha256"] != report["library_sha256"]:
+        raise ValueError(f"{tag}.library.sha256 does not match library_sha256")
+    if info["problems"] or info["abi"] != 1 or not info["source"] or info["source"] != info["expected_source"]:
+        raise ValueError(f"{tag}.library is not an identified build of these sources")
+    if report["status"] == "fail":
+        raise ValueError(f"{tag} is a failed run")
+    required = report["required"]
+    if type(required) is not list or not required or required != [
+            k for k in evidence.KERNELS if k in required]:
+        raise ValueError(f"{tag}.required must list kernels in order")
+    scopes = report["coverage"]
+    if type(scopes) is not list:
+        raise ValueError(f"{tag}.coverage must be a list")
+    # Without exemptions the kernels were named with --require. That is visible in any
+    # exempt case, and has no effect on the others.
+    explicit = len(required) < len(evidence.KERNELS) or any(
+        type(s) is dict and s.get("case") in native_check.NO_ROUTE and s.get("exempt") == []
+        for s in scopes)
+    clean = [_validate_scope(s, required, explicit, repeats, f"{tag}.coverage[{i}]")
+             for i, s in enumerate(scopes)]
+    cases, session = {}, []
+    for scope in clean:
+        if scope["case"] is None:
+            session.append(scope)
+        elif cases.setdefault((scope["case"], scope["reverse"], scope["phase"]), scope) is not scope:
+            raise ValueError(f"{tag}.coverage repeats {evidence.name(scope)}")
+    if tuple(s["phase"] for s in session) != _SESSION_PHASES:
+        raise ValueError(f"{tag}.coverage must record every resume phase once")
+    if {k: sum(s["calls"][k] for s in session) for k in _CALL_ORDER} != clean_session["calls"]:
+        raise ValueError(f"{tag}.coverage does not match the session calls")
+    wanted = {}
+    for row in report["cases"]:
+        wanted[row["case"], row["reverse"], "trace"] = row["calls"]
+        if repeats:
+            wanted[row["case"], row["reverse"], "timing"] = {
+                k: n * (repeats + 1) for k, n in row["timing"]["calls"].items()}
+    if {k: s["calls"] for k, s in cases.items()} != wanted:
+        raise ValueError(f"{tag}.coverage does not match the calls of its cases")
+    return dict(engine=report["engine"], library=deepcopy(info), required=list(required)), cases, session
+
+
 def _validate_row(row, games: dict, settings_json: dict[str, str],
                   repeats: int, mirror: bool, label: str):
     expected_keys = _ROW_KEYS | ({"timing"} if repeats else set())
@@ -209,20 +298,23 @@ def join_reports(reports, *, mirror: bool = True, labels=None, rules=None, openi
 
     header = None
     session = None
+    proof = None
+    case_scopes = {}
     by_key = {}
     for tag, report in zip(names, items):
         if type(report) is not dict:
             raise ValueError(f"{tag} must be an object")
+        extra = _EVIDENCE_KEYS if _EVIDENCE_KEYS & set(report) else frozenset()
         if custom_mode:
             if "custom_profile" not in report:
                 raise ValueError(f"{tag} is not a custom profile report (missing custom_profile)")
-            _require_dict(report, _CUSTOM_TOP_KEYS, tag)
+            _require_dict(report, _CUSTOM_TOP_KEYS | extra, tag)
             if report["custom_profile"] is not True:
                 raise ValueError(f"{tag}.custom_profile must be true")
         else:
             if "custom_profile" in report:
                 raise ValueError(f"{tag} is a custom profile report; pass matching --rules and --openings")
-            _require_dict(report, _TOP_KEYS, tag)
+            _require_dict(report, _TOP_KEYS | extra, tag)
         if type(report["schema"]) is not str or report["schema"] != SCHEMA:
             raise ValueError(f"{tag}.schema must be {SCHEMA!r}")
         if report["limit_s"] is not None:
@@ -284,6 +376,13 @@ def join_reports(reports, *, mirror: bool = True, labels=None, rules=None, openi
         shard_counts = _require_calls(report["counts"], f"{tag}.counts", require_core=True)
         if shard_counts != shard_sum:
             raise ValueError(f"{tag}.counts does not match sum of row calls")
+        shared, scopes, phases = (_validate_evidence(report, shard_session, header["repeats"], tag)
+                                  if extra else (None, {}, None))
+        if proof is None:
+            proof = (shared, phases)
+        elif (shared, phases) != proof:
+            raise ValueError(f"{tag} coverage evidence differs from {names[0]}")
+        case_scopes.update(scopes)
 
     orientations = (False, True) if mirror else (False,)
     expected_keys = [(name, rev) for name in games for rev in orientations]
@@ -315,6 +414,12 @@ def join_reports(reports, *, mirror: bool = True, labels=None, rules=None, openi
     )
     if custom_mode:
         merged["custom_profile"] = True
+    shared, phases = proof
+    if shared is not None:
+        order = [(*key, phase) for key in expected_keys for phase in ("trace", "timing")]
+        merged.update(shared, coverage=[case_scopes[k] for k in order if k in case_scopes] + phases)
+        merged["status"], merged["problems"] = evidence.verdict(
+            merged["coverage"], shared["library"], shared["required"])
     return merged
 
 
@@ -356,7 +461,14 @@ def main(argv=None):
             print(data)
     except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
         parser.error(str(exc))
+    status = result.get("status")
+    if status is None:
+        print("These older shards carry no per-phase coverage, so the merge does not prove any.",
+              file=sys.stderr)
+        return 0
+    print(f"Result: {status}", *result["problems"], sep="\n  ", file=sys.stderr)
+    return 0 if status in ("pass", "partial") else native_check.INCOMPLETE
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

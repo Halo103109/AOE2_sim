@@ -16,6 +16,7 @@ from time import perf_counter
 
 from . import output as cli_output
 from . import native
+from .native import evidence
 from .arena import Arena, Army, setup as arena_setup
 from .rules import RESOURCES, Rules, digest, integer, number
 from .run import run
@@ -25,6 +26,7 @@ _NATIVE_CALL_KEYS = ("visible", "straight", "route", "advance")
 _worker_profiles = None
 _worker_native_cm = None
 _worker_native = None
+_worker_library = None
 
 
 def _peak():
@@ -196,16 +198,15 @@ def _run_job(job, profiles):
     return row
 
 
-def _one(job, profiles, api=None):
-    before = api.calls if api is not None else None
+def _one(job, profiles, api=None, library=None):
+    before = evidence.measure(api) if api is not None else None
     try:
         row = copy_context().run(_run_job, job, profiles)
     finally:
-        calls = None
+        used = None
         if api is not None:
-            after = api.calls
-            calls = {k: after[k] - before.get(k, 0) for k in after}
-    return row, os.getpid(), _peak(), calls
+            used = dict(stats=evidence.since(api, before), library=library)
+    return row, os.getpid(), _peak(), used
 
 
 def _preflight_native(path):
@@ -216,10 +217,10 @@ def _preflight_native(path):
 
 
 def _close_worker_native():
-    global _worker_native_cm, _worker_native
+    global _worker_native_cm, _worker_native, _worker_library
     cm = _worker_native_cm
     _worker_native_cm = None
-    _worker_native = None
+    _worker_native = _worker_library = None
     if cm is not None:
         cm.__exit__(None, None, None)
 
@@ -228,7 +229,7 @@ atexit.register(_close_worker_native)
 
 
 def _init_worker(sources, native_path=None):
-    global _worker_profiles, _worker_native_cm, _worker_native
+    global _worker_profiles, _worker_native_cm, _worker_native, _worker_library
     _close_worker_native()
     _worker_profiles = _unpack(sources)
     if native_path is not None:
@@ -239,10 +240,40 @@ def _init_worker(sources, native_path=None):
             raise RuntimeError("native library did not provide an active handle")
         _worker_native_cm = cm
         _worker_native = api
+        _worker_library = evidence.library(native_path, api)
 
 
 def _worker(job):
-    return _one(job, _worker_profiles, _worker_native)
+    return _one(job, _worker_profiles, _worker_native, _worker_library)
+
+
+def _native_summary(jobs, workers, used):
+    """Coverage per worker and per job. A worker passes on its own work, never on the total."""
+    by_worker, by_job, problems = {}, [], []
+    for job, status, pid, part in used:
+        row = by_worker.setdefault(pid, dict(worker=len(by_worker) + 1, jobs=[], **evidence.zero()))
+        row["jobs"].append(job)
+        evidence.add(row, part["stats"])
+        by_job.append(dict(id=job, worker=row["worker"], status=status, **part["stats"],
+                           uncovered=evidence.uncovered(part["stats"])))
+        if status != "ok":
+            problems.append(f"job {job}: {status}")
+    rows = list(by_worker.values())
+    for row in rows:
+        row["uncovered"] = evidence.uncovered(row)
+        problems += [f"worker {row['worker']}: {k} never completed in the library"
+                     for k in row["uncovered"]]
+        problems += [f"worker {row['worker']}: {n} failed {k} call(s)"
+                     for k, n in row["failed"].items() if n]
+    expected = min(workers, len(jobs))
+    if len(rows) < expected:
+        problems.append(f"only {len(rows)} of {expected} workers received a job")
+    seen = [part["library"] for *_, part in used]
+    problems += [f"library: {text}" for text in dict.fromkeys(t for i in seen for t in i["problems"])]
+    if any(info != seen[0] for info in seen):
+        problems.append("library: workers loaded different builds")
+    return dict(status="incomplete" if problems else "pass", problems=problems,
+                library=seen[0], workers=rows, jobs=by_job)
 
 
 def _index(rows):
@@ -269,15 +300,17 @@ def run_batch(jobs, *, workers=1, rules=None, profiles=None, native_library=None
     sources = _profiles(rules, profiles or {})
     rows, peaks = [], {}
     native_calls = {k: 0 for k in _NATIVE_CALL_KEYS} if native_library is not None else None
+    native_used = []
 
     def collect(results):
-        for row, pid, peak, calls in results:
+        for row, pid, peak, used in results:
             rows.append(row)
             if peak is not None:
                 peaks[pid] = max(peaks.get(pid, 0), peak)
-            if native_calls is not None and calls:
-                for key, count in calls.items():
-                    native_calls[key] = native_calls.get(key, 0) + count
+            if native_calls is not None and used:
+                native_used.append((row["id"], row["status"], pid, used))
+                for key, count in used["stats"]["calls"].items():
+                    native_calls[key] += count
 
     if workers == 1:
         loaded = _unpack(sources)
@@ -285,7 +318,8 @@ def run_batch(jobs, *, workers=1, rules=None, profiles=None, native_library=None
             with native.use_native(native_library) as api:
                 if api is None:
                     raise RuntimeError("native library did not provide an active handle")
-                collect(_one(job, loaded, api) for job in jobs)
+                info = evidence.library(native_library, api)
+                collect(_one(job, loaded, api, info) for job in jobs)
         else:
             collect(_one(job, loaded) for job in jobs)
     else:
@@ -303,6 +337,7 @@ def run_batch(jobs, *, workers=1, rules=None, profiles=None, native_library=None
                    executor_peaks_bytes=sorted(peaks.values()), parent_peak_bytes=_peak())
     if native_calls is not None:
         summary["native_calls"] = native_calls
+        summary["native"] = _native_summary(jobs, workers, native_used)
     return dict(schema="sim.batch.results.v1", summary=summary, rows=rows)
 
 
@@ -421,9 +456,12 @@ def main(argv=None):
         if set(results["summary"]["counts"]) != {"ok"} or (
                 serial and not results["comparison"]["all_match"]):
             raise SystemExit(1)
+        # A verified native run also has to prove that Rust did the work.
+        native_run = results["summary"].get("native")
+        return 3 if serial and native_run and native_run["status"] != "pass" else 0
     except (ValueError, KeyError, TypeError, OSError, AttributeError, RuntimeError) as exc:
         cli.error(str(exc))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

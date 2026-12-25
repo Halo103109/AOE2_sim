@@ -194,6 +194,9 @@ class NativeAPI:
         "_route",
         "_advance",
         "_calls",
+        "_completed",
+        "_retries",
+        "_fallbacks",
         "_masks",
         "_route_hint",
     )
@@ -206,6 +209,11 @@ class NativeAPI:
         self._route = fns["aoes_route"]
         self._advance = fns["aoes_advance"]
         self._calls = {"visible": 0, "straight": 0, "route": 0, "advance": 0}
+        self._completed = dict(self._calls)
+        # Route calls repeated with a larger buffer: neither completed nor failed.
+        self._retries = {"route": 0}
+        # Checks that map.Grid answered in Python although this library is active.
+        self._fallbacks = {"straight_short": 0, "straight_outside": 0, "route_outside": 0}
         self._masks: WeakKeyDictionary = WeakKeyDictionary()
         # Largest route returned so far, in points: the next call starts there.
         self._route_hint = 0
@@ -217,6 +225,27 @@ class NativeAPI:
     @property
     def calls(self) -> dict[str, int]:
         return dict(self._calls)
+
+    @property
+    def build(self) -> str | None:
+        """Build identity reported by the library, or None if it predates aoes_build."""
+        fn = getattr(self._lib, "aoes_build", None)
+        if fn is None:
+            return None
+        fn.argtypes = ()
+        fn.restype = ctypes.c_char_p
+        text = fn()
+        return text.decode("ascii", "replace") if type(text) is bytes else None
+
+    def fell_back(self, reason: str) -> None:
+        """Count a check that Python answered instead of this library."""
+        self._fallbacks[reason] += 1
+
+    def stats(self) -> dict[str, dict[str, int]]:
+        """Copy every counter. A failed call is one that neither completed nor was retried."""
+        failed = {k: n - self._completed[k] - self._retries.get(k, 0) for k, n in self._calls.items()}
+        return dict(calls=dict(self._calls), completed=dict(self._completed),
+                    retries=dict(self._retries), failed=failed, fallbacks=dict(self._fallbacks))
 
     def _mask(self, grid, medium: str):
         if type(medium) is not str or medium not in _MEDIA:
@@ -269,6 +298,7 @@ class NativeAPI:
         self._calls["visible"] += 1
         rc = self._visible(w_ptr, nw, p_ptr, np, seat_count, o_ptr, no)
         if type(rc) is int and rc == 1:
+            self._completed["visible"] += 1
             return out
         if type(rc) is int and rc == -1:
             raise RuntimeError("aoes_visible failed (error code -1)")
@@ -280,10 +310,9 @@ class NativeAPI:
         _buf, mask_ptr, nc, width, height = self._mask(grid, medium)
         self._calls["straight"] += 1
         rc = self._straight(mask_ptr, nc, width, height, ax, ay, bx, by)
-        if type(rc) is int and rc == 1:
-            return True
-        if type(rc) is int and rc == 0:
-            return False
+        if type(rc) is int and rc in (0, 1):
+            self._completed["straight"] += 1
+            return rc == 1
         if type(rc) is int and rc == -1:
             raise RuntimeError("aoes_straight failed (error code -1)")
         raise RuntimeError(f"aoes_straight returned unexpected status {rc!r}")
@@ -305,6 +334,7 @@ class NativeAPI:
         # The C ABI rejects a start outside the map with -1. Treat it as "no
         # path" here, without building a mask or calling the native library.
         if not (0.0 <= sx < width and 0.0 <= sy < height):
+            self.fell_back("route_outside")
             return []
         _buf, mask_ptr, nc, width, height = self._mask(grid, medium)
         # Grow on demand: each call owns its buffer (ctypes releases the GIL, so
@@ -321,14 +351,17 @@ class NativeAPI:
                 break
             if rc == -2 and capacity < max_points:
                 capacity = min(max_points, capacity * 2)
+                self._retries["route"] += 1
                 continue
             if rc == 0:
+                self._completed["route"] += 1
                 return []
             if rc > 0:
                 if rc > capacity:
                     raise RuntimeError(f"aoes_route returned {rc} points exceeding capacity {capacity}")
                 if rc > self._route_hint:
                     self._route_hint = rc
+                self._completed["route"] += 1
                 return [(out[i], out[i + 1]) for i in range(0, rc * 2, 2)]
             if rc == -2:
                 raise RuntimeError(
@@ -369,6 +402,7 @@ class NativeAPI:
             land_ptr, nl, water_ptr, nw, width, height, out_ptr, no,
         )
         if type(rc) is int and rc == 1:
+            self._completed["advance"] += 1
             return out
         if type(rc) is int and rc == -1:
             raise RuntimeError("aoes_advance failed (error code -1)")

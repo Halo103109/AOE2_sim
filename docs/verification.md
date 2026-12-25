@@ -66,6 +66,8 @@ cargo build --offline --release --manifest-path sim/native/Cargo.toml
 python -E -S -B -m sim.native_check /absolute/path/to/library --seed 17 --seconds 150 --repeats 0 --mirror --combined --output data/native.json
 ```
 
+退出码 0 表示结果一致，且每个案例、方向与恢复阶段都真实执行了所需内核。退出码 3 表示结果一致但证据有缺口，见[覆盖证据](../sim/native/binding.md#覆盖证据)。
+
 ## 作为 Python 依赖
 
 直接在源码目录运行无需安装。需要在其他应用中导入时，可用已经具备 setuptools 和 wheel 的本地环境生成纯 Python 安装包。运行时没有第三方包依赖。可选动态库须另行编译且显式指定。
