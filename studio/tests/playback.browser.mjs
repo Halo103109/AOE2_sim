@@ -41,7 +41,8 @@ try{
   await p.addInitScript(()=>{const Real=WebSocket;window.WebSocket=class extends Real{constructor(...a){super(...a);window.lastSocket=this}}})
   p.on('pageerror',e=>errors.push(e.message))
   p.on('websocket',s=>{
-    s.on('framesent',({payload})=>sent.push(JSON.parse(payload)))
+    // Receipts for painted pictures are no commands.
+    s.on('framesent',({payload})=>{const m=JSON.parse(payload);if(m.op)sent.push(m)})
     s.on('framereceived',({payload})=>{
       msg=JSON.parse(payload)
       if(msg.ack)acks.add(msg.ack)
