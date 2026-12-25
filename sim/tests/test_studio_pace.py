@@ -18,7 +18,7 @@ from sim.studio.archive import Store, encoded, packed
 from sim.studio.battle import SPEEDS, Battle
 from sim.studio.clock import Pacer
 from sim.studio.film import STREAMS
-from sim.studio.room import DISPLAYS, SLICE, Room
+from sim.studio.room import BEHIND, DISPLAYS, SLICE, Room
 from sim.studio.scenes import build
 from sim.tests import studio_standin as standin
 
@@ -90,7 +90,7 @@ class Pace(Base):
 
     def test_speed_display_and_a_slow_page_never_change_the_match_or_its_record(self):
         """Each tick, decision, recorded frame, deed and restore point, whoever watches and how."""
-        for config in (arena(), MATCH):
+        for config in (arena(12), dict(MATCH, limit_s=30)):
             choose = Random(3)
             plain = Battle(build(config, standin.profiles()[config["mode"]]))
             plain.advance(100000)
@@ -168,7 +168,10 @@ class Pictures(Base):
             self.assertEqual(self.room.interval(), max(1 / rate, .02 / share))
             self.room.cost = 9
             self.assertEqual(self.room.interval(), 1)
-        battle.set_speed(4)                         # the choice is only for the highest speed
+        battle.set_speed(16)                        # the choice is only for the highest speed
+        self.assertEqual((self.room.interval(), self.room.window), (1, 1))
+        battle.set_speed(4)                         # 16 ticks a second: a picture of each, whatever it costs
+        self.assertEqual((self.room.interval(), self.room.window), (1 / DISPLAYS["smooth"][0], BEHIND))
         self.room.cost = 0
         self.assertEqual(self.room.interval(), 1 / DISPLAYS["smooth"][0])
         for bad in (None, "", "off", ["fast"], 1):
@@ -209,7 +212,7 @@ class Pictures(Base):
         self.assertIn("stop", message["status"]["error"])
 
     def test_the_referee_frame_is_the_same_without_the_seats(self):
-        for config in (arena(), MATCH):
+        for config in (arena(12), dict(MATCH, limit_s=30)):
             battle = Battle(build(config, standin.profiles()[config["mode"]]))
             battle.advance(30)
             whole, alone = viewer.frame(battle.world), viewer.frame(battle.world, seats=False)
@@ -280,6 +283,18 @@ class Channel(unittest.IsolatedAsyncioTestCase):
         paused, queued = await self.send("pause")
         self.assertEqual((queued, paused["status"]["running"]), ([], False))
         self.assertEqual(paused["frame"]["tick"], self.room.battle.world.tick)
+
+    async def test_at_an_ordinary_speed_a_slow_page_still_gets_every_tick_within_a_bound(self):
+        await self.ws.send_str('{"shown":0}')
+        await self.send("load", config=dict(MATCH, limit_s=3000), speed=2)
+        await self.send("play")
+        ticks = [(await self.ws.receive_json())["frame"]["tick"] for _ in range(BEHIND)]
+        await self.until(ticks[-1] + 3)
+        answer, queued = await self.send("pause")
+        self.assertEqual((len(ticks), queued), (BEHIND, []))
+        self.assertLess(ticks[-1], answer["frame"]["tick"])
+        # A pulse that was late runs several ticks at once, as it always did.
+        self.assertGreaterEqual(len(ticks), (ticks[-1] - ticks[0] + 1) / 2)
 
     async def test_a_client_without_receipts_still_sees_the_run_to_its_end(self):
         await self.send("load", config=arena(20, 3), speed=0)

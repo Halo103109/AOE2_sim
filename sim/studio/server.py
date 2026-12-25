@@ -72,8 +72,8 @@ async def serve_channel(req, room):
     ws = web.WebSocketResponse(max_msg_size=1024**2, heartbeat=30, compress=False)
     room.attached = True
     received = worker = sending = None
-    # A page that sends receipts, {"shown": n}, gets the next picture only when it has painted the
-    # last one. Another client gets one whenever the socket has taken the last.
+    # A page that sends receipts, {"shown": n}, is never more than ``room.window`` pictures behind.
+    # Another client gets one whenever the socket has taken the last.
     pushed, shown = 0, None
 
     async def incoming():
@@ -126,7 +126,8 @@ async def serve_channel(req, room):
             if not ready:
                 if sending is not None and sending.done():
                     sending = sending.result()
-                result = await step(turn, sending is None and (shown is None or shown >= pushed), pushed + 1)
+                wanted = sending is None and (shown is None or pushed - shown < room.window)
+                result = await step(turn, wanted, pushed + 1)
                 if result is not None:
                     if sending is not None:
                         await sending       # the last picture of a run is always sent

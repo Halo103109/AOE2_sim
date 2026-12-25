@@ -15,8 +15,8 @@ export const readPoints=(name:string)=>request<{points:number[];reason:string}>(
 export const readReplay=(name:string)=>request<Replay>('/api/replays/'+encodeURIComponent(name))
 
 /**
- * Tell the server that a picture is painted. It makes the next one only then, so a slow page gets
- * fewer pictures and never a queue of them. A hidden page does not paint and asks once a second.
+ * Tell the server that a picture is painted. It waits for that at high speeds, and after a few pictures
+ * at ordinary ones, so nothing piles up. A hidden page does not paint and answers once a second.
  */
 export function receipt(socket:Pick<WebSocket,'readyState'|'send'>,n:number){
   let done=false

@@ -14,6 +14,7 @@ SLICE = .03     # seconds of simulation before the server looks at the page agai
 # Pictures per second at most, and the part of the simulation's time that they may take. Only the
 # display changes: every tick, decision, recorded frame and restore point stays.
 DISPLAYS = {"smooth": (25, .25), "fast": (4, .05)}
+BEHIND = 8      # pictures that a slow page may be behind while every tick has one
 
 
 class Room:
@@ -53,9 +54,21 @@ class Room:
     def picture(self):
         return self.tape.picture(self.battle) if self.seat is None else self.battle.snapshot(self.seat)
 
+    @property
+    def dense(self):
+        """At an ordinary speed every tick has a picture, and the page's timeline has every tick."""
+        return 0 < self.battle.speed * self.battle.world.hz <= DISPLAYS["smooth"][0]
+
+    @property
+    def window(self):
+        """Pictures that may be on the way to the page."""
+        return BEHIND if self.dense else 1
+
     def interval(self):
         """Seconds between two pictures. A picture that is expensive to make is made less often."""
         rate, share = DISPLAYS["smooth" if self.battle.speed else self.display]
+        if self.dense:
+            return 1 / rate
         return min(1., max(1 / rate, self.cost / share))
 
     def adopt(self, battle, tape, points, seat=None):
