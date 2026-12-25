@@ -6,8 +6,10 @@ from collections import Counter
 from .. import viewer
 from ..converted import TITLES, BOOK, WEAPONS
 from ..economy import audit
+from ..projectiles import Flight
 from ..run import report
 from .inspection import details
+from .weapons import auras, effective, explosions
 
 SPEEDS = (.25, .5, 1, 2, 4, 8, 16, 0)  # zero requests uncapped playback
 
@@ -29,6 +31,7 @@ class Battle:
         self.latest = {}
         self.flight = {}
         self.hits = []
+        self.impacts = []
         self._initial = self.world.checksum()
 
     @property
@@ -108,7 +111,8 @@ class Battle:
                     self.failed[seat] += 1
             for seat, receipts in scans.items():
                 self.s.controllers[seat].acknowledge(w.tick, receipts)
-        w.step()
+        with explosions(w) as self.impacts:
+            w.step()
         # Legacy Shot has an aim and due tick, but no continuous trajectory.
         # Rendering estimates a segment, never mutating collision or hit timing.
         self.hits = []
@@ -165,23 +169,36 @@ class Battle:
                        rejected=self.failed[k], last=self.latest.get(k), defeated=w.players[k].defeated)
         if seat is None:
             flights = view.setdefault("flights", [])
+            launched = {s.key: s for s in w.shots if isinstance(s, Flight)}
+            for item in flights:
+                # ``aim`` is the shot's own end point, after scatter and lead.
+                shot = launched[item["id"]]
+                item.update(source=f"u{shot.source}", kind=shot.kind, start=shot.origin)
             for shot, start, src in self.flight.values():
                 t = min(1, max(0, (w.tick-start) / max(1, shot.due-start)))
                 pos = [a+(b-a)*t for a, b in zip(src, shot.aim)]
                 flights.append(dict(pos=pos, aim=shot.aim, owner=str(shot.owner),
+                                    source=f"u{shot.source}", kind=shot.kind,
                                     start=src, estimated=True))
+            if self.impacts:
+                view["impacts"] = self.impacts
             if self.hits:
                 view["arrivals"] = self.hits
         # The public unit handle is per owner. Do not turn contact handles into
         # referee identities or attach opponents' hidden orders to their marker.
         inspected = details(w) if seat is None else {}
+        boosted = auras(w) if seat is None else {}
+        view["defs"] = effective(w, view["units"])
         for item in view["units"]:
             if "maxHp" not in item:
                 continue
             k = int(item["owner"])
             spec = w.players[k].types[item["kind"]]
             if seat is None:
-                item.update(inspected.get((k, int(item["id"][1:])), {}))
+                key = k, int(item["id"][1:])
+                item.update(inspected.get(key, {}))
+                if key in boosted:
+                    item["aura"] = boosted[key]
             item.update(range=spec.reach if spec.attack else 0, attack=spec.attack,
                         armor=spec.armor, shield=spec.shield, speed=spec.speed)
         return dict(tick=w.tick, **view)

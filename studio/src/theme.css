@@ -276,6 +276,22 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
 .reference .infoRow{font-size:12px;margin:4px 0}
 .reference small{font-size:11px;color:var(--muted);display:block;margin-top:6px}
 .gameOptions .primary{width:100%;margin-top:4px}
+.counter{color:var(--gold);font-size:12px;line-height:1.6;margin:-4px 0 10px}
+.combat{margin:9px 0;border:1px solid var(--line);background:#11212b;border-radius:7px;padding:10px;font-size:12px}
+.combat summary{cursor:pointer;color:#ccdae2}
+.combat summary span{float:right;color:var(--jade);font-size:11px}
+.combat h4{margin:12px 0 5px;padding-top:9px;border-top:1px solid var(--line);font-size:12px;font-weight:600;color:#d2b17d}
+.combat p,.combat small{display:block;font-size:11px;line-height:1.6;color:var(--muted);margin:5px 0}
+.combat mark{background:#e7bb7226;color:#f3cf92;border-radius:3px;padding:1px 5px}
+.combat .infoRow{margin:4px 0;align-items:baseline}
+.combat .infoRow>span{white-space:normal}
+.combat em{font-style:normal;color:var(--gold);font-size:11px}
+.combat .bonus{color:var(--gold)}
+.versus{margin:9px 0 2px;padding:8px 9px;background:#182a35;border-radius:6px}
+.versus .pick{margin:5px 0 7px}
+.versus label{font-size:12px}
+.versus .total{border-top:1px solid var(--line);padding-top:6px}
+.versus .total b{color:var(--gold);font-size:14px}
 
 @media(min-width:1700px){
   .topbar{padding-inline:33px;gap:50px}

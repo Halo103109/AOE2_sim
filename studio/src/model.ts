@@ -1,3 +1,5 @@
+import type {CombatInfo, Values, Weapon} from './combat'
+
 export type Point = [number, number]
 export type Named = { kind: string; label: string }
 export type Soldier = Named & {
@@ -5,11 +7,13 @@ export type Soldier = Named & {
   speed: number; medium: string; footprint: number; age: number; pop: number; cost: number[]
   garrison: number; radius: number; dimensions: Point
   accuracy:number; reload:number; windup:number; projectile:number; seconds:number; capacity:number|null
+  sight:number; minimum:number; shots:number; pierce:boolean; bonus:Values['bonus']
+  attacks:Values['attacks']; armors:Values['armors']; weapon:Weapon
 }
 export type Catalog = {
   units: Soldier[]; techs: (Named & { age: number })[]; civs: Named[]; strategies: Named[]
   scripts: (Named & {approximate: boolean;gather:boolean;playable:string[]})[]; levels: (Named & {seconds: number})[]
-  label: string; rules: string; provenance:string; mechanics:string
+  label: string; rules: string; provenance:string; mechanics:string; combat:CombatInfo
 }
 export type Seat = {
   name: string; color: string; team: number | null; age: number; civ: string
@@ -27,6 +31,7 @@ export type Fighter = {
   group: string; order?: string; range?: number; attack?: number; sight?: number; speed?: number
   armor?: number; shield?: number; finished?: boolean; crew?: number; queue?: string[]
   windupTicks?:number; cooldownTicks?:number; targetKind?:string; destination?:Point; aimPoint?:Point; targetOwner?:number
+  action?:string; aura?:Partial<Values>
 }
 export type Stats = {
   owner: string; team: number | null; forces: number; workers: number; fallen: number; fleet: number
@@ -39,8 +44,14 @@ export type Stats = {
 export type Frame = {
   tick: number; units: Fighter[]; stats: Stats[]
   nodes: {pos: Point; kind:string; amount:number}[]; forest?: Point[]
-  flights?: {pos:Point; aim:Point; owner: string; estimated?:boolean}[]
+  // aim is where the shot itself ends. source, kind and start are missing in older recordings.
+  flights?: {pos:Point; aim:Point; owner:string|number; mode?:string; estimated?:boolean
+    source?:string; kind?:string; start?:Point}[]
   arrivals?: {pos:Point;owner:string}[]
+  // exploded is recorded for area weapons. Older recordings only have result and radius.
+  impacts?: {point:Point;owner:number;result:string;radius:number;source?:string;kind?:string;exploded?:boolean}[]
+  // Changed attributes per seat and unit kind. Missing in recordings made before this field.
+  defs?: Record<string,Record<string,Partial<Values>&{weapon?:Weapon}>>
 }
 export type Outcome = {status: 'draw'|'win'|'timeout'; winners: number[]}
 export type Status = {tick:number; speed:number; running:boolean; result:Outcome|null; error:string; edits:number}

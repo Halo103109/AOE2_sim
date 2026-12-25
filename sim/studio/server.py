@@ -17,6 +17,7 @@ from .catalog import catalog, local_names
 from .imports import MAX_HEAD, MAX_UPLOAD, Conflict
 from .room import Room
 from .scenes import DIFFICULTIES, build
+from .weapons import describe
 
 LOG = logging.getLogger(__name__)
 OFF = "本次以 --builtin-only 启动，未启用外部 AI"
@@ -130,13 +131,15 @@ def metadata_for(mode, pair, scripts):
     verified(mode, rules, pair.options)
     info = catalog(rules, pair.options if mode == "match" else None)
     local_names(info, load_index(pair))
+    weapons, combat = describe(rules, pair.options.get("systems") if mode == "match" else pair.options)
     for row in info["units"]:
         spec = rules.types[row["kind"]]
+        row.update(weapons[row["kind"]])
         row.update(radius=spec.radius, dimensions=list(spec.dimensions) if spec.footprint else [0, 0],
                    accuracy=spec.accuracy, reload=spec.reload, windup=spec.windup,
                    projectile=spec.projectile, seconds=spec.seconds,
                    capacity=spec.capacity if spec.gathers else None)
-    info.update(label=rules.label, rules=rules.fingerprint,
+    info.update(combat=combat, label=rules.label, rules=rules.fingerprint,
                 mechanics=BOOK if mode == "match" else WEAPONS,
                 provenance=TITLES[rules.fingerprint],
                 levels=[dict(kind=k, label=name, seconds=t) for k, (name, t) in DIFFICULTIES.items()],

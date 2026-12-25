@@ -3,6 +3,7 @@ import { Users, Search, Plus, LandPlot, Castle, ChevronDown, SlidersHorizontal, 
 import {category,categories,Seat,Soldier,Setup,Piece,Frame,Fighter,uid,Named,Catalog} from './model'
 import {Portrait} from './Board'
 import {Numeric} from './forms'
+import {target} from './combat'
 
 export function Palette({cfg,types,owner,choose,settings,brush,arm,mark,terrain,count,setCount,live=false}:{
   cfg:Setup;types:Map<string,Soldier>;owner:number;choose:(owner:number)=>void;settings:()=>void
@@ -27,7 +28,7 @@ export function Palette({cfg,types,owner,choose,settings,brush,arm,mark,terrain,
     <div className="paletteSearch"><Search/><input placeholder="搜索兵种或建筑" aria-label="搜索兵种或建筑" value={search} onChange={e=>find(e.target.value)}/>{search&&<button onClick={()=>find('')} title="清除搜索"><X/></button>}</div>
     <div className="categories">{categories.filter(c=>!live||c!=='建筑').map(c=>
       <button className={c===tab&&!search?'selected':''} key={c} onClick={()=>{find('');setTab(c)}}>{c}</button>)}</div>
-    <div className="unitList">{list.map(s=><button data-kind={s.kind} title={s.label+' · '+s.hp+' 生命'} key={s.kind}
+    <div className="unitList">{list.map(s=><button data-kind={s.kind} title={s.label+' · '+s.hp+' 生命'+(s.attack?' · '+s.attack+' 攻击'+s.bonus.map(([k,v])=>' · 对'+target(k,types)+' +'+v).join(''):'')} key={s.kind}
       className={'unitTile'+(brush===s?' armed':'')} onClick={()=>arm(brush===s?null:s)}>
       <Portrait unit={s} color={team.color} size={43}/><span>{s.label}</span>
     </button>)}{!list.length&&<div className="empty">没有匹配的单位</div>}</div>
