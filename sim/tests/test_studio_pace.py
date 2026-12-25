@@ -171,9 +171,7 @@ class Pictures(Base):
         battle.set_speed(16)                        # the choice is only for the highest speed
         self.assertEqual((self.room.interval(), self.room.window), (1, 1))
         battle.set_speed(4)                         # 16 ticks a second: a picture of each, whatever it costs
-        self.assertEqual((self.room.interval(), self.room.window), (1 / DISPLAYS["smooth"][0], BEHIND))
-        self.room.cost = 0
-        self.assertEqual(self.room.interval(), 1 / DISPLAYS["smooth"][0])
+        self.assertEqual((self.room.interval(), self.room.window), (0, BEHIND))
         for bad in (None, "", "off", ["fast"], 1):
             with self.assertRaises(ValueError):
                 self.send("display", display=bad)
@@ -286,15 +284,14 @@ class Channel(unittest.IsolatedAsyncioTestCase):
 
     async def test_at_an_ordinary_speed_a_slow_page_still_gets_every_tick_within_a_bound(self):
         await self.ws.send_str('{"shown":0}')
-        await self.send("load", config=dict(MATCH, limit_s=3000), speed=2)
+        await self.send("load", config=dict(MATCH, limit_s=3000), speed=8)
         await self.send("play")
         ticks = [(await self.ws.receive_json())["frame"]["tick"] for _ in range(BEHIND)]
         await self.until(ticks[-1] + 3)
         answer, queued = await self.send("pause")
-        self.assertEqual((len(ticks), queued), (BEHIND, []))
+        # Also when the server was late and had several ticks to catch up on.
+        self.assertEqual((ticks, queued), (list(range(1, BEHIND + 1)), []))
         self.assertLess(ticks[-1], answer["frame"]["tick"])
-        # A pulse that was late runs several ticks at once, as it always did.
-        self.assertGreaterEqual(len(ticks), (ticks[-1] - ticks[0] + 1) / 2)
 
     async def test_a_client_without_receipts_still_sees_the_run_to_its_end(self):
         await self.send("load", config=arena(20, 3), speed=0)

@@ -14,7 +14,7 @@ SLICE = .03     # seconds of simulation before the server looks at the page agai
 # Pictures per second at most, and the part of the simulation's time that they may take. Only the
 # display changes: every tick, decision, recorded frame and restore point stays.
 DISPLAYS = {"smooth": (25, .25), "fast": (4, .05)}
-BEHIND = 8      # pictures that a slow page may be behind while every tick has one
+BEHIND = 25     # pictures that a slow page may be behind while every tick has one: a second or more
 
 
 class Room:
@@ -68,7 +68,7 @@ class Room:
         """Seconds between two pictures. A picture that is expensive to make is made less often."""
         rate, share = DISPLAYS["smooth" if self.battle.speed else self.display]
         if self.dense:
-            return 1 / rate
+            return 0
         return min(1., max(1 / rate, self.cost / share))
 
     def adopt(self, battle, tape, points, seat=None):
@@ -225,7 +225,7 @@ class Room:
             while True:
                 b.advance(1, sampled=self.sample)
                 now, ran = time.monotonic(), b.world.tick - tick
-                if b.closed or self.waiting or now - start >= SLICE or b.speed and ran >= due:
+                if b.closed or self.waiting or self.dense or now - start >= SLICE or b.speed and ran >= due:
                     break
             if b.speed:
                 self.clock.defer(max(0, due - ran))
