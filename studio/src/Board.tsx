@@ -3,6 +3,7 @@ import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer
 import {drawUnit,inkBounds} from './art/units'
 import {drawResource,drawTerrain} from './art/terrain'
 import {Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
+import {HOLD, Seen, describe, idleWorker, look} from './activity'
 import {Blast, effective, engagement, extent, falloff, Mark, marks, round} from './combat'
 
 type Props = {
@@ -13,6 +14,7 @@ type Props = {
   move:(keys:string[],delta:Point)=>void; paint:(cells:Point[])=>void
   undo?:()=>void; redo?:()=>void; error:(msg:string)=>void; resetId:string
   label:string; status:string; inEditor:boolean; follow:boolean
+  seen?:Map<string,Seen>; clock:()=>number|null
   exact:boolean // recorded frames: show stored positions, never a path between samples
 }
 type Drag = {origin:Point; start:Point; end:Point; keys:string[]; mode:'move'|'pan'|'box'|'stamp'|'paint'; path:Point[]}
@@ -105,7 +107,7 @@ export function Portrait({unit,color,size=44}:{unit:Soldier;color:string;size?:n
     const bounds=inkBounds(unit.kind,unit.group)
     const scale=size*.84/Math.max(bounds.right-bounds.left,bounds.bottom-bounds.top)
     drawUnit(ctx,unit.kind,unit.group,(size-(bounds.left+bounds.right)*scale)/2,
-      (size-(bounds.top+bounds.bottom)*scale)/2,scale,color,1,0,false)
+      (size-(bounds.top+bounds.bottom)*scale)/2,scale,color)
   },[unit,color,size])
   return <canvas ref={node} width={size*2} height={size*2} style={{width:size,height:size}} aria-hidden="true"/>
 }
@@ -129,11 +131,13 @@ export function Board(props:Props){
     return bitmap
   },[tile,cols,rows,props.rows,props.seed])
   const hide=useMemo(()=>document.createElement('canvas'),[])
-  const last=useRef<{data:Frame;from:Map<string,Fighter>;since:number}>({data:props.frame,from:new Map(),since:0})
+  const last=useRef<{data:Frame;from:Map<string,Fighter>;tick:number;since:number}>({data:props.frame,from:new Map(),tick:props.frame.tick,since:0})
   useLayoutEffect(()=>{
     if(last.current.data!==props.frame){
       const old=last.current.data
-      last.current={data:props.frame,from:props.playing&&props.frame.tick>old.tick?new Map(old.units.map(u=>[uid(u),u])):new Map(),since:performance.now()}
+      const next=props.playing&&props.frame.tick>old.tick
+      last.current={data:props.frame,from:next?new Map(old.units.map(u=>[uid(u),u])):new Map(),
+        tick:next?old.tick:props.frame.tick,since:performance.now()}
     }
   },[props.frame,props.playing])
   function fit(){
@@ -215,6 +219,10 @@ export function Board(props:Props){
         ctx.drawImage(hide,0,0,w,h)
       }
       const now=performance.now(), anim=props.playing&&!props.exact?clamp((now-last.current.since)*props.hz*(props.speed||64)/1000,0,1):1
+      // Poses follow match time: between two live frames, or the playback position after a recorded one.
+      // Every still picture is drawn at its own tick, however it was reached.
+      const ticks=!props.playing?frame.tick:!props.exact?last.current.tick+(frame.tick-last.current.tick)*anim
+        :clamp(props.clock()??frame.tick,frame.tick,frame.tick+HOLD*props.hz)
       const positions=new Map<string,Point>()
       for(const u of frame.units){
         const name=uid(u),before=last.current.from.get(name)
@@ -251,16 +259,22 @@ export function Board(props:Props){
       for(const u of [...frame.units].sort((a,b)=>a.pos[1]-b.pos[1])){
         const name=uid(u),selectedHere=selected.has(name), c=props.colors[u.owner]||'#eee'
         const [x,y]=positions.get(name)!
-        const b=last.current.from.get(name),size=spriteScale(u,t)
+        const size=spriteScale(u,t),type=props.types.get(u.kind)
         if(x<-size||y<-size||x>w+size||y>h+size)continue
-        const facing=b&&Math.abs(u.pos[0]-b.pos[0])>.001?Math.sign(u.pos[0]-b.pos[0]):Number(u.owner)%2?1:-1
         if(selectedHere||hover===name){
           ctx.beginPath();ctx.ellipse(x,y+size*.04,size*.51,size*.23,0,0,Math.PI*2)
           ctx.fillStyle='#fff6cd40';ctx.fill();ctx.strokeStyle=selectedHere?'#fff0ad':'#ffffffcc';ctx.lineWidth=1.75;ctx.stroke()
         }
         if(!u.finished)ctx.globalAlpha=.65
-        drawUnit(ctx,u.kind,u.group,x,y,size,c,facing,(now%700)/700,Boolean(props.playing&&u.order!=='idle'))
+        drawUnit(ctx,u.kind,u.group,x,y,size,c,look(u,props.seen?.get(name),frame.tick,ticks,props.hz,
+          type&&(u.aimIn||u.windupTicks)?effective(type,u,frame).windup:0))
         ctx.globalAlpha=1
+        if(size>=18&&!props.inEditor&&idleWorker(u,type)){
+          ctx.save();ctx.font='600 10px system-ui,sans-serif';ctx.textAlign='left';ctx.globalAlpha=.8
+          ctx.lineWidth=2;ctx.strokeStyle='#16211c';ctx.fillStyle='#f4ecd2'
+          const top=y+size*inkBounds(u.kind,u.group).top+5
+          ctx.strokeText('z',x+size*.2,top);ctx.fillText('z',x+size*.2,top);ctx.restore()
+        }
         if(u.maxHp&&(selectedHere||hover===name||health&&(!props.inEditor||u.hp<u.maxHp))){
           const bounds=inkBounds(u.kind,u.group)
           const a=clamp(size*.67,9,64),b=y+size*bounds.top-4
@@ -300,7 +314,7 @@ export function Board(props:Props){
           const spec=props.types.get(u.kind)!
           const [x,y]=at(u.pos)
           const size=t*(spec.footprint?spec.footprint+.62:1.29)
-          drawUnit(ctx,u.kind,spec.group,x,y,size,props.colors[u.owner],1,0,false)
+          drawUnit(ctx,u.kind,spec.group,x,y,size,props.colors[u.owner])
           ctx.strokeStyle=msg?'#ff6759':'#fff1b3';ctx.lineWidth=2;ctx.strokeRect(x-size/2,y-size/2,size,size)
         }
         if(props.mark&&cursor.current){
@@ -402,7 +416,7 @@ export function Board(props:Props){
         <button title="所选单位攻击范围" aria-pressed={rings} className={rings?'on':''} onClick={()=>setRings(!rings)}><Target/></button>
         <button title="范围伤害圈" aria-pressed={area} className={area?'on':''} onClick={()=>setArea(!area)}><Bomb/></button>
       </div>
-      {(tip||hovered)&&<span className="hoverTag">{tip||<><Swords size={14}/>{props.types.get(hovered!.kind)?.label||hovered!.kind} · {Math.ceil(hovered!.hp)} HP</>}</span>}
+      {(tip||hovered)&&<span className="hoverTag">{tip||<><Swords size={14}/>{props.types.get(hovered!.kind)?.label||hovered!.kind} · {Math.ceil(hovered!.hp)} HP{props.inEditor?'':' · '+describe(hovered!,props.seen?.get(hover),props.types).activity}</>}</span>}
       <div className="tools">
         <button title="缩小" onClick={()=>zoomAt(1/1.22)}><Minus/></button><button className="zoomLabel" title="重置缩放" onClick={fit}>{Math.round(zoom*100)}%</button>
         <button title="放大" onClick={()=>zoomAt(1.22)}><Plus/></button><i/>
