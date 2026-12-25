@@ -363,6 +363,10 @@ def _attacker_spec(w, shot: Shot):
 class Battlefield:
     """Optional combat & healing rules module attached to ``World.battlefield``."""
 
+    # An observer puts a list here for one ``World.step`` and removes it again. Whichever engine
+    # settles the tick, Python or native, then reports every arriving area shot through ``arrived``.
+    arrivals = None
+
     def __init__(self, config=None):
         if config is None:
             config = {}
@@ -411,6 +415,17 @@ class Battlefield:
             return damage
         adjusted = round(damage * mult, 9)
         return max(self.elevation.min_damage, adjusted)
+
+    def arrived(self, shot, amount, result, impact=None):
+        """Tell the observer what one area shot really did. ``amount`` is its direct damage.
+
+        ``impact`` is the index in ``Projectiles.impacts`` for a moving missile, else None.
+        """
+        if self.arrivals is None or (weapon := self.weapons.get(shot.kind)) is None:
+            return
+        self.arrivals.append(dict(
+            source=shot.source, kind=shot.kind, owner=shot.owner, point=shot.aim, result=result,
+            radius=weapon.radius, exploded=amount > 0 or weapon.on_miss == "splash", impact=impact))
 
     def splash(self, w, shot: Shot, *, attacker=None, position=None):
         """Return additional ``Shot`` hits around ``shot.aim`` at impact without mutating HP.

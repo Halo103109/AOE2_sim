@@ -18,6 +18,7 @@ from .rules import Rules, integer, number
 from .run import report
 from .scenario import reset as reset_scenario
 from .session import Limits, ReplayError, Session, Step
+from .settlement import python_path
 from .world import World
 
 SCENARIO_KINDS = ("lure", "blockade", "landing")
@@ -867,6 +868,7 @@ class CoastalPolicy:
             self.landing_comp = component(self.grid, lb)
 
     def __call__(self, view: View) -> tuple[Order, ...]:
+        python_path("controller:coastal")
         orders: dict[int, Order] = {}
         hostiles = _hostiles(view)
         types = self.rules.types

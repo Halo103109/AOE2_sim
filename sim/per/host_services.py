@@ -27,6 +27,7 @@ _DISPATCH = {(fact, op): (module, width)
 class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, Diplomacy, Groups):
     modules = _MODULES
     static_constants = True
+    native_registers = True     # see sim.native.ai.adapted; every module reads f.goals and f.sn
 
     def __init__(self, scan, controller):
         self.scan, self.view, self.seat = scan, scan.view, scan.seat

@@ -24,7 +24,7 @@ from sim import Grid, Order, Slot, World
 from sim import batch, native_check, native_join
 from sim.native import current, evidence, use_native
 
-LIBRARY = os.environ.get("SIM_NATIVE_TEST_LIBRARY")
+LIBRARY = os.environ.get("SIM_NATIVE_TEST_LIBRARY") or os.environ.get("SIM_NATIVE_LIBRARY")
 CRITICAL = 1.7262688087322935
 
 

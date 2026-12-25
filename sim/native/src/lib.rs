@@ -22,8 +22,13 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ai;
+pub mod combat;
+pub mod command;
+pub mod economy;
 pub mod motion;
 mod numeric;
+pub mod research;
 pub mod routing;
 pub mod sight;
 
@@ -60,11 +65,21 @@ macro_rules! or_err {
 // ---------------------------------------------------------------------------
 
 /// Every file that decides what the kernels compute, in the order `sim.native.source_id` uses.
-const SOURCES: [&[u8]; 6] = [
+const SOURCES: [&[u8]; 16] = [
     include_bytes!("../Cargo.toml"),
     include_bytes!("lib.rs"),
+    include_bytes!("ai.rs"),
+    include_bytes!("ai/govern.rs"),
+    include_bytes!("ai/program.rs"),
+    include_bytes!("ai/twister.rs"),
+    include_bytes!("ai/vm.rs"),
+    include_bytes!("ai/xs.rs"),
+    include_bytes!("combat.rs"),
+    include_bytes!("command.rs"),
+    include_bytes!("economy.rs"),
     include_bytes!("motion.rs"),
     include_bytes!("numeric.rs"),
+    include_bytes!("research.rs"),
     include_bytes!("routing.rs"),
     include_bytes!("sight.rs"),
 ];

@@ -23,6 +23,7 @@ from .model import Order, Slot
 from .rules import Rules, digest, integer, number
 from .run import run
 from .session.codec import Limits, ReplayError
+from .settlement import python_path
 from .world import World
 
 SCHEMA = "sim.armies.v1"
@@ -1028,6 +1029,7 @@ class _ArmyController:
         return Order(u.id, "guard")
 
     def __call__(self, view):
+        python_path("controller:armies")
         public_types = self.rules.types
         own_types = self._own_types_for(view)
         enemies = [c for c in view.visible if c.owner not in view.allies]
