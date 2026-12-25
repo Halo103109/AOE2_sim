@@ -239,6 +239,12 @@ class World:
         """Physical passability for a step, including this seat's current gate grants."""
         return self.passage.travel_grid(self.grid, owner)
 
+    def route_version(self, owner, medium):
+        """Last part of every cached path key. A new value discards the path."""
+        if self.systems is not None and self.systems.navigation:
+            return self.systems.navigation.version(owner, medium)
+        return self.routes[owner].revision
+
     def spec(self, unit):
         """Effective per-unit attributes. A single snapshot governs planning and firing."""
         if self._auras:
@@ -625,6 +631,8 @@ class World:
             bursts.observe(self)
         for p in self.players.values():
             p.work_seen.clear()
+        if self.systems is not None and self.systems.navigation:
+            self.systems.navigation.update(self)
         moves = {}
         committed = []
         for u in list(self.units.values()):
