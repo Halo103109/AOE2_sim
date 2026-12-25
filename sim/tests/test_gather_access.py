@@ -780,13 +780,16 @@ class NativeTests(unittest.TestCase):
             s = reopened(seat).run(90)
             return s.tasks(), s.deliveries(), s.w.checksum(), s.w.events, s.bot.attempts
         plays = (lambda: refused_move(seat).result(), lambda: ended(seat), lambda: shut(seat))
-        for play in plays:
+        for play, shares in zip(plays, (False, True, True)):
             expected = play()
             with unified.use_modules(LIBRARY) as kit:
                 self.assertEqual(play(), expected)
             report = kit.report()
             self.assertEqual({row["backend"] for name, row in report.items() if name in ("core", "command")},
                              {"rust"}, report)
+            # Its shares are computed in Rust from the room that this seat can walk to.
+            if shares:
+                self.assertGreater(report["ai"]["calls"]["quotas"], 0)
 
 
 def walled(config, *, seed, rules, reverse):
