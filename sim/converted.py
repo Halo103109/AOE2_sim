@@ -9,12 +9,72 @@ from .output import setting
 from .rules import Rules, digest
 
 KEY = "AOE2_PROFILE_DIR"
+WILDLIFE_KEY = "AOE2_WILDLIFE_DIR"
 LIVE = "02d7d0dd0c1b8c9a21fe63f88185b1c8cf659e550277a1bf2e76cb50d5c27c82"
 INDEX = "3f449ea2eab25f0898f4e864afb0fd08cb6658043a4670b9536f9c80bab3e692"
 BOOK = "acc8b1d5bf26dac995cdbe29312482e86eadbf95865c295b182a99d545299209"
 CIVS = "37727884d5c54799dfc85f7bb53a41ba5564a61e8b48c17ef3f2efc5cb2c10d5"
 WEAPONS = "8e848f75c99d9583407997719b17aaf6ae367d99aa3a89d4866a6988414f51a0"
 TITLES = {LIVE: "DAT 188329 · 联合转换档"}
+_HEX = frozenset("0123456789abcdef")
+
+
+def _hex64(value):
+    return type(value) is str and len(value) == 64 and all(c in _HEX for c in value)
+
+
+@dataclass(frozen=True, slots=True)
+class WildlifePin:
+    """Pinned digests for one audited versioned wildlife release directory.
+
+    Real hashes are added only after independent local DAT/RMS audit. Never add
+    fabricated hashes or real game data to the public repository.
+    """
+    rules_sha256: str
+    build: int
+    release_sha256: str
+    wildlife_sha256: str
+    wildlife_file_sha256: str
+    coverage_sha256: str
+    coverage_file_sha256: str
+    summary_file_sha256: str
+    dat_sha256: str
+    source_sha256: str
+    config_sha256: str
+    relative_path: str = ""
+    label: str = ""
+
+    def __post_init__(self):
+        for field in (
+            "rules_sha256",
+            "release_sha256",
+            "wildlife_sha256",
+            "wildlife_file_sha256",
+            "coverage_sha256",
+            "coverage_file_sha256",
+            "summary_file_sha256",
+            "dat_sha256",
+            "source_sha256",
+            "config_sha256",
+        ):
+            if not _hex64(getattr(self, field)):
+                raise ValueError(f"WildlifePin.{field} must be 64 lowercase hex chars")
+        if type(self.build) is not int or self.build <= 0:
+            raise ValueError("WildlifePin.build must be a positive integer")
+        if type(self.relative_path) is not str:
+            raise ValueError("WildlifePin.relative_path must be a string")
+        if self.relative_path:
+            rel = Path(self.relative_path)
+            if rel.is_absolute() or ".." in rel.parts or rel.parts[:1] == ("live-v1",):
+                raise ValueError("WildlifePin.relative_path must be a safe versioned path outside live-v1")
+        if type(self.label) is not str:
+            raise ValueError("WildlifePin.label must be a string")
+
+
+# Keyed by Rules.fingerprint (64 lowercase hex). Intentionally empty until an authentic
+# Build 188329 wildlife release is independently audited. Public stand-in tests patch
+# this table in-process only.
+WILDLIFE_DIGESTS: dict[str, WildlifePin] = {}
 
 
 @dataclass(frozen=True)
@@ -23,6 +83,7 @@ class Converted:
     options: dict
     rules_path: Path
     options_path: Path
+    wildlife_path: Path | None = None
 
 
 def directory(root=None):
@@ -36,6 +97,60 @@ def directory(root=None):
     return folder / local
 
 
+def wildlife_directory(root=None, explicit=None):
+    """Resolve an explicit versioned wildlife release path from CLI or AOE2_WILDLIFE_DIR."""
+    folder = Path.cwd() if root is None else Path(root)
+    if explicit is not None:
+        raw = str(explicit)
+        if not raw.strip():
+            raise ValueError("野生动物发布目录路径不能为空")
+        return Path(explicit) if Path(explicit).is_absolute() else folder / explicit
+    local = setting(folder, WILDLIFE_KEY)
+    if local is None:
+        return None
+    if not local.strip():
+        raise ValueError(f"{WILDLIFE_KEY} 不能为空")
+    path = Path(local)
+    return path if path.is_absolute() else folder / path
+
+
+def wildlife_pin(rules_sha256: str) -> WildlifePin | None:
+    """Return the validated pinned wildlife release record for ``rules_sha256``, if any."""
+    if not _hex64(rules_sha256):
+        return None
+    pin = WILDLIFE_DIGESTS.get(rules_sha256)
+    if pin is None:
+        return None
+    if not isinstance(pin, WildlifePin) or pin.rules_sha256 != rules_sha256:
+        raise ValueError("WILDLIFE_DIGESTS 条目与规则指纹不匹配")
+    return pin
+
+
+def pin_for_release(folder, rules, *, relative_path: str = "", label: str = "") -> WildlifePin:
+    """Inspect a valid converter release folder and derive its exact WildlifePin.
+
+    Read-only helper for public stand-in tests and post-audit pinning. Never mutates
+    ``WILDLIFE_DIGESTS``.
+    """
+    from . import wildlife
+    rel = wildlife.load_release(folder, rules=rules, require_verified=False)
+    return WildlifePin(
+        rules_sha256=rel.rules_sha256,
+        build=rel.build,
+        release_sha256=rel.release_sha256,
+        wildlife_sha256=rel.wildlife_sha256,
+        wildlife_file_sha256=rel.wildlife_file_sha256,
+        coverage_sha256=rel.coverage_sha256,
+        coverage_file_sha256=rel.coverage_file_sha256,
+        summary_file_sha256=rel.summary_file_sha256,
+        dat_sha256=rel.dat_sha256,
+        source_sha256=rel.source_sha256,
+        config_sha256=rel.config_sha256,
+        relative_path=relative_path,
+        label=label or rel.profile["label"],
+    )
+
+
 def verified(mode, rules, options):
     if mode not in ("match", "arena"):
         raise ValueError("unknown conversion mode")
@@ -45,7 +160,7 @@ def verified(mode, rules, options):
         raise ValueError(f"{mode} 的配套机制配置指纹不符")
 
 
-def load(mode, folder=None):
+def load(mode, folder=None, *, wildlife_dir=None):
     folder = directory() if folder is None else Path(folder)
     if folder is None:
         folder = Path.cwd() / "data" / "profiles"
@@ -56,25 +171,115 @@ def load(mode, folder=None):
             raise ValueError(f"缺少转换档 {path}。请设置 {KEY} 或指定 --profiles。不会使用简化档。")
     rules, options = Rules.load(a), json.loads(b.read_text(encoding="utf-8"))
     verified(mode, rules, options)
-    return Converted(rules, options, a, b)
+    wpath = None
+    if mode == "match" and wildlife_dir is not None:
+        wpath = wildlife_directory(explicit=wildlife_dir)
+    return Converted(rules, options, a, b, wildlife_path=wpath)
 
 
-def wildlife_opening(pair):
-    """The verified opening with separate animals. The base digest is checked before it is extended.
+def _live_v1_wildlife_path(pair) -> Path | None:
+    if pair.rules_path and pair.rules_path.name == "rules.json":
+        cand = pair.rules_path.with_name("wildlife.json")
+        if cand.exists() or cand.is_symlink():
+            return cand
+    return None
 
-    A local ``wildlife.json`` beside the conversion supplies converted species. It has no pinned
-    digest yet, so its origin is always reported. Without that file the bundled demonstration
-    values are used and reported as such. Unknown species values raise instead of being filled in.
+
+def _pinned_release_path(pair, pin: WildlifePin) -> Path | None:
+    if not pin.relative_path or not pair.rules_path or pair.rules_path.name != "rules.json":
+        return None
+    profiles_root = pair.rules_path.parent.parent
+    return profiles_root / pin.relative_path
+
+
+def resolve_wildlife(pair, *, source=None, mode=None, root=None):
+    """Resolve wildlife for a verified conversion pair.
+
+    Never overwrites or silently loads loose ``live-v1/wildlife.json``, and never
+    silently activates unpinned candidate releases. Only a complete versioned release
+    bound to ``pair.rules.fingerprint`` and matching ``WILDLIFE_DIGESTS`` is marked
+    verified; ``calibrated`` and ``training_eligible`` remain false.
     """
     from . import wildlife
+
     verified("match", pair.rules, pair.options)
-    path = pair.rules_path.with_name("wildlife.json")
-    profile = wildlife.load(path if path.is_file() else None)
-    if path.is_file():
-        origin = profile.get("provenance") if isinstance(profile, dict) else None
-        if not isinstance(origin, dict) or origin.get("kind") != "converted":
-            raise ValueError("本机野生动物参数没有绑定当前联合转换档的规则指纹")
-    return wildlife.opening(pair.options, profile, rules=pair.rules)
+    if mode is not None and mode not in ("auto", "converted", "illustrative"):
+        raise ValueError(f"不支持的野生动物模式 {mode!r}")
+
+    if mode == "illustrative":
+        return wildlife.resolve(wildlife.DEMO_FLAG, rules=pair.rules, allow_demo=True)
+
+    explicit = source
+    if explicit is None:
+        if pair.wildlife_path is not None:
+            explicit = pair.wildlife_path
+        else:
+            explicit = wildlife_directory(root=root)
+
+    if explicit is not None:
+        if isinstance(explicit, str):
+            if not explicit.strip():
+                raise ValueError("野生动物配置路径不能为空")
+            if explicit in wildlife.DEMO_NAMES:
+                if mode == "converted":
+                    raise ValueError("已要求使用已核验的转换野生动物档，拒绝演示模式")
+                return wildlife.resolve(wildlife.DEMO_FLAG, rules=pair.rules, allow_demo=True)
+            if explicit == "converted":
+                explicit = None
+                mode = "converted"
+        elif explicit is wildlife.DEMO_FLAG:
+            if mode == "converted":
+                raise ValueError("已要求使用已核验的转换野生动物档，拒绝演示模式")
+            return wildlife.resolve(wildlife.DEMO_FLAG, rules=pair.rules, allow_demo=True)
+
+    if explicit is not None:
+        rel = wildlife.load_release(explicit, rules=pair.rules, require_verified=True)
+        return wildlife.ResolvedWildlife(
+            profile=rel.profile,
+            source_kind="release",
+            verified=rel.verified,
+            release=rel,
+        )
+
+    pin = wildlife_pin(pair.rules.fingerprint)
+    if pin is not None:
+        cand = _pinned_release_path(pair, pin)
+        if cand is not None and (cand.exists() or cand.is_symlink()):
+            rel = wildlife.load_release(cand, rules=pair.rules, pin=pin, require_verified=True)
+            return wildlife.ResolvedWildlife(
+                profile=rel.profile,
+                source_kind="release",
+                verified=rel.verified,
+                release=rel,
+            )
+        if mode == "converted":
+            detail = f"（期望位置：{pin.relative_path}）" if pin.relative_path else ""
+            raise ValueError(f"缺少当前规则对应的已核验版本化野生动物发布档{detail}；请设置 {WILDLIFE_KEY} 或指定 --wildlife")
+
+    if _live_v1_wildlife_path(pair) is not None:
+        raise ValueError(
+            "不再从 live-v1/wildlife.json 覆盖读取转换野生动物；"
+            f"请使用独立版本化发布目录并核验固定摘要，或显式选择演示模式（illustrative）"
+        )
+
+    if mode == "converted":
+        raise ValueError("当前规则没有已核验的版本化野生动物发布档（候选版本不会静默启用）")
+
+    return wildlife.resolve(wildlife.DEMO_FLAG, rules=pair.rules, allow_demo=True)
+
+
+def wildlife_opening(pair, *, source=None, mode=None, root=None):
+    """The verified opening with separate animals. The base digest is checked before it is extended.
+
+    Versioned converted wildlife is selected strictly by rule fingerprint, explicit versioned
+    source/directory, and pinned verifiable release digests (never by overwriting ``live-v1``).
+    Unverified candidates are never silently enabled. Without a configured converted release
+    (and when ``mode`` is not ``"converted"``), explicit demonstration values are returned and
+    reported as unverified illustrative data.
+    """
+    from . import wildlife
+    resolved = resolve_wildlife(pair, source=source, mode=mode, root=root)
+    return wildlife.opening(pair.options, resolved, rules=pair.rules)
 
 
 def load_index(pair):
@@ -146,6 +351,8 @@ def named_profiles(pairs):
 
 def bind_jobs(jobs, match, arena):
     """Pin inputs before their digests are taken, without modifying caller documents."""
+    from . import wildlife
+
     verified("match", match.rules, match.options)
     verified("arena", arena.rules, arena.options)
     bound = []
@@ -155,8 +362,25 @@ def bind_jobs(jobs, match, arena):
         if job.get("mode") == "match":
             if "book" in job:
                 verified("match", match.rules, job["book"])
-            bound.append(dict(job, book=match.options))
+            if "wildlife" in job:
+                wspec = job["wildlife"]
+                if wspec is None or (isinstance(wspec, str) and not wspec.strip()):
+                    raise ValueError("批处理任务的 wildlife 配置不能为空")
+                if wspec is wildlife.DEMO_FLAG or (isinstance(wspec, str) and wspec in wildlife.DEMO_NAMES):
+                    book = wildlife_opening(match, mode="illustrative")
+                elif wspec == "converted":
+                    book = wildlife_opening(match, mode="converted")
+                elif isinstance(wspec, (str, Path)):
+                    book = wildlife_opening(match, source=wspec, mode="converted")
+                else:
+                    raise ValueError("已配置联合转换档时，批处理 wildlife 必须指定已核验发布目录或显式演示模式")
+                cleaned = {k: v for k, v in job.items() if k != "wildlife"}
+                bound.append(dict(cleaned, book=book))
+            else:
+                bound.append(dict(job, book=match.options))
         elif job.get("mode") in ("arena", "armies", "coastal", "scenario"):
+            if "wildlife" in job:
+                raise ValueError("wildlife 仅适用于 match 模式")
             bound.append(dict(job, config=apply_systems(job["config"], arena)))
         else:
             raise ValueError("unknown job mode")

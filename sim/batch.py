@@ -95,7 +95,7 @@ def _army(value):
 
 
 def _setup(job, profiles):
-    unknown = job.keys() - {"id", "mode", "config", "seed", "profile", "reverse", "book"}
+    unknown = job.keys() - {"id", "mode", "config", "seed", "profile", "reverse", "book", "wildlife"}
     if unknown:
         raise ValueError(f"unsupported job options: {sorted(unknown)}")
     name = job.get("profile", "default")
@@ -109,6 +109,8 @@ def _setup(job, profiles):
         raise ValueError("expected a configuration object")
     if "book" in job and (mode != "match" or not isinstance(job["book"], dict)):
         raise ValueError("use an inline openings document only in match mode")
+    if "wildlife" in job and mode != "match":
+        raise ValueError("wildlife only applies to match mode")
     reverse = job.get("reverse", False)
     if type(reverse) is not bool:
         raise ValueError("reverse must be boolean")
@@ -146,9 +148,16 @@ def _setup(job, profiles):
                                      reverse=reverse, trace=True)
         interval = spec.interval
     elif mode == "match":
-        from .match import Match, setup
+        from . import wildlife as wildlife_mod
+        from .match import Match, openings, setup
         spec = Match(**config)
-        options = {"book": job["book"]} if "book" in job else {}
+        book = job["book"] if "book" in job else None
+        if "wildlife" in job:
+            wspec = job["wildlife"]
+            if wspec is None or (isinstance(wspec, str) and not wspec.strip()):
+                raise ValueError("batch job wildlife cannot be empty or null")
+            book = wildlife_mod.opening(openings(book), wspec, rules=rules)
+        options = {"book": book} if book is not None else {}
         w, controllers = setup(spec, seed=0 if seed is None else seed, rules=rules,
                                reverse=reverse, trace=True, **options)
         interval = spec.interval
@@ -193,7 +202,7 @@ def _run_job(job, profiles):
                    trajectory=trajectory.stream.hexdigest(), state=w.checksum())
     except Exception as exc:
         # A failed simulation must not become a loss or cancel unrelated jobs.
-        invalid = not started and isinstance(exc, (TypeError, KeyError, ValueError, ImportError))
+        invalid = not started and isinstance(exc, (TypeError, KeyError, ValueError, ImportError, OSError))
         row.update(status="unsupported" if invalid else "error", error=f"{type(exc).__name__}: {exc}")
     return row
 
@@ -427,7 +436,16 @@ def main(argv=None):
             doc = _read(args.file)
             if doc["schema"] != "sim.batch.v1" or doc.keys() - {"schema", "jobs", "profiles"}:
                 raise ValueError("expected sim.batch.v1 with jobs and optional profiles")
-            jobs = doc["jobs"]
+            from . import wildlife as wildlife_mod
+            jobs = []
+            for item in doc["jobs"]:
+                if isinstance(item, dict) and isinstance(item.get("wildlife"), str):
+                    wval = item["wildlife"]
+                    if wval.strip() and wval not in (*wildlife_mod.DEMO_NAMES, "converted"):
+                        wpath = Path(wval)
+                        if not wpath.is_absolute():
+                            item = dict(item, wildlife=str(args.file.parent / wpath))
+                jobs.append(item)
             profiles = {k: args.file.parent/v if isinstance(v, str) else v
                         for k, v in doc.get("profiles", {}).items()}
         from . import converted

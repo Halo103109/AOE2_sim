@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass
+from fractions import Fraction
+from hashlib import sha256
 import json
 from math import cos, dist, floor, hypot, pi, sin
 from pathlib import Path
@@ -24,8 +26,15 @@ from .model import WILDLIFE_VIEWS
 from .rules import Rules, digest, integer, number
 
 SCHEMA = "sim.wildlife.v1"
+RELEASE_SCHEMA = "ab.release.wildlife.v1"
+COVERAGE_SCHEMA = "ab.wildlife.coverage.v1"
+SUMMARY_SCHEMA = "ab.wildlife.summary.v1"
+MANIFEST = "release.json"
+RELEASE_FILES = frozenset({"wildlife.json", "wildlife.coverage.json", "wildlife.summary.json"})
 BUNDLED = Path(__file__).with_name("wildlife.json")
 PROVENANCE = ("illustrative", "converted")
+DEMO_NAMES = ("demo", "illustrative")
+DEMO_FLAG = object()
 _HEX = frozenset("0123456789abcdef")
 _FOOD = ("food", "speed")
 _BODY = ("hp", "speed")
@@ -39,12 +48,121 @@ NEEDS = {
 }
 HUNTED = ("prey", "defensive")
 MAY_BE_ZERO = ("armor", "alarm_radius")
-_GROUP_KEYS = {"species", "count", "distance", "spread", "terrains"}
+_GROUP_KEYS = frozenset({
+    "species",
+    "weights",
+    "count",
+    "repeats",
+    "distance",
+    "spread",
+    "terrains",
+    "seats",
+    "map_size",
+    "scale",
+    "min_group_separation",
+    "avoid_forest_zone",
+    "avoid_cliff_zone",
+    "min_distance_to_map_edge",
+})
+_MAP_SIZE_KEYS = frozenset({"min_width", "max_width", "min_height", "max_height", "min_area", "max_area"})
+_SCALE_KEYS = frozenset({"target", "by_seats", "by_area"})
+_AREA_BAND_KEYS = frozenset({"min_area", "max_area", "value"})
+_RELEASE_META_KEYS = frozenset({
+    "schema",
+    "build",
+    "calibrated",
+    "training_eligible",
+    "rules_sha256",
+    "source_sha256",
+    "dat_sha256",
+    "wildlife_sha256",
+    "files",
+})
+_RELEASE_BINDING_KEYS = frozenset({
+    "schema",
+    "build",
+    "release_sha256",
+    "wildlife_sha256",
+    "wildlife_file_sha256",
+    "coverage_sha256",
+    "coverage_file_sha256",
+    "summary_file_sha256",
+    "dat_sha256",
+    "source_sha256",
+    "calibrated",
+    "training_eligible",
+})
+_RUNTIME_CONFIG_KEYS = ("schema", "label", "provenance", "species", "hunters")
 ATTEMPTS = 400
 
 
 class UnknownParameter(ValueError):
     """The profile names a value that its source has not supplied."""
+
+
+@dataclass(frozen=True, slots=True)
+class WildlifeRelease:
+    """Verified or inspected converter release bundle matching ``ab.release.wildlife.v1``."""
+    profile: dict
+    build: int
+    rules_sha256: str
+    release_sha256: str
+    wildlife_sha256: str
+    wildlife_file_sha256: str
+    coverage_sha256: str
+    coverage_file_sha256: str
+    summary_file_sha256: str
+    dat_sha256: str
+    source_sha256: str
+    config_sha256: str
+    verified: bool
+    calibrated: bool = False
+    training_eligible: bool = False
+    summary: dict | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedWildlife:
+    """Result of selecting a wildlife configuration through the unified W1 resolver."""
+    profile: dict
+    source_kind: str        # "illustrative", "release", or "file"
+    verified: bool
+    calibrated: bool = False
+    training_eligible: bool = False
+    release: WildlifeRelease | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GroupSpec:
+    names: tuple[str, ...]
+    count: int
+    near: float
+    far: float
+    spread: float
+    terrains: tuple[str, ...] | None = None
+    weights: tuple[tuple[str, Fraction], ...] | None = None
+    repeats: int | None = None
+    seats: tuple[int, int] | None = None
+    map_size: dict | None = None
+    scale: dict | None = None
+    min_group_separation: float | None = None
+    avoid_forest_zone: float | None = None
+    avoid_cliff_zone: float | None = None
+    min_distance_to_map_edge: float | None = None
+
+    @property
+    def legacy(self) -> bool:
+        return (
+            self.weights is None
+            and self.repeats is None
+            and self.seats is None
+            and self.map_size is None
+            and self.scale is None
+            and self.min_group_separation is None
+            and self.avoid_forest_zone is None
+            and self.avoid_cliff_zone is None
+            and self.min_distance_to_map_edge is None
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,8 +235,63 @@ def _unique_pairs(pairs):
     return data
 
 
+def _hex64(value):
+    return type(value) is str and len(value) == 64 and all(c in _HEX for c in value)
+
+
+def _strict_loads(raw, label="wildlife profile"):
+    if isinstance(raw, bytes):
+        text = raw.decode("utf8")
+    else:
+        text = raw
+    data = json.loads(
+        text,
+        parse_constant=_reject_constant,
+        object_pairs_hook=_unique_pairs,
+    )
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return data
+
+
+def _base_config_digest(doc):
+    """Canonical digest of the runtime wildlife config excluding any attached release binding."""
+    prov = deepcopy(doc["provenance"])
+    if isinstance(prov, dict):
+        prov.pop("release", None)
+    base = {k: deepcopy(doc[k]) for k in _RUNTIME_CONFIG_KEYS if k in doc}
+    base["provenance"] = prov
+    return digest(base)
+
+
+def _check_release_binding_dict(raw, *, build_str=None):
+    rel = _keys(raw, _RELEASE_BINDING_KEYS, "provenance.release")
+    if rel.get("schema") != RELEASE_SCHEMA:
+        raise ValueError(f"provenance.release.schema must be {RELEASE_SCHEMA}")
+    build = rel.get("build")
+    if type(build) is not int or build <= 0:
+        raise ValueError("provenance.release.build must be a positive integer")
+    if build_str is not None and str(build) != build_str:
+        raise ValueError("provenance.release.build disagrees with provenance.build")
+    if rel.get("calibrated") is not False or rel.get("training_eligible") is not False:
+        raise ValueError("converted wildlife release must state calibrated=false and training_eligible=false")
+    for field in (
+        "release_sha256",
+        "wildlife_sha256",
+        "wildlife_file_sha256",
+        "coverage_sha256",
+        "coverage_file_sha256",
+        "summary_file_sha256",
+        "dat_sha256",
+        "source_sha256",
+    ):
+        if not _hex64(rel.get(field)):
+            raise ValueError(f"provenance.release.{field} must be 64 lowercase hex chars")
+    return rel
+
+
 def _provenance(raw):
-    origin = _keys(raw, ("kind", "note", "build", "rules_sha256"), "provenance")
+    origin = _keys(raw, ("kind", "note", "build", "rules_sha256", "release"), "provenance")
     kind = origin.get("kind")
     if kind not in PROVENANCE:
         raise ValueError(f"wildlife provenance must be one of {PROVENANCE}")
@@ -127,15 +300,53 @@ def _provenance(raw):
             raise ValueError(f"wildlife provenance.{field} must be a string")
     if kind == "converted":
         sha = origin.get("rules_sha256")
-        if type(sha) is not str or len(sha) != 64 or any(c not in _HEX for c in sha):
+        if not _hex64(sha):
             raise ValueError("converted wildlife requires a 64-character lowercase hex rules_sha256 (规则指纹无效)")
-    elif "rules_sha256" in origin:
-        raise ValueError("illustrative wildlife cannot declare rules_sha256")
+        if "release" in origin:
+            if "build" not in origin:
+                raise ValueError("verified release provenance requires provenance.build")
+            _check_release_binding_dict(origin["release"], build_str=origin["build"])
+    else:
+        if "rules_sha256" in origin:
+            raise ValueError("illustrative wildlife cannot declare rules_sha256")
+        if "release" in origin:
+            raise ValueError("illustrative wildlife cannot declare provenance.release")
     return origin
 
 
-def verify_rules(provenance, rules):
-    """Verify that converted wildlife provenance is bound to ``rules``."""
+def _verify_release_binding(origin, rules, *, base_config_digest=None):
+    from . import converted
+
+    rel = _check_release_binding_dict(origin["release"], build_str=origin.get("build"))
+    pin = converted.wildlife_pin(rules.fingerprint)
+    if pin is None:
+        raise ValueError(
+            "未核验的野生动物发布档：当前规则没有已核验的固定摘要，不能标记为已核验 (未核验发布档)"
+        )
+    checks = (
+        ("rules_sha256", origin["rules_sha256"], pin.rules_sha256),
+        ("build", rel["build"], pin.build),
+        ("release_sha256", rel["release_sha256"], pin.release_sha256),
+        ("wildlife_sha256", rel["wildlife_sha256"], pin.wildlife_sha256),
+        ("wildlife_file_sha256", rel["wildlife_file_sha256"], pin.wildlife_file_sha256),
+        ("coverage_sha256", rel["coverage_sha256"], pin.coverage_sha256),
+        ("coverage_file_sha256", rel["coverage_file_sha256"], pin.coverage_file_sha256),
+        ("summary_file_sha256", rel["summary_file_sha256"], pin.summary_file_sha256),
+        ("dat_sha256", rel["dat_sha256"], pin.dat_sha256),
+        ("source_sha256", rel["source_sha256"], pin.source_sha256),
+    )
+    for field, actual, expected in checks:
+        if actual != expected:
+            raise ValueError(
+                f"野生动物发布档 {field} 摘要与已核验固定摘要不符 (摘要不符)"
+            )
+    if base_config_digest is not None and base_config_digest != pin.config_sha256:
+        raise ValueError("野生动物运行时参数摘要与已核验发布档不符 (摘要不符)")
+    return True
+
+
+def verify_rules(provenance, rules, *, base_config_digest=None):
+    """Verify that converted wildlife provenance (and any release pin) is bound to ``rules``."""
     origin = _provenance(provenance)
     if origin["kind"] != "converted":
         return origin
@@ -146,6 +357,8 @@ def verify_rules(provenance, rules):
             f"converted wildlife rules_sha256 {origin['rules_sha256']} does not match "
             f"selected rules fingerprint {rules.fingerprint} (规则指纹不符)"
         )
+    if "release" in origin:
+        _verify_release_binding(origin, rules, base_config_digest=base_config_digest)
     return origin
 
 
@@ -210,6 +423,8 @@ class Wildlife(Livestock):
         self.provenance = deepcopy(config["provenance"])
         self.label = config["label"]
         self.config = digest(config)     # part of the world checksum: other numbers, other world
+        self._base_config = _base_config_digest(config)
+        self.verified = False
         self.animals = {}       # site id -> Wild, including carcasses
         self.predators = {}     # own number -> Roamer, living ones only
         self.clocks = {}        # hunting unit -> tick of its next strike
@@ -219,7 +434,9 @@ class Wildlife(Livestock):
 
     # ----- hooks shared with sim.livestock --------------------------------------------
     def verify_rules(self, rules):
-        return verify_rules(self.provenance, rules)
+        origin = verify_rules(self.provenance, rules, base_config_digest=self._base_config)
+        self.verified = origin["kind"] == "converted" and "release" in origin
+        return origin
 
     def bind(self, w):
         self.verify_rules(w.rules)
@@ -588,6 +805,7 @@ class Wildlife(Livestock):
     def card(self):
         """What a page must say about these animals: where the numbers come from."""
         return dict(label=self.label, provenance=deepcopy(self.provenance), config=self.config,
+                    verified=bool(self.verified), calibrated=False, training_eligible=False,
                     unplaced=list(self.unplaced), species={name: sp.behavior for name, sp in self.species.items()})
 
     def report(self, w):
@@ -607,14 +825,19 @@ class Wildlife(Livestock):
                                   food_left=sum(w.nodes[uid].amount for uid, _ in own),
                                   food_collected=sum(e.collected for e in entries),
                                   food_decayed=sum(e.decayed for e in entries))
-        return dict(label=self.label, provenance=deepcopy(self.provenance), config=self.config, species=rows,
-                    unplaced=list(self.unplaced))
+        return dict(label=self.label, provenance=deepcopy(self.provenance), config=self.config,
+                    verified=bool(self.verified), calibrated=False, training_eligible=False,
+                    species=rows, unplaced=list(self.unplaced))
 
     def audit(self, w):
+        prior = self.verified
         try:
-            self.verify_rules(w.rules)
+            origin = verify_rules(self.provenance, w.rules, base_config_digest=self._base_config)
         except (ValueError, TypeError) as exc:
             raise AssertionError(str(exc)) from exc
+        expected_verified = origin["kind"] == "converted" and "release" in origin
+        if prior is not expected_verified:
+            raise AssertionError("inconsistent wildlife verification status")
         seen = Counter()
         for uid, a in self.animals.items():
             sp, node = self.species.get(a.species), w.nodes.get(uid)
@@ -653,19 +876,393 @@ class Wildlife(Livestock):
                 raise AssertionError(f"inconsistent wildlife placement tally for {name}")
 
 
-# ----- opening books ------------------------------------------------------------------
-def load(source=None):
-    """A complete profile document: the bundled demonstration, a path or a dict."""
-    if isinstance(source, dict):
-        return deepcopy(source)
-    return json.loads(
-        Path(source or BUNDLED).read_text(encoding="utf8"),
-        parse_constant=_reject_constant,
-        object_pairs_hook=_unique_pairs,
+# ----- versioned converter release manifest / coverage reader -------------------------
+def _check_unqualified(doc, label):
+    for flag in ("calibrated", "training_eligible"):
+        if doc.get(flag) is not False:
+            raise ValueError(f"{label} must state {flag}=false (不允许声明已标定或可训练)")
+
+
+def _release_folder(source) -> Path:
+    if isinstance(source, str) and not source.strip():
+        raise ValueError("野生动物发布目录路径不能为空")
+    path = Path(source)
+    if path.is_symlink():
+        raise ValueError("野生动物发布路径不能是符号链接")
+    if not path.exists():
+        raise FileNotFoundError(f"找不到野生动物发布路径: {path}")
+    if path.is_file():
+        if path.name in (MANIFEST, "wildlife.json"):
+            folder = path.parent
+            if folder.is_symlink():
+                raise ValueError("野生动物发布目录不能是符号链接")
+            return folder
+        raise ValueError("版本化野生动物发布需要发布目录或其中的 release.json")
+    if not path.is_dir():
+        raise ValueError("野生动物发布路径必须是目录")
+    return path
+
+
+def _validate_coverage_and_summary(meta, wildlife_doc, coverage, summary):
+    build = meta["build"]
+    rules_sha = meta["rules_sha256"]
+    source_sha = meta["source_sha256"]
+    dat_sha = meta["dat_sha256"]
+    wildlife_sha = meta["wildlife_sha256"]
+
+    if coverage.get("schema") != COVERAGE_SCHEMA:
+        raise ValueError(f"wildlife.coverage.json schema must be {COVERAGE_SCHEMA}")
+    _check_unqualified(coverage, "wildlife.coverage.json")
+    if coverage.get("build") != build:
+        raise ValueError("wildlife.coverage.json build does not match release.json")
+    if coverage.get("publishable") is not True or coverage.get("version_matched") is not True:
+        raise ValueError("wildlife.coverage.json must be publishable=true and version_matched=true (未发布/未匹配草稿)")
+    if coverage.get("blockers") != []:
+        raise ValueError("wildlife.coverage.json still has unresolved blockers")
+    if coverage.get("missing_terrains") != []:
+        raise ValueError("wildlife.coverage.json has missing required terrains")
+    req_terrains = coverage.get("required_terrains")
+    if not isinstance(req_terrains, list) or not req_terrains or not all(isinstance(t, str) and t for t in req_terrains):
+        raise ValueError("wildlife.coverage.json requires a non-empty required_terrains list")
+    for field, expected in (
+        ("rules_sha256", rules_sha),
+        ("supplement_rules_sha256", rules_sha),
+        ("source_sha256", source_sha),
+        ("dat_sha256", dat_sha),
+        ("wildlife_sha256", wildlife_sha),
+    ):
+        if coverage.get(field) != expected:
+            raise ValueError(f"wildlife.coverage.json {field} does not match release.json")
+    for field in ("supplement_sha256", "bindings_sha256"):
+        if not _hex64(coverage.get(field)):
+            raise ValueError(f"wildlife.coverage.json {field} must be 64 lowercase hex chars")
+    if coverage.get("opening_sha256") is not None and not _hex64(coverage.get("opening_sha256")):
+        raise ValueError("wildlife.coverage.json opening_sha256 must be null or 64 lowercase hex chars")
+    binding = coverage.get("supplement_rules_binding")
+    if binding is not None:
+        if (
+            not isinstance(binding, dict)
+            or binding.get("status") != "matched"
+            or binding.get("matched") is not True
+            or binding.get("supplement_rules_sha256") != rules_sha
+            or binding.get("target_rules_sha256") != rules_sha
+        ):
+            raise ValueError("wildlife.coverage.json supplement_rules_binding is not matched")
+    cov_species = coverage.get("species")
+    if not isinstance(cov_species, dict) or not cov_species:
+        raise ValueError("wildlife.coverage.json requires non-empty species audit")
+    cov_maps = coverage.get("maps")
+    if not isinstance(cov_maps, dict) or not cov_maps:
+        raise ValueError("wildlife.coverage.json requires non-empty maps audit")
+    if set(cov_species) != set(wildlife_doc.get("species", {})):
+        raise ValueError("wildlife.coverage.json species keys disagree with wildlife.json")
+
+    if summary.get("schema") != SUMMARY_SCHEMA:
+        raise ValueError(f"wildlife.summary.json schema must be {SUMMARY_SCHEMA}")
+    _check_unqualified(summary, "wildlife.summary.json")
+    if summary.get("build") != build:
+        raise ValueError("wildlife.summary.json build does not match release.json")
+    if summary.get("publishable") is not True or summary.get("version_matched") is not True:
+        raise ValueError("wildlife.summary.json must be publishable=true and version_matched=true")
+    if summary.get("rules_binding_status") != "matched":
+        raise ValueError("wildlife.summary.json rules_binding_status must be 'matched'")
+    if summary.get("blocker_count") != 0 or summary.get("blocker_counts") != {}:
+        raise ValueError("wildlife.summary.json reports non-zero blockers")
+    cov_digest = digest(coverage)
+    for field, expected in (
+        ("rules_sha256", rules_sha),
+        ("source_sha256", source_sha),
+        ("dat_sha256", dat_sha),
+        ("supplement_sha256", coverage["supplement_sha256"]),
+        ("opening_sha256", coverage.get("opening_sha256")),
+        ("wildlife_sha256", wildlife_sha),
+        ("coverage_sha256", cov_digest),
+    ):
+        if summary.get(field) != expected:
+            raise ValueError(f"wildlife.summary.json {field} disagrees with coverage/release")
+    sp_counts = summary.get("species_counts")
+    if not isinstance(sp_counts, dict) or sp_counts.get("total") != len(cov_species):
+        raise ValueError("wildlife.summary.json species_counts disagrees with coverage")
+    map_sum = summary.get("map_summary")
+    if (
+        not isinstance(map_sum, dict)
+        or map_sum.get("missing_terrains") != 0
+        or map_sum.get("required_terrains") != len(req_terrains)
+        or map_sum.get("covered_terrains") != len(req_terrains)
+    ):
+        raise ValueError("wildlife.summary.json map_summary disagrees with coverage")
+    return cov_digest
+
+
+def load_release(source, *, rules, pin=None, require_verified=True) -> WildlifeRelease:
+    """Load and verify a write-once converter wildlife release directory (``ab.release.wildlife.v1``).
+
+    Checks exact file membership, symlink absence, strict JSON, raw file SHA-256 digests,
+    coverage/summary consistency, ``calibrated=false`` / ``training_eligible=false``, and
+    rule fingerprint binding. Only marks ``verified=True`` when the release digests match
+    ``pin`` or ``converted.WILDLIFE_DIGESTS[rules.fingerprint]``.
+    """
+    from . import converted
+
+    if not isinstance(rules, Rules):
+        raise TypeError("expected Rules to verify a wildlife release")
+    folder = _release_folder(source)
+    entries = list(folder.iterdir())
+    if any(p.is_symlink() or not p.is_file() for p in entries):
+        raise ValueError("野生动物发布目录包含符号链接或非普通文件")
+    names = {p.name for p in entries}
+    if MANIFEST not in names:
+        raise ValueError("野生动物发布目录缺少 release.json 清单")
+    if names != {MANIFEST, *RELEASE_FILES}:
+        raise ValueError("野生动物发布目录文件清单不完整或包含未登记文件")
+
+    manifest_raw = (folder / MANIFEST).read_bytes()
+    release_sha = sha256(manifest_raw).hexdigest()
+    meta = _strict_loads(manifest_raw, MANIFEST)
+    _keys(meta, _RELEASE_META_KEYS, MANIFEST)
+    if meta.get("schema") != RELEASE_SCHEMA:
+        raise ValueError(f"{MANIFEST} schema must be {RELEASE_SCHEMA}")
+    _check_unqualified(meta, MANIFEST)
+    build = meta.get("build")
+    if type(build) is not int or build <= 0:
+        raise ValueError(f"{MANIFEST} build must be a positive integer")
+    for field in ("rules_sha256", "source_sha256", "dat_sha256", "wildlife_sha256"):
+        if not _hex64(meta.get(field)):
+            raise ValueError(f"{MANIFEST} {field} must be 64 lowercase hex chars")
+    files_map = meta.get("files")
+    if not isinstance(files_map, dict) or set(files_map) != RELEASE_FILES:
+        raise ValueError(f"{MANIFEST} files must list exactly {sorted(RELEASE_FILES)}")
+
+    raw_bytes = {}
+    file_hashes = {}
+    parsed_docs = {}
+    for fname in sorted(RELEASE_FILES):
+        expected_hash = files_map[fname]
+        if not _hex64(expected_hash):
+            raise ValueError(f"{MANIFEST} files[{fname!r}] must be 64 lowercase hex chars")
+        raw = (folder / fname).read_bytes()
+        actual_hash = sha256(raw).hexdigest()
+        if actual_hash != expected_hash:
+            raise ValueError(f"野生动物发布文件 {fname} 摘要校验失败，文件可能已被修改 (摘要不符)")
+        raw_bytes[fname] = raw
+        file_hashes[fname] = actual_hash
+        parsed_docs[fname] = _strict_loads(raw, fname)
+
+    wildlife_doc = parsed_docs["wildlife.json"]
+    coverage = parsed_docs["wildlife.coverage.json"]
+    summary = parsed_docs["wildlife.summary.json"]
+
+    _keys(
+        wildlife_doc,
+        ("schema", "label", "provenance", "species", "hunters", "sources", "replaces", "groups"),
+        "wildlife profile",
+    )
+    origin = _provenance(wildlife_doc.get("provenance"))
+    if origin["kind"] != "converted":
+        raise ValueError("版本化发布档的 provenance.kind 必须为 converted")
+    if "release" in origin:
+        raise ValueError("原始发布文件 wildlife.json 不得预填 provenance.release")
+    if origin.get("build") != str(build):
+        raise ValueError("wildlife.json provenance.build 与 release.json 不一致")
+    if origin["rules_sha256"] != meta["rules_sha256"]:
+        raise ValueError("wildlife.json provenance.rules_sha256 与 release.json 不一致 (规则指纹不符)")
+    if meta["rules_sha256"] != rules.fingerprint:
+        raise ValueError(
+            f"野生动物发布档规则指纹 {meta['rules_sha256']} 与当前规则指纹 {rules.fingerprint} 不符 (规则指纹不符)"
+        )
+    actual_wildlife_sha = digest(wildlife_doc)
+    if actual_wildlife_sha != meta["wildlife_sha256"]:
+        raise ValueError("wildlife.json 内容摘要与 release.json wildlife_sha256 不符 (摘要不符)")
+
+    species, _ = parse({k: v for k, v in wildlife_doc.items() if k in _RUNTIME_CONFIG_KEYS})
+    _groups({"groups": wildlife_doc.get("groups", [])}, species)
+    coverage_sha = _validate_coverage_and_summary(meta, wildlife_doc, coverage, summary)
+    base_config_sha = _base_config_digest(wildlife_doc)
+
+    expected_pin = pin if pin is not None else converted.wildlife_pin(rules.fingerprint)
+    is_verified = False
+    if expected_pin is not None:
+        if not isinstance(expected_pin, converted.WildlifePin):
+            raise TypeError("expected WildlifePin")
+        pin_checks = (
+            ("rules_sha256", meta["rules_sha256"], expected_pin.rules_sha256),
+            ("build", build, expected_pin.build),
+            ("release_sha256", release_sha, expected_pin.release_sha256),
+            ("wildlife_sha256", actual_wildlife_sha, expected_pin.wildlife_sha256),
+            ("wildlife_file_sha256", file_hashes["wildlife.json"], expected_pin.wildlife_file_sha256),
+            ("coverage_sha256", coverage_sha, expected_pin.coverage_sha256),
+            ("coverage_file_sha256", file_hashes["wildlife.coverage.json"], expected_pin.coverage_file_sha256),
+            ("summary_file_sha256", file_hashes["wildlife.summary.json"], expected_pin.summary_file_sha256),
+            ("dat_sha256", meta["dat_sha256"], expected_pin.dat_sha256),
+            ("source_sha256", meta["source_sha256"], expected_pin.source_sha256),
+            ("config_sha256", base_config_sha, expected_pin.config_sha256),
+        )
+        for field, actual, expected in pin_checks:
+            if actual != expected:
+                raise ValueError(f"野生动物发布档 {field} 与已核验固定摘要不符 (摘要不符)")
+        is_verified = True
+    elif require_verified:
+        raise ValueError(
+            "未核验的野生动物发布档：当前规则没有已核验的固定摘要，候选版本不会静默启用 (未核验发布档)"
+        )
+
+    bound_profile = deepcopy(wildlife_doc)
+    if is_verified:
+        bound_profile["provenance"]["release"] = dict(
+            schema=RELEASE_SCHEMA,
+            build=build,
+            release_sha256=release_sha,
+            wildlife_sha256=actual_wildlife_sha,
+            wildlife_file_sha256=file_hashes["wildlife.json"],
+            coverage_sha256=coverage_sha,
+            coverage_file_sha256=file_hashes["wildlife.coverage.json"],
+            summary_file_sha256=file_hashes["wildlife.summary.json"],
+            dat_sha256=meta["dat_sha256"],
+            source_sha256=meta["source_sha256"],
+            calibrated=False,
+            training_eligible=False,
+        )
+
+    return WildlifeRelease(
+        profile=bound_profile,
+        build=build,
+        rules_sha256=meta["rules_sha256"],
+        release_sha256=release_sha,
+        wildlife_sha256=actual_wildlife_sha,
+        wildlife_file_sha256=file_hashes["wildlife.json"],
+        coverage_sha256=coverage_sha,
+        coverage_file_sha256=file_hashes["wildlife.coverage.json"],
+        summary_file_sha256=file_hashes["wildlife.summary.json"],
+        dat_sha256=meta["dat_sha256"],
+        source_sha256=meta["source_sha256"],
+        config_sha256=base_config_sha,
+        verified=is_verified,
+        calibrated=False,
+        training_eligible=False,
+        summary=deepcopy(summary),
     )
 
 
-def opening(book, profile=None, *, rules=None):
+def resolve(source=None, *, rules=None, require_verified=False, allow_demo=True, root=None) -> ResolvedWildlife:
+    """Unified wildlife selector for CLI, setup, preflight, batch, session, and Studio.
+
+    - ``None``, ``DEMO_FLAG``, ``"demo"``, or ``"illustrative"`` selects the bundled demo
+      profile (``verified=False``) when ``allow_demo=True``.
+    - ``"converted"`` requires a verified versioned release from ``AOE2_WILDLIFE_DIR``
+      or a pinned directory bound to ``rules.fingerprint``.
+    - A release directory (or ``release.json`` / ``wildlife.json`` beside ``release.json``)
+      always runs full release manifest/coverage/digest verification and rejects unverified
+      releases.
+    - Empty/whitespace paths are always rejected.
+    """
+    from . import converted
+
+    if isinstance(source, ResolvedWildlife):
+        if require_verified and not source.verified:
+            raise ValueError("需要已核验的野生动物发布档")
+        if rules is not None:
+            verify_rules(source.profile.get("provenance"), rules, base_config_digest=_base_config_digest(source.profile))
+        return source
+
+    if isinstance(source, WildlifeRelease):
+        if require_verified and not source.verified:
+            raise ValueError("需要已核验的野生动物发布档")
+        if rules is not None:
+            verify_rules(source.profile.get("provenance"), rules, base_config_digest=source.config_sha256)
+        return ResolvedWildlife(
+            profile=deepcopy(source.profile),
+            source_kind="release",
+            verified=source.verified,
+            release=source,
+        )
+
+    if source is None or source is DEMO_FLAG or (isinstance(source, str) and source in DEMO_NAMES):
+        if not allow_demo:
+            raise ValueError("已禁用演示模式，需要已核验的野生动物发布档")
+        return ResolvedWildlife(profile=load(BUNDLED), source_kind="illustrative", verified=False)
+
+    if isinstance(source, dict):
+        doc = deepcopy(source)
+        origin = _provenance(doc.get("provenance"))
+        if rules is not None:
+            verify_rules(origin, rules, base_config_digest=_base_config_digest(doc))
+        is_verified = origin["kind"] == "converted" and "release" in origin and rules is not None
+        if require_verified and not is_verified:
+            raise ValueError("需要已核验的野生动物发布档")
+        if origin["kind"] == "illustrative" and not allow_demo:
+            raise ValueError("已禁用演示模式，需要已核验的野生动物发布档")
+        return ResolvedWildlife(
+            profile=doc,
+            source_kind="illustrative" if origin["kind"] == "illustrative" else ("release" if is_verified else "file"),
+            verified=is_verified,
+        )
+
+    if isinstance(source, str):
+        if not source.strip():
+            raise ValueError("野生动物配置路径不能为空")
+        if source == "converted":
+            if not isinstance(rules, Rules):
+                raise ValueError("选择版本化转换野生动物必须提供 Rules")
+            wdir = converted.wildlife_directory(root=root)
+            if wdir is None:
+                raise ValueError(f"未配置版本化野生动物发布目录；请设置 {converted.WILDLIFE_KEY} 或指定发布目录")
+            rel = load_release(wdir, rules=rules, require_verified=True)
+            return ResolvedWildlife(profile=rel.profile, source_kind="release", verified=rel.verified, release=rel)
+        path = Path(source)
+    elif isinstance(source, Path):
+        if not str(source).strip():
+            raise ValueError("野生动物配置路径不能为空")
+        path = source
+    else:
+        raise ValueError("wildlife profile must be a path, release directory, dict, or mode name")
+
+    if path.is_symlink():
+        raise ValueError("野生动物配置路径不能是符号链接")
+    if not path.exists():
+        raise FileNotFoundError(f"找不到野生动物配置路径: {path}")
+
+    is_release = path.is_dir() or path.name == MANIFEST or (path.is_file() and (path.parent / MANIFEST).exists())
+    if is_release:
+        if not isinstance(rules, Rules):
+            raise ValueError("加载版本化野生动物发布目录必须提供 Rules")
+        rel = load_release(path, rules=rules, require_verified=True)
+        return ResolvedWildlife(profile=rel.profile, source_kind="release", verified=rel.verified, release=rel)
+
+    doc = load(path)
+    origin = _provenance(doc.get("provenance"))
+    if rules is not None:
+        verify_rules(origin, rules, base_config_digest=_base_config_digest(doc))
+    if origin["kind"] == "illustrative":
+        if not allow_demo:
+            raise ValueError("已禁用演示模式，需要已核验的野生动物发布档")
+        return ResolvedWildlife(profile=doc, source_kind="illustrative", verified=False)
+    is_verified = "release" in origin and rules is not None
+    if require_verified and not is_verified:
+        raise ValueError("缺少版本化发布清单 release.json 与已核验固定摘要，不能作为已核验转换档加载")
+    return ResolvedWildlife(profile=doc, source_kind="file", verified=is_verified)
+
+
+# ----- opening books ------------------------------------------------------------------
+def load(source=None):
+    """A complete profile document: the bundled demonstration, a path or a dict."""
+    if isinstance(source, ResolvedWildlife):
+        return deepcopy(source.profile)
+    if isinstance(source, WildlifeRelease):
+        return deepcopy(source.profile)
+    if isinstance(source, dict):
+        return deepcopy(source)
+    if source is None or source is DEMO_FLAG:
+        path = BUNDLED
+    else:
+        if isinstance(source, str) and not source.strip():
+            raise ValueError("野生动物配置路径不能为空")
+        path = Path(source)
+        if not str(path).strip():
+            raise ValueError("野生动物配置路径不能为空")
+    return _strict_loads(path.read_text(encoding="utf8"), "wildlife profile")
+
+
+def opening(book, profile=None, *, rules=None, require_verified=False):
     """A new opening with separate animals in place of the generic animal sites.
 
     ``book`` is not modified. The result has its own digest, so no result, archive or
@@ -675,7 +1272,8 @@ def opening(book, profile=None, *, rules=None):
 
     if not isinstance(book, dict):
         raise ValueError("opening book must be an object")
-    profile = load(profile)
+    resolved = resolve(profile, rules=rules, require_verified=require_verified, allow_demo=not require_verified)
+    profile = resolved.profile
     _keys(profile, ("schema", "label", "provenance", "species", "hunters", "sources", "replaces", "groups"),
           "wildlife profile")
     systems = book.get("systems") or {}
@@ -688,7 +1286,7 @@ def opening(book, profile=None, *, rules=None):
     herd = systems.pop("livestock", None) or {}
     config = deepcopy({k: v for k, v in profile.items() if k not in ("sources", "replaces", "groups")})
     if rules is not None:
-        verify_rules(config.get("provenance"), rules)
+        verify_rules(config.get("provenance"), rules, base_config_digest=_base_config_digest(config))
     for row in config.get("species", {}).values():
         if isinstance(row, dict) and row.get("behavior") == "herd":
             # A converted opening already knows these two. Never replace a value that is given.
@@ -731,31 +1329,280 @@ def opening(book, profile=None, *, rules=None):
     return new
 
 
+def _lattice_capacity(spread):
+    r = floor(spread)
+    return sum(1 for y in range(-r, r + 1) for x in range(-r, r + 1) if hypot(x, y) <= spread)
+
+
+def _positive_fraction(val, label):
+    if val is None:
+        raise UnknownParameter(f"野生动物组参数未知：{label}")
+    num = number(val)
+    if num <= 0:
+        raise ValueError(f"{label} must be positive")
+    return Fraction(val) if type(val) is int else Fraction(str(val))
+
+
+def _parse_weights(raw, names, index):
+    if raw is None:
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].weights")
+    pairs = []
+    if isinstance(raw, list):
+        if len(raw) != len(names):
+            raise ValueError(f"groups[{index}].weights length must match species length")
+        for pos, (sp, w) in enumerate(zip(names, raw)):
+            pairs.append((sp, _positive_fraction(w, f"groups[{index}].weights[{pos}]")))
+    elif isinstance(raw, dict):
+        if len(set(names)) != len(names):
+            raise ValueError(f"groups[{index}].weights dict cannot be used with duplicate species entries")
+        if set(raw) != set(names):
+            raise ValueError(f"groups[{index}].weights keys must match group species")
+        for sp in names:
+            pairs.append((sp, _positive_fraction(raw[sp], f"groups[{index}].weights.{sp}")))
+    else:
+        raise ValueError(f"groups[{index}].weights must be a list or mapping")
+
+    # Aggregate duplicate species in first-appearance order without deduplicating to uniform.
+    totals = {}
+    for sp, weight in pairs:
+        totals[sp] = totals.get(sp, Fraction(0)) + weight
+    total = sum(totals.values(), Fraction(0))
+    return tuple((sp, weight / total) for sp, weight in totals.items())
+
+
+def _parse_seats(raw, index):
+    if raw is None:
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].seats")
+    if not isinstance(raw, list) or len(raw) != 2:
+        raise ValueError(f"groups[{index}].seats must be [min_seats, max_seats]")
+    if any(v is None for v in raw):
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].seats")
+    lo, hi = integer(raw[0], 1), integer(raw[1], 1)
+    if lo > hi:
+        raise ValueError(f"groups[{index}].seats min must not exceed max")
+    return lo, hi
+
+
+def _parse_map_size(raw, index):
+    if raw is None:
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].map_size")
+    cfg = _keys(raw, _MAP_SIZE_KEYS, f"groups[{index}].map_size")
+    if not cfg:
+        raise ValueError(f"groups[{index}].map_size must specify at least one bound")
+    parsed = {}
+    for key, val in cfg.items():
+        if val is None:
+            raise UnknownParameter(f"野生动物组参数未知：groups[{index}].map_size.{key}")
+        parsed[key] = integer(val, 1)
+    for lo_key, hi_key in (("min_width", "max_width"), ("min_height", "max_height"), ("min_area", "max_area")):
+        if lo_key in parsed and hi_key in parsed and parsed[lo_key] > parsed[hi_key]:
+            raise ValueError(f"groups[{index}].map_size {lo_key} must not exceed {hi_key}")
+    return parsed
+
+
+def _parse_scale(raw, spread, has_repeats, index):
+    if raw is None:
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].scale")
+    cfg = _keys(raw, _SCALE_KEYS, f"groups[{index}].scale")
+    target = cfg.get("target")
+    if target is None:
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].scale.target")
+    if target not in ("count", "repeats"):
+        raise ValueError(f"groups[{index}].scale.target must be 'count' or 'repeats'")
+    if target == "repeats" and has_repeats:
+        raise ValueError(f"groups[{index}] cannot specify both repeats and scale.target='repeats'")
+    has_seats = "by_seats" in cfg
+    has_area = "by_area" in cfg
+    if has_seats and cfg["by_seats"] is None:
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].scale.by_seats")
+    if has_area and cfg["by_area"] is None:
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].scale.by_area")
+    if has_seats and has_area:
+        raise ValueError(f"groups[{index}].scale cannot combine by_seats and by_area (冲突的缩放规则)")
+    if not has_seats and not has_area:
+        raise ValueError(f"groups[{index}].scale requires explicit by_seats or by_area")
+    capacity = _lattice_capacity(spread) if target == "count" else None
+    if has_seats:
+        table = cfg["by_seats"]
+        if not isinstance(table, dict) or not table:
+            raise ValueError(f"groups[{index}].scale.by_seats must be a non-empty mapping")
+        by_seats = {}
+        for k, v in table.items():
+            if not isinstance(k, str) or not k.isascii() or not k.isdigit() or str(int(k)) != k or int(k) < 1:
+                raise ValueError(f"groups[{index}].scale.by_seats keys must be positive seat count strings")
+            if v is None:
+                raise UnknownParameter(f"野生动物组参数未知：groups[{index}].scale.by_seats.{k}")
+            val = integer(v, 1)
+            if capacity is not None and val > capacity:
+                raise ValueError(f"groups[{index}] scaled count {val} does not fit spread {spread}")
+            by_seats[int(k)] = val
+        return {"target": target, "by_seats": by_seats}
+    bands_raw = cfg["by_area"]
+    if not isinstance(bands_raw, list) or not bands_raw:
+        raise ValueError(f"groups[{index}].scale.by_area must be a non-empty list")
+    bands = []
+    for b_idx, row in enumerate(bands_raw):
+        item = _keys(row, _AREA_BAND_KEYS, f"groups[{index}].scale.by_area[{b_idx}]")
+        for key in ("min_area", "max_area", "value"):
+            if key not in item or item[key] is None:
+                raise UnknownParameter(f"野生动物组参数未知：groups[{index}].scale.by_area[{b_idx}].{key}")
+        lo = integer(item["min_area"], 1)
+        hi = integer(item["max_area"], 1)
+        if lo > hi:
+            raise ValueError(f"groups[{index}].scale.by_area[{b_idx}] min_area exceeds max_area")
+        val = integer(item["value"], 1)
+        if capacity is not None and val > capacity:
+            raise ValueError(f"groups[{index}] scaled count {val} does not fit spread {spread}")
+        bands.append((lo, hi, val))
+    bands.sort()
+    for (_, prev_hi, _), (next_lo, _, _) in zip(bands, bands[1:]):
+        if next_lo <= prev_hi:
+            raise ValueError(f"groups[{index}].scale.by_area bands must not overlap")
+    return {"target": target, "by_area": tuple(bands)}
+
+
+def _parse_nonneg_optional(row, key, index):
+    if key not in row:
+        return None
+    val = row[key]
+    if val is None:
+        raise UnknownParameter(f"野生动物组参数未知：groups[{index}].{key}")
+    return number(val)
+
+
 def _groups(section, species):
     rows = _keys(section, ("groups",), "opening wildlife").get("groups")
     if not isinstance(rows, list):
         raise ValueError("wildlife groups must be a list")
     result = []
-    for row in rows:
+    for index, row in enumerate(rows):
         _keys(row, _GROUP_KEYS, "wildlife group")
         names = row.get("species")
         names = [names] if isinstance(names, str) else names
-        if not isinstance(names, list) or not names or any(n not in species for n in names):
+        if not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in species for n in names):
             raise ValueError(f"wildlife group with unknown species {names!r}")
         band = row.get("distance")
         if not isinstance(band, list) or len(band) != 2:
             raise ValueError("wildlife group needs a [nearest, farthest] distance")
+        if any(v is None for v in band):
+            raise UnknownParameter(f"野生动物组参数未知：groups[{index}].distance")
         near, far = (number(v) for v in band)
         if not 0 < near <= far:
             raise ValueError("wildlife group distances must increase")
+        if "count" in row and row["count"] is None:
+            raise UnknownParameter(f"野生动物组参数未知：groups[{index}].count")
+        if "spread" in row and row["spread"] is None:
+            raise UnknownParameter(f"野生动物组参数未知：groups[{index}].spread")
         count, spread = integer(row.get("count"), 1), number(row.get("spread", 2))
-        if count > pi * (spread + 1)**2:
+        if count > _lattice_capacity(spread):
             raise ValueError("wildlife group does not fit its spread")
         terrains = row.get("terrains")
-        if terrains is not None and (not isinstance(terrains, list) or not terrains):
+        if "terrains" in row and terrains is None:
+            raise UnknownParameter(f"野生动物组参数未知：groups[{index}].terrains")
+        if terrains is not None and (not isinstance(terrains, list) or not terrains
+                                     or not all(isinstance(t, str) and t for t in terrains)):
             raise ValueError("terrains must be a non-empty list")
-        result.append((names, count, near, far, spread, terrains))
+        weights = _parse_weights(row["weights"], names, index) if "weights" in row else None
+        repeats = None
+        if "repeats" in row:
+            if row["repeats"] is None:
+                raise UnknownParameter(f"野生动物组参数未知：groups[{index}].repeats")
+            repeats = integer(row["repeats"], 1)
+        seats = _parse_seats(row["seats"], index) if "seats" in row else None
+        map_size = _parse_map_size(row["map_size"], index) if "map_size" in row else None
+        scale = _parse_scale(row["scale"], spread, repeats is not None, index) if "scale" in row else None
+        min_sep = _parse_nonneg_optional(row, "min_group_separation", index)
+        avoid_forest = _parse_nonneg_optional(row, "avoid_forest_zone", index)
+        avoid_cliff = _parse_nonneg_optional(row, "avoid_cliff_zone", index)
+        min_edge = _parse_nonneg_optional(row, "min_distance_to_map_edge", index)
+        result.append(GroupSpec(
+            names=tuple(names),
+            count=count,
+            near=near,
+            far=far,
+            spread=spread,
+            terrains=tuple(terrains) if terrains is not None else None,
+            weights=weights,
+            repeats=repeats,
+            seats=seats,
+            map_size=map_size,
+            scale=scale,
+            min_group_separation=min_sep,
+            avoid_forest_zone=avoid_forest,
+            avoid_cliff_zone=avoid_cliff,
+            min_distance_to_map_edge=min_edge,
+        ))
     return result
+
+
+def _weighted_pick(rng, weighted):
+    """Deterministic draw from normalized ``((species, Fraction), ...)`` weights."""
+    u = rng.random()
+    acc = Fraction(0)
+    for sp, share in weighted[:-1]:
+        acc += share
+        if u < float(acc):
+            return sp
+    return weighted[-1][0]
+
+
+def _dilate(cells, radius):
+    if not cells or radius <= 0:
+        return frozenset()
+    span = floor(radius)
+    if span <= 0:
+        return frozenset(cells)
+    blocked = set()
+    for fx, fy in cells:
+        for dy in range(-span, span + 1):
+            for dx in range(-span, span + 1):
+                blocked.add((fx + dx, fy + dy))
+    return frozenset(blocked)
+
+
+def _matches_map_size(grid, bounds):
+    if bounds is None:
+        return True
+    area = grid.width * grid.height
+    if "min_width" in bounds and grid.width < bounds["min_width"]:
+        return False
+    if "max_width" in bounds and grid.width > bounds["max_width"]:
+        return False
+    if "min_height" in bounds and grid.height < bounds["min_height"]:
+        return False
+    if "max_height" in bounds and grid.height > bounds["max_height"]:
+        return False
+    if "min_area" in bounds and area < bounds["min_area"]:
+        return False
+    if "max_area" in bounds and area > bounds["max_area"]:
+        return False
+    return True
+
+
+def _resolve_scale(spec, seats, area, index):
+    count = spec.count
+    repeats = spec.repeats if spec.repeats is not None else 1
+    if spec.scale is None:
+        return count, repeats
+    target = spec.scale["target"]
+    if "by_seats" in spec.scale:
+        if seats not in spec.scale["by_seats"]:
+            raise UnknownParameter(
+                f"野生动物组缩放未提供 {seats} 席的明确值：groups[{index}].scale.by_seats"
+            )
+        val = spec.scale["by_seats"][seats]
+    else:
+        matched = [v for lo, hi, v in spec.scale["by_area"] if lo <= area <= hi]
+        if not matched:
+            raise UnknownParameter(
+                f"野生动物组缩放未提供图幅面积 {area} 的明确值：groups[{index}].scale.by_area"
+            )
+        val = matched[0]
+    if target == "count":
+        count = val
+    else:
+        repeats = val
+    return count, repeats
 
 
 def _reachable(grid, start):
@@ -777,6 +1624,7 @@ def populate(w, cfg, homes, section, seed):
     All seats get the same offsets wherever the terrain allows it. Otherwise each seat gets
     its own angle at the same distance. A group that does not fit every seat is left out for
     all of them and is recorded. The draws do not touch the World's random streams.
+    Omitting all optional W7 fields preserves the original RNG stream and coordinates exactly.
     """
     module = w.livestock
     if not isinstance(module, Wildlife):
@@ -791,66 +1639,140 @@ def populate(w, cfg, homes, section, seed):
     # Half a tile from an integral home is a tile center. Mirrored homes give mirrored centers.
     half = {k: tuple(.5 if float(v).is_integer() else 0. for v in home) for k, home in homes.items()}
 
-    def cells(k, points, near):
+    # Lazily computed zone exclusions (only built when a group enables the constraint).
+    forest_cells = w.grid.forest
+    cliff_cells = None
+    zone_cache = {}
+
+    def avoid_zone(kind, radius):
+        if not radius or radius <= 0:
+            return frozenset()
+        nonlocal cliff_cells
+        span = floor(radius)
+        key = (kind, span)
+        if key not in zone_cache:
+            if kind == "forest":
+                zone_cache[key] = _dilate(forest_cells, span)
+            else:
+                if cliff_cells is None:
+                    cliff_cells = frozenset(
+                        (x, y)
+                        for y, row in enumerate(w.grid.rows)
+                        for x, ch in enumerate(row)
+                        if ch == "#"
+                    )
+                zone_cache[key] = _dilate(cliff_cells, span)
+        return zone_cache[key]
+
+    # Track placed wildlife positions with each group's declared minimum separation.
+    placed = [(n.pos, 0.0) for uid, n in w.nodes.items() if uid in module.animals and n.amount]
+    placed += [(a.pos, 0.0) for a in module.predators.values()]
+    has_any_sep = any((g.min_group_separation or 0) > 0 for g in groups)
+
+    def cells(k, points, near, edge, forbidden_forest, forbidden_cliff, req_sep):
         (hx, hy), (ax, ay), side = homes[k], half[k], w.players[k].slot.facing
         out = []
         for dx, dy in points:
             pos = hx + side*(dx+ax), hy + dy+ay
             cell = floor(pos[0]), floor(pos[1])
             own = dist(pos, homes[k])
-            if (not (1 <= pos[0] <= w.grid.width-1 and 1 <= pos[1] <= w.grid.height-1)
+            if (not (edge <= pos[0] <= w.grid.width-edge and edge <= pos[1] <= w.grid.height-edge)
                     or cell not in land[k] or cell in taken or w.grid.rows[cell[1]][cell[0]] != "."
+                    or cell in forbidden_forest or cell in forbidden_cliff
                     or own < near-1.5 or any(dist(pos, h) < own for i, h in homes.items() if i != k)):
                 return None
+            if has_any_sep:
+                for q, other_sep in placed:
+                    limit = req_sep if req_sep >= other_sep else other_sep
+                    if limit > 0 and dist(pos, q) < limit - 1e-9:
+                        return None
             out.append(pos)
         return out
 
+    def separated_across_seats(found, req_sep):
+        if req_sep <= 0:
+            return True
+        seat_rows = list(found.values())
+        for i, row_a in enumerate(seat_rows):
+            for row_b in seat_rows[i + 1:]:
+                for pa in row_a:
+                    for pb in row_b:
+                        if dist(pa, pb) < req_sep - 1e-9:
+                            return False
+        return True
+
+    seats_n = len(homes)
+    area = w.grid.width * w.grid.height
     stem, local = f"{seed}:wildlife:{cfg.terrain}:{len(cfg.teams)}:{cfg.spacing}", {}
-    for index, (names, count, near, far, spread, terrains) in enumerate(groups):
-        if terrains is not None and cfg.terrain not in terrains:
+    for index, spec in enumerate(groups):
+        if spec.terrains is not None and cfg.terrain not in spec.terrains:
             continue
-        rng = Random(f"{stem}:{index}")
-        # One map has one kind of herd animal, one kind of boar and so on.
-        name = local.setdefault(tuple(names), names[int(rng.random()*len(names))])
-        r = floor(spread)
-        ring = [(x, y) for y in range(-r, r+1) for x in range(-r, r+1) if hypot(x, y) <= spread]
-        ring = sorted(ring, key=lambda _: rng.random())[:count]
-        if len(ring) < count:
-            raise ValueError("wildlife group does not fit its spread")
+        if spec.seats is not None and not (spec.seats[0] <= seats_n <= spec.seats[1]):
+            continue
+        if not _matches_map_size(w.grid, spec.map_size):
+            continue
+        count, repeats = _resolve_scale(spec, seats_n, area, index)
+        edge = max(1.0, float(spec.min_distance_to_map_edge)) if spec.min_distance_to_map_edge is not None else 1.0
+        req_sep = float(spec.min_group_separation) if spec.min_group_separation is not None else 0.0
+        forb_forest = avoid_zone("forest", spec.avoid_forest_zone)
+        forb_cliff = avoid_zone("cliff", spec.avoid_cliff_zone)
+        use_repeat_suffix = repeats > 1 or spec.repeats is not None or spec.scale is not None
 
-        def offsets(radius):
-            angle = 2*pi*rng.random()
-            cx, cy = floor(radius*cos(angle)), floor(radius*sin(angle))
-            return [(cx+x, cy+y) for x, y in ring]
+        for rep in range(repeats):
+            rng = Random(f"{stem}:{index}:{rep}" if use_repeat_suffix and rep > 0 else f"{stem}:{index}")
+            # One map has one kind of herd animal, one kind of boar and so on.
+            if spec.weights is None:
+                name = local.setdefault(spec.names, spec.names[int(rng.random()*len(spec.names))])
+            else:
+                pool_key = ("weighted", spec.weights)
+                name = local.setdefault(pool_key, _weighted_pick(rng, spec.weights))
+            r = floor(spec.spread)
+            ring = [(x, y) for y in range(-r, r+1) for x in range(-r, r+1) if hypot(x, y) <= spec.spread]
+            ring = sorted(ring, key=lambda _: rng.random())[:count]
+            if len(ring) < count:
+                raise ValueError("wildlife group does not fit its spread")
 
-        def shared():
-            for _ in range(ATTEMPTS):
-                points = offsets(near + (far-near)*rng.random())
-                found = {k: cells(k, points, near) for k in homes}
-                if all(found.values()) and len({p for row in found.values() for p in row}) == count*len(homes):
-                    return found
-            return None
+            def offsets(radius):
+                angle = 2*pi*rng.random()
+                cx, cy = floor(radius*cos(angle)), floor(radius*sin(angle))
+                return [(cx+x, cy+y) for x, y in ring]
 
-        def separate():
-            for _ in range(ATTEMPTS//10):
-                radius, found = near + (far-near)*rng.random(), {}
-                for k in homes:
-                    for _ in range(ATTEMPTS//10):
-                        if row := cells(k, offsets(radius), near):
-                            found[k] = row
+            def shared():
+                for _ in range(ATTEMPTS):
+                    points = offsets(spec.near + (spec.far-spec.near)*rng.random())
+                    found = {k: cells(k, points, spec.near, edge, forb_forest, forb_cliff, req_sep) for k in homes}
+                    if (all(found.values())
+                            and len({p for row in found.values() for p in row}) == count*len(homes)
+                            and separated_across_seats(found, req_sep)):
+                        return found
+                return None
+
+            def separate():
+                for _ in range(ATTEMPTS//10):
+                    radius, found = spec.near + (spec.far-spec.near)*rng.random(), {}
+                    for k in homes:
+                        for _ in range(ATTEMPTS//10):
+                            if row := cells(k, offsets(radius), spec.near, edge, forb_forest, forb_cliff, req_sep):
+                                found[k] = row
+                                break
+                        else:
                             break
-                    else:
-                        break
-                if len(found) == len(homes) and len({p for r in found.values() for p in r}) == count*len(homes):
-                    return found
-            return None
+                    if (len(found) == len(homes)
+                            and len({p for r in found.values() for p in r}) == count*len(homes)
+                            and separated_across_seats(found, req_sep)):
+                        return found
+                return None
 
-        found = shared() or separate()
-        if found is None:
-            module.unplaced.append(f"{name}:{index}")
-            w.event("wildlife_unplaced", 0, species=name, group=index, count=count)
-            continue
-        for row in zip(*(found[k] for k in homes)):
-            for pos in row:
-                module.add(w, name, pos)
-                taken.add((floor(pos[0]), floor(pos[1])))
+            found = shared() or separate()
+            if found is None:
+                tag = f"{name}:{index}#{rep}" if repeats > 1 else f"{name}:{index}"
+                module.unplaced.append(tag)
+                extra = {"repeat": rep} if repeats > 1 else {}
+                w.event("wildlife_unplaced", 0, species=name, group=index, count=count, **extra)
+                continue
+            for row in zip(*(found[k] for k in homes)):
+                for pos in row:
+                    module.add(w, name, pos)
+                    taken.add((floor(pos[0]), floor(pos[1])))
+                    if has_any_sep:
+                        placed.append((pos, req_sep))

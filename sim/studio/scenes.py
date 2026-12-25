@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from math import ceil, isfinite, sin, tau
 import re
 
-from .. import armies, match
-from ..converted import Converted, verified, wildlife_opening
+from .. import armies, match, wildlife as wildlife_mod
+from ..converted import Converted, resolve_wildlife, verified, wildlife_opening
+from ..rules import digest
 from ..session import Limits
 
 # Only the decision interval changes for built-in economy governors.
@@ -139,6 +140,88 @@ def _arena(cfg, seats, rules, seed, rev, duration, systems):
                     {i: world.hz for i in world.players}, {}, settings)
 
 
+def wildlife_choice(pair: Converted):
+    """Whether separate animals can be chosen, and where their numbers come from."""
+    verified("match", pair.rules, pair.options)
+    illus_book = wildlife_opening(pair, mode="illustrative")
+    illus_cfg = illus_book["systems"]["wildlife"]
+    illus_info = dict(
+        available=True,
+        verified=False,
+        calibrated=False,
+        training_eligible=False,
+        label=illus_cfg["label"],
+        provenance=illus_cfg["provenance"],
+        config=digest(illus_cfg),
+    )
+
+    try:
+        resolved = resolve_wildlife(pair, mode="converted")
+        conv_book = wildlife_mod.opening(pair.options, resolved, rules=pair.rules)
+        conv_cfg = conv_book["systems"]["wildlife"]
+        rel = resolved.release
+        conv_info = dict(
+            available=True,
+            verified=bool(resolved.verified),
+            calibrated=False,
+            training_eligible=False,
+            reason="",
+            label=conv_cfg["label"],
+            build=str(rel.build) if rel is not None else conv_cfg["provenance"].get("build", ""),
+            rules_sha256=rel.rules_sha256 if rel is not None else conv_cfg["provenance"].get("rules_sha256", ""),
+            release_sha256=rel.release_sha256 if rel is not None else "",
+            wildlife_sha256=rel.wildlife_sha256 if rel is not None else "",
+            coverage_sha256=rel.coverage_sha256 if rel is not None else "",
+            config=digest(conv_cfg),
+            provenance=conv_cfg["provenance"],
+        )
+        return dict(
+            available=True,
+            verified=bool(resolved.verified),
+            calibrated=False,
+            training_eligible=False,
+            mode="converted",
+            label=conv_cfg["label"],
+            provenance=conv_cfg["provenance"],
+            config=digest(conv_cfg),
+            converted=conv_info,
+            illustrative=illus_info,
+        )
+    except (OSError, ValueError) as exc:
+        conv_info = dict(
+            available=False,
+            verified=False,
+            calibrated=False,
+            training_eligible=False,
+            reason=str(exc)[:300],
+        )
+
+    try:
+        default_cfg = wildlife_opening(pair)["systems"]["wildlife"]
+    except (OSError, ValueError) as exc:
+        return dict(
+            available=False,
+            verified=False,
+            calibrated=False,
+            training_eligible=False,
+            reason=str(exc)[:300],
+            converted=conv_info,
+            illustrative=illus_info,
+        )
+    return dict(
+        available=True,
+        verified=False,
+        calibrated=False,
+        training_eligible=False,
+        mode="illustrative",
+        label=default_cfg["label"],
+        provenance=default_cfg["provenance"],
+        config=digest(default_cfg),
+        converted=conv_info,
+        illustrative=illus_info,
+    )
+
+
 def extent(cfg, book):
     """Map size of sim.match._layout without allocating a grid. Landscapes keep this size."""
     n = len(cfg.teams)
@@ -172,10 +255,14 @@ def build(config, profile: Converted, *, scripts=None, preview=False):
         if preview:
             raise ValueError("只能预览常规对局地图")
         return _arena(cfg, seats, rules, seed, reverse, duration, profile.options)
-    if type(cfg.get("wildlife", False)) is not bool:
+    wild = cfg.get("wildlife", False)
+    if type(wild) is bool:
+        if wild:
+            book = wildlife_opening(profile)
+    elif wild in ("converted", "illustrative"):
+        book = wildlife_opening(profile, mode=wild)
+    else:
         raise ValueError("野生动物选项无效")
-    if cfg.get("wildlife"):
-        book = wildlife_opening(profile)
     if cfg.get("victory", "conquest") != "conquest":
         raise ValueError("常规对局使用征服胜利")
     terrain = choice(cfg.get("terrain", "open"), match.TERRAINS, "地图")

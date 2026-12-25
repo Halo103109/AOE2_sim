@@ -11,13 +11,13 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from ..converted import verified, wildlife_opening, TITLES, load_index, BOOK, WEAPONS
+from ..converted import verified, TITLES, load_index, BOOK, WEAPONS
 from .archive import Store, encoded, packed
 from .catalog import catalog, local_names
 from .imports import MAX_HEAD, MAX_UPLOAD, Conflict
 from .repertoire import deeds
 from .room import Room
-from .scenes import DIFFICULTIES, build
+from .scenes import DIFFICULTIES, build, wildlife_choice
 from .weapons import describe
 
 LOG = logging.getLogger(__name__)
@@ -173,15 +173,6 @@ async def serve_channel(req, room):
 def script_rows(scripts, rules):
     return [dict(kind=k, label=ai.label, approximate=ai.approximate, gather=ai.gather,
                  playable=ai.choices(rules)) for k, ai in scripts.items()]
-
-
-def wildlife_choice(pair):
-    """Whether separate animals can be chosen, and where their numbers come from."""
-    try:
-        config = wildlife_opening(pair)["systems"]["wildlife"]
-    except (OSError, ValueError) as exc:
-        return dict(available=False, reason=str(exc)[:300])
-    return dict(available=True, label=config["label"], provenance=config["provenance"])
 
 
 def metadata_for(mode, pair, scripts):

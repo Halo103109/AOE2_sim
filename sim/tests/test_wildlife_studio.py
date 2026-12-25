@@ -17,7 +17,7 @@ from sim.session.codec import ReplayError
 from sim.studio.archive import Tape
 from sim.studio.battle import Battle
 from sim.studio.branch import Point, bindings, freeze, restore
-from sim.studio.scenes import build
+from sim.studio.scenes import build, wildlife_choice
 from sim.tests import studio_standin as standin
 from sim.tests.test_studio_branch import MATCH, Case, signature
 from sim.tests.test_studio_parity import EXTRA, compare_service, server
@@ -37,8 +37,17 @@ class Choice(Case):
         self.assertNotEqual(plain.world.checksum(), on.world.checksum())
         card = on.info()["wildlife"]
         self.assertEqual((card["provenance"]["kind"], card["unplaced"]), ("illustrative", []))
+        self.assertFalse(card["verified"])
+        self.assertFalse(card["calibrated"])
+        self.assertFalse(card["training_eligible"])
         self.assertEqual(card["config"], digest(converted.wildlife_opening(self.profiles["match"])["systems"]["wildlife"]))
-        for bad in (1, "yes", None, {}):
+        # Explicit illustrative matches legacy boolean when no verified release is pinned.
+        explicit_demo = self.fresh(dict(MATCH, wildlife="illustrative"))
+        self.assertEqual(explicit_demo.world.checksum(), on.world.checksum())
+        # Explicit converted is rejected when no verified release is pinned.
+        with self.assertRaisesRegex(ValueError, "已核验"):
+            build(dict(MATCH, wildlife="converted"), self.profiles["match"])
+        for bad in (1, "yes", "", None, {}):
             with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "野生动物"):
                 build(dict(MATCH, wildlife=bad), self.profiles["match"])
 
@@ -56,45 +65,91 @@ class Choice(Case):
     def test_local_values_must_belong_to_the_verified_rules(self):
         base = standin.write(self.folder)
         pair = converted.load("match", self.folder)
-        path = base / "wildlife.json"
+        # Stray live-v1/wildlife.json overwrite is always refused; explicit illustrative remains available.
+        stray = base / "wildlife.json"
         profile = wildlife.load()
-        ref_fp = Rules.load(Path(__file__).resolve().parents[1] / "reference.json").fingerprint
-        for origin in (
-            profile["provenance"],
-            dict(kind="converted", rules_sha256="0" * 64),
-            dict(kind="converted", rules_sha256=""),
-            dict(kind="converted", rules_sha256=ref_fp),
-            dict(kind="converted"),
-            dict(kind="illustrative", rules_sha256=pair.rules.fingerprint),
-        ):
-            path.write_text(json.dumps(dict(profile, provenance=origin)), encoding="utf8")
-            with self.subTest(origin=origin), self.assertRaisesRegex(ValueError, "规则指纹"):
-                build(WILD, pair)
-            with self.subTest(preview=origin), self.assertRaisesRegex(ValueError, "规则指纹"):
-                build(WILD, pair, preview=True)
-        # Unknown fields in local converted wildlife.json are rejected even with matching SHA.
-        bad_extra = dict(profile, extra_option=1, provenance=dict(kind="converted", rules_sha256=pair.rules.fingerprint))
-        path.write_text(json.dumps(bad_extra), encoding="utf8")
-        with self.assertRaises(ValueError):
+        stray.write_text(
+            json.dumps(dict(profile, provenance=dict(kind="converted", rules_sha256=pair.rules.fingerprint))),
+            encoding="utf8",
+        )
+        with self.assertRaisesRegex(ValueError, "live-v1"):
             build(WILD, pair)
-        mine = dict(profile, provenance=dict(kind="converted", rules_sha256=pair.rules.fingerprint))
-        path.write_text(json.dumps(mine), encoding="utf8")
-        first = build(WILD, pair).world
-        self.assertEqual(first.systems.wildlife.card()["provenance"]["kind"], "converted")
-        mine["species"] = deepcopy(mine["species"])
-        mine["species"]["wolf"]["speed"] = 1.1       # not a word about it in the opening state otherwise
-        path.write_text(json.dumps(mine), encoding="utf8")
-        self.assertNotEqual(build(WILD, pair).world.checksum(), first.checksum())
-        mine["species"]["wolf"]["hp"] = None
-        path.write_text(json.dumps(mine), encoding="utf8")
-        with self.assertRaisesRegex(wildlife.UnknownParameter, "wolf.hp"):
-            build(WILD, pair)
+        with self.assertRaisesRegex(ValueError, "live-v1"):
+            build(WILD, pair, preview=True)
+        self.assertEqual(build(dict(MATCH, wildlife="illustrative"), pair).world.systems.wildlife.provenance["kind"],
+                         "illustrative")
+        choice_stray = wildlife_choice(pair)
+        self.assertFalse(choice_stray["available"])
+        self.assertFalse(choice_stray["converted"]["verified"])
+        self.assertTrue(choice_stray["illustrative"]["available"])
+        stray.unlink()
 
-    @unittest.skipUnless(EXTRA, "Studio requires aiohttp")
+        # Unpinned candidate release outside live-v1 is NEVER silently enabled.
+        rel_dir, pin = standin.write_wildlife_release(self.folder)
+        self.assertEqual(build(WILD, pair).world.systems.wildlife.provenance["kind"], "illustrative")
+        unpinned_pair = converted.load("match", self.folder, wildlife_dir=rel_dir)
+        with self.assertRaisesRegex(ValueError, "未核验"):
+            build(WILD, unpinned_pair)
+        with self.assertRaisesRegex(ValueError, "未核验"):
+            build(dict(MATCH, wildlife="converted"), unpinned_pair, preview=True)
+
+        # Wrong rules_sha256 release is rejected even with matching pin table for another rule.
+        ref_rules = Rules.load(Path(__file__).resolve().parents[1] / "reference.json")
+        wrong_rel, _ = standin.write_wildlife_release(
+            self.folder, rules=ref_rules, relative_path="releases/999113/wrong-ref"
+        )
+        with standin.pinned(wildlife_pin=pin):
+            pair_pinned = converted.load("match", self.folder)
+            first = build(dict(MATCH, wildlife="converted"), pair_pinned).world
+            card = first.systems.wildlife.card()
+            self.assertEqual(card["provenance"]["kind"], "converted")
+            self.assertTrue(card["verified"])
+            self.assertFalse(card["calibrated"])
+            self.assertFalse(card["training_eligible"])
+            # Map preview matches the real verified release world exactly.
+            preview = build(dict(MATCH, wildlife="converted"), pair_pinned, preview=True)
+            actual = Battle(build(dict(MATCH, wildlife="converted"), pair_pinned)).snapshot()["wildlife"]
+            self.assertEqual([(a["species"], a["behavior"], a["pos"]) for a in actual], preview["wildlife"])
+            # Explicit illustrative still selects unverified demo even when verified release is mounted.
+            demo_world = build(dict(MATCH, wildlife="illustrative"), pair_pinned).world
+            self.assertFalse(demo_world.systems.wildlife.card()["verified"])
+            self.assertNotEqual(demo_world.checksum(), first.checksum())
+            # Wrong-version explicit release is rejected.
+            wrong_pair = converted.load("match", self.folder, wildlife_dir=wrong_rel)
+            with self.assertRaisesRegex(ValueError, "规则指纹不符"):
+                build(dict(MATCH, wildlife="converted"), wrong_pair)
+            # Tampered file in the pinned release is rejected immediately.
+            wfile = rel_dir / "wildlife.json"
+            original_bytes = wfile.read_bytes()
+            tampered = json.loads(original_bytes.decode("utf8"))
+            tampered["species"]["wolf"]["speed"] = 1.1
+            wfile.write_text(json.dumps(tampered), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "摘要"):
+                build(dict(MATCH, wildlife="converted"), pair_pinned)
+            wfile.write_bytes(original_bytes)
+
     def test_catalog_offers_the_option_with_its_origin(self):
-        from sim.studio.server import wildlife_choice
         row = wildlife_choice(self.profiles["match"])
-        self.assertEqual((row["available"], row["provenance"]["kind"]), (True, "illustrative"))
+        self.assertEqual((row["available"], row["verified"], row["provenance"]["kind"]), (True, False, "illustrative"))
+        self.assertFalse(row["calibrated"])
+        self.assertFalse(row["training_eligible"])
+        self.assertFalse(row["converted"]["available"])
+        self.assertFalse(row["converted"]["verified"])
+        self.assertTrue(row["illustrative"]["available"])
+        # With a verified stand-in release pinned, catalog reports verified=True and training_eligible=False.
+        standin.write(self.folder)
+        _, pin = standin.write_wildlife_release(self.folder)
+        with standin.pinned(wildlife_pin=pin):
+            vrow = wildlife_choice(converted.load("match", self.folder))
+            self.assertTrue(vrow["available"])
+            self.assertTrue(vrow["verified"])
+            self.assertFalse(vrow["calibrated"])
+            self.assertFalse(vrow["training_eligible"])
+            self.assertEqual(vrow["mode"], "converted")
+            self.assertTrue(vrow["converted"]["available"])
+            self.assertTrue(vrow["converted"]["verified"])
+            self.assertEqual(vrow["converted"]["release_sha256"], pin.release_sha256)
+            self.assertTrue(vrow["illustrative"]["available"])
 
 
 class Frames(Case):
@@ -166,25 +221,36 @@ class Branches(Case):
         self.assertEqual(signature(copy), signature(original))
 
     def test_converted_branch_and_tampered_wildlife_point_rejection(self):
-        base = standin.write(self.folder)
-        pair = converted.load("match", self.folder)
-        profile = wildlife.load()
-        profile["provenance"] = dict(kind="converted", rules_sha256=pair.rules.fingerprint)
-        (base / "wildlife.json").write_text(json.dumps(profile), encoding="utf8")
-        original = Battle(build(WILD, pair))
-        self.assertEqual(original.info()["wildlife"]["provenance"]["kind"], "converted")
-        original.advance(40)
-        point = freeze(original)
-        copy = restore(point, Battle(build(WILD, pair)))
-        self.assertEqual(signature(copy), signature(original))
+        standin.write(self.folder)
+        _, pin = standin.write_wildlife_release(self.folder)
+        with standin.pinned(wildlife_pin=pin):
+            pair = converted.load("match", self.folder)
+            cfg = dict(MATCH, wildlife="converted")
+            original = Battle(build(cfg, pair))
+            card = original.info()["wildlife"]
+            self.assertEqual(card["provenance"]["kind"], "converted")
+            self.assertTrue(card["verified"])
+            self.assertFalse(card["calibrated"])
+            self.assertFalse(card["training_eligible"])
+            original.advance(40)
+            point = freeze(original)
+            copy = restore(point, Battle(build(cfg, pair)))
+            self.assertEqual(signature(copy), signature(original))
+            self.assertTrue(copy.info()["wildlife"]["verified"])
 
-        # Tamper the serialized state to replace the valid SHA with 64 zeros and re-hash the point.
-        raw_text = zlib.decompress(point.blob).decode("utf8")
-        self.assertIn(pair.rules.fingerprint, raw_text)
-        tampered_bytes = raw_text.replace(pair.rules.fingerprint, "0" * 64).encode("utf8")
-        bad_point = Point(point.tick, sha256(tampered_bytes).hexdigest(), zlib.compress(tampered_bytes, 1))
-        with self.assertRaises(ReplayError):
-            restore(bad_point, Battle(build(WILD, pair)))
+            # Tamper the serialized state to replace the valid SHA with 64 zeros and re-hash the point.
+            raw_text = zlib.decompress(point.blob).decode("utf8")
+            self.assertIn(pair.rules.fingerprint, raw_text)
+            tampered_bytes = raw_text.replace(pair.rules.fingerprint, "0" * 64).encode("utf8")
+            bad_point = Point(point.tick, sha256(tampered_bytes).hexdigest(), zlib.compress(tampered_bytes, 1))
+            with self.assertRaises(ReplayError):
+                restore(bad_point, Battle(build(cfg, pair)))
+
+            # Tamper release_sha256 in the serialized state and re-hash the point.
+            tampered_rel = raw_text.replace(pin.release_sha256, "1" * 64).encode("utf8")
+            bad_rel = Point(point.tick, sha256(tampered_rel).hexdigest(), zlib.compress(tampered_rel, 1))
+            with self.assertRaises(ReplayError):
+                restore(bad_rel, Battle(build(cfg, pair)))
 
 
 @unittest.skipUnless(EXTRA, "Studio requires aiohttp")

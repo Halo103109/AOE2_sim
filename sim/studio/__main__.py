@@ -14,8 +14,16 @@ async def serve(options):
     from .imports import Library
     from .server import application
 
-    profiles = {mode: converted.load(mode, options.profiles) for mode in ("match", "arena")}
+    profiles = {
+        "match": converted.load("match", options.profiles, wildlife_dir=options.wildlife),
+        "arena": converted.load("arena", options.profiles),
+    }
     joint = profiles["match"]
+    if options.wildlife is not None:
+        converted.resolve_wildlife(joint, source=options.wildlife, mode="converted")
+    else:
+        # Validate AOE2_WILDLIFE_DIR is not empty when set.
+        converted.wildlife_directory()
     catalog, labels = converted.script_catalog(joint) if options.ai_config else (None, ())
     manual = registry(options.ai_config, catalog, labels)
     library = None if options.builtin_only else Library(base_directory(options.data_dir), joint, manual)
@@ -38,6 +46,7 @@ def main():
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--profiles", type=Path, help="parent directory of the verified live-v1 conversion")
+    parser.add_argument("--wildlife", help="versioned wildlife release directory matching the verified rules")
     parser.add_argument("--ai-config", type=Path, help="trusted local script registry")
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--builtin-only", action="store_true", help="ignore the local script registry and imported packages")

@@ -9,7 +9,8 @@ import sys
 
 from . import Limits, Session
 from .codec import decode, json_extra, read, require
-from ..rules import integer
+from .. import match as match_mod, wildlife as wildlife_mod
+from ..rules import Rules, integer
 
 
 def _assign(session, spec):
@@ -60,14 +61,29 @@ def _init(args):
                 "supply --left and --right together for an arena without --config")
         config = dict(left=args.left, right=args.right)
     require(args.mode == "match" or config is not None, "provide a game configuration")
-    from ..converted import apply_systems, configured
+    from ..converted import apply_systems, configured, wildlife_opening
     pair = configured(args.mode, args)
     if pair and args.mode != "match":
         if isinstance(config, Path):
             config = read(config, Limits())
         config = apply_systems(config, pair)
+    book = args.book
+    wspec = getattr(args, "wildlife", None)
+    if wspec is not None:
+        require(args.mode == "match", "--wildlife only applies to match mode")
+        if pair is not None:
+            if wspec is wildlife_mod.DEMO_FLAG or (isinstance(wspec, str) and wspec in wildlife_mod.DEMO_NAMES):
+                book = wildlife_opening(pair, mode="illustrative")
+            elif wspec == "converted":
+                book = wildlife_opening(pair, mode="converted")
+            else:
+                book = wildlife_opening(pair, source=wspec, mode="converted")
+        else:
+            rules_obj = Rules.load(args.rules)
+            base_book = match_mod.openings(read(book, Limits()) if isinstance(book, (str, Path)) else book)
+            book = wildlife_mod.opening(base_book, wspec, rules=rules_obj)
     game = Session.create(args.mode, {} if config is None else config, rules=args.rules,
-                          seed=args.seed, reverse=args.reverse, interval=args.interval, book=args.book)
+                          seed=args.seed, reverse=args.reverse, interval=args.interval, book=book)
     _assign(game, args.manual)
     return game
 
@@ -90,6 +106,8 @@ def main(argv=None):
     new.add_argument("--interval", type=float, help="default seconds between decisions")
     new.add_argument("--rules", type=Path)
     new.add_argument("--book", type=Path)
+    new.add_argument("--wildlife", nargs="?", const=wildlife_mod.DEMO_FLAG, metavar="PROFILE",
+                     help="match mode only: 'demo'/'illustrative', 'converted', or a versioned release / profile")
     step = commands.add_parser("step", help="resume or branch into a NEW recording")
     show = commands.add_parser("show", help="one verified seat frame")
     replay = commands.add_parser("replay", help="verified seat frames as JSON lines")
