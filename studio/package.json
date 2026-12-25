@@ -11,7 +11,8 @@
     "test:imports": "node tests/imports.browser.mjs",
     "test:e2e:combat": "node tests/combat.browser.mjs",
     "test:playback": "node tests/playback.browser.mjs",
-    "test:activity": "node tests/activity.browser.mjs"
+    "test:activity": "node tests/activity.browser.mjs",
+    "test:roster": "node tests/roster.browser.mjs"
   },
   "dependencies": {
     "lucide-react": "0.468.0",

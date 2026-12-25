@@ -25,9 +25,9 @@ try{
   p.setDefaultTimeout(20000)
   await p.addInitScript(()=>{const Real=WebSocket;window.WebSocket=class extends Real{constructor(...a){super(...a);window.lastSocket=this}}})
   p.on('pageerror',e=>errors.push(e.message))
-  let msg
+  let msg,hz
   p.on('websocket',s=>s.on('framereceived',({payload})=>{
-    msg=JSON.parse(payload);if(msg.type==='error')errors.push(msg.message)
+    msg=JSON.parse(payload);if(msg.type==='error')errors.push(msg.message);if(msg.meta)hz=msg.meta.hz
     if(msg.frame)frames.set((msg.seat??'all')+':'+msg.frame.tick,msg.frame)
   }))
   async function wait(test,what){
@@ -141,12 +141,12 @@ try{
   await hit('2×');await p.locator('.play').click()
   await wait(()=>byId('1',cutter.id).act==='chop'&&msg.frame.tick>=20,'chopping')
   await hit('1×') // a busy machine samples slowly: do not let the tree trip end meanwhile
-  // While match time runs, the axe moves and the idle villager does not.
+  // While match time runs, the axe moves. The idle villager only breathes: two pictures, one of them the first.
   const swings=new Set(),rests=new Map(),tree=byId('1',cutter.id).pos
   for(let i=0;i<16;i++){swings.add(await pixels(tree));rests.set(await pixels(idler.pos),msg.frame.tick);await p.waitForTimeout(60)}
   assert.ok(swings.size>=4,'axe '+swings.size)
   const beside=[...frames.values()].flatMap(f=>f.units.filter(u=>u.id!==idler.id&&!u.size&&Math.hypot(u.pos[0]-idler.pos[0],u.pos[1]-idler.pos[1])<2.5).map(u=>f.tick+' '+u.kind+' '+u.act+' '+u.pos))
-  assert.deepEqual([...rests.keys()],[rest],'idle villager at ticks '+[...rests.values()]+', beside it: '+beside.slice(0,6).join(' | '))
+  assert.ok(rests.size<=2&&(rests.size<2||rests.has(rest)),'idle villager at ticks '+[...rests.values()]+', beside it: '+beside.slice(0,6).join(' | '))
   await pause()
   while(msg.frame.tick%4)await forward()
   const cut=msg.frame.tick,chop=byId('1',cutter.id),picture=await pixels(chop.pos)
@@ -167,7 +167,14 @@ try{
   assert.equal(byId('1',cutter.id,middle).face,5)
   await shot('return');step('carrying home')
 
-  await seek(cut);assert.equal(await pixels(sentry.pos),southward);step('a cancelled aim keeps its heading')
+  // It breathes, and how far depends on the tick: within one breath there are two pictures, one of them the first.
+  assert.ok(hz>0);const calm=new Set(),breath=[...frames].filter(([k,f])=>k.startsWith('all:')&&f.tick<=cut).map(([,f])=>f).sort((a,b)=>b.tick-a.tick)
+  for(const f of breath){
+    if(f.tick<cut-3*hz||calm.has(southward))break
+    assert.deepEqual([byId('1',sentry.id,f).act,byId('1',sentry.id,f).face],['idle',2])
+    await seek(f.tick);calm.add(await pixels(sentry.pos))
+  }
+  assert.ok(calm.size<=2&&calm.has(southward),'pictures of the idle archer: '+calm.size);step('a cancelled aim keeps its heading')
   const volley=[...frames].filter(([k,f])=>k.startsWith('all:')&&f.tick>=cut&&byId('1',tower.id,f).act==='strike').map(([,f])=>f)
   assert.ok(volley.length);await seek(volley[0].tick)
   assert.equal((await read(tower)).实际活动,'开火');step('the tower fires')

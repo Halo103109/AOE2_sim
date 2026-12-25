@@ -2,19 +2,23 @@
 // Pure functions of the displayed frame and the frames before it, so that playing, seeking,
 // pausing and reconnecting give the same picture at the same tick.
 import {orders, uid} from './model'
-import type {Fighter, Frame, Soldier} from './model'
+import type {Fallen, Fighter, Frame, Soldier} from './model'
 import type {Look, Motion} from './art/units'
 
 /** Derived from positions alone, for units whose heading was not recorded. */
 export type Seen={face:number|null;moving:boolean}
-const work:Record<string,string>={chop:'砍伐木材',mine:'开采矿石',farm:'耕种农田',forage:'采集浆果',hunt:'宰取肉食',fish:'捕鱼',
-  gather:'采集资源',build:'建造',repair:'维修',heal:'治疗'}
-const goods:Record<string,string>={food:'食物',wood:'木材',gold:'黄金',stone:'石料'}
+export const work:Record<string,string>={chop:'砍伐木材',mine:'开采矿石',farm:'耕种农田',forage:'采集浆果',hunt:'宰取肉食',fish:'捕鱼',
+  gather:'采集资源',build:'建造',repair:'维修',heal:'治疗',
+  load:'装上货物',unload:'卸下物资',board:'接乘员上船',land:'放乘员下船',take:'拾取圣物',store:'安放圣物'}
+const goods:Record<string,string>={food:'食物',wood:'木材',gold:'黄金',stone:'石料',relic:'圣物'}
+const held:Record<string,string>={blocked:'没有可走的路',nodrop:'没有可卸货的建筑'}
 /** Net displacement over a longer gap says little about the way in between. */
 const GAP=4
 /** Seconds that a pose may run on after a recorded tick. Sparse recordings then hold still. */
 export const HOLD=2
-const STRIDE=.8,CYCLE=1.1,RECOVERY=.5
+const STRIDE=.8,CYCLE=1.1,RECOVERY=.5,BREATH=2.6
+/** Seconds that a dead unit stays in the picture. */
+export const FADE=1
 
 /** Nearest of eight headings, clockwise from east. Keeps the old one near a border, as the server does. */
 export function heading(dx:number,dy:number,old:number|null=null){
@@ -63,26 +67,34 @@ function offset(key:string){
  * The picture at a moment. `at` is in ticks and may run a little before or after `tick`, the
  * recorded tick of the unit's facts. A still picture passes the same value twice.
  */
-export function look(u:Fighter,seen:Seen|undefined,tick:number,at:number,hz:number,windup:number):Look{
-  const face=u.face??seen?.face??null,load=u.carrying&&u.cargo?u.cargo:undefined
+export function look(u:Fighter,seen:Seen|undefined,tick:number,at:number,hz:number,windup:number,speed=u.speed):Look{
+  const face=u.face??seen?.face??null,load=u.carrying&&u.cargo?u.cargo:u.crew&&!u.size?'crew':undefined
   const loop=(period:number)=>{const n=at/hz/period+offset(uid(u));return n-Math.floor(n)}
   const pose=(act:Motion,phase=0):Look=>({face,act,phase,load})
   const aiming=(left:number)=>pose('aim',.48*(1-Math.min(1,Math.max(0,left-(at-tick))/Math.max(1,windup*hz))))
+  // Standing, but alive. Without a phase the picture is still.
+  const rest=():Look=>u.size?pose('idle'):pose('idle',loop(BREATH))
+  // A ram does not trot like a scout. The bounds keep neighbouring ticks apart.
+  const stride=Math.min(1.5,Math.max(.6,STRIDE/(speed||1)))
   if(u.act===undefined){
-    // A contact, or a recording from before this field. Only what can be seen is shown.
-    if(seen?.moving)return pose('walk',loop(STRIDE))
-    return u.windupTicks?aiming(u.windupTicks):pose('idle')
+    // A contact, or a recording from before this field. Only what can be seen is shown,
+    // and a unit whose doings are unknown keeps still.
+    if(seen?.moving)return pose('walk',loop(stride))
+    return u.windupTicks?aiming(u.windupTicks):{face,act:'idle',load}
   }
-  if(u.act==='walk'||u.act==='return')return pose('walk',loop(STRIDE))
+  if(u.act==='walk'||u.act==='return')return pose('walk',loop(stride))
   if(u.act in work)return pose(u.act as Motion,loop(CYCLE))
   if(u.act==='produce')return pose('produce',loop(2))
   if(u.struck!==undefined){
     const since=(at-u.struck)/hz
     if(since<0)return pose('aim',.48)
-    if(since<RECOVERY)return pose('strike',.6+.39*since/RECOVERY)
+    // From the first picture on the arrow has left and the blade is down.
+    if(since<RECOVERY)return pose('strike',.7+.29*since/RECOVERY)
   }
-  return u.act==='aim'?aiming(u.aimIn||0):pose('idle')
+  return u.act==='aim'?aiming(u.aimIn||0):rest()
 }
+/** 0 at the moment of death, 1 when gone. Match time only, so a pause holds it. */
+export const fading=(f:Fallen,at:number,hz:number)=>Math.min(1,Math.max(0,(at-f.tick)/hz/FADE))
 
 /** Own worker without a task. Never said of a contact or of an old recording. */
 export const idleWorker=(u:Fighter,type?:Soldier)=>u.act==='idle'&&u.maxHp!==undefined&&!u.size&&type?.capacity!=null
@@ -105,16 +117,19 @@ function doing(u:Fighter,seen:Seen|undefined,order:string){
     case 'strike':return u.size?'开火':'攻击'
     case 'aim':return '准备攻击'
     case 'reload':return '攻击间隔'
-    case 'unload':return '卸下物资'
     case 'return':return '携货返回'
     case 'foundation':return '等待建造'
     case 'renewing':return '等待补种'
     case 'produce':return '生产或研究'
     case 'idle':return u.size?'空闲':u.order==='guard'?'驻守待命':'闲置'
-    case 'wait':return order?'等待（'+order+'尚未进行）':'等待'
+    case 'wait':return u.why&&held[u.why]?'等待（'+held[u.why]+'）':order?'等待（'+order+'尚未进行）':'等待'
   }
   if(u.order==='gather')return '前往采集'
   if(u.order==='finish')return '前往建造'
   if(u.order==='repair')return '前往维修'
+  if(u.order==='trade')return '前往贸易'
+  if(u.order==='heal')return '前往治疗'
+  if(u.order==='board')return '前往登船'
+  if(u.order==='take_relic')return '前往拾取圣物'
   return u.on&&u.order!=='move'?'接近目标':'移动'
 }

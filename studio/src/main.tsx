@@ -9,13 +9,14 @@ import {observe} from './activity'
 import {BranchDialog,Diagnostics,Lineage} from './History'
 import {Setup, Catalog, Frame, Piece, Soldier, Mode, Point, preset, uid, valid, snap, paint, teamMap, parseSetup, rates, fmtSpeed, time, Replay, Meta} from './model'
 import {Palette, draftFrame} from './Palette'
+import {Gallery} from './Gallery'
 import {Lobby,Modal,ArmySettings,FieldSettings,Pick} from './forms'
 import {Rail,SeatStats} from './Rail'
 import Trends from './Trends'
 import {Scripts} from './Scripts'
 import './theme.css'
 
-type Dialog='army'|'field'|'stats'|'files'|'examples'|'replays'|'help'|'clear'|'scripts'|'branch'|null
+type Dialog='army'|'field'|'stats'|'files'|'examples'|'replays'|'help'|'gallery'|'clear'|'scripts'|'branch'|null
 const examples=[
   ['pass','塔前交锋','弩兵、骑士和冲车迎战长枪兵、掷矛手与箭塔',Castle],
   ['duel','远程对射','32 名步弓手迎战 32 名掷矛手',Crosshair],
@@ -379,11 +380,12 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       <p><b>临场调整</b>　暂停时选择全图视角，点击「干预演练」。增援和移动会写入回放记录。拖动时间轴查看历史后，继续会按所选倍速回放已记录的画面，播到前沿再接着推演。「返回实时」直接回到前沿。</p>
       <p><b>从此处分支</b>　用当时完整保存的世界和 AI 状态另开一局。只有画面的时刻会列出邻近的精确恢复点。原对局和回放不变。</p>
       <p><b>常规对局</b>　内置策略通过决策间隔调整难度。挂载的 PER 脚本接收各自的难度条件。所有 AI 只读取本席视野。</p>
-      <p><b>单位动作</b>　动作来自每拍实际执行的结果：走路、砍树、采矿、建造、携货和攻击各不相同，空手站立表示没有作业。小字 z 标出闲置的村民。敌方单位只按看得见的位移显示走动，其余活动未知。</p>
+      <p><b>单位动作</b>　动作来自每拍实际执行的结果：走路、砍树、采矿、建造、携货和攻击各不相同，空手站立表示没有作业。小字 z 标出闲置的村民。敌方单位只按看得见的位移显示走动，其余活动未知。<button className="outline" onClick={()=>show('gallery')}>查看全部单位动作</button></p>
       <p><b>数据</b>　两个模式共用同一套联合转换档。点选兵种可查看基础攻击、克制加成、范围和逐项伤害计算，开战后点选单位查看科技和文明生效后的属性。地图左下角可切换攻击范围和范围伤害圈。</p>
       <p><b>记录</b>　「保存场景」导出开局配置。完整对局结束或返回配置时写入本机回放库。保存回放会包含全图信息。</p></div>
       <div className="infoCard">{profiles[cfg.mode].provenance} · {profiles[cfg.mode].units.length} 个对象类型 · {profiles[cfg.mode].rules.slice(0,12)}<br/>模拟器用于实验，结果仍需实机校准。</div>
     </Modal>}
+    {dialog==='gallery'&&<Modal title="单位动作一览" close={()=>show(null)} wide><Gallery units={catalog.units} color={cfg.seats[owner-1]?.color||'#4a9bff'}/></Modal>}
     {dialog==='replays'&&<Modal title="本机回放库" close={()=>show(null)}>
       <p className="hint">最近 100 场演练，按保存时间排列。打开后可以回放、查看统计或重新载入开局配置。</p>
       <div className="replayList">{replays.length?replays.map(name=><button className="example" key={name} disabled={busy} onClick={()=>void inspect(name)}>

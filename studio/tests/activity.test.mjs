@@ -1,6 +1,7 @@
 import {test} from 'node:test'
 import {strict as assert} from 'node:assert'
 import {build} from 'esbuild'
+import {execFileSync} from 'node:child_process'
 
 const load=async file=>{
   const out=await build({bundle:true,entryPoints:[file],format:'esm',write:false})
@@ -119,13 +120,71 @@ test('a building that fires says so and keeps its picture',()=>{
 test('activities differ on the picture and standing holds no tool',()=>{
   const acts=['idle','walk','chop','mine','farm','forage','hunt','fish','gather','build','repair','strike']
   for(const face of [0,1,2,6,7])assert.equal(new Set(acts.map(act=>painted('villager',{face,act,phase:.62}))).size,acts.length,String(face))
-  assert.equal(painted('villager',{face:0,act:'idle',phase:.1}),painted('villager',{face:0,act:'idle',phase:.7}))
+  // Standing breathes: two pictures, neither with a tool. Without a phase it is still.
+  const calm=[0,.1,.3,.6,.9].map(phase=>painted('villager',{face:0,act:'idle',phase}))
+  assert.equal(new Set(calm).size,2);assert.equal(calm[0],painted('villager',{face:0}))
   const loads=['wood','food','gold','stone',undefined]
   assert.equal(new Set(loads.map(load=>painted('villager',{face:0,act:'walk',phase:.2,load}))).size,5)
   // A motion without artwork stands still. It never borrows another one.
-  assert.equal(painted('knight',{act:'chop',phase:.6}),painted('knight',{}))
+  assert.equal(painted('knight',{act:'chop',phase:.6}),painted('knight',{act:'idle',phase:.6}))
   for(const kind of ['swordsman','archer','knight','ram','mangonel','fire_ship','cannon_galleon','trebuchet']){
     assert.notEqual(painted(kind,{act:'strike',phase:.62}),painted(kind,{}),kind)
     assert.notEqual(painted(kind,{act:'walk',phase:.2}),painted(kind,{act:'strike',phase:.62}),kind)
   }
+})
+
+// ---- the whole roster. Types, groups and deeds are those that the server sends for the public rules.
+const roster=JSON.parse(execFileSync(process.env.PYTHON||'python3',['-B','-c',`
+import json
+from sim.rules import Rules
+from sim.studio.repertoire import deeds
+rules=Rules.load('sim/standard.json')
+acts=deeds(rules,json.load(open('sim/combined.json'))['systems'])
+print(json.dumps([dict(kind=k,group=rules.types[k].group,deeds=acts[k]) for k in sorted(acts)]))`],{cwd:'..',encoding:'utf8'}))
+const phases=[.05,.15,.25,.35,.45,.55,.65,.75,.85,.95]
+test('every type stands, moves and does each of its deeds in eight headings',()=>{
+  assert.ok(roster.length>=24)
+  for(const {kind,deeds} of roster)for(let face=0;face<8;face++){
+    const film=act=>new Set(phases.map(phase=>painted(kind,{face,act,phase}))),stand=film('idle')
+    assert.ok(stand.size>=2&&stand.size<=4,kind+' stands '+face+': '+stand.size)
+    assert.ok(film('walk').size>=4,kind+' walks '+face)
+    for(const act of deeds){
+      const film_=film(act)
+      assert.ok(film_.size>=2,kind+' '+act+' '+face)
+      assert.ok([...film_].some(p=>!stand.has(p)),kind+' '+act+' is not standing, '+face)
+    }
+    if(deeds.includes('strike'))assert.notEqual(painted(kind,{face,act:'aim',phase:.45}),painted(kind,{face,act:'strike',phase:a.look(own({act:'strike',struck:6}),undefined,6,6,4,0).phase}),kind+' aim is not a hit '+face)
+  }
+})
+test('a deed that a type does not have is never drawn',()=>{
+  const all=[...new Set(roster.flatMap(u=>u.deeds)),'convert','pack']
+  for(const {kind,deeds} of roster)for(const act of all)if(!deeds.includes(act)&&act!=='strike'&&!(kind==='villager'||kind==='monk'))
+    assert.equal(painted(kind,{act,phase:0}),painted(kind,{phase:0}),kind+' '+act)
+})
+test('known loads are drawn, unknown ones are not claimed',()=>{
+  for(const [kind,load] of [['trade_cart','gold'],['trade_ship','gold'],['transport','crew'],['fishing_ship','food'],['monk','relic'],['villager','relic']])
+    for(const face of [0,1,2,7])assert.notEqual(painted(kind,{face,load}),painted(kind,{face}),kind+' '+face)
+  assert.equal(painted('knight',{load:'gold'}),painted('knight',{}))
+  assert.equal(a.look(own({act:'idle',kind:'transport',crew:3}),undefined,1,1,2,0).load,'crew')
+  assert.equal(a.look(contact(5,5),{face:0,moving:false},1,1,2,0).load,undefined)
+})
+test('stand-ins say so, and a gunner on foot is no cannon',()=>{
+  const basis=(kind,group='')=>art.artwork(kind,group)
+  assert.deepEqual(basis('archer'),{model:'archer',basis:'own'})
+  assert.deepEqual(basis('arbalester'),{model:'crossbowman',basis:'shared'})
+  assert.deepEqual(basis('hand_cannoneer'),{model:'crossbowman',basis:'shared'})
+  assert.deepEqual(basis('bombard_cannon'),{model:'bombard',basis:'shared'})
+  assert.deepEqual(basis('zz_rider','cavalry'),{model:'knight',basis:'group'})
+  assert.deepEqual(basis('zz_thing'),{model:'soldier',basis:'neutral'})
+  for(const {kind,group} of roster)assert.equal(basis(kind,group).basis,'own',kind)
+})
+test('waiting names its reason, contacts keep still, the dead fade with match time',()=>{
+  const say=more=>a.describe(own({order:'gather',act:'wait',carrying:10,cargo:'wood',...more}),undefined,types).activity
+  assert.deepEqual([say({why:'nodrop'}),say({why:'blocked'}),say({})],['等待（没有可卸货的建筑）','等待（没有可走的路）','等待（采集尚未进行）'])
+  const resting=t=>a.look(own({act:'wait',order:'gather'}),undefined,t,t,2,0)
+  assert.equal(resting(3).act,'idle');assert.notEqual(resting(3).phase,resting(4).phase)
+  assert.equal(a.look(contact(5,5),{face:2,moving:false},9,9,2,0).phase,undefined)
+  assert.deepEqual([a.fading({tick:4},4,2),a.fading({tick:4},5,2),a.fading({tick:4},6,2)],[0,.5,1])
+  const step=speed=>{const at=t=>a.look(own({act:'walk',speed}),undefined,t,t,2,0).phase;return (at(1)-at(0)+1)%1}
+  assert.ok(step(.5)<step(1),'a slow unit takes slower steps')
 })

@@ -3,7 +3,7 @@ import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer
 import {drawUnit,inkBounds} from './art/units'
 import {drawResource,drawTerrain} from './art/terrain'
 import {Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
-import {HOLD, Seen, describe, idleWorker, look} from './activity'
+import {HOLD, Seen, describe, fading, idleWorker, look} from './activity'
 import {Blast, effective, engagement, extent, falloff, Mark, marks, round} from './combat'
 
 type Props = {
@@ -35,7 +35,7 @@ const hit=(p:Point,units:Fighter[],t:number)=>{
   }
   return pick
 }
-function spriteScale(u:Fighter,t:number){
+function spriteScale(u:Pick<Fighter,'size'>,t:number){
   return u.size?Math.max(15,t*(u.size+.62)):clamp(t*1.29,7,86)
 }
 /** Everything whose body touches this outline is within the distance, measured edge to edge. */
@@ -256,6 +256,17 @@ export function Board(props:Props){
       }
       const shown=marks(frame,props.types,props.selection,cursor.current,props.inEditor)
       const bars: (()=>void)[]=[]
+      // The dead lie below the living. People and riders fall over, everything else sinks away.
+      for(const f of frame.fallen||[]){
+        const gone=fading(f,ticks,props.hz),type=props.types.get(f.kind)
+        if(gone>=1)continue
+        const [x,y]=at(f.pos),topples=!f.size&&type?.medium!=='water'&&!/siege|merchant/.test(f.group)
+        ctx.save();ctx.globalAlpha=.9*(1-gone);ctx.translate(x,y)
+        if(topples)ctx.rotate(Math.min(1,gone*3)*Math.PI/2*((f.face??1)>2&&(f.face??1)<6?-1:1))
+        else ctx.scale(1,1-.6*gone)
+        drawUnit(ctx,f.kind,f.group,0,0,spriteScale(f,t),props.colors[f.owner]||'#eee',{face:f.face})
+        ctx.restore()
+      }
       for(const u of [...frame.units].sort((a,b)=>a.pos[1]-b.pos[1])){
         const name=uid(u),selectedHere=selected.has(name), c=props.colors[u.owner]||'#eee'
         const [x,y]=positions.get(name)!
@@ -267,7 +278,7 @@ export function Board(props:Props){
         }
         if(!u.finished)ctx.globalAlpha=.65
         drawUnit(ctx,u.kind,u.group,x,y,size,c,look(u,props.seen?.get(name),frame.tick,ticks,props.hz,
-          type&&(u.aimIn||u.windupTicks)?effective(type,u,frame).windup:0))
+          type&&(u.aimIn||u.windupTicks)?effective(type,u,frame).windup:0,u.speed||type?.speed))
         ctx.globalAlpha=1
         if(size>=18&&!props.inEditor&&idleWorker(u,type)){
           ctx.save();ctx.font='600 10px system-ui,sans-serif';ctx.textAlign='left';ctx.globalAlpha=.8
