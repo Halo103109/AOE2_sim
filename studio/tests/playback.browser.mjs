@@ -26,8 +26,17 @@ const browser=await chromium.launch({headless:true,executablePath:process.env.ST
 const errors=[],sent=[],frames=new Map(),acks=new Set()
 let msg,meta
 const started=Date.now(),step=name=>console.log(((Date.now()-started)/1000).toFixed(1)+'s '+name)
+let p
+/** What the page looked like. Each part has its own limit, because a stalled page answers nothing. */
+async function report(){
+  const limit=(job,ms=5000)=>Promise.race([job.catch(e=>e.message.split('\n')[0]),new Promise(done=>setTimeout(done,ms,'no answer in '+ms+' ms'))])
+  console.error('front',msg?.frame?.tick,'running',msg?.status?.running,
+    '\npaint after ms:',await limit(p.evaluate(()=>{const t=performance.now();return new Promise(ok=>requestAnimationFrame(()=>ok(Math.round(performance.now()-t))))})),
+    '\npage:',String(await limit(p.locator('.central').innerText({timeout:4000}))).replace(/\s+/g,' ').slice(0,400))
+  if(process.env.STUDIO_SHOTS)await limit(p.screenshot({path:join(process.env.STUDIO_SHOTS,'playback-failure.png')}),8000)
+}
 try{
-  const p=await browser.newPage({viewport:{width:1366,height:768},locale:'zh-CN'})
+  p=await browser.newPage({viewport:{width:1366,height:768},locale:'zh-CN'})
   p.setDefaultTimeout(20000)
   await p.addInitScript(()=>{const Real=WebSocket;window.WebSocket=class extends Real{constructor(...a){super(...a);window.lastSocket=this}}})
   p.on('pageerror',e=>errors.push(e.message))
@@ -153,6 +162,7 @@ try{
   await label('观察视角').selectOption('2');await wait(()=>msg.seat===2,'view')
   assert.equal(await shown(),tick);await label('观察视角').selectOption('all');await wait(()=>msg.seat===null,'referee')
   await p.locator('summary',{hasText:'运行诊断'}).click()
+  await p.locator('details.reference').getByText('实时前沿',{exact:true}).waitFor()   // the toggle event renders it later
   assert.match(await p.locator('details.reference',{hasText:'运行诊断'}).innerText(),new RegExp('实时前沿\\s*[\\d:]+ · '+tick+' 拍 · 未推进'))
   await shot('diagnostics')
 
@@ -213,7 +223,7 @@ try{
   assert.deepEqual(errors,[])
   console.log('OK · history playback, rates, front, reconnect, views, branches and finished replay')
 }catch(e){
-  console.error(e.message,errors,sent.slice(-6));throw e
+  console.error(e.message,errors,sent.slice(-6));if(p)await report();throw e
 }finally{
   await browser.close();server.removeAllListeners('exit');server.kill()
   await new Promise(done=>server.exitCode!==null||server.signalCode?done():server.on('exit',done))
