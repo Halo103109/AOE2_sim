@@ -11,6 +11,8 @@ The library is optional. The static mod and the Python simulator do not need it.
 
 The `aoes_research_*` symbols are a separate extension with its own version number, described in [`research.md`](research.md). ABI v1 below is unchanged by it.
 
+The same crate also exports a separately versioned group, `aoes_economy_*`, described in [economy.md](economy.md). It does not change ABI v1.
+
 ## Conventions
 
 | Letter | C type | Rust type |

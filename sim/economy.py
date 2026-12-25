@@ -12,8 +12,24 @@ from .dropoff import adjacent_berths, path_length, select_dropoff
 from .model import Job, Order
 from .rules import RESOURCES, prerequisites, producers, research_kernel
 
+try:
+    from .native import economy as kernels
+    accelerator = kernels.current
+except ImportError as exc:
+    # A reduced Python-only distribution may omit the optional package.
+    if exc.name != __package__ + ".native":
+        raise
+    kernels = None
+
+    def accelerator():
+        return None
+
 
 def _pay(p, price):
+    if (api := accelerator()) is not None:
+        paid = api.post(p, kernels.PAY, "spent", price)
+        if paid is not None:
+            return paid
     if any(v < q for v, q in zip(p.stock, price)):
         return False
     for i, q in enumerate(price):
@@ -23,9 +39,17 @@ def _pay(p, price):
 
 
 def _credit(p, amount, reason):
+    if (api := accelerator()) is not None and api.post(p, kernels.CREDIT, reason, amount):
+        return
     for i, v in enumerate(amount):
         p.stock[i] += v
     p.log_cost(reason, amount)
+
+
+def _record(p, reason, amount):
+    """Book goods that never reach the stock."""
+    if (api := accelerator()) is None or not api.post(p, kernels.RECORD, reason, amount):
+        p.log_cost(reason, amount)
 
 
 def _bundle(resource, amount):
@@ -601,10 +625,23 @@ def _collect(w, u, moves):
     if livestock and n.id in livestock.animals and (goal != n.pos or not livestock.work(w, u, n.id)):
         u.assign(Order(u.id, "idle"))
         return
-    base = round(w.players[u.owner].rates[n.kind] * s.work_multiplier * 1000000)
-    u.work += base if harvest is None else harvest.work(w, u, n, base, space=capacity - u.cargo)
+    p, api = w.players[u.owner], accelerator()
+    base = None if api is None else api.labor(p.rates[n.kind], s.work_multiplier)
+    if base is None:
+        base = round(p.rates[n.kind] * s.work_multiplier * 1000000)
+    added = base if harvest is None else harvest.work(w, u, n, base, space=capacity - u.cargo)
     # A yield node converts site stock to cargo itself; ``collected`` stays the cargo loaded.
     converts = harvest is not None and harvest.yields(n)
+    if api is not None:
+        if converts:
+            api.skip("gather", "yield_conversion")
+        else:
+            before = n.amount
+            if api.gather(p, u, n, RESOURCES.index(n.kind), added, w.hz, capacity):
+                if harvest is not None and n.amount != before:
+                    harvest.on_collect(w, u, n, before - n.amount)
+                return
+    u.work += added
     units = min(capacity - u.cargo, u.work // (w.hz * 1000000))
     units = harvest.draw(w, u, n, units) if converts else min(n.amount, units)
     if units:
@@ -613,7 +650,7 @@ def _collect(w, u, moves):
         u.cargo += units
         if not converts:
             n.amount -= units
-        w.players[u.owner].log_cost("collected", _bundle(n.kind, units))
+        p.log_cost("collected", _bundle(n.kind, units))
         if harvest is not None and not converts:
             harvest.on_collect(w, u, n, units)
 
@@ -686,7 +723,9 @@ def plan(w, u, moves):
             else:
                 u.assign(Order(u.id, "idle"))
         return
-    host.hp = min(target.hp, host.hp + (target.hp - 1) / max(w.ticks(target.seconds), 1))
+    api, ticks = accelerator(), max(w.ticks(target.seconds), 1)
+    hp = None if api is None else api.raise_hp(host.hp, target.hp, ticks)
+    host.hp = min(target.hp, host.hp + (target.hp - 1) / ticks) if hp is None else hp
     if not host.builders_needed:
         if construction is not None:
             construction.completed(w, host)
@@ -756,12 +795,15 @@ def _complete_tech(w, p, tech):
 
 
 def produce(w):
+    api = accelerator()
+    # Only its own building ever pops a queue, so all heads can count down together.
+    counted = api is not None and api.clocks([u.queue[0] for u in w.units.values() if u.queue])
     for u in list(w.units.values()):
         if not u.queue:
             continue
         p = w.players[u.owner]
         job = u.queue[0]
-        if job.ticks > 0:
+        if job.ticks > 0 and not counted:
             job.ticks -= 1
         if job.ticks:
             continue
@@ -799,10 +841,10 @@ def on_death(w, u, source):
     p = w.players[u.owner]
     for job in u.queue:
         p.reserved -= job.pop
-        p.log_cost("interrupted", job.spent)
+        _record(p, "interrupted", job.spent)
         w.event("interrupted", u.id, item=job.item)
     if u.cargo:
-        p.log_cost("lost", _bundle(u.cargo_kind, u.cargo))
+        _record(p, "lost", _bundle(u.cargo_kind, u.cargo))
     if u.kind in w.rules.supplies:
         for node in w.nodes.values():
             if node.farm == u.id:
@@ -823,8 +865,23 @@ def on_death(w, u, source):
                 w.kill(passenger, source, "carrier_lost")
 
 
+LEDGER = ("collected", "delivered", None, "lost", "refund", "spent", "trade_in", "trade_out",
+          "objective_in")
+
+
+def _balanced(api, p, own):
+    """Ask Rust for the double-entry check of one seat. None: use the Python checks."""
+    rows = []
+    for i, kind in enumerate(RESOURCES):
+        held = sum(v.cargo for v in own if v.cargo_kind == kind)
+        rows += (p.stock[i], p.slot.stock[i],
+                 *(held if name is None else p.totals.get(name, (0, 0, 0, 0))[i] for name in LEDGER))
+    return api.balanced(rows)
+
+
 def audit(w):
     """Double-entry checks, independent of whether tracing is enabled."""
+    api = accelerator()
     for k, p in w.players.items():
         own = [v for v in w.units.values() if v.owner == k]
         reserved = sum(job.pop for u in own for job in u.queue)
@@ -832,7 +889,9 @@ def audit(w):
             raise AssertionError("population mismatch")
         if p.housing != sum(w.spec(u).housing for u in own if not u.builders_needed):
             raise AssertionError("housing mismatch")
-        for i, kind in enumerate(RESOURCES):
+        balanced = None if api is None else _balanced(api, p, own)
+        # The Python checks below also name the entry that Rust found to be wrong.
+        for i, kind in enumerate(() if balanced else RESOURCES):
             def metric(name):
                 return p.totals.get(name, (0, 0, 0, 0))[i]
             held = sum(v.cargo for v in own if v.cargo_kind == kind)
@@ -844,6 +903,8 @@ def audit(w):
                 raise AssertionError(f"unbalanced {kind} for {k}")
             if metric("trade_in") < 0 or metric("trade_out") < 0:
                 raise AssertionError(f"negative trade ledger for {k} {kind}")
+        if balanced is False:
+            raise AssertionError(f"native and Python audits disagree for {k}")
         for u in own:
             if u.hp <= 0 or u.hp > w.spec(u).hp + .00001 or (u.inside and u.inside not in w.units):
                 raise AssertionError(f"invalid entity {u.id}")
