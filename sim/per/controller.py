@@ -10,7 +10,7 @@ from ..landscape import layout
 from ..match import openings
 from ..model import View
 from ..rules import RESOURCES, Rules
-from ..settlement import Governor
+from ..settlement import Governor, python_path
 from .bindings import ABSENT, OUTBOX, Seat, bind
 from .budget import Budget
 from .language import Program, ScriptError
@@ -261,6 +261,7 @@ class Controller:
                 if view != self.last_view:
                     raise ValueError("a second different observation for the same tick is invalid")
                 return self._orders
+        python_path("controller:per-subset")
         scan = Scan(self, view)
         orders = scan.run(self.program, self.auto_gather)
         self.goals, self.strategic = scan.goals, scan.strategic

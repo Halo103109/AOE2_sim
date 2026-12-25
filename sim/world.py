@@ -21,6 +21,15 @@ from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
 from .passage import Passage
 
+try:
+    from .native.command import current as command_engine
+except ModuleNotFoundError as exc:
+    if exc.name not in (__package__ + ".native", __package__ + ".native.command"):
+        raise
+
+    def command_engine():
+        return None
+
 
 class World:
     def __init__(self, grid: Grid, slots, *, seed=0, rules=None, hz=4,
@@ -239,6 +248,12 @@ class World:
         """Physical passability for a step, including this seat's current gate grants."""
         return self.passage.travel_grid(self.grid, owner)
 
+    def route_version(self, owner):
+        """Last part of every cached path key. A new value discards the path."""
+        if self.systems is not None and self.systems.navigation:
+            return 0            # the module clears affected paths itself
+        return self.routes[owner].revision
+
     def spec(self, unit):
         """Effective per-unit attributes. A single snapshot governs planning and firing."""
         if self._auras:
@@ -296,6 +311,35 @@ class World:
         if not self._dirty:
             return
         seen = self._visibility()
+        undo = self._sight_undo()
+        try:
+            self._update_sight(seen)
+        except BaseException:
+            # No seat may keep a view that mixes two ticks.
+            undo()
+            raise
+        self._dirty = False
+        if self.tick == 0 and self.systems is not None and self.systems.objectives is not None:
+            self.systems.objectives.sync(self)
+
+    def _sight_undo(self):
+        """Capture everything _update_sight writes. Containers keep their identity."""
+        saved = [(live, live.copy()) for p in self.players.values()
+                 for live in (p.visible, p.memory, p.handles, p.identities, p.resources)]
+        saved += [(live, live.copy()) for live in
+                  (self._mapped, self.passage.grants, self.passage.physical)]
+        # Layers replace these values instead of changing them in place.
+        layers = [(g, g.solid, g.forest, g.walkable, g.revision) for g in self.routes.values()]
+
+        def undo():
+            for live, old in saved:
+                live.clear()
+                live.update(old)
+            for g, solid, forest, walkable, revision in layers:
+                g.solid, g.forest, g.walkable, g.revision = solid, forest, walkable, revision
+        return undo
+
+    def _update_sight(self, seen):
         for owner, p in self.players.items():
             p.visible.clear()
             mapped = {(u.id, u.kind, u.pos) for u in self.units.values()
@@ -336,9 +380,6 @@ class World:
                     if old[3] and seen(owner, old[2]):
                         p.resources[n.id] = (*old[:3], 0, *old[4:])
             self.passage.update(self, owner, mapped, seen)
-        self._dirty = False
-        if self.tick == 0 and self.systems is not None and self.systems.objectives is not None:
-            self.systems.objectives.sync(self)
 
     def contact_id(self, owner, actor):
         """Referee helper. Policies must take target handles from visible contacts."""
@@ -490,6 +531,11 @@ class World:
         Seats settle by id, or by this tick's arrangement when order origins are
         set. Receipts always return by seat id, then in each seat's tuple order.
         """
+        engine = command_engine()
+        return self._issue(intents) if engine is None else engine.issue(self, intents)
+
+    def _issue(self, intents):
+        """The Python reference behind ``issue``. Optional executors must match it exactly."""
         if self.outcome is not None:
             raise ValueError("closed world")
         self._refresh()
@@ -625,6 +671,8 @@ class World:
             bursts.observe(self)
         for p in self.players.values():
             p.work_seen.clear()
+        if self.systems is not None and self.systems.navigation:
+            self.systems.navigation.update(self)
         moves = {}
         committed = []
         for u in list(self.units.values()):

@@ -40,6 +40,7 @@ SYSTEM_MODULE_VERBS = {
     "harvest": frozenset(),
     "livestock": frozenset(),
     "arrival": frozenset(),
+    "navigation": frozenset(),
     "incoming": frozenset(),
     "fortifications": frozenset(),
     "posture": frozenset(("stance", "patrol")),

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from random import Random
 import re
 
+from ..settlement import current_ai
 from .host_loader import Script
 from .host_trace import Trace
 from .host_loops import advance
@@ -137,9 +138,17 @@ class Machine:
             _, plans, indexed = self._predicates
             disabled = {indexed[p][0] for p in frame.state.disabled if p in indexed}
         loops = Counter()
+        native = current_ai()
+        if native is not None:
+            native = native.session(self, frame, stop, fast=fast, until=until, detail=detail)
         while pc != stop and pc != until:
             if not 0 <= pc < stop:
                 raise ScriptError(f"jump outside active rules to {pc}", kind="control-flow")
+            if native is not None:
+                # What the library cannot finish, it returns untouched to run here.
+                pc, left = native.run(pc, left, loops)
+                if not 0 <= pc < stop:
+                    continue
             table = indexed.get(pc)
             if table and table[0] not in disabled:
                 dest = next_match(frame, table, pc, stop)
@@ -185,6 +194,8 @@ class Machine:
                     left -= skipped
                     frame.batched += skipped
             pc = frame.next
+        if native is not None:
+            native.close()
         frame._rule = None
         if until is not None and pc != until:
             raise ScriptError(f"missing return to rule {until}")

@@ -81,6 +81,7 @@ if __name__ == "__main__":
   - `workers=1`：在当前进程仅装载一次，运行结束后（含异常退出）恢复原有外部 `sim.native` 上下文；每局在独立 `copy_context()` 中执行，防止单局异常或上下文变动泄漏到后续任务。
   - `workers>1`：先在主进程预检路径与 C ABI v1 装载（验证后立即退出上下文，不污染主进程），再仅把路径字符串传入各 `spawn` 子进程，绝不 `pickle` 动态库句柄；每个工作进程仅在初始化阶段装载一次并服务其后续全部任务。
 - **失败与统计**：无效路径、缺库、ABI 版本不匹配、缺符号或装载失败一律显式报错，不在主进程或子进程静默退回纯 Python，也不会在子进程池内循环重启 worker。启用原生库时，`summary["native_calls"]` 汇总批次内各原生接口（`visible`、`straight`、`route`、`advance`）的实际调用次数；该字段不影响 `rows`、`trajectory`、`state` 与 `compare()` 结果。
+- **按 worker 取证**：`summary["native"]` 分别列出各 worker 与各局的调用、完成、重试、失败和回退次数，以及每个 worker 实际装载的库信息。每个 worker 都完成过四个内核、库来源一致且已核对时，`status` 才是 `pass`，否则为 `incomplete` 并在 `problems` 列出缺口。合计数不能替代单个 worker 的覆盖。命令行同时使用 `--verify` 与 `--native-library` 时，逐局一致但状态为 `incomplete` 会返回退出码 3。各字段含义见[覆盖证据](native/binding.md#覆盖证据)。
 - **对照校验**：`--verify` 会将当前配置（含 `--workers` 与可选 `--native-library`）与独立的单进程纯 Python 基线（在干净 `Context` 中运行，`sim.native.current()` 恒为 `None`）逐局比对。若同时指定 `--output`，目标文件已存在时直接拒绝覆盖并返回退出码 2。
 
 ### 不支持的模式与限制

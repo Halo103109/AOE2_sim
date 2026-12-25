@@ -33,7 +33,8 @@ class Arrival:
         x, y = building.pos
         cells = [p for p in routes.around(building.pos, max(width, height)*.71+1, spec.medium, facing=facing)
                  if max(abs(p[0]-x)-width/2, abs(p[1]-y)-height/2) == .5]
-        if u.path_goal and u.path_goal[3] == routes.revision and u.path_goal[:2] in cells and u.path:
+        if (u.path_goal and u.path_goal[3] == w.route_version(u.owner)
+                and u.path_goal[:2] in cells and u.path):
             return u.path_goal[:2]
         for point in sorted(cells, key=lambda p: (dist(p, u.pos)+dist(p, dest), dist(p, u.pos))):
             if (routes.straight(u.pos, point, spec.medium)

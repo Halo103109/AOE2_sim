@@ -1,6 +1,6 @@
 # aoes_native C ABI v1
 
-`sim/native` builds the `aoes_native` crate (Rust 2021, standard library only, no build script) as both a `cdylib` and an `rlib`. The kernels live in `src/sight.rs`, `src/routing.rs` and `src/motion.rs`. `src/lib.rs` only adds the C surface described here.
+`sim/native` builds the `aoes_native` crate (Rust 2021, standard library only, no build script) as both a `cdylib` and an `rlib`. The kernels live in `src/sight.rs`, `src/routing.rs` and `src/motion.rs`. `src/numeric.rs` holds the distance function they share. `src/lib.rs` only adds the C surface described here.
 
 ```sh
 cargo test  --manifest-path sim/native/Cargo.toml
@@ -8,6 +8,16 @@ cargo build --manifest-path sim/native/Cargo.toml --release
 ```
 
 The library is optional. The static mod and the Python simulator do not need it.
+
+The same crate exports five optional groups. Each has its own version function and leaves ABI v1 below unchanged. A library without a group still loads for the others. [unified.md](unified.md) describes how to turn on several at once.
+
+| Symbols | Version | Described in |
+|---|---:|---|
+| `aoes_command_*` | 1 | [command.md](command.md) |
+| `aoes_combat_*` | 1 | [combat.md](combat.md) |
+| `aoes_research_*` | 1 | [research.md](research.md) |
+| `aoes_economy_*` | 1 | [economy.md](economy.md) |
+| `aoes_ai_*` | 2 | [ai.md](ai.md) |
 
 ## Conventions
 
@@ -58,6 +68,7 @@ The library cannot check these:
 #include <stdint.h>
 
 uint32_t aoes_version(void);  /* returns 1 */
+const char *aoes_build(void); /* optional, since crate 0.1.1 */
 
 int32_t aoes_visible(const double *watches, size_t nw,
                      const double *points, size_t np,
@@ -80,6 +91,14 @@ int32_t aoes_advance(const uint64_t *ids, size_t n,
 ```
 
 ## Functions
+
+### `aoes_build`
+
+Returns a static NUL-terminated ASCII string such as `crate=0.1.1 profile=release target=x86_64-linux source=<16 hex digits>`. Do not free it. It is null only if the text could not be created.
+
+`source` is a 64-bit FNV-1a hash of `Cargo.toml` and the files in `src`, taken at compile time without carriage returns. It tells an outdated library from a current one. It is not a signature.
+
+This is an optional addition to ABI v1. Libraries built before crate 0.1.1 lack the symbol and still load.
 
 ### `aoes_visible`
 
@@ -107,6 +126,7 @@ This is the deterministic A* from `Grid.route`. The tie-break is `(f, g, x * fac
   - The start must lie inside the map. The target may lie outside it.
   - `facing` is +1 or -1, and `r >= 0`.
   - `width * height` must be less than `INT32_MAX`.
+- **Distances:** reach tests and queue priorities round like Python's `math.hypot`, using only IEEE 754 basic operations and `sqrt`. The platform's `hypot` can be off by one unit in the last place, which is enough to end on another tile, so the crate never calls it.
 - **Returns:** the number of points `k` written as interleaved `[x0, y0, x1, y1, ...]` in the first `2k` doubles. `k` is at most `width * height + 1`, so `no = 2 * (width * height + 1)` is always enough. Other return values:
   - 0 when there is no path,
   - -2 when a path exists but `no < 2k`. Nothing is written in this case.
