@@ -3,9 +3,12 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import os
 from unittest.mock import patch
 import unittest
 
+from sim.native import unified
+from sim.native.unified_check import mixed
 from sim.studio import film
 from sim.studio.activity import BEATS, MOMENTS
 from sim.studio.archive import Tape
@@ -18,6 +21,7 @@ from sim.tests import studio_standin as standin
 from sim.tests.studio_roster import SCENES, Script, pace, quick_rules, recording
 
 THIN = 12000
+LIBRARY = os.environ.get("SIM_NATIVE_LIBRARY")
 
 
 def rows(actions, uid):
@@ -269,6 +273,38 @@ class Catalogue(Pinned):
         self.assertLessEqual({"forage", "hunt", "fish", "repair"}, match["villager"])
         self.assertFalse({"forage", "hunt", "repair"} & arena["villager"])
         self.assertEqual((match["transport"], match["fishing_ship"]), ({"board", "land"}, {"fish", "unload"}))
+
+
+@unittest.skipUnless(LIBRARY, "set SIM_NATIVE_LIBRARY to a library built from sim/native")
+class Native(Pinned):
+    """The optional Rust modules leave the same log. They are never on unless this file asks."""
+    def played(self, name):
+        if name != "mixed":
+            out = recording(name, 60)
+            return out["battle"].world, out["replay"]["actions"]
+        # Area missiles, a script against the built-in policy, and an army on both sides.
+        battle = mixed().battle
+        log = Film(battle)
+        battle.advance(72, sampled=log.note)
+        self.assertEqual(battle.error, "")
+        return battle.world, log.news(None, whole=True)
+
+    def test_every_module_leaves_the_log_that_python_leaves(self):
+        self.assertEqual(unified.provenance(LIBRARY)["library"]["problems"], [])
+        used = set()
+        for name in ("fight", "economy", "service", "pace", "mixed"):
+            with self.subTest(scene=name):
+                world, actions = self.played(name)
+                with unified.use_modules(LIBRARY) as kit:
+                    other, native = self.played(name)
+                self.assertEqual(native, actions)
+                self.assertEqual((other.checksum(), other.events), (world.checksum(), world.events))
+                used |= {module for module, row in kit.report().items() if row["backend"] == "rust"}
+                if name == "mixed":
+                    flown = [e for e in world.events if e["event"] == "impact"]
+                    self.assertTrue(flown)
+                    self.assertEqual(sum(row[0] is not None and row[8] is not None for row in actions["hits"]), len(flown))
+        self.assertEqual(used, set(unified.MODULES))
 
 
 if __name__ == "__main__":
