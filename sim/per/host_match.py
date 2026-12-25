@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from ..match import Match, openings
+from ..model import amended
 from ..rules import digest, integer
 from ..session import Limits, Session
 from ..session.orders import seat_list
@@ -120,8 +121,8 @@ class _Policy:
         return orders
 
     def record(self, frame):
-        if self.ai._pending is not None:
-            self.ai.acknowledge(self.ai.last_view.tick, frame.receipts)
+        if self.ai.awaiting is not None:
+            self.ai.acknowledge(self.ai.awaiting, frame.receipts)
         for order, receipt in zip(frame.orders, frame.receipts, strict=True):
             name = self.assisted.get(order.actor, "") + order.verb
             if order.item:
@@ -343,7 +344,7 @@ class ScriptMatch:
             dest = seen if u.tick == view.tick else remembered
             dest.append(replace(u, pos=tuple(u.pos)))
         if seen or remembered:
-            view = replace(view, visible=(*view.visible, *seen), memory=(*view.memory, *remembered))
+            view = amended(view, visible=(*view.visible, *seen), memory=(*view.memory, *remembered))
         probe = deepcopy(controller)
         orders = tuple(probe(view))
         return dict(isolated=True, committed=False, extra_visible=len(seen),

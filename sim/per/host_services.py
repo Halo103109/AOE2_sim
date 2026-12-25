@@ -13,6 +13,7 @@ from .host_objects import Objects
 from .host_search import Search
 from .host_orders import Orders
 from .host_scout import Scouts
+from . import host_labor
 from .host_diplomacy import Diplomacy
 from .language import ScriptError
 
@@ -40,6 +41,8 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.allow_approximate = controller.allow_approximate
         self.auto_gather = controller.auto_gather
         self.batch_misses = controller.batch_misses
+        # Books with gather_access direct workers by receipts. Others keep their old bookkeeping.
+        self.receipts = self.auto_gather and controller.support.gather_access is not None
         self.own = {u.id: u for u in self.view.own}
         self.town_targets = None
         # Only the observer's public scoreboard. Never inspect another seat's View.
@@ -69,6 +72,8 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.mem.setdefault("point", tuple(self.seat.home))
         if self.mem.get("age") != self.view.age:
             self.mem.update(age=self.view.age, age_since=f.seconds)
+        if self.receipts:
+            host_labor.refresh(self.mem, self.view)
         self.prepare_groups(f)
         self.prepare_objects(f)
         self.prepare_search(f)
@@ -87,6 +92,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.staff_foundations(f)
         self.mem["remaining"] = self.quoted_stock()
         self.assisted = frozenset()
+        claims = {}
         if self.auto_gather:
             self.sync(f)
             sent = self.bank.sent
@@ -95,6 +101,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             for u in self.view.own:
                 if u.id in sent or not self.bank.types[u.kind].gathers:
                     continue
+                # With receipts, begin() has already dropped whatever is not the helper's any more.
                 if u.order == previous.get(u.id):
                     retained[u.id] = u.order
                 elif u.order.verb != "idle":
@@ -112,12 +119,18 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             self.assisted = frozenset(sent.keys() - prior)
             for actor in protected:
                 del sent[actor]
-            for actor in self.assisted:
-                if sent[actor] is not None:
-                    retained[actor] = sent[actor]
-            self.mem["helper_orders"] = retained
+            claims = {actor: sent[actor] for actor in self.assisted if sent[actor] is not None}
+            if not self.receipts:
+                self.mem["helper_orders"] = retained | claims
         assign(self, f)
         self.reaction_orders = react(self, f)
+        if self.receipts:
+            # Nothing is the helper's before the World has accepted it. An order that the script
+            # repeated and that was never issued (None) takes nothing away from it either.
+            sent = self.bank.sent
+            claims = {actor: order for actor, order in claims.items() if sent.get(actor) is order}
+            host_labor.propose(self.mem, self.view, claims,
+                               [actor for actor, order in sent.items() if order and actor not in claims])
 
     def unique(self, f, token):
         by_civ = self.catalog.unique.get(civ_name(self.scan.civ), {})

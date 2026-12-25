@@ -5,7 +5,7 @@ import {Portrait} from './Board'
 import {Numeric, Pick, options} from './forms'
 import {CombatPanel} from './CombatPanel'
 import {effective, target as bonusName} from './combat'
-import {describe, Seen} from './activity'
+import {dated, describe, Seen} from './activity'
 
 type Props={
   cfg:Setup; frame:Frame; seen?:Map<string,Seen>; types:Map<string,Soldier>; catalog:Catalog; selected:Fighter[]
@@ -81,7 +81,7 @@ export function Rail(p:Props){
             {doing.cargo&&<Property label="携带" value={doing.cargo}/>}
             {doing.target&&<Property label="目标" value={doing.target}/>}</>}
           {target&&<Property label="当前坐标" value={target.pos.map(x=>x.toFixed(1)).join(' , ')}/>}
-          {target?.destination&&<Property label="目的地" value={target.destination.map(x=>x.toFixed(1)).join(' , ')}/>}
+          {target?.destination&&<Property label="目的地" value={target.destination.map(x=>x.toFixed(1)).join(' , ')+dated(target.aimTick)}/>}
           {target?.windupTicks!=null&&p.meta&&<Property label="攻击前摇" value={fmt(target.windupTicks/p.meta.hz)+' 秒'}/>}
           {target?.cooldownTicks!=null&&p.meta&&<Property label="攻击冷却" value={fmt(target.cooldownTicks/p.meta.hz)+' 秒'}/>}
           {target?.queue?.length?<Property label="队列" value={target.queue.map(t=>types.get(t)?.label||t).join('、')}/>:null}

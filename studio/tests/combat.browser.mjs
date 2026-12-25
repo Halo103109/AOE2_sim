@@ -167,6 +167,7 @@ try{
     old=name==='legacy'
     await p.getByRole('button',{name:'回放库',exact:true}).click()
     await p.locator('.replayList button').first().click()
+    await p.locator('.replayList').waitFor({state:'hidden'})   // the page behind may show the previous replay until then
     await p.getByRole('button',{name:'载入配置',exact:true}).waitFor()
     await p.getByLabel('时间轴').press('End')
     await click(own.pos)
@@ -190,6 +191,7 @@ try{
   for(exploded of [true,false]){
     await p.getByRole('button',{name:'回放库',exact:true}).click()
     await p.locator('.replayList button').first().click()
+    await p.locator('.replayList').waitFor({state:'hidden'})   // the page behind may show the previous replay until then
     await p.getByRole('button',{name:'载入配置',exact:true}).waitFor()
     await p.getByLabel('时间轴').press('End')
     await click(own.pos)

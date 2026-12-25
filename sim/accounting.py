@@ -12,6 +12,7 @@ from math import floor, isfinite
 
 from .dropoff import adjacent_berths
 from .map import CARDINAL
+from .reach import held_up
 from .rules import RESOURCES
 from .world import World
 
@@ -1223,6 +1224,7 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
     # 7. Idle & stuck snapshot + event counts + explicit unknown durations.
     finish_targets = {u.order.target for u in units if not u.inside and u.order.verb == "finish"}
     end_idle, end_blocked, stalled, returning = [], [], [], []
+    unreachable, no_depot = [], []
     end_idle_workers = end_idle_military = 0
     end_idle_kind, end_blocked_kind = Counter(), Counter()
     for u in units:
@@ -1245,6 +1247,11 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
         if u.blocked > 0:
             end_blocked_kind[u.kind] += 1
             end_blocked.append({"id": u.id, "kind": u.kind, "verb": u.order.verb, "blocked_ticks": u.blocked, "blocked_s": _num(u.blocked / world.hz)})
+        cause = held_up(world, u)
+        if cause == "site":
+            unreachable.append(u.id)
+        elif cause == "no_depot":
+            no_depot.append(u.id)
         if u.order.verb == "gather" and u.returning and u.cargo > 0:
             returning.append((u, spec))
     stranded = _stranded_gatherers(world, pid, units, returning)
@@ -1256,6 +1263,12 @@ def _build_player(world: World, pid: int, units: list, inside_by_carrier: dict, 
         "end_blocked": sorted(end_blocked, key=lambda r: r["id"]),
         "end_stalled_foundations": len(stalled), "end_stalled_foundation_ids": sorted(stalled),
         "end_stranded_gatherers": len(stranded), "end_stranded_gatherer_ids": sorted(stranded),
+        # On the way out, so never also stranded. Loads without any drop-off can be both.
+        # Present only when there are any, so other summaries keep their bytes.
+        **({"end_unreachable_gatherers": len(unreachable),
+            "end_unreachable_gatherer_ids": sorted(unreachable)} if unreachable else {}),
+        **({"end_loads_without_depot": len(no_depot),
+            "end_load_without_depot_ids": sorted(no_depot)} if no_depot else {}),
         "blocked_events": pt["blocked_events"] if trace_ok else None,
         "blocked_units_ever": len(pt["blocked_units"]) if trace_ok else None,
         "blocked_events_by_kind": dict(sorted(pt["blocked_by_kind"].items())) if trace_ok else None,
@@ -1408,6 +1421,8 @@ def _build_team(world: World, side_id: int, team_id: int | None, members: list[i
         "combat": team_combat,
         "idle_and_stuck": {
             **{k: sum(r["idle_and_stuck"][k] for r in rows) for k in ("end_idle_units", "end_idle_workers", "end_idle_military", "end_blocked_units", "end_stalled_foundations", "end_stranded_gatherers")},
+            **{k: n for k in ("end_unreachable_gatherers", "end_loads_without_depot")
+               if (n := sum(r["idle_and_stuck"].get(k, 0) for r in rows))},
             "blocked_events": sum(r["idle_and_stuck"]["blocked_events"] for r in rows) if trace_ok else None,
             "idle_time": _duration_note(world, _IDLE_TIME_REASON),
             "blocked_time_total": _duration_note(world, _BLOCKED_TIME_REASON),

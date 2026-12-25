@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from types import FunctionType
 
 from ..model import Order, Tribute
@@ -14,8 +14,29 @@ from ..rules import integer, number
 OWN_TARGET = {"repair": "construction", "store_relic": "objectives"}
 
 
+class _Serial:
+    """``receipt.serial``: the ``model.Row.serial`` of the same command.
+
+    No dataclass field, like ``View.commands``, so records and digests of receipts stay as they were.
+    """
+    __slots__ = ("serial",)
+
+    def __post_init__(self):
+        object.__setattr__(self, "serial", None)
+
+    def __reduce__(self):
+        return executed, (*astuple(self), self.serial)
+
+
+def executed(actor, verb, accepted, reason, serial):
+    """The receipt of a command that a World has just answered."""
+    receipt = Receipt(actor, verb, accepted, reason)
+    object.__setattr__(receipt, "serial", serial)
+    return receipt
+
+
 @dataclass(frozen=True, slots=True)
-class Receipt:
+class Receipt(_Serial):
     actor: int
     verb: str
     accepted: bool

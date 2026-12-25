@@ -83,7 +83,7 @@ class Budget(Decisions):
             held = (held or Counter()) + self.reserved_labor
         if not any(k in self.sn for k in LABOR):
             return super().quotas(count, capacity, held, wood=wood)
-        weights = {r: max(0, self.sn.get(k, 0)) for r, k in zip(RESOURCES, LABOR)}
+        weights = self.shares()
         chosen, held = Counter(), held or Counter()
         for _ in range(count):
             available = [r for r in RESOURCES if weights[r] and chosen[r] < capacity[r]]
@@ -92,6 +92,11 @@ class Budget(Decisions):
             r = max(available, key=lambda k: weights[k] / (1 + chosen[k] + held[k]))
             chosen[r] += 1
         return chosen
+
+    def shares(self):
+        if not any(k in self.sn for k in LABOR):
+            return super().shares()
+        return {r: max(0, self.sn.get(k, 0)) for r, k in zip(RESOURCES, LABOR)}
 
     def production_site(self, verb, name):
         tech = verb == "research"
@@ -132,7 +137,7 @@ class Budget(Decisions):
                 return None
             center = center[0], self.gov.shore + spec.footprint / 2
         elif name in self.book["depots"].values():
-            nodes = [n for r in spec.accepts for n in self.nodes["land", r] if n[0] not in self.fields]
+            nodes = [n for r in spec.accepts for n in self.worksites(r) if n[0] not in self.fields]
             if nodes:
                 center = min(nodes, key=lambda n: dist(n[2], center))[2]
         nearby = min(candidates, key=lambda u: dist(u.pos, center))
