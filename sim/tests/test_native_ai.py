@@ -5,9 +5,11 @@ The comparisons need a library built from this checkout. Name it explicitly:
         python -m unittest sim.tests.test_native_ai
 Without it only the tests of the optional binding itself run.
 """
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from copy import deepcopy
 from dataclasses import asdict
+from io import StringIO
+import json
 import os
 from pathlib import Path
 from random import Random
@@ -19,9 +21,9 @@ from unittest.mock import patch
 from sim import settlement
 from sim.map import Grid
 from sim.match import Match, openings, setup
-from sim.native import ai as native
+from sim.native import ai as native, ai_check
 from sim.native.ai import current_ai, use_native_ai
-from sim.per import host_restart, host_snapshot
+from sim.per import host_restart, host_services, host_snapshot
 from sim.per import for_match as subset_for_match, parse
 from sim.per.host_loader import load
 from sim.per.host_match import Package, Schedule, ScriptMatch
@@ -32,7 +34,7 @@ from sim.rules import digest
 from sim.session import codec
 from sim.tests import test_host_process_restart, test_host_snapshot
 
-LIBRARY = os.environ.get("SIM_NATIVE_AI_LIBRARY")
+LIBRARY = os.environ.get("SIM_NATIVE_AI_LIBRARY") or os.environ.get("SIM_NATIVE_LIBRARY", "")
 needs_library = skipUnless(LIBRARY, "set SIM_NATIVE_AI_LIBRARY to a library built from this checkout")
 
 
@@ -60,7 +62,8 @@ def outcome(machine, ms, **options):
     except ScriptError as exc:
         result = (str(exc), exc.kind, exc.reason, exc.rule, exc.operation, exc.xs_calls)
     else:
-        result = (f.fired, f.steps, f.xs_calls, f.pc, f.batched, dict(f.approximation_counts), type(f.goals))
+        result = (f.fired, f.steps, f.xs_calls, f.pc, f.batched, dict(f.approximation_counts), type(f.goals),
+                  f.next, f.op, f.goals is machine.state.goals, f.sn is machine.state.strategic)
     return result, state(machine)
 
 
@@ -192,7 +195,7 @@ class BindingTests(TestCase):
         with patch.object(native.ctypes, "CDLL", return_value=SimpleNamespace(aoes_version=version)):
             with self.assertRaisesRegex(RuntimeError, "no aoes_ai_version"), use_native_ai("/old.so"):
                 pass
-        newer = SimpleNamespace(aoes_version=version, aoes_ai_version=lambda: 2)
+        newer = SimpleNamespace(aoes_version=version, aoes_ai_version=lambda: native.AI_VERSION + 1)
         with patch.object(native.ctypes, "CDLL", return_value=newer):
             with self.assertRaisesRegex(RuntimeError, "unsupported aoes_ai_version"), use_native_ai("/new.so"):
                 pass
@@ -258,6 +261,53 @@ class MachineTests(TestCase):
                         "(up-get-indirect-goal c: 0 1)", "(xs-script-call \"Missing\")"):
             with self.subTest(command):
                 self.compare(script(f"(defrule (true) => (set-goal 1 7) {command})"), clock=(0, 1))
+
+    def test_a_service_without_the_declaration_runs_wholly_in_python(self):
+        """Issue 72: a register reference kept since begin() and the frame seen by finish()."""
+        class External:
+            static_constants, allow_approximate, constants = True, False, {}
+
+            def begin(self, frame):
+                self.goals = frame.goals
+
+            def invoke(self, frame, row, fact):
+                frame.put(2, self.goals.get(1, -1))
+                return True
+
+            def finish(self, frame):
+                frame.state.memory["last"] = frame.pc, frame.next, frame.op
+
+        class Derived(host_services.Services):
+            """Inherits everything, so also what it may have overridden: not adapted."""
+
+        self.assertTrue(native.adapted(object.__new__(host_services.Services)))
+        self.assertFalse(native.adapted(object.__new__(Derived)))
+        patched = object.__new__(host_services.Services)
+        patched.finish = lambda frame: None
+        self.assertFalse(native.adapted(patched))
+        for rows, goals, last in (
+                ("(defrule (true) => (set-goal 1 7)) (defrule (true) => (outside))", {1: 7, 2: 7}, (1, 2, "outside")),
+                ("(defrule (true) => (set-goal 1 7))", {1: 7}, (0, 1, "set-goal"))):
+            plain, fast = (Machine(script(rows)) for _ in range(2))
+            with use_native_ai(LIBRARY, minimum=1) as ai:
+                with python():
+                    expected = outcome(plain, 0, service=External())
+                self.assertEqual(outcome(fast, 0, service=External()), expected)
+                self.assertEqual((ai.calls["scan"], ai.report()["python"]), (0, {"scan:unadapted-service": 1}))
+            self.assertEqual((fast.state.goals, fast.state.memory["last"]), (goals, last))
+
+            # The declaration is a promise about the class. This one keeps no reference.
+            class Adapted(External):
+                native_registers = True
+
+                def invoke(self, frame, row, fact):
+                    frame.put(2, frame.goals.get(1, -1))
+                    return True
+
+            fast = Machine(script(rows))
+            with use_native_ai(LIBRARY, minimum=1) as ai:
+                self.assertEqual(outcome(fast, 0, service=Adapted()), expected)
+                self.assertEqual(ai.report()["rules_native"], 1)
 
     def test_probe_and_detail_scans_are_counted_fallbacks(self):
         p = script("(defrule (true) => (set-goal 1 1)) (defrule (true) => (do-nothing))")
@@ -376,6 +426,37 @@ class ScriptMatchTests(TestCase):
             world, bots = setup(cfg, seed=9)
             subset_for_match(program, cfg, 1, seed=9)(world.observe(1))
             self.assertEqual(ai.report()["python"], {"controller:per-subset": 1})
+
+
+@needs_library
+class CheckToolTests(TestCase):
+    def test_equal_results_without_native_work_do_not_pass(self):
+        """The real library is loaded, but every scan hands its rules straight back to Python."""
+        with patch.object(native._Session, "run", lambda self, pc, left, loops: (pc, left)):
+            row = ai_check.run(LIBRARY, "script-small", 6, 17, 0)
+        self.assertEqual((row["equal"], row["covered"]), (True, False))
+        self.assertEqual(row["uncovered"], ["scan", "rules_native", "xs_calls_native"])
+        with TemporaryDirectory() as d, redirect_stdout(StringIO()) as out:
+            with patch.object(ai_check, "run", return_value=row):
+                self.assertEqual(ai_check.main([LIBRARY, "--case", "script-small", "--output", d + "/r.json"]), 1)
+        self.assertFalse(json.loads(out.getvalue())["covered"])
+
+    def test_every_case_is_covered_and_zero_repeats_play_no_extra_match(self):
+        self.assertEqual(set(ai_check.REQUIRED), set(ai_check.cases()))
+        real, played = ai_check.play, []
+
+        def play(name, *args, **options):
+            played.append(name)
+            return real(name, *args, **options)
+
+        with patch.object(ai_check, "play", play):
+            for name in ai_check.REQUIRED:
+                with self.subTest(name):
+                    row = ai_check.run(LIBRARY, name, 20, 17, 0)
+                    self.assertEqual((row["equal"], row["uncovered"]), (True, []), row)
+                    self.assertNotIn("cpu_seconds", row)
+        # One reference and one native match each, and nothing to warm up.
+        self.assertEqual(sorted(played), sorted([*ai_check.REQUIRED] * 2))
 
 
 @needs_library

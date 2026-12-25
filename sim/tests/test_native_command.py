@@ -15,7 +15,7 @@ from unittest import mock
 from sim import Order, World
 from sim import command_check
 from sim.native import command
-from sim.native.command import CommandAPI, current, use_commands
+from sim.native.command import CommandAPI, PartialBatch, current, use_commands
 
 LIBRARY = os.environ.get("SIM_NATIVE_LIBRARY", "")
 SOURCE = Path(command.__file__).with_name("src") / "command.rs"
@@ -104,6 +104,76 @@ class FailureTests(unittest.TestCase):
                 self.assertEqual(api.report()["python"], {})
                 self.assertEqual((self.world.checksum(), len(self.world.events)), (before, events))
 
+    def test_a_failure_after_a_settled_run_says_so_and_is_not_a_retry(self):
+        """A stand-in library that fails on its second ``execute``. No real build did this:
+        the test fixes what the adapter reports, not how Rust behaves."""
+        order = self.world.players[1]
+        fail = iter((False, True))
+
+        def schedule(requests, nq, seats, ns, handles, nh, settings, out, no):
+            n = no // 4
+            for i in range(n):
+                out[i], out[n + i], out[2 * n + i], out[3 * n + i] = i, requests[5 * i + 3], 0, i
+            return 1
+
+        def execute(*args):
+            if next(fail):
+                return -1
+            out, ledger = args[-4], args[-2]
+            out[0], out[1] = 0, command.ACTIONS.index("enqueue")
+            rows = [v for p in self.world.players.values() for v in (p.reserved, *p.stock)]
+            rows[0] += 1
+            rows[1] -= 50
+            for i, v in enumerate(rows):
+                ledger[i] = v
+            return 1
+
+        train = Order(self.names["tc"], "train", item="villager")
+        outside = Order(self.names["v1"], "unload", point=(8.5, 8.5))   # Python's, so it splits the runs
+        guard = Order(self.names["v2"], "guard")
+        stock, saved = order.stock[0], self.world.snapshot()
+        with loaded(library(schedule=schedule, execute=execute)), use_commands("/lib.so") as api:
+            with self.assertRaisesRegex(PartialBatch, "2 orders of this batch are already settled, 1 are not") as caught:
+                self.world.issue({1: [train, outside, guard]})
+        error = caught.exception
+        self.assertIsInstance(error, RuntimeError)
+        self.assertRegex(str(error.__cause__), "aoes_command_execute failed")
+        self.assertEqual([row[:2] for row in error.settled], [(1, train), (1, outside)])
+        self.assertEqual((error.settled[0][2], bool(error.settled[1][2])), ("", True))
+        self.assertEqual(error.unsettled, ((1, guard),))
+        self.assertEqual(api.calls, {"schedule": 1, "execute": 2})
+        # The first run was really paid and queued: issuing the batch again would pay twice.
+        self.assertEqual((order.stock[0], order.reserved), (stock - 50, 1))
+        self.assertEqual(len(self.world.units[self.names["tc"]].queue), 1)
+        # The snapshot taken before the batch is the way back, on either engine.
+        receipts = saved.issue({1: [train, outside, guard]})
+        self.assertEqual([bool(r[2]) for r in receipts], [False, True, False])
+        self.assertEqual((saved.players[1].stock[0], saved.players[1].reserved), (stock - 50, 1))
+
+    def test_a_malformed_answer_is_refused_before_the_first_write(self):
+        """Stand-ins again: positions and verdicts that no real build returns."""
+        def schedule(requests, nq, seats, ns, handles, nh, settings, out, no):
+            for i in range(no):
+                out[i] = 0
+            return 1
+
+        def missing(requests, nq, seats, ns, handles, nh, settings, out, no):
+            out[0], out[3] = 7, 0
+            return 1
+
+        def verdict(*args):
+            args[-4][0] = 99
+            return 1
+
+        before = self.world.checksum()
+        for functions, message in (({"schedule": missing}, "incomplete order"),
+                                   ({"schedule": schedule, "execute": verdict}, "unknown verdict")):
+            with self.subTest(message), loaded(library(**functions)), use_commands("/lib.so"):
+                with self.assertRaisesRegex(RuntimeError, message) as caught:
+                    self.world.issue(self.batch)
+                self.assertNotIsInstance(caught.exception, PartialBatch)
+                self.assertEqual(self.world.checksum(), before)
+
     def test_a_subclass_with_its_own_command_path_keeps_it(self):
         class Custom(World):
             def _install(self, owner, order):
@@ -173,6 +243,27 @@ class ParityTests(unittest.TestCase):
     def test_scripts_and_resumed_sessions(self):
         report = command_check.check(LIBRARY, groups=["scripts"], seconds=10)["coverage"]
         self.assertGreater(report["native"]["train"]["accepted"], 0)
+
+    def test_standing_orders_that_no_array_can_hold_are_left_to_python(self):
+        """Issue 72: idle(item=[]) is legal and stays in the world. The next order must not fail."""
+        for item in ([], {}, ["x"], None, 3):
+            with self.subTest(item=item):
+                (plain, n), (native, _) = command_check.legal_world(), command_check.legal_world()
+                batches = [{1: [Order(n["v1"], "idle", item=item)]},
+                           {1: [Order(n["v1"], "guard"), Order(n["tc"], "train", item="villager")]},
+                           {1: [Order(n["v1"], "guard")]}]
+                with use_commands(LIBRARY) as api:
+                    for i, batch in enumerate(batches):
+                        self.assertEqual(native.issue(batch), plain._issue(batch))
+                        self.assertEqual(native.units[n["v1"]].order, plain.units[n["v1"]].order)
+                        self.assertEqual((native.checksum(), native.events), (plain.checksum(), plain.events))
+                        if i == 1:
+                            # Only the guard is Python's. The training order still ran in Rust.
+                            self.assertEqual(api.calls, {"schedule": 1, "execute": 1})
+                report = api.report()
+                self.assertEqual(report["python"], {"type": {"idle": {"accepted": 1}},
+                                                    "order": {"guard": {"accepted": 1}}})
+                self.assertEqual(report["native"], {"guard": {"accepted": 1}, "train": {"accepted": 1}})
 
     def test_both_native_engines_can_be_active_together(self):
         from sim.native import use_native

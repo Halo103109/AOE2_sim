@@ -367,6 +367,8 @@ class Rules:
 
     def profile(self, civ="", researched=()):
         """Resolve both unit and technology definitions, income, supplies and legal lines."""
+        # ``researched`` may be an iterator. The kernel and the Python path must both see all of it.
+        researched = tuple(researched)
         kernel = research_kernel()
         if kernel is not None and (native := kernel.profile(self, civ, researched)) is not None:
             return native

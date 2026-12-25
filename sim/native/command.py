@@ -25,7 +25,7 @@ from ..model import Order, Tribute
 from ..rules import producers
 from . import ABI_VERSION, _DOUBLE_P, _double_ptr, _validate_path
 
-__all__ = ("COMMAND_VERSION", "CommandAPI", "current", "use_commands")
+__all__ = ("COMMAND_VERSION", "CommandAPI", "PartialBatch", "current", "use_commands")
 
 COMMAND_VERSION = 1
 LIMIT = 1 << 53     # the bound of the Rust side; also where doubles stop holding every integer
@@ -67,6 +67,20 @@ _CURRENT: ContextVar[CommandAPI | None] = ContextVar("sim_native_command", defau
 def current() -> CommandAPI | None:
     """The command executor of this context, or None for the Python engine."""
     return _CURRENT.get()
+
+
+class PartialBatch(RuntimeError):
+    """Rust failed after part of the batch had been settled. Do not issue the batch again.
+
+    Orders are settled in runs. Everything in ``settled`` is paid, queued and logged in the
+    world. ``unsettled`` has no receipt, and accepted ``retire`` orders were not carried out.
+    The tick cannot be completed from here: go on from a snapshot taken before ``World.issue``.
+    """
+
+    def __init__(self, cause, settled, unsettled):
+        super().__init__(f"{cause}; {len(settled)} orders of this batch are already settled, "
+                         f"{len(unsettled)} are not: restore an earlier snapshot, do not retry")
+        self.settled, self.unsettled = tuple(settled), tuple(unsettled)
 
 
 class _Unsupported(Exception):
@@ -137,10 +151,13 @@ class _Pack:
         flags |= (CARGO * bool(u.cargo) | RETURNING * bool(u.returning)
                   | SUPPLY * (u.kind in self.w.rules.supplies))
         o = u.order
-        verb = _CODES.get(o.verb, -1) if type(o) is Order else -1
+        # The Python rules accept fields that no array holds, such as idle(item=[]). They stay in
+        # the world, so check the standing order as strictly as ``issue`` checks a new one.
+        verb = _CODES.get(o.verb, -1) if type(o) is Order and type(o.verb) is str else -1
         target, item, at, xy = 0, -1, 0, (0., 0.)
         if verb > 0:
-            if type(o.target) is not int or o.actor != u.id:
+            if (type(o.target) is not int or type(o.item) is not str
+                    or type(o.actor) is not int or o.actor != u.id):
                 raise _Unsupported("order")
             target = self.node(o.target) if o.verb == "gather" else o.target
             if o.point is None or _carries(o.point):
@@ -352,7 +369,10 @@ class CommandAPI:
                             _pointer(handles), len(handles), settings, _pointer(out), len(out))
         if rc != 1:
             raise RuntimeError(f"aoes_command_schedule failed (status {rc!r})")
-        return out[:n], out[n:2*n], out[2*n:3*n], out[3*n:]
+        settle, targets, conflicts, receipts = out[:n], out[n:2*n], out[2*n:3*n], out[3*n:]
+        if not sorted(settle) == sorted(receipts) == list(range(n)):
+            raise RuntimeError("aoes_command_schedule returned an incomplete order")
+        return settle, targets, conflicts, receipts
 
     def _run_execute(self, tables, grid, seats):
         orders, order_points, units, unit_points, *rest = tables
@@ -367,7 +387,10 @@ class CommandAPI:
                              _pointer(ledger), len(ledger))
         if not 1 <= done <= n:
             raise RuntimeError(f"aoes_command_execute failed (status {done!r})")
-        return [(out[2*i], out[2*i+1]) for i in range(done)], ledger
+        rows = [(out[2*i], out[2*i+1]) for i in range(done)]
+        if not all(0 <= reason < len(REASONS) and 0 <= action < len(ACTIONS) for reason, action in rows):
+            raise RuntimeError("aoes_command_execute returned an unknown verdict")
+        return rows, ledger
 
     # ----- World.issue --------------------------------------------------------------
 
@@ -465,17 +488,25 @@ class CommandAPI:
                     owner, o, conflict = sequence[start]
                     cause = str(exc)
                 else:
-                    rows, ledger = self._run_execute(tables, w.grid, len(w.players))
-                    for (reason, action), (owner, o, _) in zip(rows, sequence[start:]):
-                        reason = REASONS[reason]
-                        if not reason:
-                            self._apply(w, owner, o, ACTIONS[action])
-                            self._actions[ACTIONS[action]] += 1
-                        self._native[o.verb, reason or "accepted"] += 1
-                        self._record(w, owner, o, reason, reasons, retired)
-                    booked = [v for p in w.players.values() for v in (p.reserved, *p.stock)]
-                    if booked != ledger.tolist():
-                        raise RuntimeError("native command ledger differs from the world")
+                    touched = bool(reasons)
+                    try:
+                        rows, ledger = self._run_execute(tables, w.grid, len(w.players))
+                        touched = True
+                        for (reason, action), (owner, o, _) in zip(rows, sequence[start:]):
+                            reason = REASONS[reason]
+                            if not reason:
+                                self._apply(w, owner, o, ACTIONS[action])
+                                self._actions[ACTIONS[action]] += 1
+                            self._native[o.verb, reason or "accepted"] += 1
+                            self._record(w, owner, o, reason, reasons, retired)
+                        booked = [v for p in w.players.values() for v in (p.reserved, *p.stock)]
+                        if booked != ledger.tolist():
+                            raise RuntimeError("native command ledger differs from the world")
+                    except Exception as exc:
+                        if not touched:
+                            raise   # The world is as it was before the call.
+                        done = [(owner, o, r) for (owner, o, _), r in zip(sequence, reasons)]
+                        raise PartialBatch(exc, done, [r[:2] for r in sequence[len(done):]]) from exc
                     continue
             reason = "conflict" if conflict else w._install(owner, o)
             self._count(cause, o, reason)

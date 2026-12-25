@@ -47,6 +47,10 @@ with use_native("/abs/path/libaoes_native.so") as api, use_research(api) as rese
 | `unsupported`、`integer_range`、`not_finite` | 数值超出精确范围，例如绝对值大于 2^53 的整数 |
 | `unknown_name` | 状态里有规则表以外的名称 |
 
+`Rules.profile` 接受只能遍历一次的可迭代对象，内容在开头保存一次，原生路径和 Python 回退使用同一份。
+
+`convert` 的输出先检查长度、编号、标志和合计，全部通过后才写入世界。`completed` 只统计已完整解码的结果，格式错误抛出 `RuntimeError`，世界不变。
+
 除 `invalid` 外，`use_research(api, strict=True)` 会抛出 `Unsupported`。返回 `-1` 或未定义的状态说明缓冲区或动态库有错，始终抛出 `RuntimeError`。规则文件中的未知属性仍由 `Rules` 在载入时拒绝。
 
 `Rules.apply` 会忽略 `groups` 中不存在的名称，这是原有行为，内核保持一致。
@@ -99,7 +103,7 @@ int32_t aoes_research_convert(const uint64_t *kinds, size_t nk, const uint64_t *
 cargo test --offline --manifest-path sim/native/Cargo.toml
 cargo build --offline --release --manifest-path sim/native/Cargo.toml
 python -E -S -B -m sim.native.research_check /absolute/path/to/library
-SIM_RESEARCH_LIBRARY=/absolute/path/to/library python -S -B -m unittest sim.tests.test_native_research
+SIM_NATIVE_LIBRARY=/absolute/path/to/library python -S -B -m unittest sim.tests.test_native_research
 ```
 
 `research_check` 只用仓库内的公开规则和虚构升级，每拍比较两种后端的状态、规则表、事件、回执和各席观察。

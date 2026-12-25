@@ -94,6 +94,12 @@ def _decode(tag: int, word: int):
     return _BITS.unpack(_RAW.pack(word))[0] if tag else _signed(word)
 
 
+def _flag(word: int) -> int:
+    if word > 1:
+        raise ValueError(f"flag {word}")
+    return word
+
+
 def _index(table, key) -> int:
     try:
         return table[key]
@@ -295,15 +301,26 @@ class Research:
             raise Unsupported(f"{kernel}: {reason}")
 
     def _run(self, kernel, *args):
-        """Status >= 0, or None after counting a fallback. Corruption is never hidden."""
+        """Status >= 0, or None after counting a fallback. Corruption is never hidden.
+
+        The caller counts the call as completed, once it has checked the whole result.
+        """
         self._calls[kernel] += 1
         status = self._fns[kernel](*args)
         if type(status) is int and status in (-3, -4):
             return self._refuse(kernel, "unsupported" if status == -3 else "invalid")
         if type(status) is not int or not (0 <= status < len(_VERDICTS) if kernel == "admit" else status == 1):
             raise RuntimeError(f"aoes_research_{kernel} failed with status {status!r}")
-        self._done[kernel] += 1
         return status
+
+    def _read(self, kernel, decode):
+        """Decode one whole result, then count it. Nothing of the world has changed yet."""
+        try:
+            result = decode()
+        except (IndexError, KeyError, ValueError, OverflowError) as exc:
+            raise RuntimeError(f"aoes_research_{kernel} returned a malformed result: {exc}") from exc
+        self._done[kernel] += 1
+        return result
 
     def _table(self, rules):
         found = self._tables.get(rules)
@@ -318,7 +335,8 @@ class Research:
         return found
 
     def profile(self, rules, civ, researched):
-        """``Rules.profile`` as one call, or None."""
+        """``Rules.profile`` as one call, or None. Pass a sequence, not an iterator:
+        the caller needs the same names again when this returns None."""
         try:
             table = self._table(rules)
             if (civ and civ not in rules.civilizations) or any(n not in table.tech_ids for n in researched):
@@ -332,13 +350,17 @@ class Research:
         if self._run("profile", _p64(stats), len(stats), _p64(faction), len(faction),
                      _p64(order), len(order), _p64(out), len(out)) is None:
             return None
+        return self._read("profile", lambda: self._profile(rules, civ, table, out))
+
+    @staticmethod
+    def _profile(rules, civ, table, out):
         types, techs = dict(rules.types), dict(rules.techs)
         for name, at in zip(table.types, table.rows):
-            if out[at]:
+            if _flag(out[at]):
                 types[name] = _spec(types[name], out, at + 1)
         for i, name in enumerate(table.techs):
             at = table.tech_rows + 7 * i
-            if out[at]:
+            if _flag(out[at]):
                 techs[name] = replace(techs[name], seconds=_decode(out[at + 1], out[at + 2]),
                                       cost=tuple(map(_signed, out[at + 3:at + 7])))
         at = table.rate_rows
@@ -349,6 +371,8 @@ class Research:
                     for i, (name, (kind, _)) in enumerate(rules.supplies.items())}
         at += len(supplies)
         rows = out[at + 1:at + 1 + 2 * out[at]]
+        if len(rows) != 2 * out[at]:
+            raise ValueError("too many upgrade lines")
         aliases = {table.types[a]: table.types[b] for a, b in zip(rows[::2], rows[1::2])}
         disabled = frozenset(rules.civilizations[civ].disabled) if civ else frozenset()
         return types, techs, rates, supplies, aliases, disabled
@@ -390,7 +414,7 @@ class Research:
         graph = table.graph
         status = self._run("admit", _p64(graph), len(graph), _p64(aliases), len(aliases),
                            _p8(flags), len(flags), _p64(state), len(state))
-        return None if status is None else _VERDICTS[status]
+        return None if status is None else self._read("admit", lambda: _VERDICTS[status])
 
     def reach(self, rules, aliases, disabled, start, max_age, allow_water):
         """The set that ``progression.reachable_items`` finds from known ``start`` types, or None."""
@@ -407,12 +431,13 @@ class Research:
         if self._run("reach", _p64(graph), len(graph), _p64(lines), len(lines), _p8(flags), len(flags),
                      _p64(state), len(state), _p8(out), len(out)) is None:
             return None
-        return frozenset(name for name, known in zip(table.items, out) if known)
+        return self._read("reach", lambda: frozenset(
+            name for name, known in zip(table.items, out) if _flag(known)))
 
     def convert(self, w, p, before):
         """Move one seat's units and queues to ``p.types``. Returns the changed ids, or None.
 
-        Nothing is written before the whole result has been read back.
+        Nothing is written before the whole result has been read back and checked.
         """
         after, aliases = p.types, p.aliases
         own = [u for u in w.units.values() if u.owner == p.slot.id]
@@ -438,22 +463,44 @@ class Research:
         if self._run("convert", _p64(kinds), len(kinds), _p64(units), len(units),
                      _p64(out), len(out)) is None:
             return None
-        changed, at = [], 0
-        for u in own:
-            u.kind = table.types[out[at]]
-            hp = _decode(out[at + 1], out[at + 2])
+        rows, totals = self._read("convert", lambda: self._converted(table, own, out))
+        changed = []
+        for u, (kind, hp, moved, jobs) in zip(own, rows):
+            u.kind = kind
             if hp != u.hp or type(hp) is not type(u.hp):
                 u.hp = hp
-            if out[at + 3]:
+            if moved:
                 changed.append(u.id)
-            at += 4
-            for job in u.queue:
-                job.item, job.pop = table.items[out[at]], _signed(out[at + 1])
-                at += 2
-        p.pop += _signed(out[at])
-        p.housing += _signed(out[at + 1])
-        p.reserved += _signed(out[at + 2])
+            for job, (item, pop) in zip(u.queue, jobs):
+                job.item, job.pop = item, pop
+        p.pop += totals[0]
+        p.housing += totals[1]
+        p.reserved += totals[2]
         return changed
+
+    @staticmethod
+    def _converted(table, own, out):
+        """``([(kind, hp, changed, [(item, pop)])], (pop, housing, reserved))``, or an error."""
+        rows, at, reserved = [], 0, 0
+        for u in own:
+            kind, hp = table.types[out[at]], _decode(_flag(out[at + 1]), out[at + 2])
+            if not (isfinite(hp) and hp > 0):
+                raise ValueError(f"hit points {hp!r}")
+            moved = _flag(out[at + 3])
+            at += 4
+            jobs = []
+            for job in u.queue:
+                item, pop = table.items[out[at]], _signed(out[at + 1])
+                if (item in table.type_ids) != (job.item in table.type_ids) or pop < 0:
+                    raise ValueError(f"queued {item!r} with population {pop}")
+                jobs.append((item, pop))
+                reserved += pop - job.pop
+                at += 2
+            rows.append((kind, hp, moved, jobs))
+        totals = tuple(map(_signed, out[at:]))
+        if len(totals) != 3 or totals[2] != reserved:
+            raise ValueError(f"totals {totals} for {reserved} more reserved population")
+        return rows, totals
 
 
 def _spec(spec, out, at):

@@ -39,7 +39,8 @@ fn scan(handle: u64, left: i64, room: usize) -> (i32, Vec<i64>) {
 fn a_rule_runs_or_leaves_no_trace() {
     let done = compile(&["do-nothing"]);
     let (n, out) = scan(done, 10, 64);
-    assert_eq!(&out[..9], &[Stop::Done as i64, 1, 9, 0, 0, 0, -1, 1, 0]);
+    // Word 6 names the last command that ran: string 7, "do-nothing".
+    assert_eq!(&out[..9], &[Stop::Done as i64, 1, 9, 0, 0, 0, 7, 1, 0]);
     assert_eq!(&out[9..n as usize], &[1, 2, 1, 1, 5, 1, 0, 6, 6, 2, 1, 3, 1, 7, 1]);
 
     let service = compile(&["train", "villager"]);

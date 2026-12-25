@@ -227,7 +227,8 @@ def compare(path, name):
     return dict(ticks=ticks, final=expected[-1]["state"], ledger=expected[-1]["ledger"],
                 events=dict(native.counts), calls={k: v for k, v in calls.items() if v},
                 fallbacks=fallbacks,
-                ns_per_call={k: round(nanos[k] / v) for k, v in calls.items() if v})
+                ns_per_call={k: {part: round(total / v) for part, total in nanos[k].items()}
+                             for k, v in calls.items() if v})
 
 
 def _spend(name):
@@ -243,8 +244,22 @@ def _spend(name):
     return total
 
 
+def _parts(path, name):
+    """Microseconds per tick of one run with clocks: the whole tick, and the adapter's parts."""
+    with use_economy(path, timed=True) as api:
+        whole = _spend(name)
+    ticks = SCENES[name]()[2]
+    parts = {part: sum(row[part] for row in api.nanoseconds.values()) / 1000
+             for part in ("pack", "call", "apply", "declined")}
+    return {k: round(v / ticks, 3) for k, v in dict(tick=whole * 1e6, **parts).items()}
+
+
 def benchmark(path, name, repeats):
-    """Alternate the engines after one warm-up pair. A ratio below 1 means Rust was slower."""
+    """Alternate the engines after one warm-up pair. A ratio below 1 means Rust was slower.
+
+    ``tick_us`` comes from one more run with clocks. The rest of a tick is the simulator's own
+    Python, which no change to these kernels can shorten.
+    """
     samples = {"python": [], "native": []}
     for i in range(repeats + 1):
         for mode in ("python", "native") if i % 2 else ("native", "python"):
@@ -253,7 +268,8 @@ def benchmark(path, name, repeats):
             if i:
                 samples[mode].append(round(elapsed, 6))
     return dict(seconds=samples,
-                median_ratio=round(median(samples["python"]) / median(samples["native"]), 4))
+                median_ratio=round(median(samples["python"]) / median(samples["native"]), 4),
+                tick_us=_parts(path, name))
 
 
 def main(argv=None):
@@ -281,7 +297,7 @@ def main(argv=None):
     if not calls:
         raise AssertionError("no scene called a native economy kernel")
     data = json.dumps(dict(
-        schema="sim.native-economy-check.v1", platform=system(), machine=machine(),
+        schema="sim.native-economy-check.v2", platform=system(), machine=machine(),
         python=python_version(), library_sha256=sha256(args.library.read_bytes()).hexdigest(),
         calls=dict(calls), scenes=rows), allow_nan=False, indent=2, sort_keys=True)
     if args.output:

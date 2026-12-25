@@ -12,7 +12,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict
 
-from ..battlefield import _direct_hit
 from ..civilizations import affected
 from ..systems import Systems
 
@@ -159,11 +158,11 @@ def auras(world):
 def explosions(world):
     """Collect what area weapons really did during one ``World.step``, for the referee only.
 
-    The engine asks ``Battlefield.splash`` once per arriving shot, moving missile or not. This
-    listens to those calls while the step runs and changes neither arguments nor results. The
-    yielded list ends up with one row per arrival: ``Projectiles.impacts`` of the tick, extended
-    for area weapons by ``source``, ``kind`` and ``exploded``, then all other area shots.
-    ``exploded`` is False when a miss set nothing off (``on_miss: none``).
+    The engine that settles the tick, Python or native, reports each arriving area shot to
+    ``Battlefield.arrivals`` while the step runs. The yielded list ends up with one row per
+    arrival: ``Projectiles.impacts`` of the tick, extended for area weapons by ``source``,
+    ``kind`` and ``exploded``, then all other area shots. ``exploded`` is False when a miss set
+    nothing off (``on_miss: none``).
     """
     rows, field = [], world.battlefield
     missiles = world.systems.projectiles if world.systems is not None else None
@@ -172,27 +171,19 @@ def explosions(world):
         if missiles:
             rows.extend(map(dict, missiles.impacts))
         return
-    original, details, others = field.splash, {}, []
-
-    def splash(w, shot, **options):
-        extras = original(w, shot, **options)
-        weapon = field.weapons.get(shot.kind)
-        if weapon:
-            row = dict(source=f"u{shot.source}", kind=shot.kind,
-                       exploded=shot.damage > 0 or weapon.on_miss == "splash")
-            if "position" in options:  # Projectiles._impact records this arrival right after.
-                details[len(missiles.impacts)] = row
-            else:
-                result = "hit" if _direct_hit(w, shot) else "indirect" if extras else "miss"
-                others.append(dict(point=shot.aim, owner=shot.owner, result=result,
-                                   radius=weapon.radius, **row))
-        return extras
-
-    field.splash = splash
+    seen = field.arrivals = []
     try:
         yield rows
     finally:
-        del field.splash
+        del field.arrivals
+    details, others = {}, []
+    for hit in seen:
+        impact = hit.pop("impact")
+        hit["source"] = f"u{hit['source']}"
+        if impact is None:
+            others.append(hit)
+        else:
+            details[impact] = {k: hit[k] for k in ("source", "kind", "exploded")}
     if missiles:
         rows.extend(dict(hit, **details.get(i, {})) for i, hit in enumerate(missiles.impacts))
     rows.extend(others)

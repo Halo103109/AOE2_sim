@@ -240,6 +240,8 @@ class Projectiles:
             for other in extras:
                 due[other.target].append((other, True, combat.marks(shot)))
         result = 'hit' if uid == shot.target else 'indirect' if uid or extras else 'miss'
+        if weapon:
+            w.battlefield.arrived(shot, amount, result, len(self.impacts))
         self.impacts.append(dict(point=point, owner=shot.owner, result=result,
                                  radius=weapon.radius if weapon else 0))
         w.event('impact', shot.source, missile=shot.key, owner=shot.owner, target=uid,

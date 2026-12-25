@@ -25,6 +25,7 @@ from sim.native import combat_check as check
 from sim.native.combat import UnsupportedCombat, current, use_combat
 from sim.projectiles import Flight
 from sim.rules import Spec
+from sim.tests import studio_shots
 
 LIBRARY = os.environ.get("SIM_NATIVE_LIBRARY")
 compiled = unittest.skipUnless(LIBRARY, "set SIM_NATIVE_LIBRARY to a library built from these sources")
@@ -264,6 +265,25 @@ class NativeTests(unittest.TestCase):
             again = follow(host_snapshot.loads(make(), blob), 45)
         self.assertEqual(again, follow(plain, 45))
 
+    def test_studio_sees_the_same_explosions(self):
+        """Issue 72: source, kind and exploded were lost, or the whole row of an instant shot."""
+        expected = {"dud": ("miss", False), "empty": ("miss", True), "stray": ("indirect", True),
+                    "researched": ("hit", True), "instant": ("hit", True), "disarmed": ("hit", True), "default": ("hit", True),
+                    "legacy": ("hit", True), "legacy_dud": ("miss", False), "melee": ("hit", True)}
+        for name in studio_shots.FIGHTS:
+            with self.subTest(name):
+                python = studio_shots.film(name)
+                before = self.kernel.calls["settle"]
+                with use_combat(self.kernel):
+                    native = studio_shots.film(name)
+                self.assertEqual(native, python)
+                rows = [hit for step in native["steps"] for hit in step["frame"].get("impacts", ())]
+                self.assertEqual([(r["result"], r["exploded"]) for r in rows],
+                                 [expected[name]] if name in expected else [])
+                self.assertTrue(all({"source", "kind", "point", "radius"} <= r.keys() for r in rows))
+                self.assertEqual(self.kernel.calls["settle"] > before, name in expected)
+        self.assertEqual(self.kernel.fallbacks, {})
+
     def test_random_fights(self):
         seen = fuzz(self.kernel, range(12))
         for kind in ("damage", "miss", "impact", "death", "flight_end", "burst"):
@@ -351,6 +371,33 @@ class NativeTests(unittest.TestCase):
                 self.assertEqual(repr(w.events), repr(reference.events))
                 self.assertGreater(kernel.fallbacks[reason], 0)
         self.assertEqual(self.kernel.fallbacks, {})
+
+    def test_a_method_replaced_on_the_instance_is_never_bypassed(self):
+        """The way observers used to listen. The kernel would not call them, so it steps aside."""
+        def listen(module, name, seen):
+            original = getattr(module, name)
+            setattr(module, name, lambda *args, **options: seen.append(name) or original(*args, **options))
+
+        for scene, part, name in (("area_instant", "battlefield", "splash"), ("area_missiles", "projectiles", "_impact")):
+            worlds, heard = [check.SCENES[scene].build(3) for _ in range(3)], ([], [], [])
+            for w, seen in zip(worlds, heard):
+                listen(getattr(w.systems, part), name, seen)
+            plain, strict, falling = worlds
+            with self.subTest(name):
+                with use_combat(self.kernel), self.assertRaises(UnsupportedCombat) as caught:
+                    for _ in range(40):
+                        strict.step()
+                self.assertEqual(caught.exception.reason, "patched_" + part)
+                with use_combat(LIBRARY, fallback=True) as kernel:
+                    for _ in range(40):
+                        falling.step()
+                for _ in range(40):
+                    plain.step()
+                self.assertGreater(len(heard[0]), 0)
+                self.assertEqual(heard[2], heard[0])
+                self.assertEqual((falling.checksum(), falling.events), (plain.checksum(), plain.events))
+                self.assertGreater(kernel.fallbacks["patched_" + part], 0)
+                self.assertEqual(kernel.calls["settle"], 0)
 
     def test_native_error_is_never_a_fallback(self):
         w = check.SCENES["same_tick"].build(1)

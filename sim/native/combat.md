@@ -41,7 +41,13 @@ Rust 计算每次伤害、命中对象、先后顺序和扣血后的 HP。适配
 - 光环来源和科技效果本身、治疗与回复、索敌、射程判断、精度抽签、提前量、`extension` 延伸、齐射数量、装填时钟、多段计划。
 - 死亡之后的人口、经济、驻军、目标和胜负。
 - 直接调用 `combat.damage`、`Battlefield.splash`、`Battlefield.adjust_at` 或 `deviation.miss_point` 的外部代码。它们是对照实现，不转发到 Rust。
-- `sim match`、`sim.batch`、Studio 和现有 `sim.native_check` 没有新增开关。需要时在外层使用 `use_combat`。
+- `sim match`、`sim.batch`、Studio 页面和现有 `sim.native_check` 没有新增开关。需要时在外层使用 `use_combat`。
+
+## 弹着观察
+
+`Battlefield.arrivals` 默认为 `None`。观察者在一拍之前把它设为列表，这一拍每个带范围伤害配置的攻击在落点处理完后就追加一行：来源、兵种、席位、落点、结果、半径、是否爆炸，弹体另有弹着事件。Python 和 Rust 结算写入相同的行，包括未爆炸、打空后爆炸、直接命中和即时范围攻击。Studio 的 `explosions` 只读这个列表，不替换结算方法，也不从伤害数量推断是否爆炸。
+
+如果有代码替换了某个实例上的结算方法，Rust 无法调用它，因此按 `patched_*` 处理，见下。
 
 ## 不支持的输入
 
@@ -50,6 +56,7 @@ Rust 计算每次伤害、命中对象、先后顺序和扣血后的 HP。适配
 | `reason` | 条件 |
 |---|---|
 | `custom_battlefield`、`custom_projectiles`、`custom_incoming`、`custom_shot`、`custom_spec` | 使用了这些类的子类或其他类型 |
+| `patched_battlefield`、`patched_projectiles`、`patched_incoming` | 在这些对象的实例上替换了方法 |
 | `custom_elevation` | 启用高低地修正，但地图不是原始 `Grid` |
 | `number_range` | 属性整数绝对值超过 2^40，HP 或伤害整数超过 2^53，或数值不是有限的 `int`、`float` |
 | `unit_id_range` | 单位编号超出 `uint64` |

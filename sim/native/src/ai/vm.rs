@@ -144,6 +144,8 @@ pub struct Machine<'a> {
     pub script: Option<Script>,
     pub ran: u64,
     pub cause: i64,
+    /// Last command of the last rule that completed here, -1 before the first.
+    pub op: i64,
     pub last: i64,
     pub visited: i64,
     next: i64,
@@ -160,7 +162,7 @@ impl<'a> Machine<'a> {
             counts: vec![0; program.strings.len()], count_order: Vec::new(), pending: Vec::new(),
             events: Vec::new(), loops: Vec::new(), loop_index: HashMap::new(), undo: Vec::new(),
             random: s.random, script_random: s.script_random, saved: [None, None], drew: [false; 2],
-            script: s.script, ran: 0, cause: -1, last: -1, visited: 0, next: s.pc, jumped: false,
+            script: s.script, ran: 0, cause: -1, op: -1, last: -1, visited: 0, next: s.pc, jumped: false,
         }
     }
 
@@ -444,6 +446,10 @@ impl<'a> Machine<'a> {
     }
 
     fn commit(&mut self, pc: i64, fired: bool) {
+        // "skipped-goal-division" is a counter beside its command, not a command.
+        if let Some(&op) = self.pending.iter().rev().find(|&&op| op != self.program.skipped) {
+            self.op = i64::from(op);
+        }
         for op in self.pending.drain(..) {
             if self.counts[op as usize] == 0 {
                 self.count_order.push(op);

@@ -522,14 +522,18 @@ def resolve(w):
             pending.append(shot)
             continue
         target = w.units.get(shot.target)
-        if (not target or target.inside or not shot.damage or
-                (shot.radius >= 0 and hypot(target.x-shot.aim[0], target.y-shot.aim[1]) > shot.radius)):
+        missed = (not target or target.inside or not shot.damage or
+                  (shot.radius >= 0 and hypot(target.x-shot.aim[0], target.y-shot.aim[1]) > shot.radius))
+        if missed:
             w.event("miss", shot.source, target=shot.target, **marks(shot))
         else:
             due[target.id].append((shot, False, marks(shot)))
         if bf is not None:
-            for extra in bf.splash(w, shot, attacker=getattr(shot, "attacker", None)):
+            extras = bf.splash(w, shot, attacker=getattr(shot, "attacker", None))
+            for extra in extras:
                 due[extra.target].append((extra, True, marks(shot)))
+            direct = not missed and shot.damage > 0
+            bf.arrived(shot, shot.damage, "hit" if direct else "indirect" if extras else "miss")
     w.shots = pending
     fallen = []
     # Without area damage or moving missiles every hit is the fired target's own.

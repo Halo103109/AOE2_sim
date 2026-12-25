@@ -1,10 +1,11 @@
 """Rust economy kernels: opt-in, traceable fallback, and exact agreement with Python.
 
 The adapter tests need no toolchain. Tests of the real kernels need a library built from
-``sim/native`` and run only when ``AOES_TEST_LIBRARY`` holds its absolute path.
+``sim/native`` and run only when ``SIM_NATIVE_LIBRARY`` holds its absolute path.
 """
 from __future__ import annotations
 
+from array import array
 from collections import Counter
 from fractions import Fraction
 from math import ceil, floor
@@ -26,7 +27,7 @@ from sim.native.economy import EconomyAPI, current, use_economy
 from sim.native_economy_check import SCENES, compare
 from sim.session import Session
 
-LIBRARY = os.environ.get("AOES_TEST_LIBRARY", "")
+LIBRARY = os.environ.get("AOES_TEST_LIBRARY") or os.environ.get("SIM_NATIVE_LIBRARY", "")
 FAKE = os.path.abspath("libaoes_test.so")
 
 
@@ -86,8 +87,53 @@ class AdapterTests(unittest.TestCase):
                 api.post(p, kernels.PAY, "spent", (1, 0, 0, 0))
             self.assertEqual((p.stock, p.totals), ([100] * 4, {}))
 
+    def test_clocks_split_each_calculation_and_change_no_answer(self):
+        times = iter(range(0, 1000, 10))
+        with patch.object(kernels, "perf_counter_ns", lambda: next(times)):
+            api = kernels.TimedEconomyAPI(FAKE, {"post": lambda *_: 1, "clocks": lambda *_: 1})
+            jobs = [SimpleNamespace(ticks=3)]
+            self.assertTrue(api.clocks(jobs))
+            self.assertIsNone(api.post(_player(), kernels.PAY, "spent", (1 << 80, 0, 0, 0)))
+        self.assertEqual(jobs[0].ticks, 0)     # the stand-in wrote nothing into the output
+        self.assertEqual(api.nanoseconds["clocks"], dict(pack=10, call=10, apply=10, declined=0))
+        self.assertEqual(api.nanoseconds["post"], dict(pack=0, call=0, apply=0, declined=10))
+        self.assertEqual((api.calls["post"], api.calls["clocks"]), (0, 1))
+        self.assertFalse(hasattr(EconomyAPI(FAKE, {}), "nanoseconds"))
 
-@unittest.skipUnless(LIBRARY, "set AOES_TEST_LIBRARY to a library built from sim/native")
+    def test_each_function_accepts_only_its_own_statuses(self):
+        """Stand-ins with a status that belongs to another function. No real build sent one."""
+        def bound(**status):
+            return EconomyAPI(FAKE, {k: lambda *_, v=v: v for k, v in status.items()})
+
+        self.assertFalse(bound(post=0).post(_player(), kernels.PAY, "spent", (1, 0, 0, 0)))
+        unit, node = SimpleNamespace(work=0, cargo=0), SimpleNamespace(amount=5, kind="food")
+        site = SimpleNamespace(acc=[Fraction(0)] * 4, paid=[0] * 4, hp_exact=Fraction(1))
+        half = Fraction(1, 2)
+        for name, statuses, call in (
+                ("post", (0, 2), lambda a: a.post(_player(), kernels.CREDIT, "refund", (1, 0, 0, 0))),
+                ("post", (0, 2), lambda a: a.post(_player(), kernels.RECORD, "lost", (1, 0, 0, 0))),
+                ("post", (2,), lambda a: a.post(_player(), kernels.PAY, "spent", (1, 0, 0, 0))),
+                ("labor", (0, 2), lambda a: a.labor(1., 1.)),
+                ("gather", (0, 2), lambda a: a.gather(_player(), unit, node, 0, 1, 4, 10)),
+                ("clocks", (0, 2, -3), lambda a: a.clocks([SimpleNamespace(ticks=3)])),
+                ("raise", (0, 3), lambda a: a.raise_hp(1., 9, 4)),
+                ("assist", (2, 3), lambda a: a.assist(half, half)),
+                ("refund", (0, 2), lambda a: a.refund((1,) * 4, 1, 2, half)),
+                ("repair", (0, 2), lambda a: a.repair(site, Fraction(9), half, half, (1,) * 4)),
+                ("market", (0, 2), lambda a: a.market(True, 100, 3, 20, 999, 30)),
+                ("tribute", (0, 2), lambda a: a.tribute(True, 5, 5, 30)),
+                ("route_value", (0, 2), lambda a: a.route_value(9., 1., 1., 1., 100, 500)),
+                ("balanced", (2, -3), lambda a: a.balanced([0] * 44))):
+            for status in statuses:
+                api = bound(**{name: status})
+                with self.subTest(name=name, status=status):
+                    with self.assertRaisesRegex(RuntimeError, f"aoes_economy_{name} failed"):
+                        call(api)
+                    self.assertEqual((api.calls[name], api.completed[name], api.fallbacks), (1, 0, {}))
+        self.assertEqual((unit.work, unit.cargo, node.amount), (0, 0, 5))
+
+
+@unittest.skipUnless(LIBRARY, "set SIM_NATIVE_LIBRARY to a library built from sim/native")
 class KernelTests(unittest.TestCase):
     def test_scenes_match_python_and_reach_every_kernel(self):
         calls, events, fallbacks, reasons = Counter(), Counter(), Counter(), set()
@@ -184,6 +230,21 @@ class KernelTests(unittest.TestCase):
             ledger = SimpleNamespace(acc=[Fraction(1, 10 ** 17)] * 4, paid=[0] * 4, hp_exact=Fraction(1))
             self.assertIsNone(api.repair(ledger, Fraction(97), Fraction(1, 89), Fraction(1, 2), (7,) * 4))
             self.assertEqual(api.fallbacks, {"repair:range": 1})
+
+    def test_a_wrong_output_length_is_an_error_even_for_an_unpaid_bill(self):
+        """Issue 72: the real C function used to answer 0 before it looked at the length."""
+        poor, rich = (array("q", (stock,) * 4 + (0,) * 4 + (6,) * 4) for stock in (5, 9))
+        with use_economy(LIBRARY) as api:
+            post = api._fns["post"]
+            for row, right in ((poor, 0), (rich, 1)):
+                for mode in range(4):
+                    for size in (0, 7, 9):
+                        out = array("q", (77,) * 9)
+                        self.assertEqual(post(mode, kernels._pointer(row), 12, kernels._pointer(out), size), -1)
+                        self.assertEqual(set(out), {77}, (mode, size))
+                out = array("q", (77,) * 8)
+                self.assertEqual(post(kernels.PAY, kernels._pointer(row), 12, kernels._pointer(out), 8), right)
+                self.assertEqual(out[0], 3 if right else 77)
 
     def test_every_buffer_boundary_is_checked_before_anything_changes(self):
         with use_economy(Path(LIBRARY)) as api:

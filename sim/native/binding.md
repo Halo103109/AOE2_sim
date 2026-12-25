@@ -2,11 +2,9 @@
 
 [实现](__init__.py) · [测试](../tests/test_native_binding.py) · [模拟器](../README.md) · [原生 AI 决策](ai.md)
 
-命令校验、排序、资源预约和回执由单独启用的 [Rust 命令执行](command.md) 处理，本页的 `use_native` 不会打开它。
+本页的 `use_native` 只启用视野、寻路和移动。命令、战斗、科技、经济和 AI 各有独立开关，见[统一启用与核对](unified.md)。
 
-Python 3.11 标准库通过 `ctypes` 访问可选的 [C ABI v1](abi.md)。默认走 Python。在 `use_native` 作用域中，`World` 打包可见性查询，`Grid` 处理寻路和长距离直线检查，`combat` 处理同拍移动与软碰撞。短距离直线检查留在 Python。控制器、订单、资源、伤害和结算在两种运行方式中相同。伤害结算另有独立的可选入口，见[原生战斗伤害结算](combat.md)。
-
-科技与文明修正另有独立开关，见 [Rust 科技内核](research.md)。
+Python 3.11 标准库通过 `ctypes` 访问可选的 [C ABI v1](abi.md)。默认走 Python。在 `use_native` 作用域中，`World` 打包可见性查询，`Grid` 处理寻路和长距离直线检查，`combat` 处理同拍移动与软碰撞。短距离直线检查留在 Python。控制器、订单、资源、伤害和结算在两种运行方式中相同。
 
 ## 加载策略与上下文边界
 

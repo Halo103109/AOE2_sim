@@ -349,13 +349,16 @@ fn code(fault: Fault) -> i32 {
 
 /// Validates both buffers, runs `body` on the input and copies its result out.
 ///
+/// `no` must be `want`, the length this function documents. That is an argument error like
+/// any other: it is found before `body` runs, whatever the answer would have been.
+///
 /// # Safety
 /// `src` and `dst` must satisfy the shared contract above for `n` and `no` elements.
 unsafe fn exchange<O: Copy, R: AsRef<[O]>>(
     src: *const i64,
     n: usize,
     dst: *mut O,
-    no: usize,
+    (no, want): (usize, usize),
     body: impl FnOnce(&[i64]) -> Res<(Option<R>, i32)>,
 ) -> i32 {
     guard(|| {
@@ -363,7 +366,7 @@ unsafe fn exchange<O: Copy, R: AsRef<[O]>>(
         else {
             return AOES_ERR;
         };
-        if from.overlaps(to) {
+        if no != want || from.overlaps(to) {
             return AOES_ERR;
         }
         // SAFETY: forwarded from this function's contract for `src`.
@@ -411,7 +414,7 @@ pub unsafe extern "C" fn aoes_economy_post(
     };
     // SAFETY: forwarded from this function's contract.
     unsafe {
-        exchange(row, n, out, no, |row| post(mode, row).map(|r| (r, i32::from(r.is_some()))))
+        exchange(row, n, out, (no, POST_OUT), |row| post(mode, row).map(|r| (r, i32::from(r.is_some()))))
     }
 }
 
@@ -428,7 +431,7 @@ pub unsafe extern "C" fn aoes_economy_labor(
 ) -> i32 {
     // SAFETY: the input is empty; `out` is forwarded from this function's contract.
     unsafe {
-        exchange(std::ptr::null(), 0, out, no, |_| Ok((Some([labor(rate, multiplier)?]), 1)))
+        exchange(std::ptr::null(), 0, out, (no, 1), |_| Ok((Some([labor(rate, multiplier)?]), 1)))
     }
 }
 
@@ -444,7 +447,7 @@ pub unsafe extern "C" fn aoes_economy_gather(
     no: usize,
 ) -> i32 {
     // SAFETY: forwarded from this function's contract.
-    unsafe { exchange(row, n, out, no, |row| Ok((Some(gather(row)?), 1))) }
+    unsafe { exchange(row, n, out, (no, GATHER_OUT), |row| Ok((Some(gather(row)?), 1))) }
 }
 
 /// [`clocks`]. Returns 1. `no` must equal `n`.
@@ -459,7 +462,7 @@ pub unsafe extern "C" fn aoes_economy_clocks(
     no: usize,
 ) -> i32 {
     // SAFETY: forwarded from this function's contract.
-    unsafe { exchange(ticks, n, out, no, |row| Ok((Some(clocks(row)?), 1))) }
+    unsafe { exchange(ticks, n, out, (no, n), |row| Ok((Some(clocks(row)?), 1))) }
 }
 
 /// [`raise`]. Returns 1, or 2 when the maximum was reached.
@@ -476,7 +479,7 @@ pub unsafe extern "C" fn aoes_economy_raise(
 ) -> i32 {
     // SAFETY: the input is empty; `out` is forwarded from this function's contract.
     unsafe {
-        exchange(std::ptr::null(), 0, out, no, |_| {
+        exchange(std::ptr::null(), 0, out, (no, 1), |_| {
             let (next, full) = raise(hp, max, ticks)?;
             Ok((Some([next]), 1 + i32::from(full)))
         })
@@ -495,7 +498,7 @@ pub unsafe extern "C" fn aoes_economy_assist(
     no: usize,
 ) -> i32 {
     // SAFETY: forwarded from this function's contract.
-    unsafe { exchange(row, n, out, no, |row| assist(row).map(|(rest, whole)| (Some(rest), whole))) }
+    unsafe { exchange(row, n, out, (no, 2), |row| assist(row).map(|(rest, whole)| (Some(rest), whole))) }
 }
 
 /// [`refund`]. Returns 1.
@@ -510,7 +513,7 @@ pub unsafe extern "C" fn aoes_economy_refund(
     no: usize,
 ) -> i32 {
     // SAFETY: forwarded from this function's contract.
-    unsafe { exchange(row, n, out, no, |row| Ok((Some(refund(row)?), 1))) }
+    unsafe { exchange(row, n, out, (no, GOODS), |row| Ok((Some(refund(row)?), 1))) }
 }
 
 /// [`repair`]. Returns 1. The displayed hp goes to `shown` (`ns == 1`).
@@ -540,7 +543,7 @@ pub unsafe extern "C" fn aoes_economy_repair(
     let mut hp = 0.0;
     // SAFETY: forwarded from this function's contract.
     let status = unsafe {
-        exchange(row, n, out, no, |row| {
+        exchange(row, n, out, (no, REPAIR_OUT), |row| {
             let (result, value) = repair(row)?;
             hp = value;
             Ok((Some(result), 1))
@@ -570,7 +573,7 @@ pub unsafe extern "C" fn aoes_economy_market(
         return AOES_ERR;
     }
     // SAFETY: forwarded from this function's contract.
-    unsafe { exchange(row, n, out, no, |row| Ok((Some(market(sell == 1, row)?), 1))) }
+    unsafe { exchange(row, n, out, (no, 2), |row| Ok((Some(market(sell == 1, row)?), 1))) }
 }
 
 /// [`tribute`] with `net_request` 0 or 1. Returns 1.
@@ -589,7 +592,7 @@ pub unsafe extern "C" fn aoes_economy_tribute(
         return AOES_ERR;
     }
     // SAFETY: forwarded from this function's contract.
-    unsafe { exchange(row, n, out, no, |row| Ok((Some(tribute(net_request == 1, row)?), 1))) }
+    unsafe { exchange(row, n, out, (no, 2), |row| Ok((Some(tribute(net_request == 1, row)?), 1))) }
 }
 
 /// [`route_value`]. Returns 1.
@@ -611,7 +614,7 @@ pub unsafe extern "C" fn aoes_economy_route_value(
     let terms = [distance, linear, quadratic, minimum];
     // SAFETY: the input is empty; `out` is forwarded from this function's contract.
     unsafe {
-        exchange(std::ptr::null(), 0, out, no, |_| {
+        exchange(std::ptr::null(), 0, out, (no, 1), |_| {
             Ok((Some([route_value(&terms, percent, cap)?]), 1))
         })
     }
@@ -625,7 +628,7 @@ pub unsafe extern "C" fn aoes_economy_route_value(
 pub unsafe extern "C" fn aoes_economy_balanced(rows: *const i64, n: usize) -> i32 {
     // SAFETY: the output is empty; `rows` is forwarded from this function's contract.
     unsafe {
-        exchange(rows, n, std::ptr::null_mut::<i64>(), 0, |rows| {
+        exchange(rows, n, std::ptr::null_mut::<i64>(), (0, 0), |rows| {
             Ok((None::<[i64; 0]>, i32::from(balanced(rows)?)))
         })
     }
@@ -760,6 +763,18 @@ mod tests {
         // the misaligned and overlapping ones are rejected before any access.
         unsafe {
             assert_eq!(aoes_economy_post(0, src, 12, dst, 8), 0);
+            // A wrong output length is an error even when the answer is "not affordable".
+            for no in [0, 7] {
+                for mode in 0..4 {
+                    assert_eq!(aoes_economy_post(mode, src, 12, dst, no), AOES_ERR, "{mode} {no}");
+                }
+            }
+            let mut long = [77i64; 9];
+            assert_eq!(aoes_economy_post(0, src, 12, long.as_mut_ptr(), 9), AOES_ERR);
+            assert_eq!(aoes_economy_post(0, src, 12, std::ptr::null_mut(), 0), AOES_ERR);
+            assert_eq!(long, [77; 9]);
+            // Likewise before an unsupported range or an invalid row is noticed.
+            assert_eq!(aoes_economy_labor(1e300, 1e300, dst, 2), AOES_ERR);
             assert_eq!(aoes_economy_post(4, src, 12, dst, 8), AOES_ERR);
             assert_eq!(aoes_economy_post(1, src, 11, dst, 8), AOES_ERR);
             assert_eq!(aoes_economy_post(1, src, 12, dst, 7), AOES_ERR);

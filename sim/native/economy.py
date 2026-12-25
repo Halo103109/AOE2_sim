@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import ctypes
 from fractions import Fraction
+from functools import wraps
 from time import perf_counter_ns
 
 from . import _validate_path
@@ -45,6 +46,13 @@ _SIGNATURES = {
     "balanced": (_I64, _Z),
 }
 
+# What each function may answer. Anything else is a broken library, never a result.
+_ONE = frozenset((1,))
+_STATUS = dict.fromkeys(_SIGNATURES, _ONE) | {
+    "raise": frozenset((1, 2)), "assist": frozenset((0, 1)), "balanced": frozenset((0, 1))}
+_PAYMENT = frozenset((0, 1))                    # post: only a payment can be refused
+_ALWAYS_FITS = frozenset(("clocks", "balanced"))     # these never leave the exact range
+
 _CURRENT: ContextVar[EconomyAPI | None] = ContextVar("sim_native_economy", default=None)
 
 
@@ -58,17 +66,16 @@ def _pointer(row):
 
 
 class EconomyAPI:
-    """Bound kernels with call, fallback and optional time counters. Holds no world state."""
+    """Bound kernels with call and fallback counters. Holds no world state."""
 
-    __slots__ = ("path", "_fns", "_calls", "_fallbacks", "_nanos", "_timed")
+    __slots__ = ("path", "_fns", "_calls", "_completed", "_fallbacks")
 
-    def __init__(self, path, fns, timed=False):
+    def __init__(self, path, fns):
         self.path = path
         self._fns = fns
         self._calls = dict.fromkeys(_SIGNATURES, 0)
+        self._completed = dict.fromkeys(_SIGNATURES, 0)
         self._fallbacks = Counter()
-        self._nanos = dict.fromkeys(_SIGNATURES, 0)
-        self._timed = timed
 
     @property
     def calls(self) -> dict[str, int]:
@@ -76,32 +83,31 @@ class EconomyAPI:
         return dict(self._calls)
 
     @property
+    def completed(self) -> dict[str, int]:
+        """Calls that returned an answer, by kernel. The others were left to Python."""
+        return dict(self._completed)
+
+    @property
     def fallbacks(self) -> dict[str, int]:
         """Calculations left to Python, by ``kernel:reason``."""
         return dict(self._fallbacks)
-
-    @property
-    def nanoseconds(self) -> dict[str, int]:
-        """Time inside each foreign call. All zero unless opened with ``timed=True``."""
-        return dict(self._nanos)
 
     def skip(self, name, reason):
         """Record a branch that has no kernel."""
         self._fallbacks[f"{name}:{reason}"] += 1
 
-    def _call(self, name, *args):
-        """Status of one foreign call, or None when Rust declined the numeric range."""
+    def _call(self, name, *args, accept=None):
+        """Status of one foreign call, or None when Rust declined the numeric range.
+
+        ``accept`` narrows or widens the statuses that count as an answer for this call.
+        """
         self._calls[name] += 1
-        if self._timed:
-            start = perf_counter_ns()
-            status = self._fns[name](*args)
-            self._nanos[name] += perf_counter_ns() - start
-        else:
-            status = self._fns[name](*args)
+        status = self._fns[name](*args)
         if type(status) is int:
-            if 0 <= status <= 2:
+            if status in (accept or _STATUS[name]):
+                self._completed[name] += 1
                 return status
-            if status == UNSUPPORTED:
+            if status == UNSUPPORTED and name not in _ALWAYS_FITS:
                 self.skip(name, "range")
                 return None
         raise RuntimeError(f"aoes_economy_{name} failed (status {status!r})")
@@ -116,13 +122,14 @@ class EconomyAPI:
             self.skip(name, "type")
         return None
 
-    def _solve(self, name, values, size, *leading):
+    def _solve(self, name, values, size, *leading, accept=None):
         """Run an integer kernel. Return (status, outputs), or None to fall back."""
         row = self._row(name, values)
         if row is None:
             return None
         out = array("q", bytes(8 * size))
-        status = self._call(name, *leading, _pointer(row), len(row), _pointer(out), size)
+        status = self._call(name, *leading, _pointer(row), len(row), _pointer(out), size,
+                            accept=accept)
         return None if status is None else (status, out)
 
     # ----- stock and ledger -------------------------------------------------------
@@ -133,7 +140,8 @@ class EconomyAPI:
         if len(amount) != 4 or min(amount) < 0:
             self.skip("post", "amount")
             return None
-        solved = self._solve("post", (*p.stock, *line, *amount), 8, mode)
+        solved = self._solve("post", (*p.stock, *line, *amount), 8, mode,
+                             accept=_PAYMENT if mode == PAY else _ONE)
         if solved is None:
             return None
         status, out = solved
@@ -246,6 +254,54 @@ class EconomyAPI:
         return None if status is None else out[0]
 
 
+class TimedEconomyAPI(EconomyAPI):
+    """The same kernels with a clock around each part of a calculation.
+
+    ``nanoseconds[kernel]`` holds ``pack`` (Python before the foreign call), ``call`` (the
+    call itself, with ctypes), ``apply`` (Python after it) and ``declined`` (calculations that
+    never reached the library). The clock itself costs time, so compare the parts with each
+    other and take whole ticks from an untimed run.
+    """
+
+    __slots__ = ("nanoseconds", "_span")
+
+    def __init__(self, path, fns):
+        super().__init__(path, {name: self._clocked(fn) for name, fn in fns.items()})
+        self.nanoseconds = {name: dict(pack=0, call=0, apply=0, declined=0) for name in _SIGNATURES}
+        self._span = None
+
+    def _clocked(self, fn):
+        def run(*args):
+            start = perf_counter_ns()
+            status = fn(*args)
+            self._span = start, perf_counter_ns()
+            return status
+        return run
+
+
+def _measured(name, method):
+    @wraps(method)
+    def run(self, *args):
+        self._span, start = None, perf_counter_ns()
+        try:
+            return method(self, *args)
+        finally:
+            end, row = perf_counter_ns(), self.nanoseconds[name]
+            if self._span is None:
+                row["declined"] += end - start
+            else:
+                entered, left = self._span
+                row["pack"] += entered - start
+                row["call"] += left - entered
+                row["apply"] += end - left
+    return run
+
+
+for _name in _SIGNATURES:
+    _method = "raise_hp" if _name == "raise" else _name
+    setattr(TimedEconomyAPI, _method, _measured(_name, getattr(EconomyAPI, _method)))
+
+
 def _load(path, timed):
     path = _validate_path(path)
     lib = ctypes.CDLL(path)
@@ -260,12 +316,15 @@ def _load(path, timed):
         raise RuntimeError(f"unsupported economy kernels: expected {ECONOMY_VERSION}, got {version!r}")
     for name, fn in fns.items():
         fn.argtypes, fn.restype = _SIGNATURES[name], ctypes.c_int32
-    return EconomyAPI(path, fns, timed)
+    return (TimedEconomyAPI if timed else EconomyAPI)(path, fns)
 
 
 @contextmanager
 def use_economy(path, *, timed=False):
-    """Use the economy kernels of a trusted local library, given by absolute path."""
+    """Use the economy kernels of a trusted local library, given by absolute path.
+
+    ``timed=True`` opens a slower ``TimedEconomyAPI`` for measurements.
+    """
     if type(timed) is not bool:
         raise TypeError("timed must be a boolean")
     api = _load(path, timed)

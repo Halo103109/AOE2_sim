@@ -20,7 +20,7 @@ use twister::Twister;
 use vm::{Machine, Script, Start, Stop};
 
 /// Version of the `aoes_ai_*` entry points, independent of the ABI version.
-pub const AI_VERSION: u32 = 1;
+pub const AI_VERSION: u32 = 2;
 const MAX_PROGRAMS: usize = 4096;
 const EXACT: i64 = 1 << 53;
 
@@ -139,7 +139,9 @@ fn run_core(program: &Program, b: &Buffers) -> Option<Vec<i64>> {
         script_random: generator(b.script_random)?,
     });
     let reason: Stop = m.scan();
-    let mut out = vec![reason as i64, m.pc(), m.left, m.last, m.roll, m.calls, m.cause, m.visited, m.ran as i64];
+    // The command the caller has to run, or else the last one that ran here.
+    let word = if reason == Stop::Foreign { m.cause } else { m.op };
+    let mut out = vec![reason as i64, m.pc(), m.left, m.last, m.roll, m.calls, word, m.visited, m.ran as i64];
     for (tag, bank) in [(1, &m.goals), (2, &m.strategic)] {
         section(&mut out, tag, bank.order.iter().flat_map(|&k| [i64::from(k), i64::from(bank.values[k as usize])]));
     }

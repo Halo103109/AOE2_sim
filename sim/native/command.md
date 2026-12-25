@@ -14,7 +14,7 @@ with use_commands("/abs/path/to/libaoes_native.so") as api:
 
 - 只接受显式传入的本地绝对路径，规则与 `use_native` 相同。两者互不开启，可以嵌套使用。
 - crate 的 `aoes_version` 仍为 1，原有五个符号不变。命令接口另有 `aoes_command_version`，当前为 1。没有该符号的旧库可继续用于 `use_native`，传给 `use_commands` 时直接报错。
-- Rust 返回错误时抛出 `RuntimeError`，不会改走 Python。此时本段命令尚未执行。
+- Rust 返回错误时抛出 `RuntimeError`，不会改走 Python。处理方法见[出错边界](#出错边界)。
 - 世界对象不保存任何原生状态，存档、分叉和续跑可在两种实现之间切换。
 
 ## 分工
@@ -30,6 +30,19 @@ with use_commands("/abs/path/to/libaoes_native.so") as api:
 
 每段执行完后，适配器核对 Rust 账本与世界中的库存和预留人口，不一致即报错。
 
+## 出错边界
+
+一批命令可能分几段提交：成功的 `build` 或 `renew` 会改变地图，需由 Python 执行的命令也会隔开前后两段。每段在 Rust 返回并通过检查后才写入世界，段与段之间没有整批回滚。
+
+| 何时出错 | 异常 | 世界 | 处理 |
+|---|---|---|---|
+| 还没有任何命令结算 | `RuntimeError` | 没有改变 | 可以关闭本模块后用 Python 重发整批 |
+| 已有命令结算 | `PartialBatch`（`RuntimeError` 的子类） | 已结算的命令已扣款、入队并写入事件 | **不要重发整批**，否则会重复扣款。从发令前的快照继续 |
+
+`PartialBatch.settled` 按执行次序列出已结算的 `(席位, 命令, 理由)`，理由为空表示接受。`unsettled` 列出没有回执的命令。已接受的 `retire` 在整批末尾才执行，此时尚未执行。
+
+Python 规则模块自身抛出的异常不包装，与不启用本模块时相同。测试用替身触发上述错误，只检验适配器的处理，不代表真实库出现过这些错误。
+
 ## 覆盖范围
 
 Rust 裁决：`idle` `move` `assault` `guard` `attack` `train` `research` `cancel` `gather` `drop` `build` `renew` `finish` `board` `retire`，以及未知动词和冲突。`command.rs` 中 29 种拒绝理由和 13 种动作转换都有直接用例，`command_check` 缺少任何一种即失败。
@@ -42,7 +55,7 @@ Rust 裁决：`idle` `move` `assault` `guard` `attack` `train` `research` `cance
 | `unload` | 卸载要改动多名乘客的位置 |
 | `livestock` | 牲畜使用负数编号的独立命令 |
 | `fortifications` | 启用城防模块时的 `build`，会替换已有墙段 |
-| `point` `range` `type` `order` | 坐标、整数或字段类型无法精确装入数组 |
+| `point` `range` `type` `order` | 坐标、整数或字段类型无法精确装入数组。`order` 也包括单位当前命令中的字段，例如 `item` 是列表 |
 | `stale_node` | 资源点已不在世界中，保持原有异常 |
 | `override` | 子类或实例改写了命令入口，整批交给 Python |
 

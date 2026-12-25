@@ -9,7 +9,7 @@ from sim.native.economy import use_economy
 
 with use_economy("/abs/path/to/libaoes_native.so") as api:
     world.step(intents)
-    print(api.calls, api.fallbacks)
+    print(api.calls, api.completed, api.fallbacks)
 ```
 
 规则、事件顺序和全部状态留在原 Python 模块。每次调用只传入一次计算的数值，Rust 不保存世界、席位或跨调用数据，因此快照、分支和存档格式不变，可以中途更换引擎。
@@ -48,7 +48,8 @@ with use_economy("/abs/path/to/libaoes_native.so") as api:
 
 - 整数为 `int64`，中间积为带溢出检查的 `i128`。分数始终约分，不转为浮点累计。
 - 超出 `int64`、分数过大或整数超过 2^53 而需要转成双精度时，本次计算改用 Python，结果仍精确，并以 `内核:range` 计数。`type` 和 `amount` 表示非整数或负数金额。
-- 回退发生在写回之前。Rust 返回无效参数或未知状态时抛出 `RuntimeError`，不会回退。
+- 回退发生在写回之前。每个函数只接受下表列出的返回值，其他返回值抛出 `RuntimeError`，不会回退。`completed` 只统计得到结果的调用。
+- 输出长度先于计算检查。长度错误时总是返回 `-1`，付款不足也不例外。
 - 库中没有这组符号或版本不是 1 时，`use_economy` 拒绝进入。原 [ABI v1](abi.md) 的函数、版本号和旧库加载方式不变。
 
 ## C 接口
@@ -76,10 +77,25 @@ with use_economy("/abs/path/to/libaoes_native.so") as api:
 ```sh
 cargo test --offline --manifest-path sim/native/Cargo.toml
 cargo build --release --offline --manifest-path sim/native/Cargo.toml
-AOES_TEST_LIBRARY=/abs/path/to/libaoes_native.so python -m unittest sim.tests.test_native_economy
+SIM_NATIVE_LIBRARY=/abs/path/to/libaoes_native.so python -m unittest sim.tests.test_native_economy
 python -m sim.native_economy_check /abs/path/to/libaoes_native.so --repeats 5 --output data/native-economy.json
 ```
 
-六个短场景逐拍比较账本、状态摘要、事件、回执和各席观察，并在半程用快照和分支切换引擎。报告给出各内核的调用次数、回退原因、单次外部调用耗时（含 `ctypes`）和整段用时。`median_ratio` 小于 1 表示 Rust 更慢。未设置 `AOES_TEST_LIBRARY` 时，真实内核测试会跳过。
+六个短场景逐拍比较账本、状态摘要、事件、回执和各席观察，并在半程用快照和分支切换引擎。报告给出各内核的调用次数、回退原因和整段用时。`median_ratio` 小于 1 表示 Rust 更慢。未设置 `SIM_NATIVE_LIBRARY` 时，真实内核测试会跳过。
 
-每次计算都跨越一次 `ctypes` 边界，小规模算术可能比 Python 更慢。以上测试只证明结果一致，是否提速须在目标机器上单独测量。
+## 耗时构成
+
+`use_economy(path, timed=True)` 返回带计时的适配器，`api.nanoseconds` 把每个内核的时间分为 `pack`（调用前的打包）、`call`（外部调用，含 `ctypes`）、`apply`（检查和写回）和 `declined`（没有进入库的计算）。默认的适配器不含计时代码。核对工具的 `tick_us` 给出每拍总用时和这四部分，单位为微秒。计时本身有开销，各部分只宜互相比较。
+
+一次共享虚拟机上的短测量（2 核，Python 3.12，`--repeats 5`）仅供参考：
+
+| 场景 | Python 用时 / Rust 用时 | 每拍总计 | `pack` | `call` | `apply` |
+|---|---:|---:|---:|---:|---:|
+| `harvest` | 0.86 | 216 | 42 | 22 | 14 |
+| `fields` | 0.65 | 304 | 30 | 27 | 6 |
+| `building` | 0.83 | 154 | 20 | 12 | 11 |
+| `trade` | 0.93 | 125 | 2 | 1 | 1 |
+| `extremes` | 1.07 | 43 | 7 | 3 | 3 |
+| `sources` | 0.77 | 139 | 14 | 8 | 5 |
+
+在这次测量中，除 `extremes` 外启用本模块都更慢。打包和写回通常多于调用本身，而每拍的大部分时间在模拟器其余的 Python 代码中，合并调用最多只能省下表中三列。因此本模块保持可选，暂不改为批量接口。正式的性能结论须在独立机器上测量。

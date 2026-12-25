@@ -12,12 +12,13 @@ from types import SimpleNamespace
 import unittest
 
 from sim import Grid, Order, Rules, Slot, World
+from sim.model import Job
 from sim.native import NativeAPI, research_check, use_native
 from sim.native.research import _SIGNATURES, Unsupported, current, use_research
 from sim.per.host_catalog import Catalog
 from sim.progression import reachable_items
 
-LIBRARY = os.environ.get("SIM_RESEARCH_LIBRARY")
+LIBRARY = os.environ.get("SIM_RESEARCH_LIBRARY") or os.environ.get("SIM_NATIVE_LIBRARY", "")
 BASE = ("aoes_visible", "aoes_straight", "aoes_route", "aoes_advance")
 
 
@@ -106,6 +107,26 @@ class FallbackTest(unittest.TestCase):
                 self.assertEqual(str(native.exception), str(plain.exception))
                 self.assertEqual((research.calls["profile"], research.fallbacks), (0, {"profile/invalid": 1}))
 
+    def test_one_shot_iterators_reach_both_paths_complete(self):
+        """Issue 72: the kernel used to drain an iterator that Python then found empty."""
+        rules = research_check.rules()
+        for techs in (("crossbows",), ("loom", "crossbows")):
+            expected = rules.profile("", techs)
+            for strict, api in ((False, fake(-3)), (False, fake(-4))):
+                with self.subTest(techs=techs), use_research(api, strict=strict) as research:
+                    self.assertEqual(rules.profile("", iter(techs)), expected)
+                self.assertEqual((research.calls["profile"], research.completed["profile"]), (1, 0))
+        for techs in (("nothing",), ("loom", "loom")):
+            with self.subTest(techs=techs), self.assertRaises(ValueError) as plain:
+                rules.profile("", iter(techs))
+            with use_research(fake(-4), strict=True), self.assertRaises(ValueError) as native:
+                rules.profile("", (name for name in techs))
+            self.assertEqual(str(native.exception), str(plain.exception))
+        # strict refuses what the kernel cannot do, whatever the kind of iterable.
+        with use_research(fake(-3), strict=True) as research, self.assertRaises(Unsupported):
+            rules.profile("", iter(("loom",)))
+        self.assertEqual((research.fallbacks, research.completed["profile"]), ({"profile/unsupported": 1}, 0))
+
     def test_an_accepted_order_is_still_paid_by_python(self):
         w, site, _ = town(stock=(10, 0, 0, 0))
         with use_research(fake(admit=lambda *args: 0)):
@@ -120,6 +141,37 @@ class FallbackTest(unittest.TestCase):
         with use_research(fake(convert=lambda *args: -1)), self.assertRaises(RuntimeError):
             w.step()
         self.assertEqual((w.units[archer].kind, w.units[archer].hp), ("archer", 9))
+
+    def test_a_malformed_conversion_is_refused_whole(self):
+        """Stand-ins that claim success. No real build returned these: this guards the interface."""
+        def answer(last):
+            def convert(kinds, nk, units, nu, out, no):
+                # Two units of seat 1: range (queue: the research) and archer.
+                rows = [first, 0, 100, 0, last_item, 0, *last]
+                for i, v in enumerate((*rows, *[0] * no)[:no]):
+                    out[i] = v
+                return 1
+            return convert
+
+        rules = research_check.rules()
+        types, items = list(rules.types), [*rules.types, *rules.techs]
+        first, last_item = types.index("range"), items.index("loom")
+        archer = types.index("crossbowman")
+        for name, last in (("type", (999, 0, 9, 1, 0, 0, 0)), ("hp tag", (archer, 5, 9, 1, 0, 0, 0)),
+                           ("dead", (archer, 0, 0, 1, 0, 0, 0)), ("flag", (archer, 0, 9, 7, 0, 0, 0)),
+                           ("reserved", (archer, 0, 9, 1, 0, 0, 5))):
+            w, site, _ = town(rules)
+            w.issue({1: [Order(site, "research", item="crossbows")]})
+            w.units[site].queue.append(Job("loom", 9, (0,) * 4, 0))
+            while w.units[site].queue[0].ticks > 1:
+                w.step()
+            before = [(u.kind, u.hp, [(j.item, j.pop) for j in u.queue]) for u in w.units.values()]
+            with self.subTest(name), use_research(fake(convert=answer(last))) as research:
+                with self.assertRaisesRegex(RuntimeError, "aoes_research_convert returned a malformed"):
+                    w.step()
+            after = [(u.kind, u.hp, [(j.item, j.pop) for j in u.queue]) for u in w.units.values()]
+            self.assertEqual([row[:2] for row in after], [row[:2] for row in before])
+            self.assertEqual((w.players[1].reserved, research.calls["convert"], research.completed["convert"]), (0, 1, 0))
 
     def test_the_comparison_notices_a_wrong_answer(self):
         def kernel():
@@ -166,6 +218,21 @@ class FixtureTest(unittest.TestCase):
                 self.assertEqual((job.item, job.pop, job.spent), ("battering_ram", 2, rules.types["ram"].cost))
                 self.assertEqual(w.players[1].reserved, 2)
                 self.assertEqual(catalog.object_ids(-291), (1258, 35))
+
+    @unittest.skipUnless(LIBRARY, "set SIM_RESEARCH_LIBRARY to a library built from sim/native")
+    def test_iterators_and_rejected_names_with_the_real_library(self):
+        rules = research_check.rules()
+        good = ("crossbows",)
+        with use_native(LIBRARY) as api, use_research(api, strict=True) as research:
+            for techs in (good, list(good), iter(good), (name for name in good)):
+                self.assertEqual(rules.profile("", techs)[4], {"archer": "crossbowman"})
+            self.assertEqual((research.calls["profile"], research.completed["profile"], research.fallbacks), (4, 4, {}))
+            for techs, message in ((("nothing",), "invalid starting technology 'nothing'"),
+                                   (("loom", "loom"), "duplicate technology 'loom'")):
+                for shape in (tuple, iter):
+                    with self.subTest(techs=techs, shape=shape), self.assertRaisesRegex(ValueError, message):
+                        rules.profile("", shape(techs))
+            self.assertEqual((research.completed["profile"], research.fallbacks), (4, {"profile/invalid": 4}))
 
     @unittest.skipUnless(LIBRARY, "set SIM_RESEARCH_LIBRARY to a library built from sim/native")
     def test_native_kernels_match_python(self):

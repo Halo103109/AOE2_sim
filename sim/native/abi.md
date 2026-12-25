@@ -7,13 +7,17 @@ cargo test  --manifest-path sim/native/Cargo.toml
 cargo build --manifest-path sim/native/Cargo.toml --release
 ```
 
-The optional `aoes_ai_*` entry points are versioned separately, see [ai.md](ai.md).
-
 The library is optional. The static mod and the Python simulator do not need it.
 
-The `aoes_research_*` symbols are a separate extension with its own version number, described in [`research.md`](research.md). ABI v1 below is unchanged by it.
+The same crate exports five optional groups. Each has its own version function and leaves ABI v1 below unchanged. A library without a group still loads for the others. [unified.md](unified.md) describes how to turn on several at once.
 
-The same crate also exports a separately versioned group, `aoes_economy_*`, described in [economy.md](economy.md). It does not change ABI v1.
+| Symbols | Version | Described in |
+|---|---:|---|
+| `aoes_command_*` | 1 | [command.md](command.md) |
+| `aoes_combat_*` | 1 | [combat.md](combat.md) |
+| `aoes_research_*` | 1 | [research.md](research.md) |
+| `aoes_economy_*` | 1 | [economy.md](economy.md) |
+| `aoes_ai_*` | 2 | [ai.md](ai.md) |
 
 ## Conventions
 

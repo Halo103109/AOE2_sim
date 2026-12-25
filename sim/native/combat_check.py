@@ -320,9 +320,17 @@ def agree(tick, a, b, what="native"):
 
 
 def advance(w, orders):
+    """Receipts and what an observer of ``Battlefield.arrivals`` saw during the step."""
     receipts = w.issue(orders) if orders else ()
-    w.step()
-    return receipts
+    if not w.battlefield:
+        w.step()
+        return receipts, []
+    seen = w.battlefield.arrivals = []
+    try:
+        w.step()
+    finally:
+        del w.battlefield.arrivals
+    return receipts, seen
 
 
 def march(kernel, python, native, scene, until, trace=None, what="native"):
@@ -334,7 +342,8 @@ def march(kernel, python, native, scene, until, trace=None, what="native"):
             got = advance(native, orders)
         full = python.tick % 10 == 0 or python.tick >= until or python.outcome is not None
         a, b = frame(python, cursors[0], full=full), frame(native, cursors[1], full=full)
-        a["receipts"], b["receipts"] = repr(expected), repr(got)
+        for row, (receipts, arrivals) in ((a, expected), (b, got)):
+            row.update(receipts=repr(receipts), arrivals=repr(arrivals))
         agree(python.tick, a, b, what)
         if trace is not None:
             for key, part in a.items():

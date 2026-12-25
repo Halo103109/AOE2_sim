@@ -212,9 +212,19 @@ class CombatKernel:
         return (array("d", (rule.high_multiplier, rule.low_multiplier, rule.threshold,
                             rule.min_damage)), known[1], grid.width, grid.height)
 
+    @staticmethod
+    def _plain(module, cls, reason):
+        """The kernel stands in for the methods of exactly this class. A subclass, or a method
+        replaced on the instance to listen in, would never be called: leave those to Python."""
+        if type(module) is not cls:
+            raise UnsupportedCombat("custom_" + reason, type(module).__name__)
+        for name in vars(module):
+            if callable(getattr(cls, name, None)):
+                raise UnsupportedCombat("patched_" + reason, name)
+
     def _supported(self, bf):
-        if bf is not None and type(bf) is not self._Battlefield:
-            raise UnsupportedCombat("custom_battlefield", type(bf).__name__)
+        if bf is not None:
+            self._plain(bf, self._Battlefield, "battlefield")
 
     # ----- native calls ------------------------------------------------------------
     def _call(self, name, *args):
@@ -306,11 +316,11 @@ class CombatKernel:
         self._supported(bf)
         systems, tick = getattr(w, "systems", None), w.tick
         missiles = (systems.projectiles if systems else None) or None
-        if missiles is not None and type(missiles) is not self._Projectiles:
-            raise UnsupportedCombat("custom_projectiles", type(missiles).__name__)
+        if missiles is not None:
+            self._plain(missiles, self._Projectiles, "projectiles")
         incoming = systems.incoming if systems else None
-        if incoming and type(incoming) is not self._Incoming:
-            raise UnsupportedCombat("custom_incoming", type(incoming).__name__)
+        if incoming:
+            self._plain(incoming, self._Incoming, "incoming")
         weapons = bf.weapons if bf is not None else {}
         acting, wide, flying = [], False, False
         for place, shot in enumerate(w.shots):
@@ -401,6 +411,7 @@ class CombatKernel:
         marks = [{} if getattr(shot, "burst", None) is None
                  else {"burst": shot.burst, "segment": shot.segment} for _, shot, _ in acting]
         struck, kept, fallen = {}, {}, []
+        missed, spread = set(), set()
         self._work["shots"] += len(acting)
         rows, pending = iter(out), True
 
@@ -416,6 +427,8 @@ class CombatKernel:
                     w.shots, pending = flying_on(), False
                 victim = units[int(row[2])]
                 actual = _back(row[3], row[4])
+                if row[9]:
+                    spread.add(s)
                 victim.hp = _back(row[7], row[8])
                 if actual and incoming is not None:
                     incoming.damage(w, shot, victim)
@@ -426,6 +439,7 @@ class CombatKernel:
             elif op == _FALLEN:
                 fallen.append((units[int(row[2])], shot.source))
             elif op == _MISS:
+                missed.add(s)
                 w.event("miss", shot.source, target=shot.target,
                         **({"missile": shot.key} if flight else {}), **marks[s])
             elif op == _IMPACT:
@@ -436,6 +450,8 @@ class CombatKernel:
                 radius = weapon.radius if weapon else 0
                 if uid is not None:
                     struck[s] = struck.get(s, shot.struck) + (uid,)
+                if weapon:
+                    bf.arrived(shot, _back(row[3], row[4]), result, len(missiles.impacts))
                 missiles.impacts.append(dict(point=point, owner=shot.owner, result=result, radius=radius))
                 w.event("impact", shot.source, missile=shot.key, owner=shot.owner, target=uid,
                         intended=shot.target, mode=missiles.weapon(shot.kind).mode, point=point,
@@ -450,6 +466,13 @@ class CombatKernel:
                 raise RuntimeError(f"aoes_combat_settle returned unknown row {op}")
         if pending:
             w.shots = flying_on()
+        if weapons and bf.arrivals is not None:
+            # Missiles were reported at their impact rows. These are the shots that never flew.
+            for s, (_, shot, flight) in enumerate(acting):
+                if not flight:
+                    direct = s not in missed and shot.damage > 0
+                    bf.arrived(shot, shot.damage,
+                               "hit" if direct else "indirect" if s in spread else "miss")
         for victim, source in fallen:
             if victim.id in w.units:
                 self._work["deaths"] += 1

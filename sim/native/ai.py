@@ -23,7 +23,7 @@ from . import ABI_VERSION, _validate_path
 
 __all__ = ("AI_VERSION", "NativeAI", "current_ai", "python_path", "use_native_ai")
 
-AI_VERSION = 1
+AI_VERSION = 2
 
 _C = {"q": ctypes.c_int64, "d": ctypes.c_double, "B": ctypes.c_uint8, "i": ctypes.c_int32,
       "I": ctypes.c_uint32, "Q": ctypes.c_uint64}
@@ -68,6 +68,19 @@ def python_path(reason: str) -> None:
     ai = _CURRENT.get()
     if ai is not None:
         ai._fallback(reason)
+
+
+def adapted(service) -> bool:
+    """Whether this exact service class declares ``native_registers = True``.
+
+    A running native scan replaces ``frame.goals`` and ``frame.sn``. An adapted service reads
+    both through the frame, every time, and uses no other frame field that its rule did not
+    set. The declaration is not inherited: a subclass may override anything, so it has to
+    repeat it. A method replaced on the instance withdraws it.
+    """
+    cls = type(service)
+    return cls.__dict__.get("native_registers") is True and not any(
+        callable(getattr(cls, name, None)) for name in vars(service))
 
 
 def _ptr(buffer, code: str):
@@ -355,6 +368,7 @@ class _Session:
         self.ai, self.program, self.frame = ai, program, frame
         self.stop, self.fast = stop, fast
         state = frame.state
+        self.plain = state.goals, state.strategic
         self.goals = frame.goals = state.goals = _Bank(state.goals, _GOALS, -1)
         self.sn = frame.sn = state.strategic = _Bank(state.strategic, _STRATEGIC, 0, program.named)
         self.disabled, self.known = bytearray(len(program.script.rules)), -1
@@ -362,10 +376,13 @@ class _Session:
         self.script_calls, self.script_off = frame.xs_calls, False
 
     def close(self):
-        """Back to plain dicts, before anything outside the rules can see the state."""
+        """Back to the frame's own dicts, before anything outside the rules can see the state."""
         frame = self.frame
-        frame.goals = frame.state.goals = dict(self.goals)
-        frame.sn = frame.state.strategic = dict(self.sn)
+        for plain, bank in zip(self.plain, (self.goals, self.sn)):
+            plain.clear()
+            plain.update(bank)
+        frame.goals = frame.state.goals = self.plain[0]
+        frame.sn = frame.state.strategic = self.plain[1]
 
     def run(self, pc, left, loops):
         """Advance natively. The rule at the returned position is the caller's to run."""
@@ -439,7 +456,10 @@ class _Session:
         frame, state, names = self.frame, self.frame.state, self.program.names
         visited, ran = out[7:9]
         if visited:
-            frame.pc = out[3]
+            # Leave the frame as the Python loop would: last rule, next rule, last operation.
+            frame.pc, frame.next = out[3], out[1]
+            if out[0] != _FOREIGN and out[6] >= 0:
+                frame.op = names[out[6]]
         state.roll, frame.xs_calls = out[4], out[5]
         self.script_calls = frame.xs_calls
         self.ai._stats["rules_native"] += visited
@@ -565,6 +585,10 @@ class NativeAI:
         service = frame.service
         if until is not None or detail:
             self._fallback("scan:probe-or-detail")
+            return None
+        if service is not None and not adapted(service):
+            # It may keep registers or read the frame in ways this module cannot know.
+            self._fallback("scan:unadapted-service")
             return None
         if service is not None and not getattr(service, "static_constants", False):
             self._fallback("scan:dynamic-constants")
