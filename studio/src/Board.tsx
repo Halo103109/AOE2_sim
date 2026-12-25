@@ -2,7 +2,9 @@ import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer2, Hand, Undo2, Redo2, CircleDashed, Target, Bomb} from 'lucide-react'
 import {drawUnit,inkBounds} from './art/units'
 import {drawResource,drawTerrain} from './art/terrain'
-import {Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
+import {drawBeast} from './art/animals'
+import {beastAt,describeBeast,hostile,trail} from './animals'
+import {Beast, Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
 import type {Reel} from './reel'
 import {Seen, describe, fading, idleWorker, look} from './activity'
 import {Blast, effective, engagement, extent, falloff, Mark, marks, round} from './combat'
@@ -14,7 +16,7 @@ type Props = {
   select:(keys:string[])=>void; cancel:()=>void; place:(pieces:Piece[])=>void
   move:(keys:string[],delta:Point)=>void; paint:(cells:Point[])=>void
   undo?:()=>void; redo?:()=>void; error:(msg:string)=>void; resetId:string
-  label:string; status:string; inEditor:boolean; follow:boolean
+  label:string; status:string; inEditor:boolean; follow:boolean; names?:Record<string,string>
   seen?:Map<string,Seen>; reel?:Reel|null; clock:()=>number|null
   exact:boolean // recorded frames: show stored positions, never a path between samples
 }
@@ -132,19 +134,20 @@ export function Board(props:Props){
     return bitmap
   },[tile,cols,rows,props.rows,props.seed])
   const hide=useMemo(()=>document.createElement('canvas'),[])
-  const last=useRef<{data:Frame;from:Map<string,Fighter>;tick:number;since:number}>({data:props.frame,from:new Map(),tick:props.frame.tick,since:0})
+  const last=useRef<{data:Frame;from:Map<string,Fighter>;tick:number;since:number;beasts:Beast[]}>({data:props.frame,from:new Map(),tick:props.frame.tick,since:0,beasts:[]})
+  const facing=useRef(new Map<string,boolean>())
   useLayoutEffect(()=>{
     if(last.current.data!==props.frame){
       const old=last.current.data
       const next=props.playing&&props.frame.tick>old.tick
       last.current={data:props.frame,from:next?new Map(old.units.map(u=>[uid(u),u])):new Map(),
-        tick:next?old.tick:props.frame.tick,since:performance.now()}
+        tick:next?old.tick:props.frame.tick,since:performance.now(),beasts:next&&old.wildlife||[]}
     }
   },[props.frame,props.playing])
   function fit(){
     pan.current=[0,0];scale.current=1;setZoom(1);redraw.current()
   }
-  useLayoutEffect(()=>{fit();cursor.current=null;drag.current=null},[props.resetId,cols,rows])
+  useLayoutEffect(()=>{fit();cursor.current=null;drag.current=null;facing.current.clear()},[props.resetId,cols,rows])
   function zoomAt(factor:number, p?:Point){
     const c=camera.current, next=clamp(scale.current*factor,1,7)
     const center=[c.w/2,c.h/2] as Point
@@ -206,7 +209,7 @@ export function Board(props:Props){
       for(const [i,p] of (frame.forest||[]).entries()){
         drawResource(ctx,'wood',...at([p[0]+.5,p[1]+.5]),t*1.4,i+props.seed)
       }
-      for(const [i,n] of frame.nodes.entries())if(n.amount){
+      for(const [i,n] of frame.nodes.entries())if(n.amount&&!n.species){
         const [x,y]=at(n.pos);drawResource(ctx,n.kind,x,y,t*1.5,i+props.seed)
       }
       if(props.fog){
@@ -257,6 +260,21 @@ export function Board(props:Props){
       }
       const shown=marks(frame,props.types,props.selection,cursor.current,props.inEditor)
       const bars: (()=>void)[]=[]
+      const beasts=frame.wildlife||[],came=trail(beasts,last.current.from.size?last.current.beasts:[])
+      for(const [i,b] of beasts.entries()){
+        const old=came[i],p=old?old.map((v,j)=>v+(b.pos[j]-v)*anim) as Point:b.pos
+        const [x,y]=at(p),size=clamp(t*1.5,10,96),dx=old?b.pos[0]-old[0]:0
+        if(Math.abs(dx)>.01&&b.id)facing.current.set(b.id,dx<0)
+        if(x<-size||y<-size||x>w+size||y>h+size)continue
+        drawBeast(ctx,b.species,x,y,size,{left:b.id?facing.current.get(b.id):dx<0,down:b.act==='carcass',
+          stride:old&&anim<1&&(b.pos[0]!==old[0]||b.pos[1]!==old[1])?ticks/props.hz*2+.01:0,
+          band:b.owner?props.colors[b.owner]:'',alert:hostile(b)})
+        if(health&&b.maxHp&&b.hp!<b.maxHp&&b.act!=='carcass'){
+          const a=size*.6
+          bars.push(()=>{ctx.fillStyle='#152016dc';ctx.fillRect(x-a/2-1,y-size*.34-1,a+2,4.5)
+            ctx.fillStyle='#e8c25a';ctx.fillRect(x-a/2,y-size*.34,a*clamp(b.hp!/b.maxHp!,0,1),2.5)})
+        }
+      }
       // The dead lie below the living. People and riders fall over, everything else sinks away.
       for(const f of frame.fallen||[]){
         const gone=fading(f,ticks,props.hz),type=props.types.get(f.kind)
@@ -382,7 +400,8 @@ export function Board(props:Props){
     }
     const h=hit(p,props.frame.units,c.t)
     setHover(!d&&h?uid(h):'')
-    setTip(props.interactive&&props.brush?preview(props,p,d).msg:'')
+    const beast=!d&&!h&&beastAt(p,props.frame.wildlife||[],c.t)
+    setTip(props.interactive&&props.brush?preview(props,p,d).msg:beast?describeBeast(beast,props.names):'')
     redraw.current()
   }
   function up(e:React.PointerEvent<HTMLCanvasElement>){

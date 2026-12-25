@@ -319,6 +319,25 @@ class LivestockReactionView(LivestockThreatView):
     warnings: tuple[WarningCue, ...] = ()
 
 
+# Wild and herd animals in sight: own resource handle or 0 for an animal without a site, species,
+# behavior, what it is seen doing, position, hit points, full hit points, controlling seat or 0.
+AnimalRow = tuple[int, str, str, str, Point, float, float, int]
+
+
+def _with_wildlife(base):
+    cls = make_dataclass(base.__name__.replace("Livestock", "Wildlife"),
+                         [("wildlife", tuple[AnimalRow, ...], ())],
+                         bases=(base,), frozen=True, slots=True)
+    cls.__module__ = __name__
+    return cls
+
+
+# Only worlds with the ``wildlife`` module return these.
+WILDLIFE_VIEWS = {base: _with_wildlife(base) for base in (
+    LivestockView, LivestockIncomingView, LivestockThreatView, LivestockReactionView)}
+globals().update({cls.__name__: cls for cls in WILDLIFE_VIEWS.values()})
+
+
 # Public scoreboard row: seat, civilization, current age, world tick it was entered.
 RosterRow = tuple[int, str, int, int]
 
@@ -333,7 +352,7 @@ def _with_roster(base):
 # One subclass per observation schema. Used only by worlds with ``public_roster``.
 ROSTER_VIEWS = {base: _with_roster(base) for base in (
     View, SystemsView, LivestockView, IncomingView, LivestockIncomingView, ThreatView,
-    LivestockThreatView, ReactionView, LivestockReactionView)}
+    LivestockThreatView, ReactionView, LivestockReactionView, *WILDLIFE_VIEWS.values())}
 globals().update({cls.__name__: cls for cls in ROSTER_VIEWS.values()})
 
 

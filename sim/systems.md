@@ -14,6 +14,7 @@
 | `arrival` | `sim.arrival.Arrival` | `crowding_radii` 取 0 到 4，`building_edge` 为布尔值，详见[开局核验](../docs/script-host.md#较长开局的核验方法) | `w.systems.arrival` |
 | `navigation` | `sim.navigation.Navigation` | 空字典或 `{"invalidation": "affected_v1"}`，见下文[路径失效](#路径失效navigation) | `w.systems.navigation` |
 | `livestock` | `sim.livestock.Livestock` | 配合采集来源，见[羊群对象](../docs/script-host.md#一群牲畜与多个可选对象) | `w.livestock` |
+| `wildlife` | `sim.wildlife.Wildlife` | [wildlife.md](wildlife.md) 中的 JSON，需要 `harvest`，不能与 `livestock` 同用 | `w.systems.wildlife`，同时是 `w.livestock` |
 | `incoming` | `sim.incoming.Incoming` | 空字典。记录本席可见发射者向本席发射的弹道，见[来袭观测](../docs/script-host.md#来袭观测) | `w.systems.incoming` |
 | `objectives` | `sim.objectives.Objectives` | [objectives.md](objectives.md) 中的 JSON | `w.objectives` |
 | `battlefield` | `sim.battlefield.Battlefield` | [battlefield.md](battlefield.md) 中的 JSON | `w.battlefield` |

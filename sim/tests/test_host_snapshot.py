@@ -25,7 +25,7 @@ from time import perf_counter
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-from sim import startup
+from sim import startup, wildlife
 from sim.match import Match, openings
 from sim.model import Order, Unit
 from sim.per import host_restart, host_snapshot
@@ -229,14 +229,16 @@ class SnapshotTests(TestCase):
 
     def test_optional_systems_and_native_controllers(self):
         """Fortifications need custom gate rules, so its plain state is not covered here."""
-        settings = {k: {} for k in SYSTEMS if k != "fortifications"}
+        settings = {k: {} for k in SYSTEMS if k not in ("fortifications", "wildlife")}
         settings.update(volley={"weapons": {}}, livestock={"speed": 1, "capture_radius": 4},
                         incoming={"threats": "damage", "reactions": True}, auras={"effects": []},
                         bursts={"schema": "sim.bursts.v1", "weapons": {}})
         package = Package(MappingSource({"self.per": b"(defrule (true) => (train villager))"}), "self.per")
-        for terrain, systems in (("open", settings), ("islands", {}), ("coast", {})):
-            with self.subTest(terrain=terrain):
-                book = openings() | {"systems": systems}
+        for terrain, systems in (("open", settings), ("islands", {}), ("coast", {}), ("open", "wildlife")):
+            with self.subTest(terrain=terrain, systems=bool(systems)):
+                # Animals of several species take the place of ``livestock``, with settings of their own.
+                book = (wildlife.opening(openings() | {"systems": {"harvest": {}}}) if systems == "wildlife"
+                        else openings() | {"systems": systems})
                 root = ScriptMatch(Match(terrain=terrain), {1: package}, idle=(2,), book=book,
                                    schedule=Schedule(auto_gather=True, allow_approximate=True))
                 match = root.fork()

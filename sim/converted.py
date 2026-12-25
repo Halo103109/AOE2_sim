@@ -59,6 +59,24 @@ def load(mode, folder=None):
     return Converted(rules, options, a, b)
 
 
+def wildlife_opening(pair):
+    """The verified opening with separate animals. The base digest is checked before it is extended.
+
+    A local ``wildlife.json`` beside the conversion supplies converted species. It has no pinned
+    digest yet, so its origin is always reported. Without that file the bundled demonstration
+    values are used and reported as such. Unknown species values raise instead of being filled in.
+    """
+    from . import wildlife
+    verified("match", pair.rules, pair.options)
+    path = pair.rules_path.with_name("wildlife.json")
+    profile = wildlife.load(path if path.is_file() else None)
+    if path.is_file():
+        origin = profile.get("provenance") if isinstance(profile, dict) else None
+        if not isinstance(origin, dict) or origin.get("kind") != "converted":
+            raise ValueError("本机野生动物参数没有绑定当前联合转换档的规则指纹")
+    return wildlife.opening(pair.options, profile, rules=pair.rules)
+
+
 def load_index(pair):
     path = pair.rules_path.with_name("lookup.json")
     if not path.is_file():

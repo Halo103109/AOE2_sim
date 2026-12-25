@@ -25,6 +25,7 @@ from .aid import Aid
 from .exchange import Exchange, VERBS as EXCHANGE_VERBS
 from .harvest import Harvest
 from .livestock import Livestock
+from .wildlife import Wildlife
 from .navigation import Navigation
 from .fortifications import Fortifications
 from .incoming import Incoming
@@ -53,6 +54,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "construction": _json_dict("construction", Construction),
            "harvest": _json_dict("harvest", Harvest.from_settings),
            "livestock": _json_dict("livestock", Livestock),
+           "wildlife": _json_dict("wildlife", Wildlife),
            "arrival": _json_dict("arrival", Arrival),
            "navigation": _json_dict("navigation", Navigation),
            "incoming": _json_dict("incoming", Incoming),
@@ -105,7 +107,11 @@ class Systems:
             raise ValueError("aid requires both exchange and relations")
         self.construction = self.modules.get("construction")
         self.harvest = self.modules.get("harvest")
-        self.livestock = self.modules.get("livestock")
+        self.wildlife = self.modules.get("wildlife")
+        if self.wildlife and "livestock" in self.modules:
+            raise ValueError("wildlife already includes herds; do not attach livestock as well")
+        # Wildlife is livestock with more species. The World talks to one module for both.
+        self.livestock = self.wildlife or self.modules.get("livestock")
         self.arrival = self.modules.get("arrival")
         self.navigation = self.modules.get("navigation")
         self.incoming = self.modules.get("incoming")
@@ -319,6 +325,8 @@ class Systems:
         out = {}
         if self.arrival:
             out["arrival"] = self.arrival.state()
+        if self.wildlife:
+            out["wildlife"] = self.wildlife.report(w)
         if self.endgame:
             out["endgame"] = self.endgame.standings(w)
         if self.exchange:

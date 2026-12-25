@@ -1,0 +1,67 @@
+import {test} from 'node:test'
+import {strict as assert} from 'node:assert'
+import {build} from 'esbuild'
+
+const load=async file=>{
+  const out=await build({bundle:true,entryPoints:[file],format:'esm',write:false})
+  return import('data:text/javascript;base64,'+Buffer.from(out.outputFiles[0].contents).toString('base64'))
+}
+const [a,art,m]=await Promise.all(['src/animals.ts','src/art/animals.ts','src/model.ts'].map(load))
+const beast=(more={})=>({id:'a1',species:'deer',behavior:'prey',act:'idle',pos:[5,5],hp:6,maxHp:6,food:150,...more})
+
+/** Every rectangle of one picture, with the marks around it. */
+function painted(species,look={}){
+  const calls=[],note=name=>(...r)=>calls.push([name,...r].join())
+  const ctx={fillStyle:'',strokeStyle:'',save(){},restore(){},translate(){},beginPath(){},fill(){},ellipse(){},
+    scale:note('scale'),stroke(){calls.push('ring '+this.strokeStyle)},strokeText(){},fillText:note('text'),
+    fillRect(...r){calls.push([this.fillStyle,...r].join())}}
+  art.drawBeast(ctx,species,50,50,40,look)
+  return calls.join(';')
+}
+
+test('every kind of animal has its own picture and unknown ones borrow none',()=>{
+  const kinds=['sheep','goat','turkey','deer','boar','wolf','jaguar','unlisted']
+  assert.equal(new Set(kinds.map(k=>painted(k))).size,kinds.length)
+  for(const k of kinds)assert.notEqual(painted(k),painted(k,{down:true}))
+  assert.equal(art.beastName('unlisted'),'unlisted')
+})
+test('owner, direction and threat are visible',()=>{
+  assert.match(painted('sheep',{band:'#4a9bff'}),/ring #4a9bff/)
+  assert.doesNotMatch(painted('sheep'),/ring/)
+  assert.match(painted('wolf',{alert:true}),/text,!/)
+  assert.match(painted('wolf',{left:true}),/scale,-1,1/)
+  assert.equal(painted('wolf',{stride:.7}),painted('wolf'))
+  assert.notEqual(painted('wolf',{stride:.2}),painted('wolf'))
+})
+test('text states species, behavior, action and owner',()=>{
+  assert.equal(a.describeBeast(beast({act:'flee',hp:3})),'鹿 · 狩猎 · 逃跑 · 3 / 6 HP · 食物 150')
+  assert.equal(a.describeBeast(beast({act:'carcass',hp:0,food:40})),'鹿 · 狩猎 · 已倒下，可采集 · 食物 40')
+  const sheep={species:'sheep',behavior:'herd',act:'idle',pos:[1,1],food:120}
+  assert.equal(a.describeBeast(sheep),'羊 · 可驯养 · 停留 · 无主 · 食物 120')
+  assert.equal(a.describeBeast({...sheep,owner:'2'},{2:'红方'}),'羊 · 可驯养 · 停留 · 归属 红方 · 食物 120')
+  assert.equal(a.describeBeast({species:'wolf',behavior:'predator',act:'chase',pos:[1,1],hp:20,maxHp:20}),'狼 · 主动攻击 · 追击 · 20 / 20 HP')
+  assert.match(a.originText({kind:'illustrative'}),/不是原版数值/)
+  assert.match(a.originText({kind:'converted'}),/未经仓库核验/)
+})
+test('motion follows the number, or the closest of the same species, and never jumps',()=>{
+  const wolf=(x,y)=>({species:'wolf',behavior:'predator',act:'chase',pos:[x,y]})
+  assert.deepEqual(a.trail([beast({pos:[9,5]})],[beast()]),[[5,5]])
+  assert.deepEqual(a.trail([beast({id:'a2'})],[beast()]),[undefined])
+  assert.deepEqual(a.trail([wolf(1,1),wolf(1,2)],[wolf(1,2.1),wolf(1,1.2)]),[[1,1.2],[1,2.1]])
+  assert.deepEqual(a.trail([wolf(1,1),{...wolf(8,8),species:'jaguar'}],[wolf(8,8)]),[undefined,undefined])
+})
+test('counts and picking use only the shown frame',()=>{
+  const wildlife=[beast(),beast({id:'a2',act:'carcass',food:30,pos:[9,9]}),{species:'boar',behavior:'defensive',act:'idle',pos:[20,5],hp:60,maxHp:60,food:300}]
+  assert.deepEqual(a.census({wildlife}),[{species:'boar',behavior:'defensive',alive:1,down:0,food:300},{species:'deer',behavior:'prey',alive:1,down:1,food:180}])
+  assert.deepEqual(a.census({}),[])
+  assert.equal(a.beastAt([9.2,9.1],wildlife,20),wildlife[1])
+  assert.equal(a.beastAt([14,14],wildlife,20),undefined)
+})
+test('the option survives files, is off by default and must be a boolean',()=>{
+  const cat={units:[],techs:[],levels:[{kind:'moderate'}],strategies:[{kind:'balanced'}],scripts:[]},profiles={match:cat,arena:cat}
+  const cfg=m.preset('match')
+  assert.ok(!('wildlife' in cfg))
+  assert.ok(!('wildlife' in m.parseSetup(cfg,profiles)))
+  assert.equal(m.parseSetup({...cfg,wildlife:true},profiles).wildlife,true)
+  assert.throws(()=>m.parseSetup({...cfg,wildlife:1},profiles))
+})

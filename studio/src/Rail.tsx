@@ -6,6 +6,8 @@ import {Numeric, Pick, options} from './forms'
 import {CombatPanel} from './CombatPanel'
 import {effective, target as bonusName} from './combat'
 import {dated, describe, Seen} from './activity'
+import {behaviors, census, originText} from './animals'
+import {beastName} from './art/animals'
 
 type Props={
   cfg:Setup; frame:Frame; seen?:Map<string,Seen>; types:Map<string,Soldier>; catalog:Catalog; selected:Fighter[]
@@ -103,6 +105,14 @@ export function Rail(p:Props){
     </div>:<div className="panelScroll">
       <button className="outline full" onClick={p.stats}><BarChart3/>查看数据走势</button>
       {frame.stats.map(row=><SeatStats key={row.owner} row={row} cfg={cfg} meta={p.meta!}/>)}
+      {p.meta?.wildlife&&<section className="seatStats" data-testid="wildlifeCensus">
+        <div className="rosterName">野生动物<small>{p.seatView?'当前视野内':'全图'}</small></div>
+        {census(frame).map(r=><Property key={r.species} label={beastName(r.species)+' · '+(behaviors[r.behavior]||r.behavior)}
+          value={[r.alive?'存活 '+r.alive:'',r.down?'倒下 '+r.down:'',r.food?'食物 '+r.food:''].filter(Boolean).join(' · ')}/>)}
+        {!frame.wildlife?.length&&<small>{p.seatView?'视野内没有动物':'没有剩余动物'}</small>}
+        {p.meta.wildlife.unplaced.length>0&&<small>地图放不下 {p.meta.wildlife.unplaced.length} 组动物，已对所有席位略去。</small>}
+        <small>{originText(p.meta.wildlife.provenance)}。</small>
+      </section>}
       <div className="infoCard">选择战场上的单位，可查看生命、射程与当前行动。</div>
     </div>}
   </aside>

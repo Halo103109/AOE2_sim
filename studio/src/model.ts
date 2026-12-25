@@ -17,17 +17,25 @@ export type Catalog = {
   units: Soldier[]; techs: (Named & { age: number })[]; civs: Named[]; strategies: Named[]
   scripts: (Named & {approximate: boolean;gather:boolean;playable:string[]})[]; levels: (Named & {seconds: number})[]
   label: string; rules: string; provenance:string; mechanics:string; combat:CombatInfo
+  wildlife?: {available:boolean; reason?:string; label?:string; provenance?:Origin}
 }
 export type Seat = {
   name: string; color: string; team: number | null; age: number; civ: string
   techs: string[]; tactic: string; formation: string; ai: string; strategy: string; difficulty: string
 }
 export type Mode = 'match' | 'arena'
+/** Where species values come from. illustrative: public demonstration values. */
+export type Origin = {kind:'illustrative'|'converted'; note?:string; build?:string; rules_sha256?:string}
+export type Animals = {label:string; provenance:Origin; config:string; species:Record<string,string>; unplaced:string[]}
+/** One animal in sight. id is missing for predators seen by a seat, owner for unowned animals. */
+export type Beast = {id?:string; species:string; behavior:string; act:string; pos:Point
+  hp?:number; maxHp?:number; food?:number; owner?:string}
 export type Piece = {owner: number; pos: Point; kind: string; hp?: number; garrison?: number}
 export type Setup = {
   version: 1; mode: Mode; seats: Seat[]; seed: number; reverse: boolean; limit_s: number
   victory: string; rows: string[]; units: Piece[]; terrain: string; spacing: number
   cap: number; stock: number[] | null
+  wildlife?: boolean // separate animals. Absent in every older file and in the default opening.
 }
 export type Fighter = {
   id: string; pos: Point; kind: string; owner: string; hp: number; maxHp?: number; size: number
@@ -59,7 +67,9 @@ export type Frame = {
   /** Tick of the recorded picture, if `tick` is a later one that has none of its own. */
   pictured?: number
   tick: number; units: Fighter[]; stats: Stats[]
-  nodes: {pos: Point; kind:string; amount:number}[]; forest?: Point[]
+  // species is set on the food site of an animal, which is drawn from wildlife instead.
+  nodes: {pos: Point; kind:string; amount:number; species?:string}[]; forest?: Point[]
+  wildlife?: Beast[]
   // aim is where the shot itself ends. source, kind and start are missing in older recordings.
   flights?: {pos:Point; aim:Point; owner:string|number; mode?:string; estimated?:boolean
     source?:string; kind?:string; start?:Point}[]
@@ -78,6 +88,7 @@ export type Meta = {
   config:Setup; rows:string[]; limit:number; hz:number; initial:string; periods:Record<string,number>
   scripts:Record<string,{label:string;digest:string;rules:number;approximate:boolean;gather:boolean}>
   rules:string; label:string; provenance:string; mechanics:string
+  wildlife?:Animals
 }
 export type Live = {
   type:'state'; status:Status; meta:Meta; frame:Frame; actual:number; saved:string|null
@@ -190,6 +201,7 @@ export function parseSetup(input:unknown, profiles:Record<Mode,Catalog>,replay=f
   const integer=(n:unknown,lo:number,hi:number)=>typeof n==='number'&&Number.isInteger(n)&&lo<=n&&n<=hi
   const known=(k:unknown,all:Named[])=>typeof k==='string'&&all.some(n=>n.kind===k)
   if(!integer(s.limit_s,1,14400)||!integer(s.seed,0,2147483647)||typeof s.reverse!=='boolean'
+    ||s.wildlife!==undefined&&typeof s.wildlife!=='boolean'
     ||!integer(s.spacing,25,80)||!integer(s.cap,5,500)||!['open','coast','islands'].includes(s.terrain)
     ||!(s.mode==='arena'?['last_standing','sandbox','conquest']:['conquest']).includes(s.victory)
     ||s.stock!==null&&(!Array.isArray(s.stock)||s.stock.length!==4||s.stock.some(n=>!integer(n,0,99999))))no()
