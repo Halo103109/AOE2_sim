@@ -8,6 +8,7 @@ from ..converted import TITLES, BOOK, WEAPONS
 from ..economy import audit
 from ..run import report
 from .inspection import details
+from .weapons import auras, effective
 
 SPEEDS = (.25, .5, 1, 2, 4, 8, 16, 0)  # zero requests uncapped playback
 
@@ -175,13 +176,18 @@ class Battle:
         # The public unit handle is per owner. Do not turn contact handles into
         # referee identities or attach opponents' hidden orders to their marker.
         inspected = details(w) if seat is None else {}
+        boosted = auras(w) if seat is None else {}
+        view["defs"] = effective(w, view["units"])
         for item in view["units"]:
             if "maxHp" not in item:
                 continue
             k = int(item["owner"])
             spec = w.players[k].types[item["kind"]]
             if seat is None:
-                item.update(inspected.get((k, int(item["id"][1:])), {}))
+                key = k, int(item["id"][1:])
+                item.update(inspected.get(key, {}))
+                if key in boosted:
+                    item["aura"] = boosted[key]
             item.update(range=spec.reach if spec.attack else 0, attack=spec.attack,
                         armor=spec.armor, shield=spec.shield, speed=spec.speed)
         return dict(tick=w.tick, **view)

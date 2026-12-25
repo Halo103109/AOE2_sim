@@ -316,7 +316,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         </main>
         <Rail cfg={cfg} frame={frame} catalog={profiles[cfg.mode]} types={types} selected={selected} brush={allowed?brush:null} field={()=>show('field')}
           manage={()=>show('army')} clear={clear} setOwner={setPanel} owner={owner} onSelect={setKeys} patch={patch} copy={duplicate}
-          remove={remove} editing={isDraft} meta={meta} follow={follow} toggleFollow={()=>track(!follow)} stats={()=>show('stats')}/>
+          remove={remove} editing={isDraft} meta={meta} follow={follow} toggleFollow={()=>track(!follow)} stats={()=>show('stats')} seatView={!!live?.seat&&!record}/>
       </div>
       <footer className="bar">
         <div className="transport">
@@ -354,7 +354,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       <p><b>操控</b>　空格开始或暂停。滚轮缩放，Alt 拖动平移。右键或 Esc 取消放置。Ctrl + D 复制，Ctrl + Z 撤销，Ctrl + Y 重做。</p>
       <p><b>临场调整</b>　暂停时选择全图视角，点击「干预演练」。增援和移动会写入回放记录。拖动时间轴只查看历史，继续播放会回到当前战局。</p>
       <p><b>常规对局</b>　内置策略通过决策间隔调整难度。挂载的 PER 脚本接收各自的难度条件。所有 AI 只读取本席视野。</p>
-      <p><b>数据</b>　两个模式共用同一套联合转换档。目录展示基础属性，开战后可点选单位查看科技和文明生效后的属性。</p>
+      <p><b>数据</b>　两个模式共用同一套联合转换档。点选兵种可查看基础攻击、克制加成、范围和逐项伤害计算，开战后点选单位查看科技和文明生效后的属性。地图左下角可切换攻击范围和范围伤害圈。</p>
       <p><b>记录</b>　「保存场景」导出开局配置。完整对局结束或返回配置时写入本机回放库。保存回放会包含全图信息。</p></div>
       <div className="infoCard">{profiles[cfg.mode].provenance} · {profiles[cfg.mode].units.length} 个对象类型 · {profiles[cfg.mode].rules.slice(0,12)}<br/>模拟器用于实验，结果仍需实机校准。</div>
     </Modal>}

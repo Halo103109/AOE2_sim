@@ -3,13 +3,15 @@ import {Activity, BarChart3, Castle, ChevronsRight, Copy, Crosshair, Eye, Focus,
 import {ages, Catalog, Fighter, Frame, Meta, orders, Piece, Setup, Soldier, Stats, tactics, time, uid} from './model'
 import {Portrait} from './Board'
 import {Numeric, Pick, options} from './forms'
+import {CombatPanel} from './CombatPanel'
+import {effective, target as bonusName} from './combat'
 
 type Props={
   cfg:Setup; frame:Frame; types:Map<string,Soldier>; catalog:Catalog; selected:Fighter[]
   brush:Soldier|null; field:()=>void; manage:()=>void; clear:()=>void
   setOwner:(n:number)=>void; owner:number; onSelect:(keys:string[])=>void
   patch:(p:Partial<Piece>)=>void; copy:()=>void; remove:()=>void
-  editing:boolean; meta?:Meta; follow:boolean; toggleFollow:()=>void; stats:()=>void
+  editing:boolean; meta?:Meta; follow:boolean; toggleFollow:()=>void; stats:()=>void; seatView:boolean
 }
 const fmt=(v:number)=>String(+v.toFixed(2))
 function Property({label,value}:{label:string;value:string|number}){
@@ -21,6 +23,7 @@ export function Rail(p:Props){
   const player=p.brush||!first?cfg.seats[p.owner-1]:cfg.seats[+first.owner-1]
   const target=first&&!p.brush?first:null
   const actual=spec&&target?.maxHp?target:undefined
+  const now=spec&&effective(spec,actual,frame)
   const multiple=n>1&&selected.some(u=>u.kind!==first.kind)
   const owners=Object.fromEntries(cfg.seats.map((s,i)=>[String(i+1),s.name]))
   const buckets=cfg.seats.map((s,i)=>{
@@ -39,11 +42,14 @@ export function Rail(p:Props){
         {actual&&<div className="health"><div><span>生命值</span><strong>{Math.ceil(actual.hp)} / {actual.maxHp}</strong></div>
           <div className="meter"><div style={{width:Math.min(100,actual.hp/actual.maxHp!*100)+'%',background:player.color}}/></div></div>}
         <div className="attrGrid">{[
-          [<Swords/>, '攻击',actual?.attack??spec.attack],[<Target/>, '射程',actual?.range??(spec.attack?spec.reach:0)],
-          [<Shield/>, '近防',actual?.armor??spec.armor],[<ShieldCheck/>, '远防',actual?.shield??spec.shield],
-          [<ChevronsRight/>, '移速',actual?.speed??spec.speed],[<HeartPulse/>, '生命',actual?.maxHp??spec.hp]
+          [<Swords/>, '攻击',now!.attack],[<Target/>, '射程',now!.attack?now!.reach:0],
+          [<Shield/>, '近防',now!.armor],[<ShieldCheck/>, '远防',now!.shield],
+          [<ChevronsRight/>, '移速',now!.speed],[<HeartPulse/>, '生命',actual?.maxHp??spec.hp]
         ].map(([icon,label,val])=><div key={String(label)}>{icon}<span>{label}</span><strong>{fmt(Number(val))}</strong></div>)}</div>
-        {!actual?.maxHp||editing?<p className="hint">基础属性。文明和科技效果在开局时计算。</p>:null}
+        {now!.attack>0&&now!.bonus.length>0&&<p className="counter">克制 {now!.bonus.map(([k,v])=>bonusName(k,types)+' +'+fmt(v)).join(' · ')}</p>}
+        {!target||editing?<p className="hint">基础属性。文明和科技效果在开局时计算。</p>:null}
+        <CombatPanel spec={spec} unit={target||undefined} frame={frame} types={types} catalog={p.catalog} seat={player}
+          editing={editing} seatView={p.seatView} meta={p.meta}/>
         <details className="reference" open={!!p.brush}>
           <summary>转换档基础值</summary>
           {spec.seconds>0&&<Property label={spec.footprint?'建造时间':'训练时间'} value={fmt(spec.seconds)+' 秒'}/>}

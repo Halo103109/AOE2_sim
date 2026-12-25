@@ -1,8 +1,9 @@
 import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
-import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer2, Hand, Undo2, Redo2, CircleDashed} from 'lucide-react'
+import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer2, Hand, Undo2, Redo2, CircleDashed, Target, Bomb} from 'lucide-react'
 import {drawUnit,inkBounds} from './art/units'
 import {drawResource,drawTerrain} from './art/terrain'
 import {Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
+import {Blast, effective, extent, falloff, previewAim, round, striking} from './combat'
 
 type Props = {
   rows:string[]; seed:number; colors:Record<string,string>; types:Map<string,Soldier>
@@ -33,6 +34,26 @@ const hit=(p:Point,units:Fighter[],t:number)=>{
 }
 function spriteScale(u:Fighter,t:number){
   return u.size?Math.max(15,t*(u.size+.62)):clamp(t*1.29,7,86)
+}
+/** Everything whose body touches this outline is within the distance, measured edge to edge. */
+function outline(ctx:CanvasRenderingContext2D,[x,y]:Point,u:Soldier,distance:number,t:number){
+  const {half:[a,b],corner}=extent(u,distance),r=corner*t,w=a*t,h=b*t,q=Math.PI/2
+  ctx.beginPath()
+  ctx.arc(x+w,y+h,r,0,q);ctx.arc(x-w,y+h,r,q,2*q);ctx.arc(x-w,y-h,r,2*q,3*q);ctx.arc(x+w,y-h,r,3*q,4*q)
+  ctx.closePath()
+}
+function tag(ctx:CanvasRenderingContext2D,text:string,x:number,y:number){
+  ctx.setLineDash([]);ctx.font='600 11px system-ui,sans-serif';ctx.textAlign='center'
+  ctx.lineWidth=3;ctx.strokeStyle='#0d191fe0';ctx.strokeText(text,x,y);ctx.fillStyle='#fff3d2';ctx.fillText(text,x,y)
+}
+/** Shade follows the damage scale: full inside the inner radius, then the configured falloff. */
+function drawBlast(ctx:CanvasRenderingContext2D,[x,y]:Point,w:Blast,t:number,real:boolean){
+  const shade=ctx.createRadialGradient(x,y,0,x,y,w.radius*t),peak=Math.max(w.scale,1e-9)
+  for(let i=0;i<=8;i++)shade.addColorStop(i/8,'rgba(255,122,72,'+(.42*falloff(w,w.radius*i/8)/peak).toFixed(3)+')')
+  ctx.save();ctx.beginPath();ctx.arc(x,y,w.radius*t,0,Math.PI*2);ctx.fillStyle=shade;ctx.fill()
+  ctx.strokeStyle='#ff9a63';ctx.lineWidth=1.5;ctx.setLineDash(real?[]:[4,4]);ctx.stroke()
+  if(w.inner_radius>0){ctx.beginPath();ctx.arc(x,y,w.inner_radius*t,0,Math.PI*2);ctx.setLineDash([2,3]);ctx.stroke()}
+  ctx.restore()
 }
 function preview(props:Props,p:Point|null,d:Drag|null){
   let pieces:Piece[]=[],keys:string[]=[]
@@ -70,6 +91,7 @@ export function Board(props:Props){
   const camera=useRef<Camera>({x:0,y:0,t:1,w:0,h:0})
   const pan=useRef<Point>([0,0]), scale=useRef(1)
   const [grid,setGrid]=useState(false), [health,setHealth]=useState(true), [reach,setReach]=useState(false)
+  const [rings,setRings]=useState(true), [area,setArea]=useState(true)
   const [hand,setHand]=useState(false), [zoom,setZoom]=useState(1)
   const [tip,setTip]=useState(''),[hover,setHover]=useState('')
   const redraw=useRef(()=>{})
@@ -168,7 +190,7 @@ export function Board(props:Props){
         ctx.drawImage(hide,0,0,w,h)
       }
       const now=performance.now(), anim=props.playing?clamp((now-last.current.since)*props.hz*(props.speed||64)/1000,0,1):1
-      const positions=new Map<string,Point>()
+      const positions=new Map<string,Point>(),areas:(()=>void)[]=[]
       for(const u of frame.units){
         const name=uid(u),before=last.current.from.get(name)
         const p=before?before.pos.map((v,i)=>v+(u.pos[i]-v)*anim) as Point:u.pos
@@ -181,12 +203,36 @@ export function Board(props:Props){
           ctx.stroke();ctx.beginPath();ctx.arc(...at(target),4,0,Math.PI*2);ctx.fillStyle=ctx.strokeStyle;ctx.fill()
           ctx.restore()
         }
-        if((selected.has(name)||reach&&u.size)&&u.range){
-          ctx.save();ctx.beginPath();ctx.arc(x,y,u.range*t,0,Math.PI*2)
+        // Contacts carry no range, so a seat never sees rings for foreign units.
+        const base=(selected.has(name)&&(rings||area)||reach&&u.size)&&u.range?props.types.get(u.kind):undefined
+        if(!base)continue
+        const spec=effective(base,u,frame),alone=selected.size===1&&selected.has(name)
+        if(selected.has(name)&&rings||reach&&u.size){
+          ctx.save();outline(ctx,[x,y],spec,spec.reach,t)
           ctx.fillStyle=props.colors[u.owner]+'19';ctx.fill();ctx.strokeStyle=props.colors[u.owner]
-          ctx.setLineDash([6,4]);ctx.lineWidth=1.4;ctx.stroke();ctx.restore()
+          ctx.setLineDash([6,4]);ctx.lineWidth=1.4;ctx.stroke()
+          if(spec.minimum>0){outline(ctx,[x,y],spec,spec.minimum,t);ctx.setLineDash([2,4]);ctx.stroke()}
+          const {half,corner}=extent(spec,spec.reach)
+          if(alone)tag(ctx,'射程 '+round(spec.reach),x,y+(half[1]+corner)*t+13)
+          ctx.restore()
+        }
+        const blast=spec.weapon.blast
+        if(blast&&area&&selected.has(name)){
+          const real=striking(u)
+          // Without a target, one selected unit previews its blast under the cursor.
+          if(real||alone){
+            const center=real?u.aimPoint!:previewAim(spec,u.pos,cursor.current,Number(u.owner)%2?1:-1)
+            areas.push(()=>{
+              drawBlast(ctx,at(center),blast,t,real)
+              if(alone)tag(ctx,(real?'范围 ':'范围预览 ')+round(blast.radius),at(center)[0],at(center)[1]-blast.radius*t-5)
+            })
+          }
         }
       }
+      if(area)for(const hit of frame.impacts||[])if(hit.radius)areas.push(()=>{
+        ctx.beginPath();ctx.arc(...at(hit.point),hit.radius*t,0,Math.PI*2)
+        ctx.fillStyle='#ff7a4830';ctx.fill();ctx.strokeStyle='#ff9a63';ctx.lineWidth=1.2;ctx.stroke()
+      })
       const bars: (()=>void)[]=[]
       for(const u of [...frame.units].sort((a,b)=>a.pos[1]-b.pos[1])){
         const name=uid(u),selectedHere=selected.has(name), c=props.colors[u.owner]||'#eee'
@@ -210,6 +256,7 @@ export function Board(props:Props){
           })
         }
       }
+      areas.forEach(f=>f())
       bars.forEach(f=>f())
       for(const f of frame.flights||[]){
         const [x,y]=at(f.pos),[ax,ay]=at(f.aim),l=Math.hypot(ax-x,ay-y)||1
@@ -248,7 +295,7 @@ export function Board(props:Props){
     }
     redraw.current=paint;paint()
     return ()=>{cancelAnimationFrame(next)}
-  },[props,map,grid,health,reach,hover,hide,cols,rows,tile])
+  },[props,map,grid,health,reach,rings,area,hover,hide,cols,rows,tile])
 
   const loc=(e:React.PointerEvent):Point=>{
     const r=e.currentTarget.getBoundingClientRect();return [e.clientX-r.left,e.clientY-r.top]
@@ -332,6 +379,8 @@ export function Board(props:Props){
         <button title="网格" className={grid?'on':''} onClick={()=>setGrid(!grid)}><Grid2X2/></button>
         <button title="血条" className={health?'on':''} onClick={()=>setHealth(!health)}>{health?<Eye/>:<EyeOff/>}</button>
         <button title="建筑攻击范围" className={reach?'on':''} onClick={()=>setReach(!reach)}><CircleDashed/></button>
+        <button title="所选单位攻击范围" aria-pressed={rings} className={rings?'on':''} onClick={()=>setRings(!rings)}><Target/></button>
+        <button title="范围伤害圈" aria-pressed={area} className={area?'on':''} onClick={()=>setArea(!area)}><Bomb/></button>
       </div>
       {(tip||hovered)&&<span className="hoverTag">{tip||<><Swords size={14}/>{props.types.get(hovered!.kind)?.label||hovered!.kind} · {Math.ceil(hovered!.hp)} HP</>}</span>}
       <div className="tools">

@@ -6,8 +6,9 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "npm run check && node build.mjs",
-    "test": "node tests/model.test.mjs",
-    "test:e2e": "node tests/browser.mjs"
+    "test": "node tests/model.test.mjs && node tests/combat.test.mjs",
+    "test:e2e": "node tests/browser.mjs",
+    "test:e2e:combat": "node tests/combat.browser.mjs"
   },
   "dependencies": {
     "lucide-react": "0.468.0",
