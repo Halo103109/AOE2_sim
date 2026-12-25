@@ -119,7 +119,8 @@ try{
     const units=msg.frame.units.filter(u=>!u.size)
     assert.equal(units.length,24);assert.ok(units.every(u=>u.act==='idle'))
     // Eight ticks of standing at a quarter of the speed are sixteen seconds.
-    const idle=await watch(units,4200);assert.ok(msg.frame.tick<=8)
+    // Half a breath of 2.6 s takes 5.2 s here, wherever in it the watching starts.
+    const idle=await watch(units,5600);assert.ok(msg.frame.tick<=8)
     assert.deepEqual(units.filter((_,i)=>idle[i]<2).map(u=>u.kind),[],'everybody breathes')
     assert.ok(Math.max(...idle)<=5,'and does nothing else: '+idle)
     await pause()
