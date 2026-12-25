@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError, asdict, fields, replace
 import pickle
 from unittest import TestCase
 
-from sim import Grid, Order, Rules, Slot, World, model
+from sim import Grid, Order, Rules, Slot, World, model, wildlife
 from sim.economy import audit
 from sim.match import Match, openings, setup
 from sim.session import Session
@@ -23,6 +23,9 @@ SCHEMAS = {
     model.ReactionView: INCOMING,
     model.LivestockReactionView: HERD | INCOMING,
 }
+WILD = wildlife.opening({"systems": {"harvest": {}}})["systems"]
+SCHEMAS |= {model.WILDLIFE_VIEWS[base]: {k: v for k, v in SCHEMAS[base].items() if k != "livestock"} | WILD
+            for base in model.WILDLIFE_VIEWS}
 RULES = Rules.from_dict({"schema": "sim.rules.v1", "label": "roster", "extends": "reference",
                          "civilizations": {k: {"label": k} for k in ("britons", "burmese")}})
 START = ((3, "burmese", 1, 0), (9, "britons", 1, 0))
