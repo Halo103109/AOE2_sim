@@ -16,8 +16,10 @@ KERNELS = ("visible", "straight", "route", "advance")
 FALLBACKS = ("straight_short", "straight_outside", "route_outside")
 COUNTERS = {"calls": KERNELS, "completed": KERNELS, "retries": ("route",),
             "failed": KERNELS, "fallbacks": FALLBACKS}
-# The same files in the same order as SOURCES in src/lib.rs.
-SOURCES = ("Cargo.toml", "src/lib.rs", "src/motion.rs", "src/numeric.rs",
+# The same files in the same order as SOURCES in src/lib.rs. Every file but src/ai/tests.rs.
+SOURCES = ("Cargo.toml", "src/lib.rs", "src/ai.rs", "src/ai/govern.rs", "src/ai/program.rs",
+           "src/ai/twister.rs", "src/ai/vm.rs", "src/ai/xs.rs", "src/combat.rs", "src/command.rs",
+           "src/economy.rs", "src/motion.rs", "src/numeric.rs", "src/research.rs",
            "src/routing.rs", "src/sight.rs")
 
 

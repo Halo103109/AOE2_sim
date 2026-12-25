@@ -28,6 +28,7 @@ from typing import NamedTuple
 
 from .combat import separation, travel
 from .aid import quote
+from .economy import accelerator, kernels
 from .model import Order, Tribute
 from .rules import RESOURCES
 
@@ -188,10 +189,15 @@ class Exchange:
     def route_value(self, distance, ship=False):
         """Gold paid for one completed round trip between stations ``distance`` apart."""
         c = self.config
+        percent = c["ship_percent"] if ship else c["cart_percent"]
+        if (api := accelerator()) is not None:
+            gold = api.route_value(distance, c["route_linear"], c["route_quadratic"],
+                                   c["route_min_distance"], percent, c["route_cap"])
+            if gold is not None:
+                return gold
         if distance + 1e-9 < c["route_min_distance"]:
             return 0
         raw = c["route_linear"] * distance + c["route_quadratic"] * distance * distance
-        percent = c["ship_percent"] if ship else c["cart_percent"]
         return min(c["route_cap"], floor(raw * percent / 100 + 1e-9))
 
     def state(self):
@@ -388,7 +394,7 @@ class Exchange:
         p = w.players[u.owner]
         index, lot = RESOURCES.index(order.item), c["lot"]
         if order.verb == "buy":
-            price = self._buy_price(order.item)
+            price, after = self._deal(order.item, sell=False)
             if p.stock[GOLD] < price:
                 return "resources"
             paid, got = _bundle(GOLD, price), _bundle(index, lot)
@@ -396,18 +402,18 @@ class Exchange:
             self._add(u.owner, "market_paid", paid)
             self._add(u.owner, "market_bought", got)
             self._count(u.owner, "buys")
-            self.prices[order.item] = min(c["price_max"], price + c["price_step"])
+            self.prices[order.item] = after
             w.event("market_buy", u.id, owner=u.owner, item=order.item, amount=lot, gold=price)
         else:
             if p.stock[index] < lot:
                 return "resources"
-            gold = self._sell_price(order.item)
+            gold, after = self._deal(order.item, sell=True)
             sold, got = _bundle(index, lot), _bundle(GOLD, gold)
             self._transfer(p, sold, got)
             self._add(u.owner, "market_sold", sold)
             self._add(u.owner, "market_earned", got)
             self._count(u.owner, "sells")
-            self.prices[order.item] = max(c["price_min"], self.prices[order.item] - c["price_step"])
+            self.prices[order.item] = after
             w.event("market_sell", u.id, owner=u.owner, item=order.item, amount=lot, gold=gold)
         return ""
 
@@ -430,14 +436,14 @@ class Exchange:
         if isinstance(order, Tribute):
             if not aid:
                 return "aid_disabled"
-            net, tax = quote(order.amount, p.stock[index], aid.rate(p, rate))
+            net, tax = self._taxed(True, order.amount, p.stock[index], aid.rate(p, rate))
             if net <= 0:
                 return "resources"
             lot = net + tax
         else:
             if p.stock[index] < lot:
                 return "resources"
-            tax = (lot * rate + 99) // 100
+            tax = self._taxed(False, lot, p.stock[index], rate)[1]
         sent, received = _bundle(index, lot), _bundle(index, lot - tax)
         self._transfer(p, sent, None)
         self._transfer(q, None, received)
@@ -666,8 +672,38 @@ class Exchange:
         after = max(c["price_min"], self.prices[item] - c["price_step"])
         return after * (100 - c["sell_fee"]) // 100
 
+    def _deal(self, item, *, sell):
+        """(gold, next price) of one lot."""
+        c = self.config
+        price, step, low, high = self.prices[item], c["price_step"], c["price_min"], c["price_max"]
+        if (api := accelerator()) is not None:
+            deal = api.market(sell, price, step, low, high, c["sell_fee"])
+            if deal is not None:
+                return deal
+        if sell:
+            return self._sell_price(item), max(low, price - step)
+        return self._buy_price(item), min(high, price + step)
+
+    @staticmethod
+    def _taxed(net_request, amount, stock, rate):
+        """(delivered, tax). A fixed lot includes the tax, a net request adds it."""
+        if (api := accelerator()) is not None:
+            taxed = api.tribute(net_request, amount, stock, rate)
+            if taxed is not None:
+                return taxed
+        if net_request:
+            return quote(amount, stock, rate)
+        tax = (amount * rate + 99) // 100
+        return amount - tax, tax
+
     @staticmethod
     def _transfer(p, out, into):
+        api = accelerator()
+        if api is not None:
+            if out and api.post(p, kernels.DEBIT, "trade_out", out):
+                out = None
+            if into and api.post(p, kernels.CREDIT, "trade_in", into):
+                into = None
         if out:
             for i, v in enumerate(out):
                 p.stock[i] -= v

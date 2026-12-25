@@ -58,12 +58,13 @@ python -E -S -B -m tools.sim_bundle --output build/sim.zip
 python -E -S -B -m tools.sim_bundle --check build/sim.zip
 ```
 
-无头查看器测试需要把 `SIM_VIEWER_CHROME` 设为本机 Chrome 可执行文件的绝对路径。可选内核用下列命令检查。最后一行将库路径换为本机刚编译的动态库。
+无头查看器测试需要把 `SIM_VIEWER_CHROME` 设为本机 Chrome 可执行文件的绝对路径。可选内核用下列命令检查。最后两行将库路径换为本机刚编译的动态库。
 
 ```sh
 cargo test --offline --manifest-path sim/native/Cargo.toml
 cargo build --offline --release --manifest-path sim/native/Cargo.toml
 python -E -S -B -m sim.native_check /absolute/path/to/library --seed 17 --seconds 150 --repeats 0 --mirror --combined --output data/native.json
+python -E -S -B -m sim.native.unified_check /absolute/path/to/library --output data/native-unified.json
 ```
 
 退出码 0 表示结果一致，且每个案例、方向与恢复阶段都真实执行了所需内核。退出码 3 表示结果一致但证据有缺口，见[覆盖证据](../sim/native/binding.md#覆盖证据)。

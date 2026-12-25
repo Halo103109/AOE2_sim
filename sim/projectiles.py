@@ -137,9 +137,13 @@ class Projectiles:
         at = self._aim(w, u, target, spec, cfg)
         if at is None:
             return False
-        nominal = combat.damage(spec, them)
-        if w.battlefield:
-            nominal = w.battlefield.adjust(w, u, target, nominal)
+        kernel = combat.settlement()
+        nominal = (kernel.nominal(w, w.battlefield or None, u, target, spec, them)
+                   if kernel is not None else None)
+        if nominal is None:
+            nominal = combat.damage(spec, them)
+            if w.battlefield:
+                nominal = w.battlefield.adjust(w, u, target, nominal)
         accuracy = 1 if cfg.accuracy_tech in w.players[u.owner].techs else spec.accuracy
         last_due = w.tick
         extra = mark.fields if mark else {}
@@ -149,8 +153,9 @@ class Projectiles:
             aim = at
             if not accurate:
                 rng = w.rng(f'scatter:{u.id}')
-                aim = miss_point(u.pos, at, spread=cfg.spread, angle=rng.random(),
-                                 radial=rng.random(), facing=w.players[u.owner].slot.facing or 1)
+                stray = miss_point if kernel is None else kernel.miss_point
+                aim = stray(u.pos, at, spread=cfg.spread, angle=rng.random(),
+                            radial=rng.random(), facing=w.players[u.owner].slot.facing or 1)
             dx, dy = aim[0] - u.x, aim[1] - u.y
             length = hypot(dx, dy)
             if cfg.extension and length:
@@ -235,6 +240,8 @@ class Projectiles:
             for other in extras:
                 due[other.target].append((other, True, combat.marks(shot)))
         result = 'hit' if uid == shot.target else 'indirect' if uid or extras else 'miss'
+        if weapon:
+            w.battlefield.arrived(shot, amount, result, len(self.impacts))
         self.impacts.append(dict(point=point, owner=shot.owner, result=result,
                                  radius=weapon.radius if weapon else 0))
         w.event('impact', shot.source, missile=shot.key, owner=shot.owner, target=uid,

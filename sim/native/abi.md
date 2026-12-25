@@ -9,6 +9,16 @@ cargo build --manifest-path sim/native/Cargo.toml --release
 
 The library is optional. The static mod and the Python simulator do not need it.
 
+The same crate exports five optional groups. Each has its own version function and leaves ABI v1 below unchanged. A library without a group still loads for the others. [unified.md](unified.md) describes how to turn on several at once.
+
+| Symbols | Version | Described in |
+|---|---:|---|
+| `aoes_command_*` | 1 | [command.md](command.md) |
+| `aoes_combat_*` | 1 | [combat.md](combat.md) |
+| `aoes_research_*` | 1 | [research.md](research.md) |
+| `aoes_economy_*` | 1 | [economy.md](economy.md) |
+| `aoes_ai_*` | 2 | [ai.md](ai.md) |
+
 ## Conventions
 
 | Letter | C type | Rust type |
