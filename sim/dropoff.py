@@ -197,7 +197,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
     """
     spec = w.spec(u)
     routes = w.routes[u.owner]
-    version = w.route_version(u.owner, spec.medium)
+    version = w.route_version(u.owner)
     physical = w.travel_grid(u.owner)
     axis = w.players[u.owner].slot.facing
     facing = axis or 1

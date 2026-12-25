@@ -322,7 +322,7 @@ def travel(w, u, dest, stop, moves, *, post=False):
         return
     if not spec.speed:
         return
-    key = (dest[0], dest[1], stop, w.route_version(u.owner, spec.medium))
+    key = (dest[0], dest[1], stop, w.route_version(u.owner))
     if u.path_goal != key or not u.path:
         if u.path_goal == key and u.blocked:
             # Mobile units are not part of A*. Retest when a structure or

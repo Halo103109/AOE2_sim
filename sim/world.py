@@ -239,10 +239,10 @@ class World:
         """Physical passability for a step, including this seat's current gate grants."""
         return self.passage.travel_grid(self.grid, owner)
 
-    def route_version(self, owner, medium):
+    def route_version(self, owner):
         """Last part of every cached path key. A new value discards the path."""
         if self.systems is not None and self.systems.navigation:
-            return self.systems.navigation.version(owner, medium)
+            return 0            # the module clears affected paths itself
         return self.routes[owner].revision
 
     def spec(self, unit):

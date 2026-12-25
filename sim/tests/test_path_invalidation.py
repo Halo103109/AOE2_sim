@@ -256,6 +256,7 @@ class InvalidationTests(unittest.TestCase):
         friend = w.units[w.spawn(5, "villager", (5.5, .5))]
         w.advance({5: [Order(friend.id, "move", point=(14.5, .5))]}, until=2)
         self.assertTrue(friend.blocked)
+        stranger = w.systems.navigation.seats[9]
         w.step({1: [Order(gate, "gate_allow", 5)]})
         w.step()
         self.assertEqual((friend.blocked, friend.path), (0, [(14.5, .5)]))
@@ -265,7 +266,7 @@ class InvalidationTests(unittest.TestCase):
         self.assertTrue(closed.units[friend.id].blocked)
         w.advance(until=20)
         self.assertEqual(friend.pos, (14.5, .5))
-        self.assertEqual(w.systems.navigation.version(9, "land"), 0)
+        self.assertEqual(w.systems.navigation.seats[9], stranger)
 
     def test_replacement_and_walkable_fields_are_no_obstacle_change(self):
         w, u = lone()
@@ -293,7 +294,6 @@ class InvalidationTests(unittest.TestCase):
         w.step()
         self.assertEqual(paths(w, [rider.id])[0], before[0])
         self.assertEqual(ship.path, [(30.5, 13.5)])
-        self.assertEqual([w.systems.navigation.version(1, m) for m in ("land", "water")], [0, 1])
 
     def test_unscouted_obstacles_leave_no_trace(self):
         def play(hidden):
@@ -303,13 +303,14 @@ class InvalidationTests(unittest.TestCase):
             rows = []
             with planned() as calls:
                 while not w.players[1].visible and u.x < 28:
+                    cells = dict(w.systems.navigation.state()["known_blocked"])
+                    self.assertEqual(cells[1], [])      # the referee's record tells seat 1 nothing
                     rows.append((u.pos, paths(w, [u.id]), w.systems.navigation.seats[1], len(calls)))
                     w.step()
             return rows, w, u
         (clear, _, _), (fog, w, u) = play(False), play(True)
         self.assertGreater(len(fog), 10)
         self.assertEqual(fog, clear[:len(fog)])
-        self.assertLess(w.systems.navigation.seats[2][0], 2)
         w.step()                                # scouted: go around it
         self.assertGreater(len(u.path), 1)
         walk(w, [u.id], 120)
@@ -371,6 +372,98 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(u.path_goal[0], "dropoff_blocked")
         w.advance({1: [Order(walls[-1], "retire")]}, until=60)
         self.assertEqual((u.cargo, w.players[1].stock[1]), (0, 10))
+
+    # ----- identity of the remembered obstacles --------------------------------------
+    def rebuilt(self, first, *, moving=True):
+        """A house stood at `first` for eight steps, then the same new one replaces it."""
+        w, ids, _ = army()
+        if not moving:
+            for u in ids:
+                w.units[u].assign(Order(u, "idle"))
+        old = w.spawn(1, "house", first)
+        track = walk(w, ids, 8)
+        w.kill(w.units[old], 0)
+        w.spawn(1, "house", (3., 37.))
+        return w, ids, track
+
+    def test_histories_that_part_ways_have_different_checksums(self):
+        (a, ids, before), (b, _, same) = self.rebuilt((3., 37.)), self.rebuilt((9., 37.))
+        twin = self.rebuilt((3., 37.))[0]
+        self.assertEqual(before, same)
+        self.assertEqual(a.observe(1), b.observe(1))        # no seat is told about the difference
+        self.assertEqual(a.observe(2), b.observe(2))
+        self.assertEqual(paths(a, ids), paths(b, ids))
+        self.assertEqual(a.routes[1].solid, b.routes[1].solid)
+        self.assertEqual(a.routes[1].revision, b.routes[1].revision)
+        self.assertNotEqual(a.checksum(), b.checksum())
+        self.assertEqual(a.checksum(), twin.checksum())
+        searches = []
+        for w in (a, b, twin):
+            with planned() as calls:
+                w.step()
+            searches.append(len(calls))
+        self.assertEqual(searches, [0, 12, 0])
+        self.assertNotEqual([a.units[u].pos for u in ids], [b.units[u].pos for u in ids])
+        self.assertEqual(a.checksum(), twin.checksum())
+
+    def test_histories_that_end_alike_have_equal_checksums(self):
+        a, b = (self.rebuilt(point, moving=False)[0] for point in ((3., 37.), (9., 37.)))
+        self.assertNotEqual(a.checksum(), b.checksum())     # an order could still tell them apart
+        a.step()
+        b.step()
+        self.assertEqual(a.checksum(), b.checksum())        # nothing is left of the old house
+        ids = [u.id for u in a.units.values() if u.kind == "knight"]
+        for w in (a, b):
+            w.issue({1: [Order(u, "move", point=(34.5, 6.5)) for u in ids]})
+        self.assertEqual(walk(a, ids, 40), walk(b, ids, 40))
+        self.assertEqual(a.checksum(), b.checksum())
+
+    def test_checksum_does_not_disturb_the_pending_change(self):
+        (a, ids, _), (b, *_) = self.rebuilt((9., 37.)), self.rebuilt((9., 37.))
+        for _ in range(3):
+            a.checksum()
+        self.assertEqual(walk(a, ids, 20), walk(b, ids, 20))
+        self.assertEqual(a.checksum(), b.checksum())
+
+    def test_pending_change_survives_forks_and_a_snapshot_in_another_process(self):
+        script = ("import json, sys\nfrom sim.rules import Rules\n"
+                  "from sim.per.host_snapshot import CLASSES, DERIVED\nfrom sim.session import graph\n"
+                  "w = graph.load(json.load(open(sys.argv[1])), classes=CLASSES, "
+                  "inputs={'rules': Rules.load()}, derived=DERIVED)\n"
+                  "print(w.checksum())\nfor _ in range(12): w.step()\nprint(w.checksum())\n")
+        results = []
+        for first in ((3., 37.), (9., 37.)):
+            w, ids, _ = self.rebuilt(first)
+            fork, start = w.fork(), w.checksum()
+            self.assertEqual(fork.checksum(), start)
+            table = graph.dump(w, classes=CLASSES, inputs={"rules": w.rules}, derived=DERIVED)
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "world.json"
+                path.write_bytes(codec.encode(table))
+                run = subprocess.run([sys.executable, "-B", "-c", script, str(path)], text=True,
+                                     capture_output=True, cwd=Path(__file__).resolve().parents[2], timeout=120)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(walk(w, ids, 12), walk(fork, ids, 12))
+            self.assertEqual(fork.checksum(), w.checksum())
+            self.assertEqual(run.stdout.split(), [start, w.checksum()])
+            results.append((start, w.checksum()))
+        self.assertTrue(all(x != y for x, y in zip(*results)))
+
+    def test_state_covers_every_medium_and_ignores_construction_order(self):
+        points = [(4.5, 3.5), (9.5, 7.5), (2.5, 5.5)]
+
+        def cells(order):
+            w = World(Grid.plain(36, 24, water_y=12), [Slot(1), Slot(2)], systems=LOCAL)
+            w.spawn(1, "dock", (18.5, 13.5))
+            for point in order:
+                w.spawn(1, "wall", point)
+            w.step()
+            return w.systems.navigation.state()["known_blocked"]
+        known = cells(points)
+        self.assertEqual(known, cells(points[::-1]))
+        self.assertEqual([owner for owner, _ in known], [1, 2])
+        self.assertLess({(4, 3), (9, 7), (2, 5), (18, 13)}, set(known[0][1]))
+        self.assertEqual(known[1][1], [])
 
     # ----- persistence --------------------------------------------------------------
     def test_forks_and_exact_snapshots_continue_identically(self):

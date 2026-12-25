@@ -7,6 +7,9 @@ With it, a new obstacle discards only the paths that still lead through it. Any 
 cell that opens may offer a shorter way or reach an unreachable goal, so all paths and
 blocked results of the affected medium are planned again. Only the seat's own route
 layer is read, never the physical map: an unscouted change leaves no trace here.
+
+The obstacles known at the previous step decide what the next step discards. They are
+therefore state: two worlds that look alike now but differ in them can part ways at once.
 """
 from math import floor
 
@@ -20,7 +23,8 @@ class Navigation:
     def __init__(self, config):
         if set(config) - {"invalidation"} or config.get("invalidation", AFFECTED) != AFFECTED:
             raise ValueError(f"navigation accepts only invalidation={AFFECTED!r}")
-        # Seat -> (layer revision, blocked cells, land version, water version).
+        # Seat -> (layer revision, blocked cells) at the last update. The revision only
+        # saves a comparison: an unchanged layer revision implies unchanged cells.
         self.seats = {}
 
     def __deepcopy__(self, memo):
@@ -29,11 +33,6 @@ class Navigation:
         memo[id(self)] = other
         other.seats = dict(self.seats)
         return other
-
-    def version(self, owner, medium):
-        """Stands in for the layer revision in the path keys of this seat."""
-        row = self.seats.get(owner)
-        return 0 if row is None else row[2 + (medium == "water")]
 
     def update(self, w):
         """Once per step, after sight is refreshed and before any movement is planned."""
@@ -44,16 +43,26 @@ class Navigation:
             blocked = layer.forest.union(
                 cell for cell, uid in layer.solid.items() if uid not in layer.walkable)
             if old is None:
-                self.seats[owner] = layer.revision, blocked, 0, 0
+                self.seats[owner] = layer.revision, blocked
                 continue
-            _, before, land, water = old
+            before = old[1]
             tiles = {layer.rows[y][x] for x, y in before - blocked}
-            land += not tiles.isdisjoint((SYMBOL["land"], "="))
-            water += not tiles.isdisjoint((SYMBOL["water"], "="))
-            self.seats[owner] = layer.revision, blocked, land, water
+            media = {medium for medium, symbol in SYMBOL.items() if not tiles.isdisjoint((symbol, "="))}
+            self.seats[owner] = layer.revision, blocked
+            if media:
+                self._reopen(w, owner, media)
             added = blocked - before
             if added:
                 self._discard(w, owner, layer, added)
+
+    @staticmethod
+    def _reopen(w, owner, media):
+        # No counter remains, so histories that end alike have equal checksums. An empty
+        # goal also ends a cached "unreachable" result, which has no path to clear.
+        for u in w.units.values():
+            if u.owner == owner and u.path_goal and w.spec(u).medium in media:
+                u.path.clear()
+                u.path_goal = ()
 
     @staticmethod
     def _discard(w, owner, layer, added):
@@ -78,5 +87,9 @@ class Navigation:
                 u.path_goal = ()
 
     def state(self):
-        return {"seats": [[owner, revision, land, water]
-                          for owner, (revision, _, land, water) in sorted(self.seats.items())]}
+        """Everything that decides the next update, apart from the world's own state.
+
+        The layer revision is left out: with equal cells it cannot change any result.
+        """
+        return {"known_blocked": [[owner, sorted(blocked)]
+                                  for owner, (_, blocked) in sorted(self.seats.items())]}

@@ -407,7 +407,7 @@ def _board_transport(w, u, host, moves):
         travel(w, u, nearest_pt, 0., moves)
         return
 
-    version = w.route_version(u.owner, "land")
+    version = w.route_version(u.owner)
     if u.path and len(u.path_goal) == 4 and u.path_goal[2] == 0. and u.path_goal[3] == version:
         gx, gy = u.path_goal[0], u.path_goal[1]
         gcell = (floor(gx), floor(gy))
