@@ -44,6 +44,7 @@ python -E -S -B -m sim.viewer scenario sim/examples/shore.json --output data/vie
 | 构建可选 Rust 后端 | [编译与接口](sim/native/abi.md) · [Python 绑定](sim/native/binding.md) |
 | 导出可重放核验的学习证据 | [证据与拒绝原因](docs/rl-training-eligibility.md) |
 | 区分长局的真实终局、未决、超时和脚本错误 | [常规陆图长窗口诊断](docs/host-long-window-diagnostics.md) |
+| 了解决定版数据的解析库、版本支持和导入建议 | [Genieutils 源码核对](docs/genieutils-research.md) |
 | 回归测试和离线打包 | [发布检查与 Python 安装包](docs/verification.md) · [版本与子模块](docs/package.md) |
 
 ## 适用范围
