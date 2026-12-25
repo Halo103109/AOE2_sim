@@ -7,6 +7,8 @@ cargo test  --manifest-path sim/native/Cargo.toml
 cargo build --manifest-path sim/native/Cargo.toml --release
 ```
 
+The optional `aoes_ai_*` entry points are versioned separately, see [ai.md](ai.md).
+
 The library is optional. The static mod and the Python simulator do not need it.
 
 The `aoes_research_*` symbols are a separate extension with its own version number, described in [`research.md`](research.md). ABI v1 below is unchanged by it.

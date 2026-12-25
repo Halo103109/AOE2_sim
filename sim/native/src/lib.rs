@@ -22,6 +22,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ai;
 pub mod combat;
 pub mod command;
 pub mod economy;

@@ -1,6 +1,6 @@
 # 原生内核 Python 绑定（C ABI v1）
 
-[实现](__init__.py) · [测试](../tests/test_native_binding.py) · [模拟器](../README.md)
+[实现](__init__.py) · [测试](../tests/test_native_binding.py) · [模拟器](../README.md) · [原生 AI 决策](ai.md)
 
 命令校验、排序、资源预约和回执由单独启用的 [Rust 命令执行](command.md) 处理，本页的 `use_native` 不会打开它。
 
