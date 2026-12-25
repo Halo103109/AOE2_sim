@@ -8,6 +8,10 @@ import {build} from 'esbuild'
 const python=process.env.PYTHON||(process.platform==='win32'?'python':'python3')
 const kernel=JSON.parse(execFileSync(python,['-B','-X','utf8','-m','sim.tests.studio_combat'],
   {cwd:new URL('../..',import.meta.url),encoding:'utf8',maxBuffer:2**26}))
+// Short real fights: frames of the referee view beside the events and hit points of the engine.
+const shots=(args=[],input)=>JSON.parse(execFileSync(python,['-B','-X','utf8','-m','sim.tests.studio_shots',...args],
+  {cwd:new URL('../..',import.meta.url),encoding:'utf8',maxBuffer:2**26,input}))
+const fights=shots()
 async function load(entry){
   const out=await build({bundle:true,entryPoints:[entry],format:'cjs',platform:'node',write:false,jsx:'automatic',
     external:['react','react-dom'],define:{'process.env.NODE_ENV':'"production"'}})
@@ -97,4 +101,115 @@ test('panel describes blast, burst and elevation as configured',()=>{
   for(const part of ['圆形 · 1.5 格','全额半径|0.4 格','线性 · ×1 → ×0.2','波及本席与盟友','高打低 ×1.15'])assert.ok(blast.includes(part),part+' in '+blast)
   const burst=panel(kernel.books.bursts,'archer')
   for(const part of ['3 段 · 不中断','固定 14 点','synthetic demo','各段单发'])assert.ok(burst.includes(part),part+' in '+burst)
+})
+
+const field=name=>{
+  const f=fights[name],types=new Map(f.units.map(u=>[u.kind,u]))
+  const marks=(frame,{cursor=null,editing=false,selection=[f.attacker]}={})=>m.marks(frame,types,selection,cursor,editing)
+  const me=frame=>frame.units.find(u=>u.owner+':'+u.id===f.attacker)
+  const spec=frame=>m.effective(types.get(me(frame).kind),me(frame),frame)
+  const html=(frame,props={})=>panel({units:f.units,combat:f.combat},me(frame).kind,{editing:false,unit:me(frame),frame,...props})
+  return {...f,types,marks,me,spec,html,frames:f.steps.map(s=>s.frame)}
+}
+const states=list=>list.map(x=>x.state)
+test('panel follows the weapon that research really gave the seat',()=>{
+  const f=field('researched'),stats=[{owner:'1',techs:['powder']}]
+  assert.equal(f.types.get('gun').weapon.missile,null)
+  const live=f.html({...f.frames[0],stats})
+  for(const part of ['弹速|3 格/秒','由 powder 启用| 基础 无','弹道|落地，只在落点结算','机制配置 · 本兵种条目'])assert.ok(live.includes(part),part+' in '+live)
+  assert.ok(!live.includes('按目标是否离开落点判定')&&!live.includes('出手即结算'),live)
+  const base=field('instant').html(field('instant').frames[0])
+  assert.ok(base.includes('投射物|无，出手即结算')&&!base.includes('落地，只在落点结算'),base)
+  const beam=field('disarmed'),none=beam.html({...beam.frames[0],stats:[{owner:'1',techs:['beam']}]})
+  assert.ok(none.includes('无，出手即结算| 基础 8 格/秒 · beam')&&!none.includes('弹道|'),none)
+  assert.ok(field('default').html(field('default').frames[0]).includes('机制配置 · 默认条目'))
+})
+test('a recording with the new speed but no weapon says unknown',()=>{
+  const f=field('researched'),text=f.html({...f.frames[0],defs:{1:{gun:{projectile:3}}}})
+  assert.ok(text.includes('弹道|未知')&&!text.includes('按目标是否离开落点判定'),text)
+})
+test('chasing, backing off or out of reach is never drawn as a shot',()=>{
+  for(const [name,words] of [['pursuit','追赶目标，当前不开火'],['retreat','目标过近，当前不开火'],['fixed','目标在射程外，当前不开火']]){
+    const f=field(name)
+    for(const {frame,fires,gap} of f.steps){
+      assert.equal(fires,false)
+      assert.ok(f.me(frame).aimPoint)
+      assert.deepEqual(f.marks(frame),[],name)
+      const text=f.html(frame)
+      for(const part of ['当前状态|'+words,'飞行中|无'])assert.ok(text.includes(part),part+' in '+text)
+      const [x,y]=f.me(frame).aimPoint,[a,b]=f.me(frame).pos
+      assert.ok(Math.abs(m.separation(f.spec(frame),f.types.get('dummy'),[x-a,y-b])-gap)<1e-4)
+    }
+  }
+})
+test('a cursor preview stays a preview, with or without a target',()=>{
+  const f=field('pursuit'),frame=f.frames[0],[only,...rest]=f.marks(frame,{cursor:[5,10]})
+  assert.deepEqual([only.state,only.at,rest.length],['preview',[5,10],0])
+  assert.notDeepEqual(only.at,f.me(frame).aimPoint)
+  assert.deepEqual(states(f.marks(frame,{editing:true})),['preview'])
+  assert.deepEqual(f.marks(frame,{cursor:[5,10],selection:[]}),[])
+  // A foreign contact has no range, so nothing about it is previewed.
+  assert.deepEqual(m.marks({...frame,units:[{id:'c1',owner:'1',kind:'chaser',pos:[4,10],hp:9}]},f.types,['1:c1'],[5,10],false),[])
+})
+test('a shot in the air lands at its own scattered aim, not at the target',()=>{
+  const f=field('dud')
+  const launch=f.steps.flatMap(s=>s.events).find(e=>e.event==='launch'),flying=f.frames.filter(v=>v.flights.length)
+  assert.ok(flying.length>1)
+  for(const frame of flying){
+    const [mark,...rest]=f.marks(frame)
+    assert.deepEqual([mark.state,mark.at,mark.from,mark.radius,rest.length],['landing',launch.aim,launch.origin,1,0])
+    assert.ok(Math.hypot(mark.at[0]-f.me(frame).aimPoint[0],mark.at[1]-f.me(frame).aimPoint[1])>1)
+    assert.deepEqual(f.marks(frame,{selection:[]}),[])
+    const text=f.html(frame),spot='['+launch.aim.map(n=>m.round(+n.toFixed(2))).join(', ')+']'
+    assert.ok(text.includes('落点 · 飞行中|'+spot),spot+' in '+text)
+    assert.ok(!f.html(frame,{seatView:true}).includes('实际射击'))
+  }
+  assert.match(field('default').marks(field('default').frames[1])[0].label,/弹道终点/)
+})
+test('only a real explosion gets a blast ring, and lost hit points agree',()=>{
+  for(const [name,state,hurt] of [['dud','dud',0],['legacy_dud','dud',0],['empty','blast',0],['stray','blast',1],
+    ['researched','blast',1],['instant','blast',1],['legacy','blast',2],['melee','blast',2]]){
+    const f=field(name),landed=f.steps.filter(s=>s.frame.impacts?.length)
+    assert.equal(landed.length,1,name)
+    const [{frame,lost}]=landed,[mark]=f.marks(frame)
+    assert.deepEqual([mark.state,mark.radius,Object.keys(lost).length],[state,state==='dud'?0:1,hurt],name)
+    assert.deepEqual(mark.at,frame.impacts[0].point)
+    assert.ok(f.html(frame).includes(state==='dud'?'未爆|[':'爆炸 1 · '),name)
+    // Everyone's explosions are visible, but only the selected unit's are named.
+    assert.deepEqual(f.marks(frame,{selection:[]}).map(x=>[x.state,x.chosen]),[[state,false]])
+  }
+})
+test('older recordings: hits exploded, a miss stays undecided',()=>{
+  const old=(result,radius=1)=>m.marks({tick:1,units:[],stats:[],nodes:[],impacts:[{point:[5,5],owner:1,result,radius}],
+    flights:[{pos:[1,1],aim:[2,2],owner:1}]},new Map(),['1:u1'],null,false).map(x=>[x.state,x.radius])
+  assert.deepEqual([old('hit'),old('indirect'),old('miss'),old('hit',0)],[[['blast',1]],[['blast',1]],[['unsure',0]],[]])
+})
+test('preview around bodies obeys the engine range in every direction',()=>{
+  const types=new Map(fights.dud.units.map(u=>[u.kind,u])),rows=[],free=[]
+  for(const kind of ['fort','post','shy','chaser'])for(let i=0;i<72;i++)for(const far of [0,.4,1.05,2.6,3.1,4.5,7,30]){
+    const u=types.get(kind),angle=i*Math.PI/36+(i%2)*1e-3,from=[10,10]
+    const cursor=[from[0]+far*Math.cos(angle),from[1]+far*Math.sin(angle)]
+    const aim=m.previewAim(u,from,cursor,1)
+    rows.push([kind,...from,aim[0]-from[0],aim[1]-from[1]]);free.push([cursor,aim,from])
+  }
+  const verdicts=shots(['--aims'],JSON.stringify(rows)),raw=shots(['--aims'],JSON.stringify(rows.map((r,i)=>
+    [r[0],...free[i][2],free[i][0][0]-10,free[i][0][1]-10])))
+  let kept=0,pushed=0,pulled=0
+  verdicts.forEach((v,i)=>{
+    const u=types.get(rows[i][0]),[cursor,aim]=free[i],label=JSON.stringify(rows[i])
+    assert.ok(v.fires,label+' gap '+v.gap)
+    near(m.separation(u,undefined,rows[i].slice(3)),v.gap,label)
+    if(raw[i].fires){kept++;assert.deepEqual(aim,cursor,label)}
+    else if(raw[i].gap<u.minimum){pushed++;near(v.gap,u.minimum,label)}
+    else{pulled++;near(v.gap,u.reach,label)}
+  })
+  assert.ok(kept>300&&pushed>300&&pulled>300,[kept,pushed,pulled].join())
+})
+test('the reviewed 6 x 2 case moves out to the real minimum',()=>{
+  const fort=fights.dud.units.find(u=>u.kind==='fort')
+  assert.deepEqual(m.previewAim(fort,[10,10],[13.1,10],1),[15,10])
+  assert.deepEqual(m.previewAim(fort,[10,10],[10,11.1],1),[10,13])
+  assert.deepEqual(m.previewAim(fort,[10,10],[10,13.5],1),[10,13.5])
+  assert.deepEqual(m.previewAim(fort,[10,10],[30,10],1),[20,10])
+  assert.deepEqual(m.previewAim(fort,[10,10],null,-1),[0,10])
 })

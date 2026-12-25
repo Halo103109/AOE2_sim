@@ -9,8 +9,10 @@ the caller's view already shows as its own units, so a single seat learns nothin
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict
 
+from ..battlefield import _direct_hit
 from ..civilizations import affected
 from ..systems import Systems
 
@@ -54,15 +56,22 @@ def _volley(cfg):
 
 
 def _weapon(spec, systems):
-    """Module settings the engine consults when this kind fires. None: module or entry absent."""
+    """Module settings the engine consults when this kind fires. None: module or entry absent.
+
+    Like ``combat.shoot``, this depends on ``spec.projectile``: research can turn a weapon that
+    hits at once into a missile. Pass the seat's own spec to describe a running game.
+    """
     field = systems and systems.battlefield
     flying = systems and systems.projectiles and spec.projectile
     missile = systems.projectiles.weapon(spec.name) if flying else None
+    if missile:
+        entry = "weapon" if spec.name in systems.projectiles.weapons else "default"
+        missile = dict(asdict(missile), source=entry)
     volley = systems and systems.volley and systems.volley.weapons.get(spec.name)
     burst = systems and systems.bursts and systems.bursts.weapons.get(spec.name)
     blast = field.weapons.get(spec.name) if field else None
     return dict(blast=dict(asdict(blast), target_groups=list(blast.target_groups)) if blast else None,
-                missile=asdict(missile) if missile else None,
+                missile=missile or None,
                 volley=_volley(volley) if volley else None, burst=_burst(burst) if burst else None)
 
 
@@ -110,7 +119,11 @@ def describe(rules, settings):
 
 
 def effective(world, units):
-    """``{seat: {kind: changed attributes}}`` for the own units among these view rows."""
+    """``{seat: {kind: changed attributes}}`` for the own units among these view rows.
+
+    ``weapon`` is added when research gave the kind a projectile or took it away, because the
+    engine then resolves its shots by other rules than the catalog states.
+    """
     result = {}
     for item in units:
         if "maxHp" not in item:
@@ -118,7 +131,10 @@ def effective(world, units):
         seat, kind = item["owner"], item["kind"]
         kinds = result.setdefault(seat, {})
         if kind not in kinds:
-            kinds[kind] = changes(world.rules.types[kind], world.players[int(seat)].types[kind])
+            base, spec = world.rules.types[kind], world.players[int(seat)].types[kind]
+            kinds[kind] = row = changes(base, spec)
+            if bool(base.projectile) != bool(spec.projectile):
+                row["weapon"] = _weapon(spec, world.systems)
     return {seat: rows for seat, kinds in result.items() if (rows := {k: v for k, v in kinds.items() if v})}
 
 
@@ -137,3 +153,46 @@ def auras(world):
         if diff := changes(world.players[u.owner].types[u.kind], spec):
             out[u.owner, u.id] = diff
     return out
+
+
+@contextmanager
+def explosions(world):
+    """Collect what area weapons really did during one ``World.step``, for the referee only.
+
+    The engine asks ``Battlefield.splash`` once per arriving shot, moving missile or not. This
+    listens to those calls while the step runs and changes neither arguments nor results. The
+    yielded list ends up with one row per arrival: ``Projectiles.impacts`` of the tick, extended
+    for area weapons by ``source``, ``kind`` and ``exploded``, then all other area shots.
+    ``exploded`` is False when a miss set nothing off (``on_miss: none``).
+    """
+    rows, field = [], world.battlefield
+    missiles = world.systems.projectiles if world.systems is not None else None
+    if field is None or not field.weapons:
+        yield rows
+        if missiles:
+            rows.extend(map(dict, missiles.impacts))
+        return
+    original, details, others = field.splash, {}, []
+
+    def splash(w, shot, **options):
+        extras = original(w, shot, **options)
+        weapon = field.weapons.get(shot.kind)
+        if weapon:
+            row = dict(source=f"u{shot.source}", kind=shot.kind,
+                       exploded=shot.damage > 0 or weapon.on_miss == "splash")
+            if "position" in options:  # Projectiles._impact records this arrival right after.
+                details[len(missiles.impacts)] = row
+            else:
+                result = "hit" if _direct_hit(w, shot) else "indirect" if extras else "miss"
+                others.append(dict(point=shot.aim, owner=shot.owner, result=result,
+                                   radius=weapon.radius, **row))
+        return extras
+
+    field.splash = splash
+    try:
+        yield rows
+    finally:
+        del field.splash
+    if missiles:
+        rows.extend(dict(hit, **details.get(i, {})) for i, hit in enumerate(missiles.impacts))
+    rows.extend(others)

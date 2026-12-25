@@ -1,6 +1,6 @@
 import React,{useState} from 'react'
 import {ages,Catalog,Fighter,Frame,Meta,Seat,Soldier} from './model'
-import {canTarget,className,effective,falloff,fieldNames,round,scope,segment,sources,strike,Strike,target,Values} from './combat'
+import {canTarget,className,effective,engagement,falloff,fieldNames,marks,round,scope,segment,sources,strike,Strike,target,Values} from './combat'
 import {Pick} from './forms'
 
 type Props={spec:Soldier;unit?:Fighter;frame:Frame;types:Map<string,Soldier>;catalog:Catalog;seat:Seat
@@ -19,10 +19,13 @@ const row=(label:React.ReactNode,value:React.ReactNode,title?:string)=>
 export function CombatPanel(p:Props){
   const {spec:base,unit,types,catalog,frame}=p,info=catalog.combat
   const [open,setOpen]=useState(true)
-  const known=scope(unit,frame,p.editing),spec=effective(base,unit,frame),weapon=base.weapon
+  const known=scope(unit,frame,p.editing),spec=effective(base,unit,frame),weapon=spec.weapon
   const stats=known==='live'?frame.stats.find(s=>s.owner===unit!.owner):undefined
   const applied=sources(base.kind,p.seat,stats,catalog,ages)
   const {blast,missile,volley,burst}=weapon
+  // Research can turn a hit at once into a missile. A recording must then also say which kind.
+  const switched=(spec.projectile>0)!==(base.projectile>0),unrecorded=switched&&!frame.defs?.[unit!.owner]?.[base.kind]?.weapon
+  const givers=applied.filter(s=>s.fields.includes('projectile')).map(s=>s.name).join('、')
   const sure=!!(missile?.accuracy_tech&&stats?.techs.includes(missile.accuracy_tech))
   const leads=!!missile&&(missile.lead||!!missile.lead_tech&&!!stats?.techs.includes(missile.lead_tech))
   const tech=(key:string)=>catalog.techs.find(t=>t.kind===key)?.label||key
@@ -66,17 +69,19 @@ export function CombatPanel(p:Props){
         {volley.weights&&row('驻军计点',Object.entries(volley.weights).map(([k,n])=>target(k,types)+' '+n).join('、')||'均不计')}</>
       :<>{row('每次发射',val('shots',' 发'))}{spec.garrison>0&&row('驻军加成','每 2 名 +1 发')}</>}
       {spec.projectile>0?<>
+        {switched&&row('投射物',<>{givers?'由 '+givers+' 启用':'本局启用'}<em> 基础 无</em></>)}
         {row('弹速',val('projectile',' 格/秒'))}
         {row('命中率',sure?<>100%<em> {tech(missile!.accuracy_tech)}</em></>:val('accuracy','%',100))}
-        {missile?<>
+        {unrecorded?row('弹道','未知','此回放只记录了弹速变化'):missile?<>
           {row('弹道',modes[missile.mode])}
+          {missile.source&&row('弹道来源',missile.source==='weapon'?'机制配置 · 本兵种条目':'机制配置 · 默认条目')}
           {row('弹体半径',round(missile.radius)+' 格')}
           {row('误差散布',round(missile.spread)+' 格')}
           {row('误中伤害',factorText(missile.incidental))}
           {missile.extension>0&&row('越过目标',round(missile.extension)+' 格')}
           {row('预判移动',leads?'是':missile.lead_tech?'需 '+tech(missile.lead_tech):'否')}
         </>:row('弹道','按目标是否离开落点判定','当前机制未配置移动弹体')}
-      </>:row('投射物','无，出手即结算')}
+      </>:row('投射物',<>无，出手即结算{switched&&<em> 基础 {round(base.projectile)} 格/秒{givers&&' · '+givers}</em>}</>)}
       <h4>范围伤害</h4>
       {blast?<div data-testid="blast">
         {row('形状与半径','圆形 · '+round(blast.radius)+' 格')}
@@ -91,6 +96,7 @@ export function CombatPanel(p:Props){
         <small>直接命中的目标只受一次全额伤害。</small>
       </div>:<p>当前机制未配置范围伤害，只伤害命中的目标。</p>}
     </>}
+    {known==='live'&&!p.seatView&&!!spec.attack&&<Shots unit={unit!} spec={spec} frame={frame} types={types}/>}
     <h4>文明与科技修正</h4>
     {known==='live'?applied.length?applied.map((s,i)=><React.Fragment key={i}>{row(s.name,s.text)}</React.Fragment>):<p>没有影响此单位的修正</p>
       :<p>{known==='base'?'开局后显示':'未知'}</p>}
@@ -106,6 +112,22 @@ export function CombatPanel(p:Props){
   </details>
 }
 const factorText=(n:number)=>'×'+round(n)
+/** What this unit has really fired, apart from what it is aiming at. Referee view only. */
+function Shots({unit,spec,frame,types}:{unit:Fighter;spec:Soldier;frame:Frame;types:Map<string,Soldier>}){
+  const mine=marks(frame,types,[unit.owner+':'+unit.id],null,false).filter(m=>m.chosen)
+  const spot=(p:Fighter['pos'])=>'['+p.map(n=>round(+n.toFixed(2))).join(', ')+']'
+  const state=engagement(unit,spec,types)
+  const flying=mine.filter(m=>m.state==='landing'),landed=mine.filter(m=>m.state!=='landing')
+  return <div data-testid="shots">
+    <h4>实际射击</h4>
+    {row('当前状态',state||'没有目标')}
+    {state&&row('目标位置',spot(unit.aimPoint!),'目标当前所在的中心，不是落点')}
+    {flying.length?flying.slice(0,4).map((m,i)=><React.Fragment key={i}>{row(m.label,spot(m.at),'弹丸自身的终点，已含散布和预判')}</React.Fragment>)
+      :row('飞行中','无')}
+    {flying.length>4&&<small>另有 {flying.length-4} 发在飞行中。</small>}
+    {landed.slice(0,4).map((m,i)=><React.Fragment key={i}>{row(m.label,spot(m.at),'本拍由内核结算')}</React.Fragment>)}
+  </div>
+}
 
 function Versus({spec,unit,frame,types,catalog,seatView}:Props){
   const [picked,pick]=useState('')

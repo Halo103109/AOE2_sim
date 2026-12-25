@@ -105,7 +105,32 @@ try{
   await has('穿刺攻击 4 点 基础 3','射程 6 格 基础 5','箭羽 射程 +1，攻击 +1','目标按当局实际护甲计算')
   assert.equal(await p.getByLabel('伤害计算目标').inputValue(),'')
   near(await drawn('所选单位攻击范围'),2*(6+.25),'researched range ring')
-  near(await drawn('范围伤害圈'),2*1.8,'blast at the real aim')
+  // The target alone draws no blast. Step until a shot is in the air, then until it lands.
+  const mine=x=>String(x.owner)==='1'&&x.source===own.id
+  const until=async(label,test)=>{
+    for(let i=0;i<80&&!test();i++){
+      const tick=msg.frame.tick
+      await p.getByTitle('单步 · 物理拍').click()
+      await wait(()=>msg?.frame?.tick>tick)
+    }
+    assert.ok(test(),label)
+    await p.mouse.move(5,5)
+  }
+  const quiet=()=>!msg.frame.flights.some(mine)&&!(msg.frame.impacts||[]).some(mine)
+  await until('a pause between shots',()=>quiet()&&msg.frame.units.find(u=>u.id===own.id&&u.owner==='1').aimPoint)
+  await has('当前状态 目标在射程内','飞行中 无')
+  assert.equal(await drawn('范围伤害圈'),0,'no blast at the target without a shot')
+  const c=await at([own.pos[0]+3,own.pos[1]])
+  await p.mouse.move(c.x,c.y)
+  await shot('combat-preview')
+  await until('a shot in the air',()=>msg.frame.flights.some(mine))
+  const flight=msg.frame.flights.find(mine)
+  await has('落点 · 飞行中 ['+flight.aim.map(n=>String(+n.toFixed(2))).join(', ')+']')
+  near(await drawn('范围伤害圈'),2*1.8,'ring at the landing point')
+  await shot('combat-flight')
+  await until('the shot landed',()=>(msg.frame.impacts||[]).some(mine))
+  assert.equal(msg.frame.impacts.find(mine).exploded,true)
+  await has('爆炸 1.8 · ')
   await shot('combat-live')
   await click(tower.pos)
   near(await drawn('所选单位攻击范围'),2+2*8,'tower range runs from its walls')
@@ -149,6 +174,32 @@ try{
     await has('穿刺攻击 4 点 基础 3',old?'此回放未记录':'箭羽 射程 +1，攻击 +1')
   }
   await shot('combat-legacy')
+
+  // This stand-in has no weapon that stays silent on a miss, so its recording is edited here:
+  // the same arrival once as an explosion and once as a dud. Kernel duds: tests/combat.test.mjs.
+  await p.unroute('**/api/replays/*')
+  let exploded=true
+  await p.route('**/api/replays/*',async route=>{
+    const response=await route.fetch(),data=await response.json()
+    for(const f of data.frames){
+      f.flights=[]
+      f.impacts=[{point:[26,18],owner:1,source:own.id,kind:'elite_skirmisher',radius:1.8,result:'miss',exploded}]
+    }
+    return route.fulfill({response,json:data})
+  })
+  for(exploded of [true,false]){
+    await p.getByRole('button',{name:'回放库',exact:true}).click()
+    await p.locator('.replayList button').first().click()
+    await p.getByRole('button',{name:'载入配置',exact:true}).waitFor()
+    await p.getByLabel('时间轴').press('End')
+    await click(own.pos)
+    await has(exploded?'爆炸 1.8 · 未波及':'未爆 [26, 18]')
+    await shot('combat-'+(exploded?'explosion':'dud'))
+    await click([36,24])   // without a selection there is no label to measure
+    const width=await drawn('范围伤害圈')
+    if(exploded)near(width,2*1.8,'explosion')
+    else assert.ok(width>0&&width<1.6,'a dud has a marker and no ring: '+width)
+  }
   assert.deepEqual(errors,[])
   console.log('OK · panel, counters, rings, blast, seat view, replay · public stand-in')
 }catch(e){

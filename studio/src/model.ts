@@ -44,11 +44,14 @@ export type Stats = {
 export type Frame = {
   tick: number; units: Fighter[]; stats: Stats[]
   nodes: {pos: Point; kind:string; amount:number}[]; forest?: Point[]
-  flights?: {pos:Point; aim:Point; owner: string; estimated?:boolean}[]
+  // aim is where the shot itself ends. source, kind and start are missing in older recordings.
+  flights?: {pos:Point; aim:Point; owner:string|number; mode?:string; estimated?:boolean
+    source?:string; kind?:string; start?:Point}[]
   arrivals?: {pos:Point;owner:string}[]
-  impacts?: {point:Point;owner:number;result:string;radius:number}[]
+  // exploded is recorded for area weapons. Older recordings only have result and radius.
+  impacts?: {point:Point;owner:number;result:string;radius:number;source?:string;kind?:string;exploded?:boolean}[]
   // Changed attributes per seat and unit kind. Missing in recordings made before this field.
-  defs?: Record<string,Record<string,Partial<Values>>>
+  defs?: Record<string,Record<string,Partial<Values>&{weapon?:Weapon}>>
 }
 export type Outcome = {status: 'draw'|'win'|'timeout'; winners: number[]}
 export type Status = {tick:number; speed:number; running:boolean; result:Outcome|null; error:string; edits:number}

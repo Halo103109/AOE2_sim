@@ -3,7 +3,7 @@ import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer
 import {drawUnit,inkBounds} from './art/units'
 import {drawResource,drawTerrain} from './art/terrain'
 import {Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
-import {Blast, effective, extent, falloff, previewAim, round, striking} from './combat'
+import {Blast, effective, engagement, extent, falloff, Mark, marks, round} from './combat'
 
 type Props = {
   rows:string[]; seed:number; colors:Record<string,string>; types:Map<string,Soldier>
@@ -47,13 +47,37 @@ function tag(ctx:CanvasRenderingContext2D,text:string,x:number,y:number){
   ctx.lineWidth=3;ctx.strokeStyle='#0d191fe0';ctx.strokeText(text,x,y);ctx.fillStyle='#fff3d2';ctx.fillText(text,x,y)
 }
 /** Shade follows the damage scale: full inside the inner radius, then the configured falloff. */
-function drawBlast(ctx:CanvasRenderingContext2D,[x,y]:Point,w:Blast,t:number,real:boolean){
-  const shade=ctx.createRadialGradient(x,y,0,x,y,w.radius*t),peak=Math.max(w.scale,1e-9)
-  for(let i=0;i<=8;i++)shade.addColorStop(i/8,'rgba(255,122,72,'+(.42*falloff(w,w.radius*i/8)/peak).toFixed(3)+')')
-  ctx.save();ctx.beginPath();ctx.arc(x,y,w.radius*t,0,Math.PI*2);ctx.fillStyle=shade;ctx.fill()
-  ctx.strokeStyle='#ff9a63';ctx.lineWidth=1.5;ctx.setLineDash(real?[]:[4,4]);ctx.stroke()
-  if(w.inner_radius>0){ctx.beginPath();ctx.arc(x,y,w.inner_radius*t,0,Math.PI*2);ctx.setLineDash([2,3]);ctx.stroke()}
+function drawBlast(ctx:CanvasRenderingContext2D,[x,y]:Point,radius:number,w:Blast|null,t:number,real:boolean){
+  ctx.save();ctx.beginPath();ctx.arc(x,y,radius*t,0,Math.PI*2)
+  if(w){
+    const shade=ctx.createRadialGradient(x,y,0,x,y,radius*t),peak=Math.max(w.scale,1e-9)
+    for(let i=0;i<=8;i++)shade.addColorStop(i/8,'rgba(255,122,72,'+((real?.5:.22)*falloff(w,w.radius*i/8)/peak).toFixed(3)+')')
+    ctx.fillStyle=shade
+  }else ctx.fillStyle='#ff7a4830'
+  ctx.fill();ctx.strokeStyle='#ff9a63';ctx.lineWidth=1.5;ctx.setLineDash(real?[]:[4,4]);ctx.stroke()
+  if(w&&w.inner_radius>0){ctx.beginPath();ctx.arc(x,y,w.inner_radius*t,0,Math.PI*2);ctx.setLineDash([2,3]);ctx.stroke()}
   ctx.restore()
+}
+function cross(ctx:CanvasRenderingContext2D,[x,y]:Point,r:number,color:string){
+  ctx.beginPath();ctx.moveTo(x-r,y-r);ctx.lineTo(x+r,y+r);ctx.moveTo(x+r,y-r);ctx.lineTo(x-r,y+r)
+  ctx.setLineDash([]);ctx.strokeStyle=color;ctx.lineWidth=1.8;ctx.stroke()
+}
+/** Filled and solid means resolved by the engine. A cross without a ring means nothing exploded. */
+function drawMark(ctx:CanvasRenderingContext2D,m:Mark,at:(p:Point)=>Point,t:number,area:boolean){
+  const p=at(m.at)
+  if(m.state==='landing'){
+    ctx.save();ctx.strokeStyle='#f8e89c'
+    if(m.from){ctx.beginPath();ctx.moveTo(...at(m.from));ctx.lineTo(...p);ctx.lineWidth=1.2;ctx.stroke()}
+    cross(ctx,p,4,'#f8e89c')
+    if(area&&m.radius){ctx.beginPath();ctx.arc(...p,m.radius*t,0,Math.PI*2);ctx.setLineDash([2,5]);ctx.lineWidth=1.3;ctx.stroke()}
+    ctx.restore()
+  }else if(!area)return
+  else if(m.state==='preview'||m.state==='blast')drawBlast(ctx,p,m.radius,m.blast,t,m.state==='blast')
+  else{
+    ctx.save();cross(ctx,p,5,m.state==='dud'?'#b9c7cf':'#8fa0aa')
+    if(m.state==='dud'){ctx.beginPath();ctx.arc(...p,8,0,Math.PI*2);ctx.lineWidth=1.2;ctx.stroke()}
+    ctx.restore()
+  }
 }
 function preview(props:Props,p:Point|null,d:Drag|null){
   let pieces:Piece[]=[],keys:string[]=[]
@@ -190,7 +214,7 @@ export function Board(props:Props){
         ctx.drawImage(hide,0,0,w,h)
       }
       const now=performance.now(), anim=props.playing?clamp((now-last.current.since)*props.hz*(props.speed||64)/1000,0,1):1
-      const positions=new Map<string,Point>(),areas:(()=>void)[]=[]
+      const positions=new Map<string,Point>()
       for(const u of frame.units){
         const name=uid(u),before=last.current.from.get(name)
         const p=before?before.pos.map((v,i)=>v+(u.pos[i]-v)*anim) as Point:u.pos
@@ -198,41 +222,30 @@ export function Board(props:Props){
         positions.set(name,[x,y])
         const target = u.aimPoint || u.destination
         if(target&&selected.has(name)){
-          ctx.save();ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(...at(target))
+          const [a,b]=at(target)
+          ctx.save();ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(a,b)
           ctx.strokeStyle=u.aimPoint?'#ffe7a4':'#d4eaf5';ctx.setLineDash([5,4]);ctx.lineWidth=1.4
-          ctx.stroke();ctx.beginPath();ctx.arc(...at(target),4,0,Math.PI*2);ctx.fillStyle=ctx.strokeStyle;ctx.fill()
+          ctx.stroke();ctx.beginPath()
+          // An open box around the current target. Only shots get a landing point.
+          if(u.aimPoint){ctx.setLineDash([]);ctx.strokeRect(a-7,b-7,14,14)}
+          else{ctx.arc(a,b,4,0,Math.PI*2);ctx.fillStyle=ctx.strokeStyle;ctx.fill()}
+          const type=props.types.get(u.kind),text=type&&selected.size===1?engagement(u,effective(type,u,frame),props.types):''
+          if(text)tag(ctx,text,a,b+21)
           ctx.restore()
         }
         // Contacts carry no range, so a seat never sees rings for foreign units.
-        const base=(selected.has(name)&&(rings||area)||reach&&u.size)&&u.range?props.types.get(u.kind):undefined
+        const base=(selected.has(name)&&rings||reach&&u.size)&&u.range?props.types.get(u.kind):undefined
         if(!base)continue
         const spec=effective(base,u,frame),alone=selected.size===1&&selected.has(name)
-        if(selected.has(name)&&rings||reach&&u.size){
-          ctx.save();outline(ctx,[x,y],spec,spec.reach,t)
-          ctx.fillStyle=props.colors[u.owner]+'19';ctx.fill();ctx.strokeStyle=props.colors[u.owner]
-          ctx.setLineDash([6,4]);ctx.lineWidth=1.4;ctx.stroke()
-          if(spec.minimum>0){outline(ctx,[x,y],spec,spec.minimum,t);ctx.setLineDash([2,4]);ctx.stroke()}
-          const {half,corner}=extent(spec,spec.reach)
-          if(alone)tag(ctx,'射程 '+round(spec.reach),x,y+(half[1]+corner)*t+13)
-          ctx.restore()
-        }
-        const blast=spec.weapon.blast
-        if(blast&&area&&selected.has(name)){
-          const real=striking(u)
-          // Without a target, one selected unit previews its blast under the cursor.
-          if(real||alone){
-            const center=real?u.aimPoint!:previewAim(spec,u.pos,cursor.current,Number(u.owner)%2?1:-1)
-            areas.push(()=>{
-              drawBlast(ctx,at(center),blast,t,real)
-              if(alone)tag(ctx,(real?'范围 ':'范围预览 ')+round(blast.radius),at(center)[0],at(center)[1]-blast.radius*t-5)
-            })
-          }
-        }
+        ctx.save();outline(ctx,[x,y],spec,spec.reach,t)
+        ctx.fillStyle=props.colors[u.owner]+'19';ctx.fill();ctx.strokeStyle=props.colors[u.owner]
+        ctx.setLineDash([6,4]);ctx.lineWidth=1.4;ctx.stroke()
+        if(spec.minimum>0){outline(ctx,[x,y],spec,spec.minimum,t);ctx.setLineDash([2,4]);ctx.stroke()}
+        const {half,corner}=extent(spec,spec.reach)
+        if(alone)tag(ctx,'射程 '+round(spec.reach),x,y+(half[1]+corner)*t+13)
+        ctx.restore()
       }
-      if(area)for(const hit of frame.impacts||[])if(hit.radius)areas.push(()=>{
-        ctx.beginPath();ctx.arc(...at(hit.point),hit.radius*t,0,Math.PI*2)
-        ctx.fillStyle='#ff7a4830';ctx.fill();ctx.strokeStyle='#ff9a63';ctx.lineWidth=1.2;ctx.stroke()
-      })
+      const shown=marks(frame,props.types,props.selection,cursor.current,props.inEditor)
       const bars: (()=>void)[]=[]
       for(const u of [...frame.units].sort((a,b)=>a.pos[1]-b.pos[1])){
         const name=uid(u),selectedHere=selected.has(name), c=props.colors[u.owner]||'#eee'
@@ -256,7 +269,13 @@ export function Board(props:Props){
           })
         }
       }
-      areas.forEach(f=>f())
+      for(const m of shown)drawMark(ctx,m,at,t,area)
+      // Name each state once: a volley would stack the same words.
+      const named=new Set<string>()
+      for(const m of shown)if(m.chosen&&selected.size===1&&(area||m.state==='landing')&&!named.has(m.label)){
+        named.add(m.label)
+        const [a,b]=at(m.at);ctx.save();tag(ctx,m.label,a,b-(area&&m.radius?m.radius*t:9)-5);ctx.restore()
+      }
       bars.forEach(f=>f())
       for(const f of frame.flights||[]){
         const [x,y]=at(f.pos),[ax,ay]=at(f.aim),l=Math.hypot(ax-x,ay-y)||1
