@@ -226,7 +226,8 @@ class Session:
             require((seat, actor) == (k, order.actor), "inconsistent engine receipt")
             # Never expose private target translations, hidden blocker type or location.
             public = "rejected" if reason in ("occupied", "no_landing") else reason
-            receipts[k].append(executed(actor, order.verb, not reason, public, row.serial))
+            receipts[k].append(executed(actor, order.verb, not reason, public,
+                                        getattr(row, "serial", None)))
         views = {k: fresh.observe(k) for k in self.seats}
         entry = dict(ticks=ticks, external=list(self.external),
                      orders={str(k): [asdict(o) for o in batch] for k, batch in batches.items()},
