@@ -16,8 +16,10 @@ with studio_standin.pinned():
     runs = dict(pace=recording("pace", 60, rules=quick_rules(), budget=12000),
                 usual=recording("pace", 60, rules=quick_rules()),
                 short=recording("pace", 60, rules=quick_rules(), rows=1500),
-                service=recording("service", 100, budget=12000))
-print(json.dumps({k: {n: run[n] for n in ("ids", "events", "replay")} for k, run in runs.items()}))`],{cwd:'..',encoding:'utf8',maxBuffer:1<<28}))
+                service=recording("service", 100, budget=12000),
+                recall=recording("recall", 60), recallThin=recording("recall", 60, budget=12000),
+                economy=recording("economy", 80, budget=12000))
+print(json.dumps({k: {n: run[n] for n in ("ids", "events", "replay", "truth")} for k, run in runs.items()}))`],{cwd:'..',encoding:'utf8',maxBuffer:1<<28}))
 const hz=2,key=(run,role)=>'1:u'+run.ids[role]
 const real=(run,kind,role)=>run.events.filter(e=>e.event===kind&&(!role||e.actor===run.ids[role])).map(e=>e.tick)
 
@@ -89,6 +91,75 @@ test('the axe follows the real pace, before and after the technology',()=>{
   const before=strokes(done-20,done),after=strokes(done+1,done+4)
   assert.ok(Math.abs(before-.45)<.01&&Math.abs(after/before-1.2)<.02,before+' '+after)
 })
+const soldiers=new Map(),said=u=>s.describe(u,undefined,soldiers)
+test('loads and orders are those of every tick, played, thinned or jumped to',()=>{
+  for(const name of ['recall','recallThin','usual','pace','service']){
+    const run=recorded[name],reel=s.wind(run.replay.actions),{frames}=run.replay,wrong=[]
+    const check=(at,frame)=>{
+      const tick=Math.floor(at+1e-9);if(!tick)return
+      for(const [role,real] of Object.entries(run.truth[tick-1])){
+        const u=frame.units.find(u=>u.id==='u'+run.ids[role])
+        if(u&&((u.carrying||0)!==real.carrying||u.order!==real.order||u.loadTick!==undefined||u.orderTick!==undefined))wrong.push([role,tick,u.carrying,real])
+      }
+    }
+    for(const speed of [1,4])for(let at=0,end=frames.at(-1).tick;at<end;){
+      at=Math.min(end,s.advance(frames,at,1000/60,hz,speed).position);check(at,still(frames,reel,at))
+    }
+    // Straight to a tick, backwards, on a reel that has seen nothing else.
+    for(let tick=frames.at(-1).tick;tick>0;tick--)check(tick,s.moment(frames[s.locate(frames,tick)],s.wind(run.replay.actions),tick,hz))
+    assert.deepEqual(wrong,[],name)
+  }
+})
+test('a called-off attack shows neither its order nor its target, a new target replaces the old one',()=>{
+  for(const run of [recorded.recall,recorded.recallThin]){
+    const reel=s.wind(run.replay.actions),at=(role,t)=>drawn(run,reel,role,t).u
+    assert.deepEqual(real(run,'fire','quitter'),[])
+    const aiming=at('quitter',8),off=at('quitter',9)
+    assert.deepEqual([aiming.act,aiming.order,aiming.aimPoint],['aim','attack',[11,4]])
+    assert.deepEqual([off.act,off.order,off.action,off.aimPoint,off.destination,off.targetKind,off.targetOwner,off.on],
+      ['idle','idle','idle',undefined,undefined,undefined,undefined,undefined])
+    assert.deepEqual(said(off),{activity:'闲置',target:'',cargo:'',order:''})
+    // The barracks until tick 9, the house from tick 10. The row's own place, not the picture's.
+    assert.deepEqual([at('turner',9).targetKind,at('turner',10).targetKind,at('turner',10).aimPoint],['barracks','house',[11,14]])
+    for(let t=1;t<=60;t++)for(const role of ['quitter','turner','chaser']){
+      const u=at(role,t),seen=run.truth[t-1][role].act
+      assert.deepEqual([u.action,u.targetKind,u.targetOwner,!!u.aimPoint,!!u.destination],
+        [seen.action,seen.targetKind,seen.targetOwner,!!seen.aimPoint,!!seen.destination],role+' '+t)
+      // A place is that of this very tick, or it says which tick it is from.
+      if(u.aimPoint&&u.aimTick===undefined)assert.ok(u.aimPoint.every((x,i)=>Math.abs(x-seen.aimPoint[i])<.001),role+' '+t)
+      if(u.aimTick!==undefined)assert.ok(u.aimTick<t)
+    }
+    assert.ok([...Array(30)].some((_,i)=>at('chaser',i+10).aimTick!==undefined))
+    for(const speed of [1,4])for(const role of ['quitter','turner'])
+      assert.equal(starts(play(run,reel,role,speed),'strike').length,real(run,'fire',role).length,role)
+  }
+})
+test('a held-up gatherer names its cause between the pictures, in the words of old recordings too',()=>{
+  for(const [name,role,why,text] of [['recallThin','stray','site','等待（无路可达资源点）'],['economy','prisoner','depot','等待（载货，无路可达存放点）'],
+    ['economy','cutter','no_depot','等待（载货，没有可用存放点）']]){
+    const run=recorded[name],reel=s.wind(run.replay.actions),end=run.replay.frames.at(-1).tick,ticks=[end-1,end-2,end-7]
+    for(const t of ticks){const {u}=drawn(run,reel,role,t);assert.deepEqual([u.act,u.why,said(u).activity],['wait',why,text],role+' '+t)}
+    // PR #91 wrote only two words. Rows are never rewritten, so the page still reads them.
+    const word=why==='no_depot'?'nodrop':'blocked',old=structuredClone(run.replay.actions)
+    for(const row of old.acts)if(row[11]===why)row[11]=word
+    for(const t of ticks)assert.equal(said(drawn(run,s.wind(old),role,t).u).activity,word==='nodrop'?'等待（没有可卸货的建筑）':'等待（没有可走的路）')
+  }
+})
+test('a recording without loads, orders and targets dates what it shows and draws no old line',()=>{
+  const {loads,orders,aims,...acts}=recorded.recall.replay.actions,run={...recorded.recall,replay:{...recorded.recall.replay,actions:acts}}
+  assert.ok(loads.length&&orders.length&&aims.length)
+  const reel=s.wind(acts),at=(role,t)=>drawn(run,reel,role,t).u,off=at('quitter',9)
+  assert.deepEqual([off.act,off.aimPoint,off.destination,off.targetKind,off.orderTick],['idle',undefined,undefined,undefined,8])
+  assert.deepEqual(said(off),{activity:'闲置',target:'',cargo:'',order:'攻击（第 8 拍）'})
+  assert.deepEqual([at('quitter',8).orderTick,at('quitter',8).aimPoint],[undefined,[11,4]])
+  for(let t=1;t<=60;t++){
+    const u=at('cutter',t),{carrying}=run.truth[t-1].cutter
+    // Either it is right for this tick, or the page names the tick at which it was.
+    if(u.loadTick===undefined)assert.equal(u.carrying||0,carrying,String(t))
+    else{assert.ok(u.loadTick<t);assert.equal(u.carrying,run.truth[u.loadTick-1].cutter.carrying);assert.match(said(u).cargo,/^木材 \d+（第 \d+ 拍）$/)}
+  }
+  assert.deepEqual(run.replay.frames,recorded.recall.replay.frames,'pictures of a recording are never changed')
+})
 test('missiles leave with the shot and arrive on their own tick',()=>{
   const run=recorded.pace,reel=s.wind(run.replay.actions),[t]=real(run,'fire','quick'),own=at=>s.moment(run.replay.frames[0],reel,at,hz)
   const mine=f=>f.flights.filter(f=>f.source==='u'+run.ids.quick)
@@ -150,4 +221,18 @@ test('live messages join, a gap stays a gap and a repeated message adds nothing'
   assert.deepEqual(reel.spans,[[0,6],[20,22]]);assert.equal(s.covers(reel,12),false)
   assert.equal(s.around(reel,'1:u1',12),null)
   s.trim(reel,21);assert.deepEqual([reel.spans,reel.units.get('1:u1').length,reel.shots.size],[[[20,22]],1,0])
+})
+test('loads, orders and targets join, repeat and are forgotten like the deeds',()=>{
+  const reel=s.blank(),acts=[[0,1,1,'chop',0,'wood',0,.5,'wood',1]],spot=[2,1,1,'gather','wood',null,3,4]
+  s.extend(reel,{from:0,to:0,base:[],acts,loads:[],orders:[[0,1,1,'gather']],aims:[]})
+  s.extend(reel,{to:4,acts:[],loads:[[2,1,1,2],[4,1,1,3]],orders:[[3,1,1,'idle']],aims:[spot,[3,1,1,'idle']]})
+  const count=()=>['loads','orders','aims'].map(name=>reel[name].get('1:u1').length)
+  assert.deepEqual([count(),reel.size],[[2,2,2],7])
+  const again={from:0,to:4,base:[],acts,loads:[[2,1,1,2],[4,1,1,3]],orders:[[0,1,1,'gather'],[3,1,1,'idle']],aims:[spot,[3,1,1,'idle']]}
+  s.extend(reel,again);s.extend(reel,again);assert.deepEqual([count(),reel.size],[[2,2,2],7])
+  const u={id:'u1',owner:'1',kind:'villager',group:'villager',size:0,hp:5,pos:[1,1],act:'chop',order:'gather',carrying:1,cargo:'wood',crew:0}
+  const at=t=>s.moment({tick:0,units:[u],stats:[],nodes:[]},reel,t,hz).units[0]
+  assert.deepEqual([1,2,3,4].map(t=>[at(t).carrying,at(t).order,at(t).aimPoint]),
+    [[1,'gather',undefined],[2,'gather',[3,4]],[2,'idle',undefined],[3,'idle',undefined]])
+  s.trim(reel,3);assert.deepEqual([at(4).carrying,at(4).order,at(3).carrying],[3,'idle',2])
 })

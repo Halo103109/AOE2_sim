@@ -40,6 +40,9 @@ export type Fighter = {
   // act: deed or reason for none. face: 0..7 clockwise from east. on: kind it refers to.
   // why: what holds up a wait. A gatherer has site, depot or no_depot, another task blocked.
   // Older recordings say blocked or nodrop.
+  // Set by the page between two pictures: the earlier tick that a load, an order or the places of
+  // the target and the destination are from. Without them these belong to the shown tick.
+  loadTick?:number; orderTick?:number; aimTick?:number
   act?:string; face?:number; on?:string; struck?:number; aimIn?:number; why?:string
 }
 /** An own unit that died a moment ago. tick is the tick of its death. */

@@ -189,6 +189,83 @@ class Moments(Pinned):
                         self.assertEqual(row[6] is not None, u["act"] in BEATS or u["act"] in ("aim", "strike"))
 
 
+class Between(Pinned):
+    """Loads, orders and targets change between two pictures as well."""
+    @staticmethod
+    def latest(actions, name, uid, tick):
+        return next((row for row in reversed(actions[name]) if row[1] == uid and row[0] <= tick), None)
+
+    def load(self, actions, uid, tick):
+        row, more = told(actions, tick)[uid], self.latest(actions, "loads", uid, tick)
+        return more[3] if more and more[0] >= row[0] else row[9] or 0
+
+    def test_every_tick_names_the_load_and_the_order_that_the_unit_had(self):
+        for name, ticks, rules in (("recall", 60, None), ("pace", 60, quick_rules()), ("economy", 200, None), ("service", 100, None)):
+            with self.subTest(scene=name):
+                usual, thin = (recording(name, ticks, rules=rules, budget=b) for b in (None, THIN))
+                actions, changed = thin["replay"]["actions"], 0
+                self.assertEqual(usual["replay"]["actions"], actions)
+                self.assertLess(len(thin["replay"]["frames"]), ticks / 4)
+                for tick, row in enumerate(thin["truth"], 1):
+                    for role, u in row.items():
+                        uid = thin["ids"][role]
+                        self.assertEqual(self.load(actions, uid, tick), u["carrying"], (role, tick))
+                        self.assertEqual(self.latest(actions, "orders", uid, tick)[3], u["order"], (role, tick))
+                        changed += u["carrying"] != (told(actions, tick)[uid][9] or 0)
+                self.assertEqual(changed > 0, name != "service")    # the deeds alone would have been wrong
+
+    def test_a_called_off_attack_leaves_no_target(self):
+        run = recording("recall", 60)
+        actions, ids = run["replay"]["actions"], run["ids"]
+        quitter = ids["quitter"]
+        self.assertEqual([e for e in run["events"] if e["event"] == "fire" and e["actor"] == quitter], [])
+        picture = next(f for f in run["replay"]["frames"] if f["tick"] == 8)
+        u = next(u for u in picture["units"] if u["id"] == f"u{quitter}")
+        self.assertEqual((u["act"], u["order"], u["targetKind"], u["aimPoint"]), ("aim", "attack", "house", [11, 4]))
+        self.assertEqual(self.latest(actions, "aims", quitter, 8)[3:9], ["attack", "house", 2, 11.0, 4.0])
+        self.assertEqual((self.latest(actions, "orders", quitter, 9), self.latest(actions, "aims", quitter, 9)),
+                         ([9, quitter, 1, "idle"], [9, quitter, 1, "idle"]))
+        aimed = [row[4] for row in actions["aims"] if row[1] == ids["turner"] and len(row) > 4 and row[4]]
+        self.assertEqual(list(dict.fromkeys(aimed)), ["barracks", "house"])
+        # A target that only walks adds no rows, however long it is followed.
+        self.assertLess(sum(row[1] == ids["chaser"] for row in actions["aims"]), 12)
+
+    def test_the_log_keeps_the_three_causes_of_a_held_up_gatherer(self):
+        for scene, ticks, role, why in (("recall", 60, "stray", "site"), ("economy", 80, "prisoner", "depot"), ("economy", 80, "cutter", "no_depot")):
+            run = recording(scene, ticks)
+            actions, uid = run["replay"]["actions"], run["ids"][role]
+            self.assertEqual({row[11] for row in rows(actions, uid) if row[3] == "wait" and row[11:]}, {why})
+            self.assertEqual((told(actions, ticks)[uid][3], told(actions, ticks)[uid][11]), ("wait", why))
+
+    def test_a_seat_hears_nothing_about_targets(self):
+        battle = Battle(SCENES["recall"]().open()[0])
+        with patch.object(film, "RECENT", 30):
+            log = Film(battle)
+            battle.advance(60, sampled=log.note)
+        whole = log.news(whole=True)
+        self.assertGreater(whole["from"], 0)
+        for seat in (1, 2):
+            own = log.news(seat, whole=True)
+            self.assertFalse({"aims", "shots", "hits"} & own.keys())
+            for name in ("acts", "base", "loads", "orders"):
+                self.assertEqual(own[name], [row for row in whole[name] if row[2] == seat])
+
+    def test_a_short_memory_knows_loads_orders_and_targets_from_the_start(self):
+        logs = []
+        for keep in (40, 10**6):
+            battle = Battle(SCENES["economy"]().open()[0])
+            with patch.object(film, "RECENT", keep):
+                logs.append(Film(battle))
+                battle.advance(160, sampled=logs[-1].note)
+        short, every = (log.news(whole=True) for log in logs)
+        self.assertGreater(short["from"], 100)
+        for tick in range(short["from"], 161):
+            for uid, row in told(short, tick).items():
+                self.assertEqual(self.load(short, uid, tick), self.load(every, uid, tick), (uid, tick))
+                self.assertEqual(self.latest(short, "orders", uid, tick)[3], self.latest(every, "orders", uid, tick)[3])
+                self.assertEqual(self.latest(short, "aims", uid, tick), self.latest(every, "aims", uid, tick))
+
+
 class Live(Pinned):
     def test_messages_join_up_and_a_seat_hears_of_its_own_units_only(self):
         room = Room(standin.profiles(), None)
@@ -292,7 +369,7 @@ class Native(Pinned):
     def test_every_module_leaves_the_log_that_python_leaves(self):
         self.assertEqual(unified.provenance(LIBRARY)["library"]["problems"], [])
         used = set()
-        for name in ("fight", "economy", "service", "pace", "mixed"):
+        for name in ("fight", "economy", "service", "pace", "recall", "mixed"):
             with self.subTest(scene=name):
                 world, actions = self.played(name)
                 with unified.use_modules(LIBRARY) as kit:

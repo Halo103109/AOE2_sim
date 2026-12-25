@@ -17,7 +17,7 @@ from sim.rules import Rules
 from sim.studio.scenes import build
 from sim.tests import studio_standin as standin
 
-SEEDS = {730001: "parade", 730002: "fight", 730003: "economy", 730004: "service", 730005: "pace"}
+SEEDS = {730001: "parade", 730002: "fight", 730003: "economy", 730004: "service", 730005: "pace", 730006: "recall"}
 LIMIT = 1200
 STILL, LEG = 8, 3        # ticks of standing first, then ticks per heading
 CEASE = 44               # tick at which every fighter is called off
@@ -228,21 +228,58 @@ def pace(rules=None):
     return stage
 
 
+def recall():
+    """Between two pictures: an attack called off, one turned to another target, and new errands.
+
+    Beside them one villager without a way to its stone, behind cliffs in the north-east."""
+    rows = [["."] * 44 for _ in range(34)]
+    for x, y in ((x, y) for x in range(34, 41) for y in range(2, 9) if x in (34, 40) or y in (2, 8)):
+        rows[y][x] = "#"
+    stage = Stage(["".join(row) for row in rows])
+    stage.node("vein", "stone", (36.5, 5.5), 400, source="stone_vein")
+    stage.put("stray", 1, "villager", 32.5, 5.5)
+    stage.order(1, "stray", "gather", "vein")
+    for role, y in (("quitter", 4), ("turner", 12), ("chaser", 22)):
+        stage.put(role, 1, "archer", 6, y)
+    stage.put("home", 2, "house", 11, 4)
+    stage.put("barn", 2, "barracks", 10.5, 9.5)
+    stage.put("shed", 2, "house", 11, 14)
+    stage.order(7, "quitter", "attack", "home")     # aims at tick 8, on a picture
+    stage.order(8, "quitter", "idle")               # and is called off at tick 9: nothing was shot
+    stage.order(7, "turner", "attack", "barn")
+    stage.order(9, "turner", "attack", "shed")
+    stage.put("runner", 2, "scout", 11, 22)
+    stage.order(5, "runner", "move", point=(16, 22))
+    stage.order(6, "chaser", "attack", "runner")
+    stage.put("camp", 1, "lumber_camp", 30, 26)
+    stage.node("oak", "wood", (25.5, 25.5), 400, source="forest")
+    stage.put("cutter", 1, "villager", 25.5, 27)
+    stage.order(0, "cutter", "gather", "oak")
+    stage.order(41, "cutter", "drop")
+    stage.order(43, "cutter", "move", point=(20.5, 28.5))
+    return stage
+
+
 def recording(name, ticks, *, budget=None, rules=None, rows=None):
     """Play a scene through an ordinary saved recording. Beside it, what the engine says about it."""
     # Not above: battle.py copies the digests when it is imported, and the server below pins them first.
     from sim.studio.archive import Tape
+    from sim.studio.activity import _burden
     from sim.studio.battle import Battle
+    from sim.studio.inspection import details
     stage = pace(rules) if rules else SCENES[name]()
     form, ids = stage.open()
     options = {k: v for k, v in dict(budget=budget, rows=rows).items() if v is not None}
     with patch.dict(converted.TITLES, {stage.w.rules.fingerprint: standin.TITLE}):
-        battle, stock = Battle(form), []
+        battle, stock, truth = Battle(form), [], []
         tape = Tape(battle, **options)
 
         def sampled(b):
             tape.capture(b)
             stock.append({role: [b.world.units[uid].cargo, b.world.units[uid].work] for role, uid in ids.items() if uid in b.world.units})
+            seen = details(b.world)
+            truth.append({role: dict(order=u.order.verb, carrying=_burden(b.world, u)[0], act=seen[u.owner, uid])
+                          for role, uid in ids.items() if (u := b.world.units.get(uid)) and not u.inside})
         battle.advance(ticks, sampled=sampled)
         assert not battle.error, battle.error
         out = BytesIO()
@@ -250,10 +287,10 @@ def recording(name, ticks, *, budget=None, rules=None, rows=None):
     replay = json.loads(out.getvalue())
     return dict(ids=ids, events=[e for e in battle.world.events if e["event"] in (
         "fire", "delivery", "trade_loaded", "trade_delivered", "boarded", "unloaded", "relic_taken", "relic_stored", "heal", "death", "researched")],
-        stock=stock, replay=replay, battle=battle, tape=tape)
+        stock=stock, truth=truth, replay=replay, battle=battle, tape=tape)
 
 
-SCENES = dict(parade=parade, fight=fight, economy=economy, service=service, pace=pace)
+SCENES = dict(parade=parade, fight=fight, economy=economy, service=service, pace=pace, recall=recall)
 
 
 if __name__ == "__main__":

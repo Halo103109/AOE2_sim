@@ -130,12 +130,16 @@ export const fading=(f:Fallen,at:number,hz:number)=>Math.min(1,Math.max(0,(at-f.
 /** Own worker without a task. Never said of a contact or of an old recording. */
 export const idleWorker=(u:Fighter,type?:Soldier)=>u.act==='idle'&&u.maxHp!==undefined&&!u.size&&type?.capacity!=null
 
+export const dated=(tick?:number)=>tick===undefined?'':'（第 '+tick+' 拍）'
 export function describe(u:Fighter,seen:Seen|undefined,types:Map<string,Soldier>){
   const kind=u.on??u.targetKind
   const target=kind?goods[kind]||types.get(kind)?.label||kind:''
   const cargo=u.carrying&&u.cargo?(goods[u.cargo]||u.cargo)+' '+u.carrying:''
   const order=u.order&&u.order!=='idle'?orders[u.order]||u.order:''
-  return {activity:doing(u,seen,order),target,cargo,order}
+  // Something the recording did not keep for this tick is shown with the tick it is from.
+  // An order from an earlier picture explains nothing about the deed of this tick.
+  const told=u.orderTick===undefined
+  return {activity:doing(told?u:{...u,order:undefined},seen,told?order:''),target,cargo:cargo&&cargo+dated(u.loadTick),order:order&&order+dated(u.orderTick)}
 }
 const stops:Record<string,string>={site:'等待（无路可达资源点）',depot:'等待（载货，无路可达存放点）',
   no_depot:'等待（载货，没有可用存放点）',

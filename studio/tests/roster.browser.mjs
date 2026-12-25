@@ -1,5 +1,5 @@
 // Every mobile type of the public rules on real worlds (sim/tests/studio_roster.py), in a real browser.
-// `node tests/roster.browser.mjs [parade fight economy service pace gallery]`: parts may run side by side.
+// `node tests/roster.browser.mjs [parade fight economy service pace recall gallery]`: parts may run side by side.
 // Needs aiohttp for $PYTHON and a Chromium in $STUDIO_BROWSER. PUBLIC STAND-IN data only.
 import {strict as assert} from 'node:assert'
 import {spawn,execFileSync} from 'node:child_process'
@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {chromium} from 'playwright-core'
 
-const SEEDS={parade:730001,fight:730002,economy:730003,service:730004,pace:730005}
+const SEEDS={parade:730001,fight:730002,economy:730003,service:730004,pace:730005,recall:730006}
 const parts=process.argv.slice(2).length?process.argv.slice(2):[...Object.keys(SEEDS),'gallery']
 const root=resolve(import.meta.dirname,'../..'),python=process.env.PYTHON||'python3'
 const dir=mkdtempSync(join(tmpdir(),'studio-roster-'))
@@ -231,6 +231,42 @@ try{
     await view();await p.getByText('动作时序未记录').waitFor();await seek(4)
     await p.getByTitle('单步 · 物理拍').click();assert.equal(await shown(),8,'without rows a step is one picture')
     await p.unroute('**/api/replays/*');await leave();step('a saved match plays its shots between the pictures')
+  }
+  if(parts.includes('recall')){
+    // An attack that was called off between two pictures, another that changed its target, and a load.
+    await open('recall');await until(60)
+    const role=(kind,y)=>frames.get(0).units.find(u=>u.owner==='1'&&u.kind===kind&&Math.abs(u.pos[1]-y)<.1)
+    const quitter=role('archer',4),turner=role('archer',12),cutter=role('villager',27),wood=new Map([...frames].map(([t,f])=>[t,later(cutter,t).carrying]))
+    assert.ok([...Array(61).keys()].every(t=>wood.has(t)),'every tick was seen live')
+    await hit('暂停并保存');await wait(()=>msg.saved,'saved');await hit('返回配置')
+    const view=async()=>{await hit('回放库');await p.locator('.replayList button').first().click();await wait(async()=>(await p.locator('.mapTitle').innerText()).includes('回放'),'replay')}
+    const pick=async u=>{const {b,x,y}=await place(u.pos);await p.mouse.click(b.x+x,b.y+y);await p.mouse.move(b.x+b.width/2,3);await p.locator('.inspected').waitFor()}
+    const facts=async()=>Object.fromEntries((await p.locator('.inspected .infoRow').allInnerTexts()).map(r=>r.split('\n').map(s=>s.trim())))
+    /** Pixels of the dashed line from a unit to its target, half way: buildings cover the box at its end. */
+    const line=async(u,to)=>{const {x,y}=await place(u.pos.map((v,i)=>(v+to[i])/2));await p.waitForTimeout(60);return field.evaluate((c,{x,y})=>{
+      const k=c.width/c.clientWidth,d=c.getContext('2d').getImageData((x-9)*k|0,(y-9)*k|0,18*k|0,18*k|0).data;let n=0
+      for(let i=0;i<d.length;i+=4)n+=+(d[i]>215&&d[i+1]>195&&d[i+2]>130&&d[i+2]<190)
+      return n},{x,y})}
+    const home=[11,4],barn=[10.5,9.5],shed=[11,14]
+    /** Jump, then select: a jump on the timeline drops the selection. */
+    const go=async(t,u)=>{const x=p.getByTitle('取消选择',{exact:true});if(await x.count())await x.click();await seek(t);await pick(u);return facts()}
+    await view();let now=await go(8,quitter);await shot('recall-aim')
+    assert.deepEqual([now.实际活动,now.当前命令],['准备攻击','攻击']);assert.ok(await line(quitter,home)>5)
+    for(const from of [8,60]){
+      await seek(from);now=await go(9,quitter);await shot('recall-'+from)
+      assert.deepEqual([now.实际活动,now.当前命令,now.目标],['闲置',undefined,undefined]);assert.equal(await line(quitter,home),0,'no line is left')
+    }
+    // Selected at tick 8 and stepped on, the line goes with the tick as well.
+    await go(8,quitter);await p.getByTitle('单步 · 物理拍').click();assert.equal(await shown(),9);assert.equal(await line(quitter,home),0)
+    await go(9,turner);assert.ok(await line(turner,barn)>5);await go(10,turner);assert.equal(await line(turner,barn),0);assert.ok(await line(turner,shed)>5)
+    for(const t of [40,39,38,37,31,30,29,23,18,17,14])assert.equal((await go(t,cutter)).携带,wood.get(t)?'木材 '+wood.get(t):undefined,'wood at '+t)
+    const leave=async()=>{await hit('载入配置');await hit('自由布兵');await p.getByText('开始演练').first().waitFor()}
+    await leave()
+    // A file from before these rows: the old order is dated and has no line.
+    await p.route('**/api/replays/*',async r=>{const res=await r.fetch(),old=await res.json();for(const k of ['loads','orders','aims'])delete old.actions[k];await r.fulfill({response:res,json:old})})
+    await view();now=await go(9,quitter)
+    assert.deepEqual([now.实际活动,now.当前命令],['闲置','攻击（第 8 拍）']);assert.equal(await line(quitter,home),0)
+    await p.unroute('**/api/replays/*');await leave();step('orders, targets and loads between the pictures')
   }
   if(parts.includes('gallery')){
     const rows=p.locator('.gallery section')

@@ -1,16 +1,23 @@
 // When each displayed deed happened, tick by tick, however few pictures there are.
 // Rows come from sim/studio/film.py, for a live match with every message and for a replay in its
 // file. Nothing here repeats, extends or guesses a deed: outside the recorded ticks there is no answer.
-import type {Fallen, Fighter, Frame} from './model'
+import type {Fallen, Fighter, Frame, Point} from './model'
 
 export type Act={tick:number;act:string;face?:number;on?:string;a?:number;b?:number
   load?:string;amount?:number;crew?:number;why?:string;fallen?:Fallen}
 type Shot={start:number;source:string;owner:string;from:[number,number];aim:[number,number];due:number;end:number}
 type Hit={tick:number;pos:[number,number];owner:number;result:string;radius:number;source?:string;kind?:string;exploded?:boolean}
 type Cell=number|string|boolean|null
-/** `base` and `from` come with a message that stands on its own. */
-export type Actions={to:number;from?:number;complete?:boolean;base?:Cell[][];acts:Cell[][];shots?:number[][];shot?:number;hits?:Cell[][]}
-export type Reel={spans:[number,number][];units:Map<string,Act[]>;shots:Map<number,Shot>;hits:Hit[];size:number}
+/** What only the amount, the order or the target of a unit did, apart from its deeds. */
+type Load={tick:number;amount:number}
+type Task={tick:number;order:string}
+type Aim={tick:number;action:string;kind?:string;seat?:number;spot?:Point;way?:Point}
+/** `base` and `from` come with a message that stands on its own. Recordings without `loads`, `orders`
+ *  or `aims` did not keep them, and a seat is never sent aims. */
+export type Actions={to:number;from?:number;complete?:boolean;base?:Cell[][];acts:Cell[][]
+  loads?:Cell[][];orders?:Cell[][];aims?:Cell[][];shots?:number[][];shot?:number;hits?:Cell[][]}
+type Rows<T>=Map<string,T[]>
+export type Reel={spans:[number,number][];units:Rows<Act>;loads?:Rows<Load>;orders?:Rows<Task>;aims?:Rows<Aim>;shots:Map<number,Shot>;hits:Hit[];size:number}
 
 export const blank=():Reel=>({spans:[],units:new Map(),shots:new Map(),hits:[],size:0})
 const given=<T,>(v:Cell|undefined)=>v===null||v===undefined?undefined:v as T
@@ -27,19 +34,38 @@ function decode([tick,id,owner,act,face,on,a,b,load,amount,crew,why]:Cell[]):[st
   else Object.assign(row,{a:given(a),b:given(b),load:given(load),amount:given(amount),crew:given(crew),why:given(why)})
   return [owner+':u'+id,row]
 }
+const spot=(x:Cell|undefined,y:Cell|undefined):Point|undefined=>typeof x==='number'&&typeof y==='number'?[x,y]:undefined
+const decoders={
+  loads:([tick,,,amount]:Cell[]):Load=>({tick:tick as number,amount:amount as number}),
+  orders:([tick,,,order]:Cell[]):Task=>({tick:tick as number,order:order as string}),
+  aims:([tick,,,action,kind,seat,x,y,tx,ty]:Cell[]):Aim=>({tick:tick as number,action:action as string,kind:given(kind),seat:given(seat),
+    spot:spot(x,y),way:spot(tx,ty)}),
+}
+const streams=['loads','orders','aims'] as const
 /** Add one message. Ticks that never arrived stay a gap between two spans. */
 export function extend(reel:Reel,news:Actions):Reel{
   const span=reel.spans[reel.spans.length-1],whole=news.from!==undefined
   const joined=!!span&&(!whole||news.from!<=span[1]),from=joined?span[1]:news.from??news.to
   // A message on its own repeats what is known up to `from`. Of the last tick it knows more.
   const again=whole&&joined
-  if(again)for(const rows of reel.units.values())while(rows.length&&rows[rows.length-1].tick>=from){rows.pop();reel.size--}
+  if(again)for(const map of [reel.units,...streams.map(name=>reel[name])])
+    for(const rows of map?.values()||[])while(rows.length&&rows[rows.length-1].tick>=from){rows.pop();reel.size--}
   for(const cells of [...news.base||[],...news.acts]){
     const [key,row]=decode(cells)
     if(again&&row.tick<from)continue
     const rows=reel.units.get(key)
     if(rows)rows.push(row);else reel.units.set(key,[row])
     reel.size++
+  }
+  for(const name of streams){
+    if(!news[name])continue
+    const map=(reel[name]??=new Map()) as Rows<{tick:number}>
+    for(const cells of news[name]!){
+      const row=decoders[name](cells),key=cells[2]+':u'+cells[1],rows=map.get(key)
+      if(again&&row.tick<from)continue
+      if(rows)rows.push(row);else map.set(key,[row])
+      reel.size++
+    }
   }
   let n=news.shot??1
   for(const cells of news.shots||[]){
@@ -62,6 +88,11 @@ export function trim(reel:Reel,tick:number){
     const n=last(rows,tick)
     if(n>0)rows.splice(0,n)
     if(rows.length===1&&rows[0].tick<tick&&ended(rows[0]))reel.units.delete(key);else reel.size+=rows.length
+  }
+  for(const name of streams)for(const [key,rows] of (reel[name] as Rows<{tick:number}>|undefined)||[]){
+    if(!reel.units.has(key)){reel[name]!.delete(key);continue}
+    rows.splice(0,Math.max(0,last(rows,tick)))
+    reel.size+=rows.length
   }
   for(const [n,s] of reel.shots)if(Math.min(s.end,s.due)<tick)reel.shots.delete(n)
   reel.hits.splice(0,last(reel.hits,tick-1)+1)
@@ -88,9 +119,42 @@ export function state(reel:Reel,key:string,tick:number){
   const rows=covers(reel,tick)?reel.units.get(key):undefined
   return rows?.[last(rows,tick)]
 }
+const latest=<T extends {tick:number}>(rows:T[]|undefined,tick:number)=>rows?.[last(rows,tick)] as T|undefined
+/**
+ * Load, order and target of one unit at a tick. Whatever the recording did not keep is that of the
+ * picture and gets its tick, `loadTick` or `orderTick`. A line to a target is then not drawn at all.
+ */
+function task(u:Fighter,next:Fighter,row:Act,reel:Reel,key:string,pictured:number,tick:number){
+  if(row.load){
+    const load=latest(reel.loads?.get(key),tick)
+    if(load&&load.tick>=row.tick)next.carrying=load.amount
+    else if(!reel.loads&&row.tick<tick){
+      const newer=row.tick<=pictured&&u.cargo===row.load&&u.carrying!==undefined
+      if(newer)next.carrying=u.carrying
+      next.loadTick=newer?pictured:row.tick
+    }
+  }
+  const order=latest(reel.orders?.get(key),tick)
+  if(order)next.order=order.order;else if(u.order)next.orderTick=pictured
+  const aim=latest(reel.aims?.get(key),tick)
+  if(aim&&aim.tick<=pictured){
+    // The same target as in the picture. It is drawn where the picture has it, like everything else.
+    if(next.aimPoint||next.destination)next.aimTick=pictured
+    return
+  }
+  delete next.action;delete next.targetKind;delete next.targetOwner;delete next.aimPoint;delete next.destination
+  if(aim){
+    next.action=aim.action
+    if(aim.kind)next.targetKind=aim.kind
+    if(aim.seat!==undefined)next.targetOwner=aim.seat
+    if(aim.spot)next.aimPoint=aim.spot
+    if(aim.way)next.destination=aim.way
+    if(aim.tick<tick&&(aim.spot||aim.way))next.aimTick=aim.tick
+  }
+}
 /**
  * The picture of a tick between two recorded ones. Positions and numbers are those of `frame`, the last
- * recorded picture. Deeds, loads, deaths and missiles are those of the tick. Nobody is moved.
+ * recorded picture. Deeds, loads, orders, deaths and missiles are those of the tick. Nobody is moved.
  */
 export function moment(frame:Frame,reel:Reel|null,tick:number,hz:number):Frame{
   if(!reel||tick===frame.tick||!covers(reel,tick))return frame
@@ -107,6 +171,7 @@ export function moment(frame:Frame,reel:Reel|null,tick:number,hz:number):Frame{
     // Counters of the recorded tick would be wrong here.
     delete next.struck;delete next.aimIn;delete next.windupTicks;delete next.cooldownTicks
     if(row.act==='aim')next.aimIn=row.b!-tick
+    task(u,next,row,reel,u.owner+':'+u.id,frame.tick,tick)
     units.push(next)
   }
   for(const rows of reel.units.values()){

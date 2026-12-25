@@ -16,12 +16,19 @@ changes. It only reads the world, after the step, and nothing but Studio creates
            A deed of one moment has one row per event, so two shots are two rows, and a volley of
            several missiles is one. ``fell`` ends a unit: ``on`` is its kind, then x, y, size, group.
            ``inside`` and ``gone`` end its picture, too.
+``loads``  ``[tick, id, owner, amount]`` when only the carried amount changed. A villager picks up a unit
+           of wood every few seconds, so this is much shorter than another row in ``acts``.
+``orders`` ``[tick, id, owner, verb]`` when the current order changed.
+``aims``   ``[tick, id, owner, action, kind, seat, x, y, to x, to y]`` when the target, or what is done about
+           it, changed: its kind and seat, where it stood and where the unit was going, as in
+           ``inspection.details``. A cancelled attack leaves a row without a target. A target that only
+           walks writes nothing, so its place is that of the row's tick and not of a later one.
 ``shots``  ``[tick, source, owner, x, y, aimx, aimy, due]`` per missile that left, and ``[tick, -n]``
            when the n-th of them ended, which may be before it was due.
 ``hits``   ``[tick, x, y, owner, result, radius, source, kind, exploded]`` per arrival, apart from firing.
 
-``acts`` of a seat are those of its own units. Missiles and arrivals are for the referee only, like
-the pictures of them.
+``acts``, ``loads`` and ``orders`` of a seat are those of its own units. Aims, missiles and arrivals are for
+the referee only, like the pictures of them.
 """
 from __future__ import annotations
 
@@ -29,11 +36,14 @@ from collections import deque
 import json
 
 from .activity import BEATS, MOMENTS, rows
+from .inspection import details
 
 BUDGET = 12 * 1024**2     # bytes of rows in one replay, beside the pictures
 RECENT = 8000             # rows kept for a page that connects again
 SLACK = .02               # part of a cycle by which a row may differ from the measured position
 CUT = ("fell", "inside", "gone")
+OWN = ("acts", "loads", "orders")                   # what a seat hears of its own units
+STREAMS = (*OWN, "aims", "shots", "hits")
 
 
 def _trim(row):
@@ -51,33 +61,50 @@ class Film:
         self.budget, self.size = budget, 0
         self.start = self.end = self.tick = battle.world.tick
         self.full = False
-        self.kept = dict(acts=[], shots=[], hits=[])    # encoded, for the replay
+        self.kept = {name: [] for name in STREAMS}      # encoded, for the replay
         self.last = {}          # uid -> (what is shown, row)
+        self.said = {}          # uid -> dict(load, order, aim) as last written
         self.air, self.count = {}, 0
         self.base = {}          # uid -> last row that has left ``recent``
+        self.tasks = dict(loads={}, orders={}, aims={})     # the same for these streams
         self.recent, self.held, self.first = deque(), 0, self.tick
         self.seq = self.sent = self.lost = 0
-        self._add(*self._read(battle, False))
+        self._add(self._read(battle, False))
 
     # ----- one tick ------------------------------------------------------------------
     def note(self, battle):
         """Call after every tick, and after an edit by hand. Twice for one tick is harmless."""
         fresh = battle.world.tick != self.tick
         self.tick = battle.world.tick
-        self._add(*self._read(battle, fresh))
+        self._add(self._read(battle, fresh))
 
     def _read(self, battle, fresh):
         w, tracks, out, seen = battle.world, battle.tracks, [], set()
+        loads, orders, aims, aimed = [], [], [], details(battle.world)
         for owner in w.players:
             for uid, view in rows(w, tracks, owner).items():
                 seen.add(uid)
                 if uid in self.last and (was := self.last[uid][1][2]) != owner:
                     out.append([w.tick, uid, was, "gone"])      # changed hands: another unit to the page
                     del self.last[uid]
-                if row := self._unit(w, w.units[uid], view, tracks.get(uid, {}), fresh):
+                    self.said.pop(uid, None)
+                u, said = w.units[uid], self.said.setdefault(uid, {})
+                if row := self._unit(w, u, view, tracks.get(uid, {}), fresh):
                     out.append(row)
+                    said["load"] = row[9] if len(row) > 9 else None
+                elif (load := view.get("carrying", u.cargo) or None) != said["load"]:
+                    said["load"] = load
+                    loads.append([w.tick, uid, owner, load or 0])
+                if said.get("order") != u.order.verb:
+                    said["order"] = u.order.verb
+                    orders.append([w.tick, uid, owner, u.order.verb])
+                aim, at = _aim(u, aimed[owner, uid])
+                if said.get("aim") != aim:
+                    said["aim"] = aim
+                    aims.append(_trim([w.tick, uid, owner, *aim[:3], *at]))
         for uid in [k for k in self.last if k not in seen]:
             shown, old = self.last[uid]
+            self.said.pop(uid, None)
             if (u := w.units.get(uid)) and shown[0] == "inside":
                 continue
             piece = tracks.get(uid, {}).get("fell")
@@ -92,7 +119,7 @@ class Film:
             else:
                 out.append([w.tick, uid, old[2], "gone"])
         shots, hits = self._missiles(battle, fresh)
-        return out, shots, hits
+        return dict(acts=out, loads=loads, orders=orders, aims=aims, shots=shots, hits=hits)
 
     def _unit(self, w, u, view, track, fresh):
         act, tick, a, b = view["act"], w.tick, None, None
@@ -149,8 +176,7 @@ class Film:
                   hit.get("source"), hit.get("kind"), hit.get("exploded")] for hit in battle.impacts]
         return shots, [_trim(row) for row in hits]
 
-    def _add(self, acts, shots, hits):
-        parts = dict(acts=acts, shots=shots, hits=hits)
+    def _add(self, parts):
         if not self.full:
             data = {name: b",".join(map(_dump, part)) for name, part in parts.items() if part}
             size = sum(len(raw) + 1 for raw in data.values())
@@ -162,19 +188,23 @@ class Film:
                 for name, raw in data.items():
                     self.kept[name].append(raw)
         self.seq += 1
-        n = len(acts) + len(shots) + len(hits)
+        n = sum(map(len, parts.values()))
         if n:
-            self.recent.append((self.seq, self.tick, acts, shots, hits))
+            self.recent.append((self.seq, self.tick, parts))
             self.held += n
         while self.held > RECENT and len(self.recent) > 1:
-            self.lost, tick, gone, *rest = self.recent.popleft()
-            self.held -= len(gone) + sum(map(len, rest))
+            self.lost, tick, gone = self.recent.popleft()
+            self.held -= sum(map(len, gone.values()))
             self.first = tick
-            for row in gone:
+            for row in gone["acts"]:
                 if row[3] in CUT:
-                    self.base.pop(row[1], None)
+                    for table in (self.base, *self.tasks.values()):
+                        table.pop(row[1], None)
                 else:
                     self.base[row[1]] = row
+                    self.tasks["loads"].pop(row[1], None)       # the row itself names a newer load
+            for name, table in self.tasks.items():
+                table.update((row[1], row) for row in gone[name])
 
     # ----- readers -------------------------------------------------------------------
     def news(self, seat=None, *, whole=False):
@@ -183,20 +213,28 @@ class Film:
         batch = [row for row in self.recent if whole or row[0] > self.sent]
         self.sent = self.seq
         own = (lambda row: True) if seat is None else (lambda row: row[2] == seat)
-        out = dict(to=self.tick, acts=[row for _, _, acts, *_ in batch for row in acts if own(row)])
+        out = dict(to=self.tick)
+        for name in OWN:
+            out[name] = [row for *_, parts in batch for row in parts[name] if own(row)]
+        if seat is None:
+            for name in STREAMS[len(OWN):]:
+                out[name] = [row for *_, parts in batch for row in parts[name]]
         if whole:
             out["from"] = self.first
             out["base"] = [_moved(row, self.first) for row in self.base.values() if own(row)]
+            for name in self.tasks.keys() & out.keys():
+                # An aim keeps the tick it is from: that dates the places in it.
+                out[name] = [row if name == "aims" else [max(row[0], self.first), *row[1:]]
+                             for row in self.tasks[name].values() if own(row)] + out[name]
         if seat is None:
             # Missiles count from the start of the battle, so their ends need no table of open ones.
-            out.update(shots=[row for *_, shots, _ in batch for row in shots], hits=[row for *_, hits in batch for row in hits])
             if out["shots"]:
                 out["shot"] = self._ordinal(batch)
         return out
 
     def _ordinal(self, batch):
         """Number of the first missile in this batch."""
-        return self.count - sum(row[1] >= 0 for *_, shots, _ in batch for row in shots) + 1
+        return self.count - sum(row[1] >= 0 for *_, parts in batch for row in parts["shots"]) + 1
 
     def write(self, stream):
         stream.write(b'{"from":%d,"to":%d,"complete":%s' % (self.start, self.end, b"false" if self.full else b"true"))
@@ -206,6 +244,13 @@ class Film:
                 stream.write(b"," * bool(i) + part)
             stream.write(b"]")
         stream.write(b"}")
+
+
+def _aim(u, seen):
+    """``(what is told apart, places)`` of one unit's target. Places alone never make a new row."""
+    spot, way = seen.get("aimPoint"), seen.get("destination")
+    key = (seen["action"], seen.get("targetKind"), seen.get("targetOwner"), way is None, u.order, u.focus if spot else 0)
+    return key, [None if p is None else round(p[i], 3) for p in (spot, way) for i in (0, 1)]
 
 
 def _moved(row, tick):
