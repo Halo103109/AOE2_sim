@@ -35,11 +35,22 @@ class Frame:
     active: bool
 
 
+def observed(view):
+    """What a recorded observation digest covers: every field but ``commands``.
+
+    Each frame of a recording already holds and verifies the receipts that field follows from,
+    and recordings from before the field keep their digests.
+    """
+    row = asdict(view)
+    del row["commands"]
+    return row
+
+
 def _checkpoint(world, views, events):
     return dict(
         tick=world.tick, state=digest((world.checksum(), report(world))),
         events=digest(events),
-        observations={str(k): digest(asdict(view)) for k, view in views.items()},
+        observations={str(k): digest(observed(view)) for k, view in views.items()},
     )
 
 

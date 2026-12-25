@@ -22,9 +22,11 @@ from sim import Grid, Order, Rules, Slot, World
 from sim.accounting import summarize
 from sim.economy import audit
 from sim.match import Match, openings
+from sim.native import unified
 from sim.per import Seat, host_snapshot, parse
 from sim.per.controller import Controller
 from sim.per.host_controller import HostController
+from sim.per.host_probe import probe
 from sim.reach import Attempts, Reach, Regions, _gap, held_up, settings
 from sim.session import Session, codec, graph
 from sim.settlement import Governor
@@ -37,6 +39,7 @@ NEAR, FAR = (19.5, 7.5), (30.5, 22.5)
 RING = [(x, y) for y in range(4, 11) for x in range(16, 23) if x in (16, 22) or y in (4, 10)]
 GAP = (22, 7)
 RULES = Rules.load()
+LIBRARY = os.environ.get("SIM_NATIVE_LIBRARY")
 
 
 def legacy():
@@ -504,6 +507,280 @@ class ScriptTests(unittest.TestCase):
         orders = bot.allocate_idle(s.w.observe(seat))
         self.assertEqual({(o.verb, o.target) for o in orders}, {("gather", s.w.resource_handle(seat, node))})
         self.assertEqual((len(orders), bot.support.attempts), (3, before))
+
+
+class Bench:
+    """One script seat with its helper on, driven through real observations, commands and receipts."""
+    WOOD = "(defrule (true) => (set-strategic-number sn-wood-gatherer-percentage 100))"
+
+    def __init__(self, seat, *, text="", workers=2, book=None, ring="wall", **scene):
+        crew = [(14.5, 13.5 + i) for i in range(workers)]
+        self.s = Scene(ring, seat=seat, gap=True, policy=False, crew=crew, **scene)
+        s = self.s
+        self.bot = HostController(script(self.WOOD + text), Seat(
+            seat, s.rows, {seat: s.home, s.foe: s.at(W - 3, H - 2)}, facing=s.facing),
+            rules=RULES, book=book, auto_gather=True)
+
+    @property
+    def owned(self):
+        return self.bot.state.memory.get("helper_orders", {})
+
+    @property
+    def moves(self):
+        return self.bot.support.attempts.counts["reassigned"]
+
+    def turn(self, extra=(), *, idle=False):
+        """One batch, with another caller's orders in the same World.issue."""
+        view = self.s.w.observe(self.s.seat)
+        batch = tuple((self.bot.allocate_idle if idle else self.bot)(view))
+        receipts = self.s.w.issue({self.s.seat: (*batch, *extra)})
+        self.bot.acknowledge(view.tick, receipts[:len(batch)])
+        return batch, [row[2] for row in receipts]
+
+    def order(self, worker, name):
+        return Order(self.s.crew[worker], "gather", self.s.key(name))
+
+    def outside(self, worker, name):
+        """A separate caller. Returns the World's own answer."""
+        (_, _, reason), = self.s.w.issue({self.s.seat: (self.order(worker, name),)})
+        return reason
+
+    def delivered(self, worker):
+        return sum(e["amount"] for e in self.s.w.events
+                   if e["event"] == "delivery" and e["actor"] == self.s.crew[worker])
+
+    def result(self):
+        w = self.s.w
+        return w.checksum(), w.events, self.owned, self.bot.support.attempts
+
+
+def refused_move(seat):
+    """Both helper workers are told to leave a shut site. The World refuses one of the two."""
+    b = Bench(seat)
+    b.s.run(6, bot=b.bot)
+    b.s.shut([GAP])
+    b.s.w.step()
+    first, second = b.s.crew
+    batch, reasons = b.turn([b.order(0, "far")])
+    b.after = dict(batch=batch, reasons=reasons, tasks=b.s.tasks(), moves=b.moves, owned=dict(b.owned),
+                   cooling=set(b.bot.support.attempts.moved))
+    b.s.w.step()
+    b.s.run(110, bot=b.bot)
+    return b
+
+
+def reopened(seat, *, clear="ring", remember=True):
+    """A gold site inside trees is given up. Then somebody cuts a tree, and other gold turns up."""
+    extra = {"near": ("gold", NEAR, 400), "field": ("wood", (12.5, 24.5), 1)}
+    s = Scene("trees", seat=seat, cells=[c for c in RING if c != GAP], nodes=extra, crew=[(14.5, 13.5)])
+    s.trees.append(s.w.resource("wood", s.at(GAP[0] + .5, GAP[1] + .5), 1, blocks=True))
+    s.bot.book = dict(deepcopy(s.bot.book), labor=[[0, 0, 1, 0]] * 4)
+    lone = s.w.resource("wood", s.at(12.5, 26.5), 1, blocks=True)
+    s.run(24)
+    s.revision = s.w.routes[seat].revision
+    s.stalled, s.gave_up = s.bot.attempts.counts["stalled"], dict(s.bot.attempts.failed)
+    at, tree = ((GAP[0] + 1.5, GAP[1] + .5), s.trees[-1]) if clear == "ring" else ((13.5, 26.5), lone)
+    cutter = s.w.spawn(seat, "villager", s.at(*at))
+    s.w._refresh()
+    s.w.issue({seat: [Order(cutter, "gather", s.w.resource_handle(seat, tree))]})
+    while not s.w.counts["tree_cleared"]:
+        s.w.step()
+    s.w.kill(s.w.units[cutter], 0)
+    s.nodes["far"] = s.w.resource("gold", s.at(17.5, 16.5), 400)
+    s.w._refresh()
+    if not remember:
+        s.bot.attempts.failed.clear(), s.bot.attempts.still.clear()
+    s.batch = tuple(s.bot(s.w.observe(seat)))
+    s.receipts = s.w.issue({seat: s.batch})
+    return s
+
+
+class CommandTests(unittest.TestCase):
+    """The helper directs a worker as long as its own accepted command is the last one."""
+
+    @mirrored
+    def test_a_refused_move_is_no_move_and_is_tried_again(self, seat):
+        b = refused_move(seat)
+        first, second = b.s.crew
+        self.assertEqual([(o.actor, o.target) for o in b.after["batch"]],
+                         [(u, b.s.key("far")) for u in b.s.crew])
+        self.assertEqual(b.after["reasons"], ["conflict", "", "conflict"])
+        self.assertEqual((b.after["tasks"], b.after["moves"], b.after["cooling"]), (["near", "far"], 1, {second}))
+        self.assertEqual({u: o.target for u, o in b.after["owned"].items()},
+                         {first: b.s.key("near"), second: b.s.key("far")})
+        self.assertEqual((b.s.tasks(), b.moves), (["far"] * 2, 2))
+        self.assertGreater(b.delivered(0), 0)
+        self.assertGreater(b.delivered(1), 0)
+
+    @mirrored
+    def test_somebody_elses_command_after_a_refusal_is_not_the_helpers(self, seat):
+        b = Bench(seat, workers=1)
+        batch, reasons = b.turn([b.order(0, "near")])
+        self.assertEqual((batch, reasons), ((b.order(0, "near"),), ["conflict"] * 2))
+        self.assertEqual((b.outside(0, "near"), b.owned), ("", {}))
+        b.s.w.step()
+        b.s.run(4, bot=b.bot)
+        b.s.shut([GAP])
+        b.s.run(110, bot=b.bot)
+        self.assertEqual((b.s.tasks(), b.moves, b.owned, b.s.orders), (["near"], 0, {}, []))
+
+    @mirrored
+    def test_the_same_order_accepted_from_elsewhere_takes_the_worker_over(self, seat):
+        b = Bench(seat)
+        b.s.run(4, bot=b.bot)
+        self.assertEqual(set(b.owned), set(b.s.crew))
+        before = b.s.w.observe(seat)
+        self.assertEqual(b.outside(0, "near"), "")
+        after = b.s.w.observe(seat)
+        # Nothing but the count tells the two apart, and it is not part of recorded observations.
+        self.assertEqual(before, after)
+        self.assertEqual([y[1] - x[1] for x, y in zip(before.commands, after.commands)], [1, 0])
+        b.s.shut([GAP])
+        b.s.run(110, bot=b.bot)
+        self.assertEqual((b.s.tasks(), set(b.owned), b.moves), (["near", "far"], {b.s.crew[1]}, 1))
+
+    @mirrored
+    def test_a_repeat_that_was_never_issued_takes_nothing_over(self, seat):
+        """The script asks for what its workers already do. The adapter drops it: no order, no receipt."""
+        b = Bench(seat, text="""
+            (defrule (game-time >= 4) => (up-full-reset-search) (up-find-local c: villager c: 2)
+              (up-filter-status c: status-ready c: list-active)
+              (up-find-resource c: wood c: 1) (up-target-objects 0 action-default -1 -1) (disable-self))""")
+        b.s.run(6, bot=b.bot)
+        self.assertEqual((len(b.s.orders), set(b.owned)), (2, set(b.s.crew)))
+        self.assertEqual([n for _, n, _ in b.s.w.observe(seat).commands], [1, 1])
+        b.s.shut([GAP])
+        b.s.run(6, bot=b.bot)
+        self.assertEqual((b.s.tasks(), b.moves), (["far"] * 2, 2))
+
+    @mirrored
+    def test_a_script_command_counts_only_if_it_was_accepted(self, seat):
+        stop = """(defrule (game-time >= 4) => (up-full-reset-search) (up-find-local c: villager c: 1)
+              (up-target-point 0 action-stop -1 -1) (disable-self))"""
+        for refuse in (True, False):
+            b = Bench(seat, text=stop, workers=1)
+            b.s.run(3, bot=b.bot)
+            while b.s.w.tick < 8:
+                b.s.w.step()
+            mine = dict(b.owned)
+            batch, reasons = b.turn([Order(b.s.crew[0], "idle")] if refuse else ())
+            self.assertEqual([o.verb for o in batch], ["idle"])
+            self.assertEqual((reasons[0], b.owned), ("conflict", mine) if refuse else ("", {}))
+
+    @mirrored
+    def test_the_pass_between_scans_waits_for_its_receipts_too(self, seat):
+        b = Bench(seat, text="""(defrule (true) => (up-full-reset-search) (up-find-local c: villager c: 2)
+              (up-target-point 0 action-stop -1 -1) (disable-self))""")
+        b.turn()
+        b.s.w.step()
+        batch, reasons = b.turn([b.order(0, "near")], idle=True)
+        self.assertEqual((len(batch), reasons), (2, ["conflict", "", "conflict"]))
+        self.assertEqual(set(b.owned), {b.s.crew[1]})
+        with self.assertRaises(ValueError):
+            b.bot.acknowledge(b.s.w.tick, [])
+        self.assertEqual(b.outside(0, "near"), "")
+        b.s.w.step()
+        b.s.shut([GAP])
+        b.s.run(30, bot=b.bot)
+        self.assertEqual((b.s.tasks(), b.moves), (["near", "far"], 1))
+
+    def test_a_copy_goes_on_alike_from_the_middle_of_a_refusal(self):
+        b = Bench(1)
+        b.s.run(6, bot=b.bot)
+        b.s.shut([GAP])
+        b.s.w.step()
+        b.turn([b.order(0, "far")])
+        fork = deepcopy(b)
+        options = dict(classes=host_snapshot.CLASSES, derived=host_snapshot.DERIVED,
+                       inputs={"world": b.s.w.rules, **host_snapshot.named_inputs(1, b.bot)})
+        table = json.loads(codec.encode(graph.dump([b.s.w, b.bot], **options)))
+        saved = deepcopy(b)
+        saved.s.w, saved.bot = graph.load(table, **options)
+        for each in (b, fork, saved):
+            each.s.w.step()
+            each.s.run(30, bot=each.bot)
+        self.assertEqual(b.s.tasks(), ["far"] * 2)
+        self.assertEqual(b.result(), fork.result())
+        self.assertEqual(b.result(), saved.result())
+
+    def test_a_book_without_the_setting_keeps_its_old_bookkeeping(self):
+        b = Bench(1, book=legacy())
+        batch, reasons = b.turn([b.order(0, "near")])
+        self.assertEqual((reasons, dict(b.owned)), (["conflict", "", "conflict"], {o.actor: o for o in batch}))
+        self.assertFalse({"helper_marks", "helper_pending"} & b.bot.state.memory.keys())
+        self.assertIsNone(b.bot.support.attempts)
+
+    def test_scripted_matches_pass_on_the_receipts_of_both_passes(self):
+        report = probe(script(Bench.WOOD), every=8, seconds=20, between_scans=True, auto_gather=True)
+        self.assertTrue(report["ok"])
+        self.assertGreater(sum(report["accepted"].values()), 0)
+
+
+class ReopenedTests(unittest.TestCase):
+    """A remembered failure holds for the way as it was known then."""
+
+    @mirrored
+    def test_a_cut_tree_on_the_way_ends_the_failure(self, seat):
+        s = reopened(seat)
+        self.assertEqual((s.stalled, len(s.gave_up)), (1, 1))
+        self.assertEqual(s.w.routes[seat].revision, s.revision + 1)
+        worker = s.w.units[s.crew[0]]
+        path = s.w.routes[seat].route(worker.pos, s.w.nodes[s.nodes["near"]].pos, "land", 1)
+        self.assertGreater(len(path), 5)
+        self.assertEqual((s.batch, s.bot.attempts.failed), ((), {}))
+        self.assertEqual(s.batch, reopened(seat, remember=False).batch)
+        s.run(90)
+        self.assertEqual((s.tasks(), s.left("far"), s.bot.attempts.counts["reassigned"]), (["near"], 400, 0))
+        self.assertGreater(s.deliveries(), 0)
+
+    @mirrored
+    def test_a_tree_somewhere_else_changes_nothing(self, seat):
+        s = reopened(seat, clear="lone")
+        self.assertEqual(s.w.routes[seat].revision, s.revision + 1)
+        self.assertEqual(s.bot.attempts.failed, s.gave_up)
+        self.assertEqual([(o.verb, o.target) for o in s.batch], [("gather", s.key("far"))])
+        self.assertEqual([r[2] for r in s.receipts], [""])
+
+    @mirrored
+    def test_a_tree_that_fell_out_of_sight_changes_nothing_either(self, seat):
+        s = Scene("trees", seat=seat, nodes={"near": ("gold", NEAR, 400), "far": ("gold", FAR, 400)},
+                  crew=[(14.5, 13.5)])
+        s.bot.book = dict(deepcopy(s.bot.book), labor=[[0, 0, 1, 0]] * 4)
+        s.run(30)
+        self.assertEqual(s.tasks(), ["far"])
+        failed = dict(s.bot.attempts.failed)
+        gate = s.trees[RING.index(GAP)]
+        s.w.nodes[gate].amount = 0      # the referee's hand: no seat sees or hears of it
+        s.w.passage.harvested(s.w)
+        self.assertEqual(s.w.counts["tree_cleared"], 1)
+        s.run(9)
+        self.assertNotEqual(s.w.players[seat].resources[gate][3], 0)
+        self.assertEqual((s.tasks(), s.bot.attempts.failed), (["far"], failed))
+
+
+@unittest.skipUnless(LIBRARY, "set SIM_NATIVE_LIBRARY to a library built from sim/native")
+class NativeTests(unittest.TestCase):
+    """The Rust modules share out, route and settle. Who may be moved, and where to, stays the same."""
+
+    @mirrored
+    def test_rust_and_python_agree_on_both_repairs(self, seat):
+        self.assertEqual(unified.provenance(LIBRARY)["library"]["problems"], [])
+
+        def shut(seat):
+            s = Scene("cliff", seat=seat).run(300)
+            return s.deliveries(), s.left("near"), s.left("far"), s.w.checksum(), s.w.events
+
+        def ended(seat):
+            s = reopened(seat).run(90)
+            return s.tasks(), s.deliveries(), s.w.checksum(), s.w.events, s.bot.attempts
+        plays = (lambda: refused_move(seat).result(), lambda: ended(seat), lambda: shut(seat))
+        for play in plays:
+            expected = play()
+            with unified.use_modules(LIBRARY) as kit:
+                self.assertEqual(play(), expected)
+            report = kit.report()
+            self.assertEqual({row["backend"] for name, row in report.items() if name in ("core", "command")},
+                             {"rust"}, report)
 
 
 def walled(config, *, seed, rules, reverse):

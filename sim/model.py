@@ -199,6 +199,10 @@ class View:
     pop_cap: int = 0
     civ: str = ""
     disabled: tuple[str, ...] = ()
+    # (own unit, accepted commands for its task so far, tick of the last one). An accepted repeat
+    # of the same order changes nothing else that a seat can see. It follows from the receipts,
+    # so equality and recorded observation digests leave it out. See session.core.observed.
+    commands: tuple[tuple[int, int, int], ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True, slots=True)

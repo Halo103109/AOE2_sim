@@ -13,6 +13,7 @@ from .host_catalog import Catalog, LABOR
 from .host_services import Services
 from .host_groups import GROUP_CONSTANTS
 from .host_accounting import decisions
+from . import host_labor
 from .host_scenario import symbols
 from .host_vm import Machine
 
@@ -85,6 +86,7 @@ class HostController:
         self._profile, self.last_view = None, None
         self.support.attempts = None
         self._pending = None
+        self._manager = None        # (tick, orders) of the last pass between scans
         self.approximation_counts, self.first_approximation = {}, {}
         self.fired = self.blocked = self.orders = ()
         self.assisted = self.scout_orders = self.site_orders = frozenset()
@@ -113,17 +115,37 @@ class HostController:
     def disabled(self):
         return self.state.disabled
 
+    @property
+    def awaiting(self):
+        """Tick of the batch that still has no receipts, or None."""
+        if self._manager is not None:
+            return self._manager[0]
+        return None if self._pending is None else self.last_view.tick
+
     def acknowledge(self, tick, receipts):
-        """Apply this scan's own receipts once, before the next scan.
+        """Apply the receipts of this scan or worker pass once, before the next one.
 
         ScriptMatch and probe call this automatically. Direct callers pass
         the rows for this seat from World.issue in the same order as the batch.
         """
+        if type(tick) is int and self._manager is not None and tick == self._manager[0]:
+            self._employ(self._manager[1], decisions(self.seat.owner, self._manager[1], receipts))
+            self._manager = None
+            return
         if (self._pending is None or type(tick) is not int or tick != self.last_view.tick):
             raise ValueError("expected receipts for the pending scan")
         accepted = decisions(self.seat.owner, self.orders, receipts)
         self._pending.settle(self.state.memory, accepted)
+        self._employ(self.orders, accepted)
         self._pending = None
+
+    def _employ(self, orders, accepted):
+        """Whom the helper directs, and which moves to another site count, follows the receipts."""
+        if self.auto_gather and self.support.gather_access is not None:
+            answers = host_labor.replies(orders, accepted)
+            host_labor.settle(self.state.memory, answers)
+            if self.support.attempts:
+                self.support.attempts.settle(answers)
 
     def allocate_idle(self, view: View):
         """Optional labor pass between scans. No PER execution or strategic decisions.
@@ -131,7 +153,13 @@ class HostController:
         Require an explicit positive resource share from the last committed scan.
         Never cancel work, steer moving workers or turn a zero-share plan into one.
         Only the helper's assignment history changes, not the script registers.
+        Pass the receipts to acknowledge() with this view's tick, as after a scan.
         """
+        orders = self._allocate(view)
+        self._manager = view.tick, orders
+        return orders
+
+    def _allocate(self, view):
         if not isinstance(view, View):
             raise TypeError("only a seat View is accepted")
         self.seat.check(view)
@@ -139,6 +167,9 @@ class HostController:
             return ()
         if view.hz != self.last_view.hz or view.tick <= self.last_view.tick:
             raise ValueError("expected an observation strictly after the last rule scan")
+        receipts = self.support.gather_access is not None
+        if receipts:
+            host_labor.refresh(self.state.memory, view)
         weights = {LABOR[i]: self.strategic[i] for i in range(117, 121) if i in self.strategic}
         if not any(value > 0 for value in weights.values()):
             return ()
@@ -153,7 +184,9 @@ class HostController:
         bank.sent.update({u.id: None for u in view.own if u.id not in idle})
         bank.gather_unassigned()
         orders = tuple(o for o in bank.sent.values() if o and o.actor in idle and o.verb == "gather")
-        if orders:
+        if receipts:
+            host_labor.propose(self.state.memory, view, {o.actor: o for o in orders})
+        elif orders:
             self.state.memory.setdefault("helper_orders", {}).update({o.actor: o for o in orders})
         return orders
 
@@ -190,6 +223,7 @@ class HostController:
                        + tuple(service.transfers) + tuple(service.hold_updates.values())
                        + tuple(service.rally_updates.values()) + tuple(service.stance_updates.values()))
         self._pending = service.journal.bind(self.orders)
+        self._manager = None
         return self.orders
 
 

@@ -527,6 +527,8 @@ class CommandAPI:
         reasons.append(reason)
         if o.verb == "retire" and not reason:
             retired.append(o.actor)
+        if not reason:
+            w.commissioned(o)
         w.event("rejected" if reason else "accepted", o.actor, owner=owner, verb=o.verb,
                 target=o.target, point=o.point, item=o.item, reason=reason)
 

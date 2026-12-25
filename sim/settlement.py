@@ -939,7 +939,7 @@ class Decisions:
                 self.rest(u, medium, lost)
                 continue
             if self.send(u, "gather", node[0]) and u.id in lost:
-                self.reach.leave(u, self.reach.reason(u, lost[u.id]))
+                self.reach.leave(u, self.reach.reason(u, lost[u.id]), node[0])
             free[node[0]] -= 1
             quota[node[1]] = max(0, quota[node[1]] - 1)
 

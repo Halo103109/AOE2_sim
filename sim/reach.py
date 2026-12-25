@@ -16,6 +16,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from functools import lru_cache
+from heapq import heappop, heappush
 from math import floor, hypot
 import re
 
@@ -125,15 +126,73 @@ def regions(rows, closed, medium):
     return Regions(rows, closed, medium)
 
 
+class Ways:
+    """The best way that is known from a place to a site: ``(suspects, steps)``.
+
+    ``suspects`` are the possible obstacles that it has to cross, as few as there can be. Unlike a
+    path, the pair does not depend on ties. It gets smaller exactly when something on the way to
+    this site has opened, and a change anywhere else leaves it alone.
+    """
+
+    def __init__(self, rows, sure, maybe, medium):
+        grid = Grid(rows)
+        grid.solid = dict.fromkeys(sure, 1)
+        self.mask, self.width, self.height = bytes(grid.navigation_mask(medium)), grid.width, grid.height
+        self.maybe, self._known = maybe, {}
+
+    def open(self, x, y):
+        return 0 <= x < self.width and 0 <= y < self.height and self.mask[y * self.width + x] == 1
+
+    def best(self, pos, point, radius):
+        """None if only certain obstacles already shut the way."""
+        start = floor(pos[0]), floor(pos[1])
+        key = start, point, radius
+        if key not in self._known:
+            self._known[key] = self._search(start, point, radius)
+        return self._known[key]
+
+    def _search(self, start, point, radius):
+        px, py = point
+        costs, queue = {start: (0, 0)}, [(0, 0, 0, start)]
+        while queue:
+            suspects, _, steps, (x, y) = heappop(queue)
+            if costs[x, y] < (suspects, steps):
+                continue
+            if _gap(x, y, point) <= radius:
+                return suspects, steps
+            for dx, dy in CARDINAL:
+                cell = i, j = x + dx, y + dy
+                if not self.open(i, j):
+                    continue
+                cost = suspects + (cell in self.maybe), steps + 1
+                if cell not in costs or cost < costs[cell]:
+                    costs[cell] = cost
+                    ahead = max(0., abs(i + .5 - px) + abs(j + .5 - py) - 2 * radius - 2)
+                    heappush(queue, (cost[0], cost[1] + ahead, cost[1], cell))
+        return None
+
+
+@lru_cache(maxsize=16)
+def ways(rows, sure, maybe, medium):
+    return Ways(rows, sure, maybe, medium)
+
+
+def _opened(old, new):
+    """Whether the way got better since. With suspects left, only one fewer of them counts."""
+    return bool(old and new) and (new[0] < old[0] or old[0] == 0 and new < old)
+
+
 @dataclass(slots=True)
 class Attempts:
     """A policy's memory between observations. Plain data, so every state table can keep it."""
-    # worker -> (site, x, y, tick since when it stands there without having arrived)
+    # worker -> (site, x, y, tick since when it stands there without having arrived, best known way)
     still: dict = field(default_factory=dict)
-    # (site, worker) -> (x, y, tick): it could not get there from this position
+    # (site, worker) -> (x, y, tick, best known way at that time): no arrival from this position
     failed: dict = field(default_factory=dict)
     # worker -> tick of its last move to another site
     moved: dict = field(default_factory=dict)
+    # worker -> (tick, reason, new site): ordered to another site, not yet known to be accepted
+    leaving: dict = field(default_factory=dict)
     # worker -> reason, for those left without another site by the last observation
     waiting: dict = field(default_factory=dict)
     blocking: bool = False      # a possible obstacle has proved to be a real one
@@ -141,8 +200,17 @@ class Attempts:
     counts: dict = field(default_factory=lambda: dict(unreachable=0, stalled=0, reassigned=0, waiting=0))
 
     def copy(self):
-        return Attempts(self.still.copy(), self.failed.copy(), self.moved.copy(),
+        return Attempts(self.still.copy(), self.failed.copy(), self.moved.copy(), self.leaving.copy(),
                         {}, self.blocking, self.counts.copy())
+
+    def settle(self, answers):
+        """Count a move, and begin its cooldown, only when the World has accepted it."""
+        for worker in [k for k in self.leaving if k in answers]:
+            tick, why, _ = self.leaving.pop(worker)
+            if answers[worker]:
+                self.counts["reassigned"] += 1
+                self.counts["unreachable"] += why == "unreachable"
+                self.moved[worker] = tick
 
 
 class Reach:
@@ -155,13 +223,24 @@ class Reach:
             gov.gather_access[k] * view.hz for k in ("stall_s", "retry_s", "cooldown_s"))
         self.memory = gov.attempts.copy() if gov.attempts else Attempts()
         memory, now, alive = self.memory, view.tick, {u.id for u in view.own}
+        # A policy without receipts sees from its next View whether a move was accepted.
+        memory.settle({u.id: u.order.verb == "gather" and u.order.target == memory.leaving[u.id][2]
+                       for u in view.own if u.id in memory.leaving})
+        memory.leaving = {}
         memory.failed = {k: v for k, v in memory.failed.items()
                          if k[1] in alive and now - v[2] < self.retry}
         memory.moved = {k: t for k, t in memory.moved.items()
                         if k in alive and now - t < self.cooldown}
-        self._gov, self._places, self._maps = gov, None, {}     # maps are made on demand
+        self._gov, self._cells, self._maps = gov, None, {}     # maps are made on demand
+        if memory.failed:
+            # A failure is void once the way has opened, as far as this seat knows. All others stay.
+            kinds, nodes = {u.id: u.kind for u in view.own}, {n[0]: n for n in view.resources}
+            for key, (x, y, _, way) in list(memory.failed.items()):
+                node = nodes.get(key[0])
+                if node and _opened(way, self.way(kinds[key[1]], (x, y), node)):
+                    del memory.failed[key]
         self.tried = {}         # site -> [(worker, x, y)] of failures that still count
-        for (site, worker), (x, y, _) in self.memory.failed.items():
+        for (site, worker), (x, y, *_) in memory.failed.items():
             self.tried.setdefault(site, []).append((worker, x, y))
         self._starts, self._reasons, self._groups = {}, {}, {}
 
@@ -188,18 +267,28 @@ class Reach:
             shut.add((u.pos, spec.dimensions))
         return frozenset(sure), frozenset(maybe)
 
+    def _closed(self):
+        """(certain, possible) obstacles as cells."""
+        if self._cells is None:
+            sure, maybe = self._structures()
+            self._cells = _covered(sure), _covered(maybe) | {
+                (floor(x), floor(y)) for _, kind, (x, y), amount, on, _ in
+                self.view.resources if kind == "wood" and amount and on == "land"}
+        return self._cells
+
     def _map(self, which, medium):
         key = which, medium
         if key not in self._maps:
-            if self._places is None:
-                self._places = self._structures()
-            closed = _covered(self._places[0])
-            if which:
-                closed |= _covered(self._places[1])
-                closed |= {(floor(x), floor(y)) for _, kind, (x, y), amount, on, _ in
-                           self.view.resources if kind == "wood" and amount and on == "land"}
-            self._maps[key] = regions(self.rows, closed, medium)
+            sure, maybe = self._closed()
+            self._maps[key] = regions(self.rows, sure | maybe if which else sure, medium)
         return self._maps[key]
+
+    def way(self, kind, pos, node):
+        """Evidence for a failure: the best way that this seat knows from here to a site."""
+        medium = self.types[kind].medium
+        if ("ways", medium) not in self._maps:
+            self._maps["ways", medium] = ways(self.rows, *self._closed(), medium)
+        return self._maps["ways", medium].best(pos, node[2], self.radius(node))
 
     def wide(self, medium):
         return self._map(0, medium)
@@ -236,13 +325,22 @@ class Reach:
             if gap <= 1e-8:
                 continue
             old = memory.still.get(u.id)
-            same = old and old[:3] == (node[0], *u.pos)
-            still[u.id] = old if same else (node[0], *u.pos, now)
-            if not same or now - old[3] < self.stall or self.reason(u, node):
+            if not old or old[:3] != (node[0], *u.pos):
+                still[u.id] = (node[0], *u.pos, now, None)
+                continue
+            still[u.id] = old
+            if self.reason(u, node):
                 continue
             # Waiting for a place at a crowded site is normal, and the way there is fine.
             if gap > _QUEUE or not self.certain(u, node):
-                memory.failed[node[0], u.id] = (*u.pos, now)
+                way, since = self.way(u.kind, u.pos, node), old[3]
+                if _opened(old[4], way):
+                    since = now     # This is a new attempt. The old one says nothing about it.
+                still[u.id] = (*old[:3], since, way)
+                # Without earlier evidence nobody could tell whether the way has just opened.
+                if old[4] is None or now - since < self.stall:
+                    continue
+                memory.failed[node[0], u.id] = (*u.pos, now, way)
                 self.tried.setdefault(node[0], []).append((u.id, *u.pos))
                 memory.counts["stalled"] += 1
                 if not self.certain(u, node):
@@ -293,10 +391,8 @@ class Reach:
     def may_leave(self, u):
         return u.id not in self.memory.moved
 
-    def leave(self, u, why):
-        self.memory.counts["reassigned"] += 1
-        self.memory.counts["unreachable"] += why == "unreachable"
-        self.memory.moved[u.id] = self.view.tick
+    def leave(self, u, why, site):
+        self.memory.leaving[u.id] = self.view.tick, why, site
 
     def wait(self, u, why):
         self.memory.counts["waiting"] += 1

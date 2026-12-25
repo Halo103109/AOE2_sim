@@ -84,6 +84,9 @@ class World:
             name for s in self.rules.types.values() for name in (s.producer, *s.producers) if name
         )
         self._next_node = 1
+        # unit -> (accepted commands for its task, tick of the last one). Bookkeeping for the
+        # owner's View only: no rule reads it, and the checksum covers the state it follows from.
+        self.commanded = {}
         self.routes = {}
         self._mapped = {}
         self.streams = {}
@@ -455,7 +458,8 @@ class World:
                     tuple(c for k, c in p.memory.items() if k not in p.visible),
                     tuple((sites[node], *row[1:]) for node, row in p.resources.items()), building,
                     tuple(k for k, other in self.players.items() if not other.defeated),
-                    p.slot.cap, p.slot.civ, tuple(sorted(p.disabled)))
+                    p.slot.cap, p.slot.civ, tuple(sorted(p.disabled)),
+                    tuple((u.id, *self.commanded[u.id]) for u in own if u.id in self.commanded))
         if self.systems is None:
             return view
         base = {f.name: getattr(view, f.name) for f in fields(View)}
@@ -525,6 +529,19 @@ class World:
                 u.last_target = self.units[order.target].pos
         return ""
 
+    def _setting(self, order):
+        """Unit and building settings are independent of the primary order."""
+        return self.systems and (
+            self.systems.posture and order.verb == "stance"
+            or self.systems.shelter and order.verb == "hold_inside"
+            or self.construction and self.construction.independent_rally and order.verb == "rally")
+
+    def commissioned(self, order):
+        """Count one accepted command for a unit's task. Every executor of ``issue`` calls this."""
+        if order.actor in self.units and not isinstance(order, Tribute) and not self._setting(order):
+            count, _ = self.commanded.get(order.actor, (0, 0))
+            self.commanded[order.actor] = count + 1, self.tick
+
     def issue(self, intents):
         """Freeze sight before resolving conflicting orders; tuple order breaks own budget ties.
 
@@ -561,14 +578,9 @@ class World:
         # A typed transfer uses an already built market as proof of access.
         # It debits immediately and installs no persistent unit task. Multiple
         # resources can be sent through that same market in one PER scan.
-        # Unit and building settings are independent of the primary order.
         # Two writes to the same setting still conflict at this boundary.
         def channel(owner, order):
-            setting = self.systems and (
-                self.systems.posture and order.verb == "stance"
-                or self.systems.shelter and order.verb == "hold_inside"
-                or self.construction and self.construction.independent_rally and order.verb == "rally")
-            return owner, order.actor, order.verb if setting else ""
+            return owner, order.actor, order.verb if self._setting(order) else ""
 
         counts = Counter(channel(owner, o) for owner, o in pending if not isinstance(o, Tribute))
         result, retired = [], []
@@ -580,6 +592,8 @@ class World:
             result.append((owner, o.actor, reason))
             if o.verb == "retire" and not reason:
                 retired.append(o.actor)
+            if not reason:
+                self.commissioned(o)
             self.event("rejected" if reason else "accepted", o.actor, owner=owner, verb=o.verb,
                        target=o.target, point=o.point, item=o.item, reason=reason)
         # Retire only after validating simultaneous commands against frozen sight.
@@ -606,6 +620,7 @@ class World:
         self.event("death", unit.id, owner=unit.owner, kind_name=unit.kind,
                    source=source, pos=unit.pos, reason=reason)
         del self.units[unit.id]
+        self.commanded.pop(unit.id, None)
         economy.on_death(self, unit, source)
         self._dirty = True
         # Class-level dispatch: a subclass may override the hook; deaths never reach a
