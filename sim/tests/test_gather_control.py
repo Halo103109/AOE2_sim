@@ -15,11 +15,13 @@ import unittest
 from sim import Order
 from sim.model import Row
 from sim.native import unified
-from sim.per import host_snapshot
+from sim.per import Seat, host_snapshot
+from sim.per.host_controller import HostController, SHARES
 from sim.reach import held_up
 from sim.session import Receipt, Session, codec, graph
 from sim.session.orders import executed
-from sim.tests.test_gather_access import Bench, FACTORIES, GAP, LIBRARY, legacy, mirrored
+from sim.tests.test_gather_access import Bench, FACTORIES, GAP, LIBRARY, NEAR, FAR, RULES, Scene, W, H, legacy, mirrored
+from sim.tests.test_host_vm import script
 
 
 class Desk(Bench):
@@ -307,6 +309,125 @@ class ReceiptTests(unittest.TestCase):
         self.assertFalse({"helper_marks", "helper_pending"} & b.bot.state.memory.keys())
 
 
+def shares_switch_scene(seat, *, book, mode):
+    """Issue #100 B: shares(100 wood) -> external same-order takeover or conflict -> tick 5 shares(100 food).
+
+    ``mode`` is ``'repeat'`` (external explicitly repeats the same gather order after acceptance)
+    or ``'conflict'`` (helper's first order conflicts while external's same order is accepted).
+    """
+    text = """
+        (defrule (game-time < 2) =>
+          (set-strategic-number sn-wood-gatherer-percentage 100)
+          (set-strategic-number sn-food-gatherer-percentage 0))
+        (defrule (game-time >= 2) =>
+          (set-strategic-number sn-wood-gatherer-percentage 0)
+          (set-strategic-number sn-food-gatherer-percentage 100))
+    """
+    nodes = {"near": ("wood", NEAR, 400), "far": ("food", FAR, 400)}
+    crew = [(14.5, 13.5), (14.5, 14.5)]
+    s = Scene("wall", seat=seat, gap=True, policy=False, crew=crew, nodes=nodes)
+    bot = HostController(
+        script(text),
+        Seat(seat, s.rows, {seat: s.home, s.foe: s.at(W - 3, H - 2)}, facing=s.facing),
+        rules=RULES, book=book, auto_gather=SHARES, allow_approximate=True,
+    )
+    near0 = Order(s.crew[0], "gather", s.key("near"))
+    near1 = Order(s.crew[1], "gather", s.key("near"))
+    far1 = Order(s.crew[1], "gather", s.key("far"))
+    # Initial tick (tick 1 after Scene's scouting step): shares = 100% wood.
+    view0 = s.w.observe(seat)
+    batch0 = tuple(bot(view0))
+    assert set(batch0) == {near0, near1}, batch0
+    if mode == "repeat":
+        rows0 = s.w.issue({seat: batch0})
+        bot.acknowledge(view0.tick, rows0)
+        # External caller explicitly re-sends the exact same gather order for worker 0.
+        ext_rows = s.w.issue({seat: (near0,)})
+        reasons0 = [r[2] for r in (*rows0, *ext_rows)]
+    else:
+        assert mode == "conflict"
+        rows0 = s.w.issue({seat: (*batch0, near0)})
+        bot.acknowledge(view0.tick, rows0[:len(batch0)])
+        ext_rows = s.w.issue({seat: (near0,)})
+        reasons0 = [r[2] for r in (*rows0, *ext_rows)]
+    # Advance to tick 5 (game-time >= 2 at hz=2) where shares switch to 100% food.
+    while s.w.tick < 5:
+        s.w.step()
+    view5 = s.w.observe(seat)
+    batch5 = tuple(bot(view5))
+    rows5 = s.w.issue({seat: batch5})
+    bot.acknowledge(view5.tick, rows5)
+    s.w.step()
+    return dict(
+        bot=bot, s=s, reasons0=reasons0, batch5=batch5, expected=(far1,),
+        tasks=s.tasks(), owned=dict(bot.state.memory.get("helper_orders", {})),
+        checksum=s.w.checksum(), events=s.w.events,
+    )
+
+
+class SharesLegacyBookTests(unittest.TestCase):
+    """auto_gather='shares' always uses receipt/serial ownership, even on legacy books without gather_access."""
+
+    @mirrored
+    def test_shares_on_legacy_book_protects_external_worker_on_repeat_and_conflict(self, seat):
+        for mode in ("repeat", "conflict"):
+            with self.subTest(mode=mode):
+                old = shares_switch_scene(seat, book=legacy(), mode=mode)
+                new = shares_switch_scene(seat, book=None, mode=mode)
+                self.assertIsNone(old["bot"].support.gather_access)
+                self.assertIsNone(old["bot"].support.attempts)
+                self.assertIsNotNone(new["bot"].support.gather_access)
+                expected_reasons = ["", "", ""] if mode == "repeat" else ["conflict", "", "conflict", ""]
+                for res in (old, new):
+                    self.assertEqual(res["reasons0"], expected_reasons)
+                    # Only worker 1 (true helper worker) is reassigned to far (food); worker 0 stays on near (wood).
+                    self.assertEqual(res["batch5"], res["expected"])
+                    self.assertEqual(res["tasks"], ["near", "far"])
+                    self.assertEqual(set(res["owned"]), {res["s"].crew[1]})
+
+    @mirrored
+    def test_shares_on_legacy_book_does_not_force_reachability_behavior(self, seat):
+        """Legacy book with shares keeps receipt ownership without turning on gather_access routing."""
+        s = Scene("cliff", seat=seat, policy=False, nodes={"near": ("wood", NEAR, 400), "far": ("wood", FAR, 400)})
+        bot = HostController(
+            script(Bench.WOOD),
+            Seat(seat, s.rows, {seat: s.home, s.foe: s.at(W - 3, H - 2)}, facing=s.facing),
+            rules=RULES, book=legacy(), auto_gather=SHARES, allow_approximate=True,
+        )
+        self.assertIsNone(bot.support.gather_access)
+        batch = tuple(bot(s.w.observe(seat)))
+        self.assertIsNone(bot.support.attempts)
+        # Without gather_access, the legacy nearest-site choice still picks near even inside the cliff ring.
+        self.assertEqual({o.target for o in batch}, {s.key("near")})
+
+    @mirrored
+    def test_allocate_idle_under_shares_on_legacy_book_uses_receipt_ownership(self, seat):
+        text = """
+            (defrule (true) =>
+              (set-strategic-number sn-wood-gatherer-percentage 100)
+              (up-full-reset-search) (up-find-local c: villager c: 2)
+              (up-target-point 0 action-stop -1 -1) (disable-self))
+        """
+        s = Scene("wall", seat=seat, gap=True, policy=False, crew=[(14.5, 13.5), (14.5, 14.5)],
+                  nodes={"near": ("wood", NEAR, 400), "far": ("food", FAR, 400)})
+        bot = HostController(
+            script(text),
+            Seat(seat, s.rows, {seat: s.home, s.foe: s.at(W - 3, H - 2)}, facing=s.facing),
+            rules=RULES, book=legacy(), auto_gather=SHARES, allow_approximate=True,
+        )
+        v0 = s.w.observe(seat)
+        b0 = tuple(bot(v0))
+        bot.acknowledge(v0.tick, s.w.issue({seat: b0}))
+        s.w.step()
+        v1 = s.w.observe(seat)
+        b1 = tuple(bot.allocate_idle(v1))
+        near0 = Order(s.crew[0], "gather", s.key("near"))
+        rows1 = s.w.issue({seat: (*b1, near0)})
+        bot.acknowledge(v1.tick, rows1[:len(b1)])
+        self.assertEqual(s.w.issue({seat: (near0,)})[0][2], "")
+        self.assertEqual(set(bot.state.memory["helper_orders"]), {s.crew[1]})
+
+
 class SerialTests(unittest.TestCase):
     """The serial stands beside a receipt and changes none of its uses."""
 
@@ -382,8 +503,14 @@ class NativeTests(unittest.TestCase):
             b = silent_move(seat, **how)
             return b.reasons, b.after, b.delivered(0), b.result()
 
+        def shares_play(book, mode):
+            res = shares_switch_scene(seat, book=book, mode=mode)
+            return res["reasons0"], res["batch5"], res["tasks"], set(res["owned"]), res["checksum"], res["events"]
+
         plays = (lambda: ordered("xh"), lambda: ordered("hx"), lambda: missed(True), lambda: missed(False),
-                 lambda: silent(refuse=True), lambda: silent(refuse=True, outside=True), lambda: silent(refuse=False))
+                 lambda: silent(refuse=True), lambda: silent(refuse=True, outside=True), lambda: silent(refuse=False),
+                 lambda: shares_play(legacy(), "repeat"), lambda: shares_play(legacy(), "conflict"),
+                 lambda: shares_play(None, "repeat"), lambda: shares_play(None, "conflict"))
         for play in plays:
             expected = play()
             with unified.use_modules(LIBRARY) as kit:

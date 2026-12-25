@@ -220,9 +220,9 @@ py -3.11 -B -E -X utf8 -m sim.studio.diagnose --config 场景.json --seconds 180
 | `paused`、`not_scanned` | 游戏时间没有推进；或时间在走但脚本没有新扫描 |
 | `script_error` | 扫描出错，`first_failure` 给出时刻、规则号和操作名 |
 | `shares_not_executed` | 上表第三行的情况 |
-| `unreachable` | 有采集命令，但整个时段既不移动也采不到 |
-| `orders_rejected`、`host_limited` | 命令全部被拒；或请求被宿主拦截、条件读到宿主的默认值 |
-| `script_quiet` | 脚本正常扫描但没有下令，`waiting_for` 统计各规则首个不成立的条件 |
+| `unreachable` | 有采集命令，但整个时段或受阻后既不移动也采不到（含首个诊断时段） |
+| `orders_rejected`、`orders_no_progress`、`host_limited` | 命令全部被拒；或村民有被接受的命令但零位移零采集；或请求被宿主拦截、条件读到宿主的默认值 |
+| `script_quiet` | 脚本正常扫描但没有给村民下令，`waiting_for` 统计各规则首个不成立的条件 |
 
 - `--verify` 另跑暂停后继续、从恢复点新建对局、无界面三条路径，并逐位比较世界和脚本状态，耗时约为四倍。有内置 AI 席位时不比较无界面路径。
 - 全部席位持续入库且比较一致时退出码为 0，有停工为 3，无法运行为 2。只向标准输出写报告，不改动登记清单、存档或回放。

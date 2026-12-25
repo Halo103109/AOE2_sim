@@ -13,17 +13,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from sim import Grid, Order, Rules, Slot, World
 from sim.match import Match
+from sim.native import unified
 from sim.per.host_catalog import Catalog
-from sim.per.host_controller import SHARES
+from sim.per.host_controller import HostController, SHARES
 from sim.per.host_match import Package, Schedule, ScriptMatch
 from sim.per.language import ScriptError
 from sim.per.sources import MappingSource
 from sim.studio.battle import Battle
 from sim.studio.diagnose import VERDICTS, diagnose, main, observe, verdict
 from sim.studio.packages import LocalAI
-from sim.studio.scenes import build
+from sim.studio.scenes import Scenario, build
 from sim.tests import studio_standin as standin
+from sim.tests.test_gather_access import LIBRARY, NEAR, RULES as REF_RULES, Scene, W, H, mirrored
+from sim.tests.test_host_vm import script as per_script
+from sim.per import Seat
 
 SET_SHARES = """
 (defrule (true) =>
@@ -175,6 +180,134 @@ class Causes(Case):
         self.assertEqual((last["verdict"], last["distance"], last["collected"]), ("unreachable", 0, [0.] * 4), last)
         self.assertNotEqual(seats[2].rows[-1]["verdict"], "unreachable")
 
+    def _cliff_battle(self, seat, text, *, period=2, auto_gather=False):
+        """Public cliff ring around NEAR wood (400); worker stands within sight at tick 0."""
+        # Worker at (15.5, 8.5) is outside cliff ring (x=16..22, y=4..10) and within sight 5 of NEAR (19.5, 7.5).
+        s = Scene("cliff", seat=seat, policy=False, crew=[(15.5, 8.5)],
+                  nodes={"near": ("wood", NEAR, 400)})
+        s.w.tick = 0
+        s.w.events.clear()
+        s.w.counts.clear()
+        s.w._dirty = True
+        s.w._refresh()
+        ai = HostController(
+            per_script(text),
+            Seat(seat, s.rows, {seat: s.home, s.foe: s.at(W - 3, H - 2)}, facing=s.facing),
+            rules=REF_RULES, auto_gather=auto_gather, allow_approximate=True,
+        )
+        controllers = {seat: ai, s.foe: lambda view: ()}
+        periods = {seat: period, s.foe: 2}
+        scripts = {seat: dict(label="Probe", civ="", digest=ai.script.digest, defines=[],
+                              rules=len(ai.script.rules), approximate=True, gather=bool(auto_gather),
+                              labor=auto_gather)}
+        scenario = Scenario(dict(mode="match"), "match", [dict(ai="p"), dict(ai="builtin")], 0, False,
+                            s.w, controllers, periods, scripts, Match(limit_s=2000))
+        return Battle(scenario), s
+
+    @mirrored
+    def test_cliff_ring_single_and_two_windows_report_unreachable_from_window_zero(self, seat):
+        """Issue #100 C: single 20s window and first of two 20s windows must both report unreachable."""
+        gather_wood = """
+        (defrule (true) =>
+          (up-full-reset-search) (up-find-local c: villager c: 1)
+          (up-filter-status c: status-ready c: list-active)
+          (up-find-resource c: wood c: 1)
+          (up-target-objects 0 action-default -1 -1)
+          (disable-self))
+        """
+        for total_s, expected_windows in ((20, 1), (40, 2)):
+            with self.subTest(total_s=total_s):
+                battle, s = self._cliff_battle(seat, gather_wood)
+                seats, _ = observe(battle, total_s, window_s=20)
+                self.assertFalse(battle.error)
+                rows = seats[seat].rows
+                self.assertEqual(len(rows), expected_windows)
+                first = rows[0]
+                self.assertEqual(first["accepted"], {"gather": 1})
+                self.assertEqual(first["worker_accepted"], {"gather": 1})
+                self.assertEqual((first["stuck_workers"], first["verdict"]), (1, "unreachable"), first)
+                self.assertEqual((first["distance"], first["collected"], first["delivered"]),
+                                 (0.0, [0.] * 4, [0.] * 4))
+                self.assertEqual(s.left("near"), 400)
+                self.assertEqual(s.w.units[s.crew[0]].blocked, total_s * s.w.hz)
+                if expected_windows == 2:
+                    self.assertEqual((rows[1]["stuck_workers"], rows[1]["verdict"]), (1, "unreachable"))
+
+    @mirrored
+    def test_mid_window_blocked_gather_is_still_reported_unreachable(self, seat):
+        delayed_gather = """
+        (defrule (game-time >= 2) =>
+          (up-full-reset-search) (up-find-local c: villager c: 1)
+          (up-filter-status c: status-ready c: list-active)
+          (up-find-resource c: wood c: 1)
+          (up-target-objects 0 action-default -1 -1)
+          (disable-self))
+        """
+        battle, s = self._cliff_battle(seat, delayed_gather)
+        seats, _ = observe(battle, 20, window_s=20)
+        row = seats[seat].rows[0]
+        self.assertEqual(row["accepted"], {"gather": 1})
+        self.assertEqual((row["stuck_workers"], row["verdict"], row["distance"]), (1, "unreachable", 0.0), row)
+
+    def test_distinct_causes_quiet_vs_no_progress_vs_unreachable_vs_not_scanned(self):
+        # 1) orders_no_progress: accepted move to worker's exact position with auto_gather=False -> 0 displacement.
+        noop_move = """
+        (defrule (true) =>
+          (set-strategic-number 292 6)
+          (up-full-reset-search) (up-find-local c: villager c: 10)
+          (up-set-target-object search-local c: 0)
+          (up-get-object-data 38 50)
+          (up-get-object-data 39 51)
+          (up-target-point 50 action-move -1 -1))
+        """
+        battle_np, _ = self._cliff_battle(1, noop_move, auto_gather=False)
+        seats_np, _ = observe(battle_np, 10, window_s=10)
+        row_np = seats_np[1].rows[0]
+        self.assertGreater(row_np["worker_accepted"].get("move", 0), 0)
+        self.assertEqual((row_np["distance"], row_np["stuck_workers"], row_np["verdict"]),
+                         (0.0, 0, "orders_no_progress"), row_np)
+
+        # 2) script_quiet: scanning normally with no worker orders accepted.
+        battle_q, _ = self._cliff_battle(1, "(defrule (true) => (do-nothing))")
+        seats_q, _ = observe(battle_q, 10, window_s=10)
+        self.assertEqual(seats_q[1].rows[0]["verdict"], "script_quiet")
+
+        # 3) not_scanned: period exceeds window so window 1 has scans == 0 while time advances.
+        battle_ns, _ = self._cliff_battle(1, "(defrule (true) => (do-nothing))", period=40)
+        seats_ns, _ = observe(battle_ns, 20, window_s=10)
+        self.assertEqual(seats_ns[1].rows[0]["scans"], 1)
+        self.assertEqual((seats_ns[1].rows[1]["scans"], seats_ns[1].rows[1]["verdict"]), (0, "not_scanned"))
+
+    def test_first_tick_baseline_captures_tick0_to_tick1_displacement(self):
+        """Without the pre-loop baseline, a 1-second (2-tick) window missed half the movement."""
+        r = self.run_script(DIRECT, seconds=1, window_s=1)
+        row = r["seats"]["1"]["windows"][0]
+        self.assertEqual((row["from_tick"], row["to_tick"]), (0, 2))
+        self.assertGreater(row["distance"], 0.5)
+        self.assertEqual(row["verdict"], "underway")
+
+    def test_repeated_near_point_move_with_shares_works_on_every_studio_path(self):
+        """Public stand-in reproducing repeated exact-spot moves alongside positive shares."""
+        noop_with_shares = ECONOMY + """
+        (defrule (true) =>
+          (set-strategic-number 292 6)
+          (up-full-reset-search) (up-find-local c: villager c: 10)
+          (up-remove-objects search-local object-data-action != -1)
+          (up-set-target-object search-local c: 0)
+          (up-get-object-data 38 50)
+          (up-get-object-data 39 51)
+          (up-target-point 50 action-move -1 -1))
+        """
+        for gather in (False, True):
+            with self.subTest(gather=gather):
+                r = self.run_script(noop_with_shares, seconds=120, window_s=30, verify=True,
+                                    approximate=True, gather=gather)
+                self.assertTrue(r["ok"], r)
+                self.assertTrue(r["verified"]["identical"])
+                for row in r["seats"].values():
+                    self.assertGreater(row["accepted_by"]["helper"], 0)
+                    self.assertGreaterEqual(row["delivering_windows"], 2)
+
     def test_each_cause_from_its_evidence(self):
         base = dict(from_tick=0, to_tick=40, scans=20, workers=3, active_workers=0, stuck_workers=0,
                     idle_worker_ticks=120, delivered=[0.] * 4, gatherer_shares={}, accepted={}, rejected={},
@@ -184,15 +317,45 @@ class Causes(Case):
                 ("no_workers", dict(workers=0)), ("working", dict(delivered=[0., 5., 0., 0.])),
                 ("underway", dict(active_workers=1)), ("unreachable", dict(stuck_workers=2)),
                 ("orders_rejected", dict(rejected={"gather/conflict": 3})),
+                ("orders_no_progress", dict(accepted={"move": 4})),
+                ("orders_no_progress", dict(accepted={"gather": 1})),
                 ("host_limited", dict(blocked={"up-build/no_managed_site": 2})),
                 ("host_limited", dict(defaults={"private:unknown:7": 2})),
-                ("script_quiet", {}), ("script_quiet", dict(blocked={"train/insufficient_resources": 9}))):
+                ("script_quiet", {}), ("script_quiet", dict(accepted={"train": 1})),
+                ("script_quiet", dict(blocked={"train/insufficient_resources": 9}))):
             with self.subTest(expected=expected, change=change):
                 self.assertEqual(verdict({**base, **change}), expected)
                 self.assertIn(expected, VERDICTS)
         self.assertEqual(verdict(base, error=True), "script_error")
         self.assertEqual(verdict({**base, "gatherer_shares": {"x": 60}}, executes_shares=False),
                          "shares_not_executed")
+
+
+@unittest.skipUnless(LIBRARY, "set SIM_NATIVE_LIBRARY to a library built from sim/native")
+class NativeDiagnoseTests(unittest.TestCase):
+    @mirrored
+    def test_rust_and_python_agree_on_cliff_ring_first_window(self, seat):
+        self.assertEqual(unified.provenance(LIBRARY)["library"]["problems"], [])
+        gather_wood = """
+        (defrule (true) =>
+          (up-full-reset-search) (up-find-local c: villager c: 1)
+          (up-filter-status c: status-ready c: list-active)
+          (up-find-resource c: wood c: 1)
+          (up-target-objects 0 action-default -1 -1)
+          (disable-self))
+        """
+
+        def play():
+            battle, s = Causes._cliff_battle(None, seat, gather_wood)
+            seats, _ = observe(battle, 20, window_s=20)
+            return seats[seat].rows, s.w.checksum()
+
+        expected = play()
+        with unified.use_modules(LIBRARY) as kit:
+            self.assertEqual(play(), expected)
+        report = kit.report()
+        self.assertEqual({row["backend"] for name, row in report.items() if name in ("core", "command")},
+                         {"rust"}, report)
 
 
 class Command(Case):

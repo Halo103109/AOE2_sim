@@ -49,11 +49,33 @@ VERDICTS = {
                            "请重新登记并选择「允许实验近似」或启用辅助派工",
     "unreachable": "村民接到了采集命令，但既不移动也采不到资源，资源点可能走不到或被占满",
     "orders_rejected": "脚本发出的命令全部被引擎拒绝。见 rejected",
+    "orders_no_progress": "村民接到了被接受的命令，但本时段既没有位移，也没有采集或入库。见 accepted",
     "host_limited": "脚本在扫描，但请求被宿主拦截，或条件读到了宿主的默认值。见 blocked 和 defaults",
     "script_quiet": "脚本在正常扫描，但没有给村民下令。见 waiting_for",
     "no_workers": "该席位没有村民",
 }
 FINE = ("working", "underway")
+WORKER_VERBS = frozenset(("move", "gather", "drop", "build", "finish", "renew", "repair", "board", "idle"))
+
+
+def _held_up(world, owner, u):
+    """Read-only copy of sim.reach.held_up without mutating world caches."""
+    if u.inside or u.order.verb not in ("gather", "drop"):
+        return ""
+    types = world.players[owner].types
+    if u.cargo and (u.returning or u.order.verb == "drop"):
+        medium = types[u.kind].medium
+        if not any(v.owner == owner and not v.builders_needed and types[v.kind].medium == medium
+                   and u.cargo_kind in types[v.kind].accepts for v in world.units.values()):
+            return "no_depot"
+        return "depot" if u.blocked else ""
+    return "site" if u.blocked and u.order.verb == "gather" else ""
+
+
+def _has_worker_orders(row):
+    if "worker_accepted" in row:
+        return bool(row["worker_accepted"])
+    return any(k.rpartition("/")[2] in WORKER_VERBS for k, n in row["accepted"].items() if n)
 
 
 class _Tap:
@@ -93,26 +115,36 @@ class _Seat:
 
     def __init__(self, world, owner, tap):
         self.owner, self.tap = owner, tap
-        self.last = {}
+        # Collect the real baseline before the first step so tick 0 -> 1 is never skipped.
+        self.last = self._workers(world)
         self.totals = self._accounts(world)
         self.rows, self.scan_ticks, self.sources = [], [], Counter()
         self._clear(world.tick)
 
     def _clear(self, tick):
         self.since, self.scans, self.fired = tick, 0, 0
-        self.accepted, self.rejected, self.blocked, self.defaults = Counter(), Counter(), Counter(), Counter()
+        self.accepted, self.worker_accepted = Counter(), Counter()
+        self.rejected, self.blocked, self.defaults = Counter(), Counter(), Counter()
         self.moved, self.busy, self.idle, self.seen = 0., 0, 0, 0
         self.active, self.stuck = set(), Counter()
+
+    def _workers(self, world):
+        types = world.players[self.owner].types
+        return {u.id: (u.pos, u.cargo, u.work) for u in world.units.values()
+                if u.owner == self.owner and not u.builders_needed and types[u.kind].gathers}
 
     def _accounts(self, world):
         totals = world.players[self.owner].totals
         return {k: tuple(totals.get(k, (0,)*4)) for k in ("collected", "delivered")}
 
-    def scan(self, tick):
+    def scan(self, tick, world):
         ai, tap = self.tap.ai, self.tap
         self.scans += 1
         self.scan_ticks.append(tick)
         self.fired += len(ai.fired)
+        types = world.players[self.owner].types
+        workers = ({u.id for u in ai.last_view.own if u.finished and types[u.kind].gathers}
+                   if ai.last_view is not None else set(self.last))
         for order, (_, _, reason) in zip(tap.orders, tap.receipts, strict=True):
             helped = order.actor in ai.assisted
             name = ("helper/" if helped else "") + order.verb
@@ -120,6 +152,8 @@ class _Seat:
                 self.rejected[name + "/" + reason] += 1
             else:
                 self.accepted[name] += 1
+                if order.actor in workers:
+                    self.worker_accepted[name] += 1
                 self.sources["helper" if helped else "script"] += 1
         self.blocked.update(public_operation(op) + "/" + reason for op, _, reason in ai.blocked)
         self.defaults.update({public_reason(k): n for k, n in ai.approximation_counts.items()
@@ -145,7 +179,7 @@ class _Seat:
                 self.active.add(u.id)
             elif u.order.verb == "idle":
                 self.idle += 1
-            elif u.order.verb == "gather":
+            elif u.order.verb in ("gather", "drop"):
                 self.stuck[u.id] += 1
         self.last = now
 
@@ -155,10 +189,21 @@ class _Seat:
         totals = self._accounts(world)
         gains = {k: _resources(b - a for a, b in zip(self.totals[k], totals[k])) for k in totals}
         shares = _shares(ai)
-        # A worker counts as stuck only if it stood still at its order for the whole window.
-        stuck = sum(n >= ticks for n in self.stuck.values()) if ticks else 0
+        # A worker counts as stuck if it made no progress in the window and either stood still
+        # at a gather/drop order for the whole window or ended physically held up on gather/drop.
+        stuck = 0
+        if ticks:
+            types = world.players[self.owner].types
+            for u in world.units.values():
+                if u.owner != self.owner or u.builders_needed or not types[u.kind].gathers:
+                    continue
+                if u.id in self.active:
+                    continue
+                if self.stuck[u.id] >= ticks or (self.stuck[u.id] > 0 and _held_up(world, self.owner, u)):
+                    stuck += 1
         row = dict(from_tick=self.since, to_tick=world.tick, scans=self.scans, fired=self.fired,
-                   accepted=dict(self.accepted), rejected=dict(self.rejected),
+                   accepted=dict(self.accepted), worker_accepted=dict(self.worker_accepted),
+                   rejected=dict(self.rejected),
                    blocked=dict(self.blocked.most_common(16)), defaults=dict(self.defaults.most_common(16)),
                    gatherer_shares=shares, workers=len(self.last), active_workers=len(self.active),
                    idle_worker_ticks=self.idle, stuck_workers=stuck, distance=round(self.moved, 2), **gains)
@@ -183,12 +228,14 @@ def verdict(row, *, error=False, executes_shares=True):
         return "working"
     if any(v > 0 for v in row["gatherer_shares"].values()) and not executes_shares and row["idle_worker_ticks"]:
         return "shares_not_executed"
-    if row["active_workers"]:
+    if row["active_workers"] or any(row.get("collected", ())):
         return "underway"
     if row["stuck_workers"]:
         return "unreachable"
     if row["rejected"] and not row["accepted"]:
         return "orders_rejected"
+    if _has_worker_orders(row):
+        return "orders_no_progress"
     if row["defaults"] or any(k.rpartition("/")[2] not in WAITING for k in row["blocked"]):
         return "host_limited"
     return "script_quiet"
@@ -257,7 +304,7 @@ def observe(battle, seconds, *, window_s=30):
             for k, seat in seats.items():
                 # A scan of a failed step was never sent to the world.
                 if taps[k].scans > before[k] and w.tick > tick:
-                    seat.scan(tick)
+                    seat.scan(tick, w)
             if w.tick > tick:
                 acts = details(w)
                 for seat in seats.values():
