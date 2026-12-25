@@ -100,12 +100,14 @@ Studio 在「常规对局」勾选「野生动物」后可按挂载状态选择�
 
 | 文件 | Schema | 必需核验项 |
 | --- | --- | --- |
-| `release.json` | `ab.release.wildlife.v1` | 正整数 `build`、`calibrated=false`、`training_eligible=false`、64 位小写十六进制 `rules_sha256`/`source_sha256`/`dat_sha256`/`wildlife_sha256`，以及 `files` 中其余 3 个文件的原始字节 SHA-256 精确匹配磁盘字节 |
-| `wildlife.json` | `sim.wildlife.v1` | `provenance.kind="converted"`、`provenance.build=str(build)`、`provenance.rules_sha256 == release.rules_sha256 == Rules.fingerprint`、不得预填 `provenance.release`、`sim.rules.digest(wildlife.json) == release.wildlife_sha256` |
-| `wildlife.coverage.json` | `ab.wildlife.coverage.v1` | `build` 一致、`publishable=true`、`version_matched=true`、`calibrated=false`、`training_eligible=false`、`blockers=[]`、`missing_terrains=[]`、`supplement_rules_binding.status="matched"`、`rules_sha256 == supplement_rules_sha256 == release.rules_sha256`、全部物种键与 `wildlife.json` 一致 |
-| `wildlife.summary.json` | `ab.wildlife.summary.v1` | `build` 一致、`publishable=true`、`version_matched=true`、`rules_binding_status="matched"`、`calibrated=false`、`training_eligible=false`、`blocker_count=0`、`coverage_sha256 == sim.rules.digest(coverage)`、物种与地图计数与覆盖报告一致 |
+| `release.json` | `ab.release.wildlife.v1` | 精确字段集合、正整数 `build`、`calibrated=false`、`training_eligible=false`、64 位小写十六进制 `rules_sha256`/`source_sha256`/`dat_sha256`/`wildlife_sha256`，以及 `files` 中其余 3 个文件的原始字节 SHA-256 精确匹配磁盘字节 |
+| `wildlife.json` | `sim.wildlife.v1` | 完整 8 字段、`provenance.kind="converted"`、`provenance.build=str(build)`、`provenance.rules_sha256 == release.rules_sha256 == Rules.fingerprint`、不得预填 `provenance.release`/`provenance.opening`、`sim.rules.digest(wildlife.json) == release.wildlife_sha256`、`sources`/`replaces`/非空 `groups` 与绑定规则一致 |
+| `wildlife.coverage.json` | `ab.wildlife.coverage.v1` | 精确字段集合、`build` 一致、`publishable=true`、`version_matched=true`、`calibrated=false`、`training_eligible=false`、`meaning` 枚举精确匹配、`blockers=[]`、`missing_terrains=[]`、**必需** `supplement_rules_binding` 且 `status="matched"`/`matched=true` 与双边 `rules_sha256` 一致、`required_terrains` 中每个地形均在 `maps` 中有合法 `rms`/`table` 证据且无错误/未知来源，物种/猎手/地形生成组与 `wildlife.json` 严格交叉一致 |
+| `wildlife.summary.json` | `ab.wildlife.summary.v1` | 从 `wildlife.coverage.json` 按确定性汇总规则完整重算并逐字段严格类型相等（包含 `coverage_sha256`、物种计数、来源统计、地图汇总、`covered_terrains`、`blocker_count=0`、`sim_verification` 与资格标记） |
 
-只有上述全部校验通过 **且** 全部摘要（`rules_sha256`、`build`、`release_sha256`、三个文件原始字节 SHA-256、`wildlife_sha256`、`coverage_sha256`、`dat_sha256`、`source_sha256` 与运行时参数摘要 `config_sha256`）精确匹配 `WILDLIFE_DIGESTS[rules.fingerprint]` 时，报告和界面才标记 `verified=true`；即便已核验，`calibrated` 与 `training_eligible` 仍固定为 `false`。在会话存档、PER 状态快照与 Studio 恢复点加载时会重新核验 `provenance.release` 和运行时参数摘要，篡改或缺少对应固定摘要都会拒绝恢复。
+只有上述全部校验通过 **且** 全部摘要（`rules_sha256`、`build`、`release_sha256`、三个文件原始字节 SHA-256、完整配置 `wildlife_sha256`、`groups_sha256`、`sources_sha256`、`replaces_sha256`、`coverage_sha256`、`dat_sha256`、`source_sha256` 与运行时参数摘要 `config_sha256`）精确匹配 `WILDLIFE_DIGESTS[rules.fingerprint]` 时，报告和界面才标记 `verified=true`；即便已核验，`calibrated` 与 `training_eligible` 仍固定为 `false`。仅改动已解析配置的 `groups`（含清空）、`sources` 或 `replaces` 一律拒绝，不能保留原 `verified` 状态。
+
+经 `wildlife.opening(book, release, rules=rules)` 派生已核验开局时，内核在 `systems.wildlife.provenance.opening`（`sim.wildlife.opening.v1`）中绑定基础开局摘要、完整发布摘要、`groups`/`sources`/`replaces` 摘要与确定性派生结果（`systems.harvest`、替换后的站点列表与完整派生开局摘要）。在直接 API、CLI、查看器、预检、批处理、Session 保存/恢复/分支、PER 状态快照与 Studio 恢复点加载时均会重新核验 `provenance.release`、`provenance.opening` 与完整派生规则；直接修改派生 `book` 的 `wildlife.groups`、采集来源或站点，或篡改存档/恢复点均会失败关闭，不会将新内容认作原已核验版本。未启用或演示/未核验开局不写入上述字段，保持原有摘要与校验和不变。
 
 ### 公开替身支持
 

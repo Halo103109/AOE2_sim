@@ -41,6 +41,9 @@ class WildlifePin:
     dat_sha256: str
     source_sha256: str
     config_sha256: str
+    groups_sha256: str
+    sources_sha256: str
+    replaces_sha256: str
     relative_path: str = ""
     label: str = ""
 
@@ -56,6 +59,9 @@ class WildlifePin:
             "dat_sha256",
             "source_sha256",
             "config_sha256",
+            "groups_sha256",
+            "sources_sha256",
+            "replaces_sha256",
         ):
             if not _hex64(getattr(self, field)):
                 raise ValueError(f"WildlifePin.{field} must be 64 lowercase hex chars")
@@ -146,6 +152,9 @@ def pin_for_release(folder, rules, *, relative_path: str = "", label: str = "") 
         dat_sha256=rel.dat_sha256,
         source_sha256=rel.source_sha256,
         config_sha256=rel.config_sha256,
+        groups_sha256=rel.groups_sha256,
+        sources_sha256=rel.sources_sha256,
+        replaces_sha256=rel.replaces_sha256,
         relative_path=relative_path,
         label=label or rel.profile["label"],
     )

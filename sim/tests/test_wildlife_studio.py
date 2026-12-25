@@ -252,6 +252,107 @@ class Branches(Case):
             with self.assertRaises(ReplayError):
                 restore(bad_rel, Battle(build(cfg, pair)))
 
+            # Tamper provenance.opening.base_opening_sha256 in the serialized state -> ReplayError.
+            base_sha = card["provenance"]["opening"]["base_opening_sha256"]
+            self.assertIn(base_sha, raw_text)
+            tampered_ob = raw_text.replace(base_sha, "2" * 64).encode("utf8")
+            bad_ob = Point(point.tick, sha256(tampered_ob).hexdigest(), zlib.compress(tampered_ob, 1))
+            with self.assertRaises(ReplayError):
+                restore(bad_ob, Battle(build(cfg, pair)))
+
+            # Swapping an illustrative point into a verified converted Battle -> ReplayError.
+            illus_battle = Battle(build(dict(MATCH, wildlife="illustrative"), pair))
+            illus_battle.advance(40)
+            illus_point = freeze(illus_battle)
+            with self.assertRaises(ReplayError):
+                restore(illus_point, Battle(build(cfg, pair)))
+
+    def test_studio_room_verified_branch_and_release_tampering_refusal(self):
+        standin.write(self.folder)
+        rel_dir, pin = standin.write_wildlife_release(self.folder)
+        with standin.pinned(wildlife_pin=pin):
+            pair_match = converted.load("match", self.folder)
+            pair_arena = converted.load("arena", self.folder)
+            from sim.studio.archive import Store
+            from sim.studio.room import Room
+            room = Room({"match": pair_match, "arena": pair_arena}, Store(self.folder / "store"), self.scripts)
+            dual_per_cfg = dict(
+                MATCH,
+                wildlife="converted",
+                seats=[dict(ai="p"), dict(ai="p")],
+            )
+            loaded = room.command(dict(id=1, op="load", config=dual_per_cfg))
+            self.assertTrue(loaded["meta"]["wildlife"]["verified"])
+            self.assertFalse(loaded["meta"]["wildlife"]["calibrated"])
+            self.assertFalse(loaded["meta"]["wildlife"]["training_eligible"])
+            self.assertIn("opening", loaded["meta"]["wildlife"]["provenance"])
+            room.battle.advance(32, sampled=room.sample)
+            self.assertFalse(room.battle.error)
+            saved = room.command(dict(id=2, op="save"))["saved"]
+            self.assertIsNotNone(saved)
+            before = signature(room.battle)
+
+            # Live branch + replay branch preserve verified status and exact state parity.
+            live_branch = room.command(dict(id=3, op="branch", tick=32))
+            self.assertTrue(live_branch["meta"]["wildlife"]["verified"])
+            self.assertEqual(signature(room.battle), before)
+            room.command(dict(id=4, op="clear"))
+            from_replay = room.command(dict(id=5, op="branch", replay=saved, tick=32))
+            self.assertTrue(from_replay["meta"]["wildlife"]["verified"])
+            self.assertEqual(signature(room.battle), before)
+            room.command(dict(id=6, op="clear"))
+
+            # Tampering ONLY groups (including clearing), sources, or replaces on disk rejects Studio load & branch.
+            orig_files = {p.name: p.read_bytes() for p in rel_dir.iterdir()}
+            for name, mutator in (
+                ("groups_cleared", lambda d: d.update(groups=[])),
+                ("sources_remapped", lambda d: d["sources"].update(deer="herd")),
+                ("replaces_cleared", lambda d: d.update(replaces=[])),
+            ):
+                with self.subTest(disk_tamper=name):
+                    doc = json.loads(orig_files["wildlife.json"].decode("utf8"))
+                    mutator(doc)
+                    (rel_dir / "wildlife.json").write_text(json.dumps(doc), encoding="utf8")
+                    choice = wildlife_choice(pair_match)
+                    self.assertFalse(choice["converted"]["available"])
+                    self.assertFalse(choice["converted"]["verified"])
+                    with self.assertRaises(ValueError):
+                        build(dual_per_cfg, pair_match)
+                    with self.assertRaises(ValueError):
+                        room.command(dict(id=10, op="branch", replay=saved, tick=32))
+                    for fname, raw in orig_files.items():
+                        (rel_dir / fname).write_bytes(raw)
+
+            # Tampering coverage to drop supplement_rules_binding or islands map evidence (re-signed) rejects Studio!
+            for bad_name, cov_mut in (
+                ("missing_supplement_binding", lambda c: c.pop("supplement_rules_binding")),
+                ("missing_islands_map", lambda c: c["maps"].pop("islands")),
+            ):
+                with self.subTest(report_tamper=bad_name):
+                    cov = json.loads(orig_files["wildlife.coverage.json"].decode("utf8"))
+                    cov_mut(cov)
+                    cov_raw = (json.dumps(cov, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+                    (rel_dir / "wildlife.coverage.json").write_bytes(cov_raw)
+                    summ = json.loads(orig_files["wildlife.summary.json"].decode("utf8"))
+                    summ["coverage_sha256"] = digest(cov)
+                    sum_raw = (json.dumps(summ, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+                    (rel_dir / "wildlife.summary.json").write_bytes(sum_raw)
+                    meta = json.loads(orig_files["release.json"].decode("utf8"))
+                    meta["files"] = {
+                        fname: sha256((rel_dir / fname).read_bytes()).hexdigest()
+                        for fname in sorted(wildlife.RELEASE_FILES)
+                    }
+                    (rel_dir / "release.json").write_bytes(
+                        (json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf8")
+                    )
+                    choice = wildlife_choice(pair_match)
+                    self.assertFalse(choice["converted"]["available"])
+                    self.assertFalse(choice["converted"]["verified"])
+                    with self.assertRaises(ValueError):
+                        build(dual_per_cfg, pair_match)
+                    for fname, raw in orig_files.items():
+                        (rel_dir / fname).write_bytes(raw)
+
 
 @unittest.skipUnless(EXTRA, "Studio requires aiohttp")
 class Service(unittest.IsolatedAsyncioTestCase):

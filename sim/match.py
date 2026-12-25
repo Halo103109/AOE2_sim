@@ -169,6 +169,9 @@ def setup(cfg, *, seed=0, rules=None, book=None, trace=False, reverse=False):
     book = openings(book)
     plans = cfg.strategies or (book["default"],) * len(cfg.teams)
     _validate(book, rules, plans)
+    if isinstance(book.get("systems"), dict) and "wildlife" in book["systems"]:
+        from .wildlife import verify_opening
+        verify_opening(book, rules)
     if cfg.ages and max(cfg.ages) > len(book["labor"]):
         raise ValueError("opening does not support requested age")
     if book.get("landscape") is not None:

@@ -439,8 +439,15 @@ def _validate_cross_refs(rules: Rules, book: dict) -> list[str]:
 
     errors.extend(_check_fallbacks(rules, book.get("fallbacks")))
     errors.extend(_check_systems_refs(rules, book.get("systems")))
+    raw_sys = book.get("systems")
+    if isinstance(raw_sys, dict) and "wildlife" in raw_sys:
+        try:
+            wildlife_mod.verify_opening(book, rules)
+        except (ValueError, KeyError, TypeError) as exc:
+            msg = str(exc)
+            if msg not in errors:
+                errors.append(msg)
     if "wildlife" in book and book["wildlife"] is not None:
-        raw_sys = book.get("systems")
         if not isinstance(raw_sys, dict) or "wildlife" not in raw_sys:
             errors.append("openings.wildlife requires systems.wildlife")
         else:

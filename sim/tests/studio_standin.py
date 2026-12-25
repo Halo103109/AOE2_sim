@@ -48,6 +48,9 @@ def write(parent):
     return base
 
 
+_DEFAULT_OPENING = object()
+
+
 def write_wildlife_release(
     parent,
     *,
@@ -55,11 +58,12 @@ def write_wildlife_release(
     profile=None,
     build: int = STANDIN_WILDLIFE_BUILD,
     relative_path: str | None = None,
-    opening_book=None,
+    opening_book=_DEFAULT_OPENING,
     dat_tag: str = "public-standin-dat-v113",
     source_tag: str = "public-standin-source-v113",
     supplement_tag: str = "public-standin-supplement-v113",
     bindings_tag: str = "public-standin-bindings-v113",
+    sim_verification="default",
 ):
     """Create a synthetic BOT PR #143-compatible ``ab.release.wildlife.v1`` folder outside ``live-v1``.
 
@@ -90,68 +94,109 @@ def write_wildlife_release(
     source_sha = sha256(source_tag.encode("utf8")).hexdigest()
     supplement_sha = sha256(supplement_tag.encode("utf8")).hexdigest()
     bindings_sha = sha256(bindings_tag.encode("utf8")).hexdigest()
-    opening_sha = digest(opening_book) if opening_book is not None else digest(BOOK)
+    if opening_book is _DEFAULT_OPENING:
+        opening_sha = digest(BOOK)
+    elif opening_book is None:
+        opening_sha = None
+    else:
+        opening_sha = digest(opening_book)
     wildlife_sha = digest(doc)
 
     # Build strict coverage & summary matching BOT tools/sim_wildlife.py schemas.
     species_audit = {}
     aliases = 0
     by_behavior = Counter()
+    origin_counts = Counter()
     for name, row in doc["species"].items():
         if "as" in row:
             target = row["as"]
-            behavior = doc["species"][target]["behavior"]
+            canon_row = doc["species"][target]
+            behavior = canon_row["behavior"]
             aliases += 1
+            fields_map = {
+                k: dict(value=v, origin="direct_source", source_ref=f"standin:species:{name}.{k}")
+                for k, v in canon_row.items()
+                if k != "behavior"
+            }
             species_audit[name] = dict(
                 behavior=behavior,
                 alias_of=target,
-                fields={"as": dict(value=target, origin="provable_derivation", source_ref="standin")},
+                alias_resolution=dict(
+                    canonical=target,
+                    origin="provable_derivation",
+                    exported_as_alias=True,
+                ),
+                fields=fields_map,
             )
         else:
             behavior = row["behavior"]
+            fields_map = {
+                k: dict(value=v, origin="direct_source", source_ref=f"standin:species:{name}.{k}")
+                for k, v in row.items()
+                if k != "behavior"
+            }
             species_audit[name] = dict(
                 behavior=behavior,
                 alias_of=None,
-                fields={
-                    k: dict(value=v, origin="direct_source", source_ref="standin")
-                    for k, v in row.items()
-                    if k != "behavior"
-                },
+                fields=fields_map,
             )
         by_behavior[behavior] += 1
+        for rec in fields_map.values():
+            origin_counts[rec["origin"]] += 1
 
-    hunters_audit = {
-        hname: dict(
-            fields={
-                k: dict(value=v, origin="direct_source", source_ref="standin")
-                for k, v in hrow.items()
-            }
-        )
-        for hname, hrow in doc.get("hunters", {}).items()
-    }
+    hunters_audit = {}
+    hunter_origins = Counter()
+    for hname, hrow in doc.get("hunters", {}).items():
+        hfields = {
+            k: dict(value=v, origin="direct_source", source_ref=f"standin:hunters:{hname}.{k}")
+            for k, v in hrow.items()
+        }
+        hunters_audit[hname] = dict(fields=hfields)
+        for rec in hfields.values():
+            hunter_origins[rec["origin"]] += 1
+
     required_terrains = ["open", "coast", "islands"]
     maps_audit = {}
+    map_origins = Counter()
     for terrain in required_terrains:
         t_groups = [
             g for g in doc.get("groups", [])
             if g.get("terrains") is None or terrain in g["terrains"]
         ]
+        terrain_sha = sha256(f"standin:{terrain}".encode("utf8")).hexdigest()
+        group_rows = []
+        for idx, g in enumerate(t_groups):
+            f_origins = {k: "direct_source" for k in ("species", "count", "distance", "spread")}
+            for o in f_origins.values():
+                map_origins[o] += 1
+            group_rows.append(dict(
+                group=deepcopy(g),
+                source_ref=f"standin:{terrain}#{idx}",
+                source_sha256=terrain_sha,
+                field_origins=f_origins,
+                unmodeled_conditions=[],
+            ))
         maps_audit[terrain] = dict(
             terrain=terrain,
             source_kind="table",
             source_name=f"standin_{terrain}.json",
-            source_sha256=sha256(f"standin:{terrain}".encode("utf8")).hexdigest(),
-            groups=[
-                dict(
-                    group=deepcopy(g),
-                    source_ref=f"standin:{terrain}#{idx}",
-                    field_origins={k: "direct_source" for k in ("species", "count", "distance", "spread")},
-                    unmodeled_conditions=[],
-                )
-                for idx, g in enumerate(t_groups)
-            ],
+            source_sha256=terrain_sha,
+            evidence=f"public-standin-table:{terrain}",
+            groups=group_rows,
             notices=[],
         )
+
+    sim_ver = (
+        dict(
+            available=True,
+            ok=True,
+            rules_fingerprint=rules_sha,
+            wildlife_sha256=wildlife_sha,
+            terrains_checked=required_terrains,
+        )
+        if sim_verification == "default"
+        else deepcopy(sim_verification)
+    )
 
     coverage = dict(
         schema=wildlife.COVERAGE_SCHEMA,
@@ -160,7 +205,7 @@ def write_wildlife_release(
         version_matched=True,
         calibrated=False,
         training_eligible=False,
-        meaning="exported_wildlife_values_compared_with_source_not_engine_behaviour",
+        meaning=wildlife.COVERAGE_MEANING,
         source_sha256=source_sha,
         dat_sha256=dat_sha,
         rules_sha256=rules_sha,
@@ -183,10 +228,11 @@ def write_wildlife_release(
         maps=maps_audit,
         blockers=[],
         notices=[],
-        sim_verification=dict(available=True, ok=True, terrains_checked=required_terrains),
+        sim_verification=sim_ver,
     )
 
     total_groups = sum(len(m["groups"]) for m in maps_audit.values())
+    sim_v_sum = sim_ver or {}
     summary = dict(
         schema=wildlife.SUMMARY_SCHEMA,
         build=build,
@@ -195,7 +241,7 @@ def write_wildlife_release(
         rules_binding_status="matched",
         calibrated=False,
         training_eligible=False,
-        meaning="exported_wildlife_values_compared_with_source_not_engine_behaviour",
+        meaning=wildlife.COVERAGE_MEANING,
         source_sha256=source_sha,
         dat_sha256=dat_sha,
         rules_sha256=rules_sha,
@@ -209,9 +255,9 @@ def write_wildlife_release(
             aliases=aliases,
             by_behavior=dict(sorted(by_behavior.items())),
         ),
-        field_origins=dict(direct_source=0, provable_derivation=0, engine_approximation=0, unknown=0),
-        hunter_origins=dict(direct_source=0, provable_derivation=0, engine_approximation=0, unknown=0),
-        map_origins=dict(direct_source=0, provable_derivation=0, engine_approximation=0, unknown=0),
+        field_origins={k: origin_counts[k] for k in wildlife.ORIGINS},
+        hunter_origins={k: hunter_origins[k] for k in wildlife.ORIGINS},
+        map_origins={k: map_origins[k] for k in wildlife.ORIGINS},
         map_summary=dict(
             required_terrains=len(required_terrains),
             covered_terrains=len(required_terrains),
@@ -227,7 +273,11 @@ def write_wildlife_release(
         blocker_count=0,
         blocker_counts={},
         notice_counts={},
-        sim_verification=dict(available=True, ok=True, terrains_checked=len(required_terrains)),
+        sim_verification=dict(
+            available=bool(sim_v_sum.get("available", False)),
+            ok=bool(sim_v_sum.get("ok", False)),
+            terrains_checked=len(sim_v_sum.get("terrains_checked", ())),
+        ),
     )
 
     payload = {
