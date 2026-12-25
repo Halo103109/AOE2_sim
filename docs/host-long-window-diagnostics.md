@@ -25,6 +25,7 @@ python -E -S -B -m tools.host_long_window_diagnostics --a script:/local/a.per --
 ```
 
 - 参赛方可写 `native:内置策略`、`idle`、`script:文件.per` 或 `script:包.zip!入口.per`。脚本只能对脚本或空席。Python 接口 `diagnose(Contender(...), Contender(...), Plan(...))` 另支持可序列化的回调。
+- 脚本用采集比例指挥村民时，加 `--allow-approximate --script-shares`，按脚本写入的正比例派工，与 Studio 中允许近似、未启用辅助派工的登记一致。默认不执行这些比例，旧报告的配置摘要不变。
 - `--window-s` 是模拟时间，`--match-limit-s` 是局内时钟，`--wall-s` 是真实时间，三者独立。墙钟从工作进程就绪后开始计，进程启动另有 120 秒上限。到期后才收到的消息一律不采用。
 - 对局结束或到期后，等待进程退出和强制终止各限 5 秒，不会因残留线程或子进程无限等待。支持进程组的系统会一并终止回调遗留在同组的子进程。
 - `--civ-a`、`--civ-b` 须是所用规则中已定义的文明，否则以退出码 `2` 拒绝。内置参考规则没有定义文明。同一名称绑定引擎席位、PER 条件和报告，换边时随参赛方移动。只给脚本加标签的用法仍由[通用脚本接入](script-host.md)提供。

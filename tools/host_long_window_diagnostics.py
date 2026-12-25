@@ -31,6 +31,7 @@ from zipfile import BadZipFile
 from sim import output as cli_output
 from sim.match import Match, openings, setup
 from sim.per.host_catalog import Catalog
+from sim.per.host_controller import SHARES
 from sim.per.host_match import Package, Schedule, ScriptMatch
 from sim.per.host_scenario import civ_name, load_for_match
 from sim.per.language import ScriptError
@@ -824,15 +825,21 @@ def main(argv=None):
     cli.add_argument("--openings", type=Path, help="local sim.openings.v1 JSON")
     cli.add_argument("--allow-approximate", action="store_true",
                      help="let scripts use named approximations, recorded in every report")
+    cli.add_argument("--script-shares", action="store_true",
+                     help="carry out the gatherer percentages a script sets, as Studio does. "
+                          "Needs --allow-approximate")
     cli_output.options(cli)
     args = cli.parse_args(argv)
     stage = "the plan"
     try:
         if args.output and args.output.exists():
             raise UsageError("the output file already exists")
+        if args.script_shares and not args.allow_approximate:
+            raise UsageError("--script-shares needs --allow-approximate")
         plan = Plan(seeds=_seeds(args.seeds), window_s=args.window_s,
                     match_limit_s=args.match_limit_s, wall_s=args.wall_s, stall_s=args.stall_s,
-                    sample_s=args.sample_s, schedule=Schedule(allow_approximate=args.allow_approximate))
+                    sample_s=args.sample_s, schedule=Schedule(allow_approximate=args.allow_approximate,
+                                                              auto_gather=SHARES if args.script_shares else False))
         missing = []
         a = _contender("a", args.a, args.civ_a, missing)
         b = _contender("b", args.b, args.civ_b, missing)

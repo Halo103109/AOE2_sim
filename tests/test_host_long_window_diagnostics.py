@@ -688,6 +688,30 @@ class ReportTests(unittest.TestCase):
             code, report, text = run("--a", f"script:{root / 'bad.per'}", "--b", "idle")
             self.assertEqual((code, report["summary"]["statuses"]["script_error"]), (1, 2))
 
+    def test_script_shares_are_carried_out_only_on_request(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "shares.per"
+            path.write_text("(defrule (true) => (set-strategic-number sn-food-gatherer-percentage 100)"
+                            " (disable-self))")
+
+            def run(*args):
+                out = StringIO()
+                with redirect_stdout(out), redirect_stderr(StringIO()):
+                    code = lw.main(["--a", f"script:{path}", "--b", "idle", "--window-s", "40", "--sample-s", "10",
+                                    "--allow-approximate", "--stdout-only", *args])
+                self.assertEqual(code, 0)
+                report = json.loads(out.getvalue())
+                schedule = report["config"]["plan"]["schedule"]
+                return schedule["auto_gather"], sum(
+                    row["progress"]["samples"][-1]["seats"][seat]["delivered"]
+                    for row, seat in zip(report["games"], "12"))
+            self.assertEqual(run(), (False, 0))
+            mode, delivered = run("--script-shares")
+            self.assertEqual(mode, "shares")
+            self.assertGreater(delivered, 0)
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                lw.main(["--a", f"script:{path}", "--script-shares", "--stdout-only"])
+
 
 class InputCliTests(RowCase):
     def cli(self, a, b, *options, code):
