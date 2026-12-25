@@ -25,6 +25,7 @@
 pub mod combat;
 pub mod command;
 pub mod motion;
+pub mod research;
 pub mod routing;
 pub mod sight;
 

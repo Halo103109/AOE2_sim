@@ -9,6 +9,8 @@ cargo build --manifest-path sim/native/Cargo.toml --release
 
 The library is optional. The static mod and the Python simulator do not need it.
 
+The `aoes_research_*` symbols are a separate extension with its own version number, described in [`research.md`](research.md). ABI v1 below is unchanged by it.
+
 ## Conventions
 
 | Letter | C type | Rust type |

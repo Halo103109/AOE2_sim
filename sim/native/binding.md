@@ -6,6 +6,8 @@
 
 Python 3.11 标准库通过 `ctypes` 访问可选的 [C ABI v1](abi.md)。默认走 Python。在 `use_native` 作用域中，`World` 打包可见性查询，`Grid` 处理寻路和长距离直线检查，`combat` 处理同拍移动与软碰撞。短距离直线检查留在 Python。控制器、订单、资源、伤害和结算在两种运行方式中相同。伤害结算另有独立的可选入口，见[原生战斗伤害结算](combat.md)。
 
+科技与文明修正另有独立开关，见 [Rust 科技内核](research.md)。
+
 ## 加载策略与上下文边界
 
 - 对外入口为 `from sim.native import use_native, current`。

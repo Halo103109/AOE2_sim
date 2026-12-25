@@ -8,6 +8,16 @@ from math import isfinite
 from pathlib import Path
 from types import MappingProxyType
 
+try:
+    from .native.research import current as research_kernel
+except ModuleNotFoundError as exc:
+    # A reduced Python-only distribution may omit the optional package.
+    if exc.name not in (__package__ + ".native", __package__ + ".native.research"):
+        raise
+
+    def research_kernel():
+        return None
+
 RESOURCES = ("food", "wood", "gold", "stone")
 Cost = tuple[int, int, int, int]
 FREE = (0, 0, 0, 0)
@@ -357,6 +367,9 @@ class Rules:
 
     def profile(self, civ="", researched=()):
         """Resolve both unit and technology definitions, income, supplies and legal lines."""
+        kernel = research_kernel()
+        if kernel is not None and (native := kernel.profile(self, civ, researched)) is not None:
+            return native
         if self.extended or civ:
             from .civilizations import derive
             return derive(self, civ, researched)
