@@ -13,7 +13,7 @@
 //! The C surface at the end of the file has its own version,
 //! [`COMBAT_VERSION`], and leaves C ABI v1 untouched. See `sim/native/combat.md`.
 
-use crate::motion::hypot2;
+use crate::numeric::hypot2;
 use crate::{finite, guard, input, span_of, write_out, AOES_ERR, AOES_ERR_SPACE};
 use std::hint::black_box;
 

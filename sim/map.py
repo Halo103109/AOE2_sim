@@ -20,6 +20,14 @@ except ModuleNotFoundError as exc:
     def accelerator():
         return None
 
+
+def _fell_back(api, reason):
+    """Let the active library report how often Python answered in its place."""
+    note = getattr(api, "fell_back", None)
+    if note is not None:
+        note(reason)
+
+
 CARDINAL = ((1, 0), (0, 1), (-1, 0), (0, -1))
 DIAGONAL = ((1, 1), (-1, 1), (-1, -1), (1, -1))
 SYMBOL = {"land": ".", "water": "~"}
@@ -176,8 +184,11 @@ class Grid:
         x, y = floor(a[0]), floor(a[1])
         ex, ey = floor(b[0]), floor(b[1])
         # Very short checks cost less in Python than crossing the ABI.
-        if abs(x-ex) + abs(y-ey) > 3 and (api := accelerator()) is not None and self.contains(a):
-            return api.straight(self, a, b, medium)
+        if (api := accelerator()) is not None:
+            far = abs(x-ex) + abs(y-ey) > 3
+            if far and self.contains(a):
+                return api.straight(self, a, b, medium)
+            _fell_back(api, "straight_outside" if far else "straight_short")
         dx, dy = b[0] - a[0], b[1] - a[1]
         sx, sy = (1 if dx >= 0 else -1), (1 if dy >= 0 else -1)
         while (x, y) != (ex, ey):
@@ -198,13 +209,15 @@ class Grid:
 
     def route(self, start, end, medium, radius, facing=1):
         """A* to any valid cell within reach, including the shore of a water tile."""
-        if (api := accelerator()) is not None and self.contains(start):
-            path = api.route(self, start, end, medium, radius, facing)
-            # A path reaching the goal cell ends in the original order's
-            # point. In particular, preserve integer coordinates in replays.
-            if path and path[-1] == tuple(end):
-                path[-1] = end
-            return path
+        if (api := accelerator()) is not None:
+            if self.contains(start):
+                path = api.route(self, start, end, medium, radius, facing)
+                # A path reaching the goal cell ends in the original order's
+                # point. In particular, preserve integer coordinates in replays.
+                if path and path[-1] == tuple(end):
+                    path[-1] = end
+                return path
+            _fell_back(api, "route_outside")
         sx, sy = floor(start[0]), floor(start[1])
         ex, ey = floor(end[0]), floor(end[1])
         if not self.open(ex, ey, medium):

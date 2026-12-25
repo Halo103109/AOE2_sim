@@ -84,7 +84,9 @@ export function useTimeline({id,frames,start,hz,speed,front}:{
     next=requestAnimationFrame(paint)
     return ()=>cancelAnimationFrame(next)
   },[id,cursor.on,start,hz,speed])
-  return {index,on:cursor.on,live:cursor.tick===null,seek,play,
+  /** Playback position in ticks, between recorded frames, or null while nothing plays. */
+  const clock=()=>cursor.on?position.current:null
+  return {index,clock,on:cursor.on,live:cursor.tick===null,seek,play,
     hold:()=>set({id,tick:cursor.tick,on:false}),
     leave:()=>set({id,tick:start,on:false})}
 }

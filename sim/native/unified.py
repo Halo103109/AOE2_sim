@@ -10,10 +10,8 @@ fallback rules, and Python stays the default for the modules that are not named.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from hashlib import sha256
 from pathlib import Path
 from platform import machine, python_version, system
-import re
 import subprocess
 
 from . import ABI_VERSION, use_native
@@ -21,6 +19,7 @@ from .ai import AI_VERSION, use_native_ai
 from .combat import COMBAT_VERSION, use_combat
 from .command import COMMAND_VERSION, use_commands
 from .economy import ECONOMY_VERSION, use_economy
+from .evidence import library
 from .research import RESEARCH_VERSION, use_research
 
 __all__ = ("MODULES", "Kit", "provenance", "use_modules")
@@ -41,8 +40,8 @@ class Kit:
         """One row per module: ``backend``, ``calls``, ``completed`` and ``fallback``.
 
         ``backend`` is what ran, not what was asked for: "rust" needs a call that entered the
-        library. ``completed`` counts finished native work in the module's own units. It is None
-        for a ``core`` adapter that counts calls only. ``fallback`` counts work left to Python.
+        library. ``completed`` counts finished native work in the module's own units.
+        ``fallback`` counts work left to Python.
         """
         return {name: _row(name, self.handles.get(name)) for name in MODULES}
 
@@ -63,8 +62,7 @@ def _row(name, api):
         calls, fallback = report["calls"], report["python"]
         completed = {k: v for k, v in report.items() if k.endswith("_native")}
     elif name == "core":
-        # An adapter with ``stats`` also counts finished calls and Python answers.
-        stats = api.stats() if hasattr(api, "stats") else dict(calls=api.calls, completed=None, fallbacks={})
+        stats = api.stats()
         calls, completed, fallback = (stats[key] for key in ("calls", "completed", "fallbacks"))
     else:
         calls, completed, fallback = api.calls, api.completed, api.fallbacks
@@ -115,29 +113,19 @@ def _git(*args):
         return None
 
 
-def _sources():
-    """Digest of everything that decides the binary: the manifest and the Rust sources."""
-    root, total = Path(__file__).resolve().parent, sha256()
-    for path in sorted([root / "Cargo.toml", *root.glob("src/**/*.rs")]):
-        if path.is_file():
-            total.update(path.relative_to(root).as_posix().encode() + b"\n"
-                         + path.read_bytes().replace(b"\r\n", b"\n"))
-    return total.hexdigest()
-
-
 def provenance(path):
-    """What can be read from the library file and this checkout, for a written report.
+    """Which library this is, and which checkout runs it, for a written report.
 
-    ``rustc`` is the compiler's own mark inside the binary. The commit describes the checkout
-    that runs the check. Only ``dirty: false`` and a rebuild with the same digest tie the two
-    together: the library itself does not carry its source commit.
+    ``library`` is the identity from ``evidence.library``. Its ``problems`` are empty only when
+    the library reports the same Rust sources as this checkout. ``commit`` describes the
+    checkout, so it names the library's sources only if ``problems`` is empty and ``dirty`` is
+    false.
     """
-    raw = Path(path).read_bytes()
-    compilers = sorted(set(re.findall(rb"rustc version [0-9][^\0\n()]*\([^\0\n()]*\)", raw)))
+    with use_native(path) as api:
+        info = library(path, api)
     status = _git("status", "--porcelain", "--", "sim")
-    return dict(library_sha256=sha256(raw).hexdigest(), library_bytes=len(raw),
-                rustc=[text.decode("ascii", "replace") for text in compilers], versions=dict(VERSIONS),
+    return dict(library=info, library_bytes=Path(path).stat().st_size, versions=dict(VERSIONS),
                 commit=_git("rev-parse", "HEAD"), tree=_git("rev-parse", "HEAD^{tree}"),
                 native_tree=_git("rev-parse", "HEAD:sim/native"),
-                dirty=None if status is None else bool(status), sources_sha256=_sources(),
+                dirty=None if status is None else bool(status),
                 platform=f"{system()} {machine()}", python=python_version())

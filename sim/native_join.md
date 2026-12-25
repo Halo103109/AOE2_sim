@@ -23,6 +23,8 @@ python3 -E -S -B -m sim.native_join PART1.json PART2.json ... --rules RULES.json
 - **外部配置强校验**：显式传入成对 `--rules` 与 `--openings` 时，要求两者均有效且兼容，每个分片均带 `"custom_profile": true` 且 `combined: false`，`match_rules` 与 `openings` 严格匹配所给文件摘要；拒绝缺一参数、内置分片冒充、不同规则或开局、附加路径/标签等额外字段、已有 `--output` 路径及任一分片校验失败。
 - **环境、库与会话一致**：要求所有分片的 `platform`、`machine`、`python`、`library_sha256`、`seed`、`repeats` 及 `session`（`ticks`、`checkpoint`、`calls`）完全一致，并校验全部 64 位小写十六进制摘要和字段类型/范围。
 - **调用计数与覆盖**：逐分片核实 `counts` 严格等于各行 `calls` 之和，且每行与 `session` 均实际触发视野与移动内核（`visible > 0`、`advance > 0`）。单个分片允许无寻路或直线调用（`route == 0` 或 `straight == 0`），但合并后的全集必须覆盖全部四个内核（`visible`、`straight`、`route`、`advance` 均 `> 0`）。
+- **阶段证据**：带 `coverage` 的分片还要核对库来源、每个案例、方向与恢复阶段的计数，并据此重新计算 `status` 与 `problems`，不采信分片自报的结论。各分片的库信息、引擎摘要、要求的内核与恢复阶段须一致。单个分片可以是 `incomplete`（例如只含 `fleet`），合并后仍有缺口时返回退出码 3。标为 `fail` 的分片直接拒绝。
+- **旧分片**：没有 `coverage` 的旧报告仍可按原格式合并，结果不含 `status`，并在标准错误中说明不能证明各阶段的覆盖。不能与新分片混合。
 - **计时样本一致**：`repeats == 0` 时禁止出现 `timing`；`repeats > 0` 时要求所有分片 `repeats` 相同，每行均含合法 `timing`，样本长度等于 `repeats` 且为有限正数，`ticks`/`final` 与行一致，`median_speedup` 与样本中位数比值（保留 4 位小数）一致。
 
 ## 信任边界与局限

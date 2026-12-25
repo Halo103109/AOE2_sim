@@ -201,6 +201,23 @@ def mixed_proof(play):
             "areas exploded": seen["impact"] > 0, "something was queued": seen["queued"] > 0}
 
 
+def herd():
+    """An animal walks from a remembered spot to one that its former watchers cannot see."""
+    w = World(Grid.plain(32, 16), [Slot(1, team=1), Slot(2, team=2), Slot(3, team=1)], hz=2, systems=dict(
+        harvest={}, livestock=dict(capture_radius=3, speed=1),
+        relations=dict(locked_teams=True, shared_vision=True)))
+    for owner, pos in ((3, (11.75 - w.rules.types["villager"].sight, 7.5)), (1, (2.5, 14.5)), (2, (10.5, 7.5))):
+        w.spawn(owner, "villager", pos)
+    w.resource("food", (9.5, 7.5), 100, source="herd")
+    return Field(w, lambda w: {2: [Order(-1, "move", point=(20., 7.5))]} if w.tick == 1 else {})
+
+
+def herd_proof(play):
+    rows = [play.world.observe(seat).resources[0] for seat in (1, 3)]
+    return {"the old spot was seen empty": all(row[2:4] == ((11.5, 7.5), 0) for row in rows),
+            "the animal went on elsewhere": play.world.nodes[-1].pos[0] > 12}
+
+
 def ledger(name):
     """A scene of the economy check, with its orders."""
     def build():
@@ -217,6 +234,7 @@ def _happened(*kinds):
 SCENES = {
     "deadline": (deadline, None, deadline_proof),
     "mixed": (mixed, 72, mixed_proof),
+    "herd": (herd, 14, herd_proof),
     "harvest": (ledger("harvest"), 130, _happened("depleted", "delivery")),
     "building": (ledger("building"), 220, _happened("build_cancelled", "repaired")),
     "trade": (ledger("trade"), 160, _happened("tribute")),
@@ -232,6 +250,7 @@ NEEDS = {
               "combat": ("damage", "settle"), "research": ("profile",),
               "economy": ("post", "labor", "gather", "clocks", "balanced"),
               "ai": ("scan", "quotas", "sites", "targets")},
+    "herd": {"core": ("visible",)},
     "harvest": {"economy": ("labor", "gather", "post"), "command": ("schedule", "execute")},
     "building": {"economy": ("raise", "assist", "refund", "repair"), "command": ("schedule", "execute")},
     "trade": {"economy": ("market", "tribute", "route_value")},
@@ -248,8 +267,7 @@ def uncovered(scene, modules, report):
         if needed is None:
             continue
         out += [f"{name}.{fn}" for fn in needed if not row["calls"].get(fn)]
-        # An adapter without a completion counter reports None. Its calls are checked above.
-        if row["completed"] is not None and not any(row["completed"].values()):
+        if not any(row["completed"].values()):
             out.append(f"{name}: nothing completed")
     return out
 
@@ -340,8 +358,7 @@ def compare(path, scene, engine, expected):
 def _merge(a, b):
     out = dict(a, backend="rust" if "rust" in (a["backend"], b["backend"]) else "python")
     for key in ("calls", "completed", "fallback"):
-        out[key] = None if a[key] is None else {
-            k: a[key].get(k, 0) + b[key].get(k, 0) for k in sorted({*a[key], *b[key]})}
+        out[key] = {k: a[key].get(k, 0) + b[key].get(k, 0) for k in sorted({*a[key], *b[key]})}
     return out
 
 
@@ -360,7 +377,9 @@ def check(path, *, scenes=None, engines=None, jobs=1):
         runs = [task.result() for task in tasks]
     # Only the full set of scenes is meant to reach every function.
     idle = unused(runs) if set(scenes) == set(SCENES) and "all" in (engines or ENGINES) else None
-    return dict(schema=SCHEMA, ok=bool(runs) and all(r["ok"] for r in runs) and not idle, unused=idle, library=provenance(path),
+    source = provenance(path)
+    ok = bool(runs) and all(r["ok"] for r in runs) and not idle and not source["library"]["problems"]
+    return dict(schema=SCHEMA, ok=ok, unused=idle, provenance=source,
                 scenes={s: dict(ticks=len(rows), final=final, proof=sorted(facts))
                         for s, (rows, facts, final) in base.items()}, runs=runs)
 
@@ -386,6 +405,8 @@ def main(argv=None):
         print("ok  " if run["ok"] else "FAIL", run["scene"], run["engine"], f"{run['ticks']} ticks",
               *(f"{k}: tick {v['tick']} {v['parts']}" for k, v in run["differences"].items()),
               *(f"uncovered {name}" for name in run["uncovered"]))
+    for text in body["provenance"]["library"]["problems"]:
+        print("FAIL", text)
     for name in body["unused"] or ():
         print("FAIL never entered:", name)
     if not args.output:

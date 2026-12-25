@@ -8,8 +8,9 @@ from itertools import chain
 def visibility(api, world, sources=None):
     """Return the same seen(seat, position) predicate as the Python spatial buckets.
 
-    Contacts last seen *elsewhere* still need their old positions tested. Multiple
-    observers and remembered contacts often share a point, so request each once.
+    Contacts and livestock last seen *elsewhere* still need their old positions
+    tested. Multiple observers and remembered contacts often share a point, so
+    request each once. Every seat reads only its own row of the answer.
     """
     seats = {owner: i for i, owner in enumerate(world.players)}
     watches = array("d")
@@ -23,6 +24,14 @@ def visibility(api, world, sources=None):
     for p in world.players.values():
         for old in p.memory.values():
             points[old.pos] = None
+    # An animal can walk away from the spot a seat remembers. Other resources
+    # never move, and an empty memory is never tested again.
+    if world.livestock:
+        for p in world.players.values():
+            for uid in world.livestock.animals:
+                row = p.resources.get(uid)
+                if row and row[3]:
+                    points[row[2]] = None
     for node in world.nodes.values():
         points[node.pos] = None
     for x, y in sorted(world.passage.static):

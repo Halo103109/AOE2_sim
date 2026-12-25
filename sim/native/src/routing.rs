@@ -13,6 +13,8 @@
 //!   (`1.41421356237`), short-reach interior clamping (`[x + 1e-6, x + 0.999999]`),
 //!   `around` precheck (`radius + 0.708`), no-corner-cutting rule, `1e-12` straight
 //!   corner tolerance, and same-cell start/end semantics.
+//! - Rounds every distance like Python's `math.hypot` (`numeric::hypot2`), so reach
+//!   tests and queue ties agree to the last bit.
 //! - Uses flat `Vec` buffers instead of per-step hash maps, checks multiplications,
 //!   finite numbers, and fallible allocations, and returns `false` / empty `Vec` on
 //!   any invalid input without panicking.
@@ -20,6 +22,8 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::mem;
+
+use crate::numeric::hypot2;
 
 // Deliberately the truncated literal used by `sim/map.py` (`1.41421356237`),
 // not `std::f64::consts::SQRT_2`: the exact cost decides A* ties, so changing
@@ -178,7 +182,7 @@ fn has_open_around(cells: &[u8], width: usize, height: usize, point: [f64; 2], r
         for x in x_start..x_end {
             if cells[row_offset + x] == 1 {
                 let dx = x as f64 + 0.5 - point[0];
-                if dx.hypot(dy) <= radius {
+                if hypot2(dx, dy) <= radius {
                     return true;
                 }
             }
@@ -323,11 +327,11 @@ pub fn route(
     // avoiding grid-sized allocations when the start tile already satisfies the goal.
     let start_final = clamp_to_cell(sx, sy, b);
     let start_at_goal_cell = goal_cell == Some((sx, sy));
-    if start_at_goal_cell || (b[0] - start_final[0]).hypot(b[1] - start_final[1]) <= radius {
+    if start_at_goal_cell || hypot2(b[0] - start_final[0], b[1] - start_final[1]) <= radius {
         if start_at_goal_cell {
             return vec![b];
         }
-        if (b[0] - sx as f64 - 0.5).hypot(b[1] - sy as f64 - 0.5) > radius {
+        if hypot2(b[0] - sx as f64 - 0.5, b[1] - sy as f64 - 0.5) > radius {
             return vec![start_final];
         }
         return vec![[sx as f64 + 0.5, sy as f64 + 0.5]];
@@ -368,7 +372,7 @@ pub fn route(
         // Approach the nearest interior point on that tile.
         let final_pt = clamp_to_cell(x, y, b);
         let at_goal_cell = goal_cell == Some((x, y));
-        if at_goal_cell || (b[0] - final_pt[0]).hypot(b[1] - final_pt[1]) <= radius {
+        if at_goal_cell || hypot2(b[0] - final_pt[0], b[1] - final_pt[1]) <= radius {
             let mut path = Vec::new();
             let mut cur = idx;
             while via[cur] != NO_PARENT {
@@ -383,7 +387,7 @@ pub fn route(
             path.reverse();
             if at_goal_cell {
                 path.push(b);
-            } else if (b[0] - x as f64 - 0.5).hypot(b[1] - y as f64 - 0.5) > radius {
+            } else if hypot2(b[0] - x as f64 - 0.5, b[1] - y as f64 - 0.5) > radius {
                 path.push(final_pt);
             } else if path.is_empty() {
                 // The center of our current tile is within reach, but the actor is
@@ -419,7 +423,7 @@ pub fn route(
             }
             costs[n_idx] = next_cost;
             via[n_idx] = idx;
-            let raw_h = (b[0] - nx as f64 - 0.5).hypot(b[1] - ny as f64 - 0.5) - radius;
+            let raw_h = hypot2(b[0] - nx as f64 - 0.5, b[1] - ny as f64 - 0.5) - radius;
             let h = if raw_h > 0.0 { raw_h } else { 0.0 };
             frontier.push(Node {
                 f: next_cost + h,
@@ -598,6 +602,25 @@ mod tests {
                 [1.5, 2.5],
             ],
         );
+    }
+
+    #[test]
+    fn critical_reach_radius_matches_python_to_the_last_bit() {
+        // Python's distance from (33.7, 32.3) to the near corner of tile (31, 31)
+        // is exactly this radius. A libm `hypot` one ULP up skips that tile.
+        let open = vec![1u8; 60 * 60];
+        let critical = 1.7262688087322935_f64;
+        let below = f64::from_bits(critical.to_bits() - 1);
+        let above = f64::from_bits(critical.to_bits() + 1);
+        for (radius, last) in [
+            (below, [32.5, 31.5]),
+            (critical, [31.999999, 31.999999]),
+            (above, [31.999999, 31.999999]),
+        ] {
+            let path = route(&open, 60, 60, [0.5, 0.5], [33.7, 32.3], radius, 1);
+            assert_eq!(path.len(), 32, "radius {radius:?}");
+            assert_eq!(path[31], last, "radius {radius:?}");
+        }
     }
 
     #[test]

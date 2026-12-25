@@ -28,10 +28,10 @@ print(provenance("/abs/libaoes_native.so"))
 
 - `backend`：实际执行者。只有真正进入过动态库才是 `rust`，仅仅启用仍为 `python`。
 - `calls`：进入各原生函数的次数。
-- `completed`：完成的原生工作，单位由各模块定义。`core` 的适配器只统计调用，此项为 `null`。
+- `completed`：完成的原生工作，单位由各模块定义。
 - `fallback`：留给 Python 的工作，按原因分类。
 
-`provenance()` 给出库的 SHA-256、大小、内嵌的 `rustc` 版本、各组版本号、平台，以及当前检出的 commit、tree 和 Rust 源码摘要。库内没有记录源码 commit，因此只有在 `dirty` 为 `false`，且重新构建得到相同 SHA-256 时，才能把库与 commit 对应起来。
+`provenance()` 给出库的 SHA-256、大小、`rustc` 版本、源码标识、各组版本号、平台，以及当前检出的 commit 和 tree。`library.problems` 为空，表示库报告的源码标识与当前检出的 Rust 源码一致，标识的算法见 [`aoes_build`](abi.md#aoes_build)。库内没有记录 commit，所以只有此项为空且 `dirty` 为 `false` 时，才能把库与 commit 对应起来。
 
 ## 模块之间的重叠
 
@@ -50,6 +50,7 @@ SIM_NATIVE_LIBRARY=/abs/libaoes_native.so python -m unittest sim.tests.test_nati
 |---|---|
 | `deadline` | 两座建筑在同一拍被摧毁，另一席的研究和训练恰好在这一拍到期。死亡建筑的已付任务计入损失，不产生科技和单位。存活建筑的已付弓兵改为升级后的兵种，保留原价和剩余时间。含高低地、偏弹和范围伤害 |
 | `mixed` | PER+XS 脚本对内置控制器，双方开局带兵，由 Studio 的 `Battle` 驱动。另比较页面画面和完整恢复点 |
+| `herd` | 牲畜离开共享视野。旧位置可见且已空，新位置不可见 |
 | `harvest`、`building`、`trade` | 采集与耗尽、施工与维修、买卖与贡品 |
 
 以下任何一项都会使检查失败，退出码为 1：
@@ -58,5 +59,6 @@ SIM_NATIVE_LIBRARY=/abs/libaoes_native.so python -m unittest sim.tests.test_nati
 - 场景应触发的原生函数没有被调用，或模块没有完成任何工作。
 - 运行全部场景后，仍有原生函数从未被调用。
 - 场景没有出现它要检验的现象。
+- 库不是由当前检出的 Rust 源码构建的。
 
 场景都很短，只证明这些情形下结果一致，不证明整局一致，也不说明速度。`--scene`、`--engine` 可缩小范围，此时不检查“从未调用”。`--jobs` 是同时运行的进程数，默认 2。

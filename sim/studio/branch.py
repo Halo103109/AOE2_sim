@@ -30,7 +30,8 @@ MAX_PACKED = 24 * 1024**2
 MAX_POINTS = 256
 MAX_STATE = 256 * 1024**2
 _CLASSES = {**CLASSES, **graph.registry((armies, formations))}
-_COUNTERS = ("decisions", "orders", "failed", "approximations", "latest", "hits", "impacts", "interventions")
+_COUNTERS = ("decisions", "orders", "failed", "approximations", "latest", "hits", "impacts", "interventions",
+             "tracks")
 _PARTS = ("world", "controllers", "flight", *_COUNTERS)
 
 

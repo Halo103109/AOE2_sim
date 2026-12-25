@@ -12,7 +12,7 @@ from pathlib import Path
 import unittest
 
 from sim import native
-from sim.native import ai, combat, command, economy, research, unified, unified_check
+from sim.native import ai, combat, command, economy, evidence, research, unified, unified_check
 from sim.studio.branch import freeze, restore
 from sim.tests.test_studio_branch import ARENA, BLASTS, MATCH, SCRIPTED, Case, signature
 
@@ -98,8 +98,14 @@ class SwitchTests(unittest.TestCase):
         facts = unified.provenance(LIBRARY)
         self.assertEqual(facts["library_bytes"], Path(LIBRARY).stat().st_size)
         self.assertEqual(facts["versions"]["ai"], ai.AI_VERSION)
-        self.assertRegex(facts["library_sha256"], "^[0-9a-f]{64}$")
-        self.assertRegex(facts["sources_sha256"], "^[0-9a-f]{64}$")
+        self.assertRegex(facts["library"]["sha256"], "^[0-9a-f]{64}$")
+        self.assertEqual(facts["library"]["problems"], [], "rebuild the library from this checkout")
+
+    def test_the_source_identity_covers_every_rust_file(self):
+        root = Path(evidence.__file__).parent
+        files = {p.relative_to(root).as_posix() for p in root.glob("src/**/*.rs")} - {"src/ai/tests.rs"}
+        self.assertEqual(set(evidence.SOURCES), files | {"Cargo.toml"})
+        self.assertEqual(len(evidence.SOURCES), len(set(evidence.SOURCES)))
 
 
 @needs_library

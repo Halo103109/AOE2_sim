@@ -27,14 +27,17 @@ pub mod combat;
 pub mod command;
 pub mod economy;
 pub mod motion;
+mod numeric;
 pub mod research;
 pub mod routing;
 pub mod sight;
 
+use std::ffi::{c_char, CString};
 use std::mem::{align_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::OnceLock;
 
 /// Version returned by [`aoes_version`]. Bumped only on incompatible changes.
 pub const ABI_VERSION: u32 = 1;
@@ -56,6 +59,52 @@ macro_rules! or_err {
         }
     };
 }
+
+// ---------------------------------------------------------------------------
+// Build identity.
+// ---------------------------------------------------------------------------
+
+/// Every file that decides what the kernels compute, in the order `sim.native.source_id` uses.
+const SOURCES: [&[u8]; 16] = [
+    include_bytes!("../Cargo.toml"),
+    include_bytes!("lib.rs"),
+    include_bytes!("ai.rs"),
+    include_bytes!("ai/govern.rs"),
+    include_bytes!("ai/program.rs"),
+    include_bytes!("ai/twister.rs"),
+    include_bytes!("ai/vm.rs"),
+    include_bytes!("ai/xs.rs"),
+    include_bytes!("combat.rs"),
+    include_bytes!("command.rs"),
+    include_bytes!("economy.rs"),
+    include_bytes!("motion.rs"),
+    include_bytes!("numeric.rs"),
+    include_bytes!("research.rs"),
+    include_bytes!("routing.rs"),
+    include_bytes!("sight.rs"),
+];
+
+/// 64-bit FNV-1a over [`SOURCES`]. Skips CR so a CRLF checkout has the same identity, and
+/// ends each file with a byte that UTF-8 text cannot contain.
+#[allow(long_running_const_eval)]
+const SOURCE_ID: u64 = {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut file = 0;
+    while file < SOURCES.len() {
+        let text = SOURCES[file];
+        let mut i = 0;
+        while i < text.len() {
+            if text[i] != b'\r' {
+                hash = (hash ^ text[i] as u64).wrapping_mul(PRIME);
+            }
+            i += 1;
+        }
+        hash = (hash ^ 0xff).wrapping_mul(PRIME);
+        file += 1;
+    }
+    hash
+};
 
 // ---------------------------------------------------------------------------
 // Buffer validation helpers. These are the only places that touch raw memory.
@@ -255,6 +304,30 @@ fn advance_core(
 #[no_mangle]
 pub extern "C" fn aoes_version() -> u32 {
     ABI_VERSION
+}
+
+/// Describes this build as a NUL-terminated ASCII string of space-separated `key=value`
+/// pairs: `crate`, `profile`, `target` and `source` (see [`SOURCE_ID`]).
+///
+/// The string lives as long as the library is loaded and must not be freed. Optional
+/// addition to ABI v1: older libraries do not export it. Returns null on failure.
+#[no_mangle]
+pub extern "C" fn aoes_build() -> *const c_char {
+    static TEXT: OnceLock<CString> = OnceLock::new();
+    catch_unwind(|| {
+        TEXT.get_or_init(|| {
+            let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+            let text = format!(
+                "crate={} profile={profile} target={}-{} source={SOURCE_ID:016x}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::ARCH,
+                std::env::consts::OS,
+            );
+            CString::new(text).unwrap_or_default()
+        })
+        .as_ptr()
+    })
+    .unwrap_or(ptr::null())
 }
 
 /// Batch multi-seat visibility.
@@ -547,6 +620,17 @@ mod tests {
     /// A pointer one byte past an 8-aligned address: never 8-aligned, never dereferenced.
     fn misaligned<T>(backing: &mut [u64]) -> *mut T {
         (backing.as_mut_ptr() as *mut u8).wrapping_add(1) as *mut T
+    }
+
+    #[test]
+    fn build_text_is_stable_and_names_the_sources() {
+        let first = aoes_build();
+        assert!(!first.is_null());
+        assert_eq!(first, aoes_build());
+        // SAFETY: a non-null result is a NUL-terminated string that is never freed.
+        let text = unsafe { std::ffi::CStr::from_ptr(first) }.to_str().unwrap();
+        assert!(text.starts_with(concat!("crate=", env!("CARGO_PKG_VERSION"), " profile=")));
+        assert!(text.ends_with(&format!(" source={SOURCE_ID:016x}")), "{text}");
     }
 
     #[test]
