@@ -7,13 +7,17 @@ where a match with one of ``SEEDS`` opens the scene of that name.
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+from io import BytesIO
 from math import cos, pi, sin
+from unittest.mock import patch
 
-from sim import Grid, Order, Slot, World
+from sim import Grid, Order, Slot, World, converted
+from sim.rules import Rules
 from sim.studio.scenes import build
 from sim.tests import studio_standin as standin
 
-SEEDS = {730001: "parade", 730002: "fight", 730003: "economy", 730004: "service"}
+SEEDS = {730001: "parade", 730002: "fight", 730003: "economy", 730004: "service", 730005: "pace"}
 LIMIT = 1200
 STILL, LEG = 8, 3        # ticks of standing first, then ticks per heading
 CEASE = 44               # tick at which every fighter is called off
@@ -50,12 +54,12 @@ class Script:
 
 
 class Stage:
-    def __init__(self, rows, slots=None, extra=None):
+    def __init__(self, rows, slots=None, extra=None, rules=None):
         self.profile = standin.profiles()["match"]
         systems = deepcopy(self.profile.options["systems"])
         systems.update(extra or {})
         self.w = World(Grid(rows), slots or [Slot(k, stock=(500,) * 4, age=4) for k in (1, 2)], seed=7,
-                       rules=self.profile.rules, hz=2, victory="sandbox", limit_s=LIMIT, systems=systems)
+                       rules=rules or self.profile.rules, hz=2, victory="sandbox", limit_s=LIMIT, systems=systems)
         self.ids, self.orders = {}, {k: [] for k in self.w.players}
 
     def put(self, role, owner, kind, x, y, **more):
@@ -194,12 +198,66 @@ def service():
     return stage
 
 
-SCENES = dict(parade=parade, fight=fight, economy=economy, service=service)
+def quick_rules():
+    """The public rules, but archers send three arrows and a technology of 8 s halves their reload."""
+    data = json.loads((standin.SIM / "standard.json").read_text(encoding="utf8"))
+    data["label"] = "synthetic attack speed"
+    data["types"]["archer"] = dict(data["types"].get("archer", {}), shots=3)
+    data["techs"]["quick_draw"] = dict(producer="lumber_camp", age=1, seconds=8, cost=[0, 0, 0, 0],
+                                              effects=[dict(targets=["archer"], multiply=dict(reload=.5))])
+    return Rules.from_dict(data)
+
+
+def pace(rules=None):
+    """Two weapons of different speed, a shot called off, one between two shots, and a better axe."""
+    stage = Stage(["." * 44] * 34, rules=rules)
+    for role, kind, y in (("quick", "archer", 4), ("slow", "mangonel", 9), ("sentry", "archer", 14), ("kiter", "archer", 19)):
+        stage.put(role, 1, kind, 6, y)
+        stage.put(role + ":foe", 2, "house", 11, y)
+        stage.order(1, role, "attack", role + ":foe")
+    stage.order(2, "sentry", "idle")                # aims for one tick and never shoots
+    stage.order(4, "kiter", "move", step=(-2, 0))   # shoots once, then walks
+    stage.put("camp", 1, "lumber_camp", 22, 26)
+    stage.put("forge", 1, "lumber_camp", 30, 26)
+    stage.node("oak", "wood", (25.5, 25.5), 400, source="forest")
+    stage.put("cutter", 1, "villager", 25.5, 27)
+    stage.order(0, "cutter", "gather", "oak")
+    stage.order(4, "camp", "research", item="double_bit_axe")
+    if rules:
+        stage.order(0, "forge", "research", item="quick_draw")
+    return stage
+
+
+def recording(name, ticks, *, budget=None, rules=None, rows=None):
+    """Play a scene through an ordinary saved recording. Beside it, what the engine says about it."""
+    # Not above: battle.py copies the digests when it is imported, and the server below pins them first.
+    from sim.studio.archive import Tape
+    from sim.studio.battle import Battle
+    stage = pace(rules) if rules else SCENES[name]()
+    form, ids = stage.open()
+    options = {k: v for k, v in dict(budget=budget, rows=rows).items() if v is not None}
+    with patch.dict(converted.TITLES, {stage.w.rules.fingerprint: standin.TITLE}):
+        battle, stock = Battle(form), []
+        tape = Tape(battle, **options)
+
+        def sampled(b):
+            tape.capture(b)
+            stock.append({role: [b.world.units[uid].cargo, b.world.units[uid].work] for role, uid in ids.items() if uid in b.world.units})
+        battle.advance(ticks, sampled=sampled)
+        assert not battle.error, battle.error
+        out = BytesIO()
+        tape.write(battle, out)
+    replay = json.loads(out.getvalue())
+    return dict(ids=ids, events=[e for e in battle.world.events if e["event"] in (
+        "fire", "delivery", "trade_loaded", "trade_delivered", "boarded", "unloaded", "relic_taken", "relic_stored", "heal", "death", "researched")],
+        stock=stock, replay=replay, battle=battle, tape=tape)
+
+
+SCENES = dict(parade=parade, fight=fight, economy=economy, service=service, pace=pace)
 
 
 if __name__ == "__main__":
     import sys
-    from unittest.mock import patch
 
     def opened(config, profile, **options):
         name = SEEDS.get(config.get("seed"))

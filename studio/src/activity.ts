@@ -4,6 +4,8 @@
 import {orders, uid} from './model'
 import type {Fallen, Fighter, Frame, Soldier} from './model'
 import type {Look, Motion} from './art/units'
+import {around} from './reel'
+import type {Reel} from './reel'
 
 /** Derived from positions alone, for units whose heading was not recorded. */
 export type Seen={face:number|null;moving:boolean}
@@ -14,9 +16,13 @@ const goods:Record<string,string>={food:'食物',wood:'木材',gold:'黄金',sto
 const held:Record<string,string>={blocked:'没有可走的路',nodrop:'没有可卸货的建筑'}
 /** Net displacement over a longer gap says little about the way in between. */
 const GAP=4
-/** Seconds that a pose may run on after a recorded tick. Sparse recordings then hold still. */
-export const HOLD=2
-const STRIDE=.8,CYCLE=1.1,RECOVERY=.5,BREATH=2.6
+const STRIDE=.8,BREATH=2.6
+/** Longest follow-through of a blow in seconds. A fast weapon has less: half of its real interval. */
+const RECOVERY=.5
+/** Deeds of a single tick. They are shown once, while that tick is executed. */
+const once=new Set(['load','unload','board','land','take','store'])
+/** One fixed picture of work whose pace was not recorded. */
+const STILL=.62
 /** Seconds that a dead unit stays in the picture. */
 export const FADE=1
 
@@ -64,34 +70,60 @@ function offset(key:string){
   return n/997
 }
 /**
- * The picture at a moment. `at` is in ticks and may run a little before or after `tick`, the
- * recorded tick of the unit's facts. A still picture passes the same value twice.
+ * The picture at a moment. `at` is in ticks and may lie between two of them. `tick` is that of the
+ * unit's facts `u`. With a `reel` every blow, wind-up and stroke of work comes from the rows of the
+ * ticks around `at`, at the pace that the engine really had. Without one the recorded tick is shown
+ * and nothing runs on: what happened between two sparse pictures is then unknown.
  */
-export function look(u:Fighter,seen:Seen|undefined,tick:number,at:number,hz:number,windup:number,speed=u.speed):Look{
-  const face=u.face??seen?.face??null,load=u.carrying&&u.cargo?u.cargo:u.crew&&!u.size?'crew':undefined
-  const loop=(period:number)=>{const n=at/hz/period+offset(uid(u));return n-Math.floor(n)}
+export function look(u:Fighter,seen:Seen|undefined,tick:number,at:number,hz:number,windup:number,speed=u.speed,reel?:Reel|null):Look{
+  const film=reel&&u.act!==undefined?around(reel,uid(u),at):null,now=film?.now
+  const face=now?.face??u.face??seen?.face??null
+  const load=now?now.load||(now.crew&&!u.size?'crew':undefined):u.carrying&&u.cargo?u.cargo:u.crew&&!u.size?'crew':undefined
+  const turn=(n:number)=>n-Math.floor(n)
+  const loop=(period:number,when=at)=>turn(when/hz/period+offset(uid(u)))
   const pose=(act:Motion,phase=0):Look=>({face,act,phase,load})
-  const aiming=(left:number)=>pose('aim',.48*(1-Math.min(1,Math.max(0,left-(at-tick))/Math.max(1,windup*hz))))
   // Standing, but alive. Without a phase the picture is still.
   const rest=():Look=>u.size?pose('idle'):pose('idle',loop(BREATH))
+  if(now)return filmed(film!,at,hz,offset(uid(u)),pose,rest)
+  const aiming=(left:number)=>pose('aim',.48*(1-Math.min(1,left/Math.max(1,windup*hz))))
   // A ram does not trot like a scout. The bounds keep neighbouring ticks apart.
   const stride=Math.min(1.5,Math.max(.6,STRIDE/(speed||1)))
+  // Seen to move up to this tick. One more is the most that this says.
+  const walk=()=>pose('walk',loop(stride,Math.min(at,tick+1)))
   if(u.act===undefined){
     // A contact, or a recording from before this field. Only what can be seen is shown,
     // and a unit whose doings are unknown keeps still.
-    if(seen?.moving)return pose('walk',loop(stride))
+    if(seen?.moving)return walk()
     return u.windupTicks?aiming(u.windupTicks):{face,act:'idle',load}
   }
-  if(u.act==='walk'||u.act==='return')return pose('walk',loop(stride))
-  if(u.act in work)return pose(u.act as Motion,loop(CYCLE))
-  if(u.act==='produce')return pose('produce',loop(2))
-  if(u.struck!==undefined){
-    const since=(at-u.struck)/hz
-    if(since<0)return pose('aim',.48)
-    // From the first picture on the arrow has left and the blade is down.
-    if(since<RECOVERY)return pose('strike',.7+.29*since/RECOVERY)
-  }
+  if(u.act==='walk'||u.act==='return')return walk()
+  if(u.act in work||u.act==='produce')return pose(u.act as Motion,STILL)
+  if(u.struck!==undefined&&(tick-u.struck)/hz<RECOVERY)return pose('strike',.7+.29*(tick-u.struck)/hz/RECOVERY)
   return u.act==='aim'?aiming(u.aimIn||0):rest()
+}
+function filmed({now,hit,cut}:NonNullable<ReturnType<typeof around>>,at:number,hz:number,own:number,
+    pose:(act:Motion,phase?:number)=>Look,rest:()=>Look):Look{
+  const coming=now.act==='strike'&&now.tick>at+1e-9
+  // The follow-through ends early if the unit does something else, prepares again or is a fast shooter.
+  let through=0
+  if(hit){
+    const still=now===hit||now.act==='reload'||now.act==='aim'||now.act==='idle'||now.act==='wait'
+    const room=coming?(now.tick-hit.tick)/2:still?Math.max(.5,((hit.a??Infinity)-hit.tick)/2):1
+    through=Math.min(RECOVERY*hz,room)
+    if(at-hit.tick<through-1e-9)return pose('strike',.7+.29*Math.max(0,at-hit.tick)/through)
+  }
+  const after=hit?hit.tick+through:-Infinity
+  const wind=(from:number,due:number)=>pose('aim',.48*Math.min(1,Math.max(0,(at-Math.max(from,after))/Math.max(1e-9,due-Math.max(from,after)))))
+  // Up to the very tick the blow has not fallen. A weapon without a wind-up is raised within that tick.
+  if(coming)return wind(cut?.act==='aim'?cut.a!:now.tick-1,now.tick)
+  if(now.act==='aim')return wind(now.a!,now.b!)
+  if(once.has(now.act))return pose(now.act as Motion,.25+.4*Math.min(1,Math.max(0,at-now.tick+1)))
+  if(now.b!==undefined&&now.act!=='strike'){
+    // Whole numbers are finished strokes. Walkers do not swing in step, workers show their own progress.
+    const n=now.a!+now.b*(at-now.tick),walking=now.act==='walk'||now.act==='return',phase=n+(walking?own:0)
+    return pose(walking?'walk':now.act as Motion,phase-Math.floor(phase))
+  }
+  return rest()
 }
 /** 0 at the moment of death, 1 when gone. Match time only, so a pause holds it. */
 export const fading=(f:Fallen,at:number,hz:number)=>Math.min(1,Math.max(0,(at-f.tick)/hz/FADE))

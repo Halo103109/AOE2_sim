@@ -77,15 +77,15 @@ test('one gather order reads as four different activities',()=>{
 test('poses follow the recorded tick only',()=>{
   const u=own({act:'chop',order:'gather'})
   assert.deepEqual(a.look(u,undefined,8,8,2,0),a.look({...u},undefined,8,8,2,0))
-  assert.notEqual(a.look(u,undefined,8,8,2,0).phase,a.look(u,undefined,9,9,2,0).phase)
-  // Default match samples are four ticks apart. Neighbours must not freeze in one pose.
-  assert.equal(new Set([0,4,8,12].map(t=>a.look(u,undefined,t,t,2,0).phase.toFixed(2))).size,4)
+  // Without the rows of each tick the pace is unknown: one picture of the work, and it does not run on.
+  // With them see reel.test.mjs.
+  assert.deepEqual(a.look(u,undefined,8,8,2,0),a.look(u,undefined,8,11.5,2,0))
+  assert.equal(a.look(u,undefined,8,8,2,0).act,'chop')
 })
 test('a shot is prepared before it leaves and carried out after it',()=>{
   const phase=(u,tick,at)=>{const l=a.look(own({kind:'archer',order:'attack',...u}),undefined,tick,at,4,.5);return [l.act,l.phase]}
   const [start,mid]=[phase({act:'aim',aimIn:2},4,4),phase({act:'aim',aimIn:1},5,5)]
   assert.ok(start[0]==='aim'&&start[1]<mid[1]&&mid[1]<.5)
-  assert.deepEqual(phase({act:'strike',struck:6},6,5.5),['aim',.48])
   assert.ok(phase({act:'strike',struck:6},6,6)[0]==='strike'&&phase({act:'strike',struck:6},6,6)[1]>.5)
   assert.equal(phase({act:'reload',struck:6},7,7)[0],'strike')
   assert.equal(phase({act:'reload',struck:6},9,9)[0],'idle')

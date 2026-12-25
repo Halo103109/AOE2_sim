@@ -36,6 +36,17 @@ export function remember(history:Frame[],old:Live|null,next:Live){
   if(frames.length>Math.min(1800,Math.max(80,Math.floor(180000/Math.max(1,next.frame.units.length)))))frames.shift()
   return frames
 }
+/**
+ * Where a jump to a tick can stop: on that tick if its deeds are recorded, else on the last picture
+ * before it. A step forward from there goes on to the next picture instead of staying.
+ */
+export function settle(frames:{tick:number}[],from:number,to:number,known:(tick:number)=>boolean){
+  if(!frames.length)return to
+  const at=Math.max(frames[0].tick,Math.min(frames[frames.length-1].tick,Math.round(to)))
+  if(known(at))return at
+  const n=locate(frames,at)
+  return at>from&&frames[n].tick<=from?frames[Math.min(frames.length-1,n+1)].tick:frames[n].tick
+}
 /** Exact restore points around a tick: the point itself, or the closest on each side. */
 export function nearby(points:number[],tick:number){
   if(points.includes(tick))return [tick]
@@ -47,25 +58,27 @@ type Cursor={id:string;tick:number|null;on:boolean}
 /**
  * One cursor for live history and saved replays. `tick===null` is the live front.
  * `start` is null for a live run and the first tick for a saved replay, which has no front.
+ * It moves by ticks where `known` says that their deeds are recorded, and by pictures elsewhere.
  * State belongs to `id`: another run or replay begins with a clean cursor in the same render.
  */
-export function useTimeline({id,frames,start,hz,speed,front}:{
-  id:string;frames:Frame[];start:number|null;hz:number;speed:number;front:()=>void
+export function useTimeline({id,frames,start,hz,speed,front,known}:{
+  id:string;frames:Frame[];start:number|null;hz:number;speed:number;front:()=>void;known:(tick:number)=>boolean
 }){
   const [state,set]=useState<Cursor>({id,tick:start,on:false})
   const cursor=state.id===id?state:{id,tick:start,on:false}
-  const latest=useRef({frames,front});latest.current={frames,front}
+  const latest=useRef({frames,front,known});latest.current={frames,front,known}
   const position=useRef(0)
   const last=frames.length-1
   const index=cursor.tick===null?last:locate(frames,cursor.tick)
-  function seek(n:number){
-    const at=Math.max(0,Math.min(last,n))
-    set({id,tick:start===null&&at===last?null:frames[at]?.tick??start,on:false})
+  const end=frames[last]?.tick??start??0,tick=cursor.tick===null?end:cursor.tick
+  function seek(to:number){
+    const at=settle(frames,tick,to,known)
+    set({id,tick:start===null&&at===end?null:at,on:false})
   }
-  function play(from=index){
+  function play(from=tick){
     if(last<1)return
-    position.current=frames[from].tick
-    set({id,tick:frames[from].tick,on:true})
+    position.current=from
+    set({id,tick:from,on:true})
   }
   useEffect(()=>{
     if(!cursor.on)return
@@ -78,7 +91,8 @@ export function useTimeline({id,frames,start,hz,speed,front}:{
         set({id,tick:start===null?null:rows[rows.length-1].tick,on:false})
         latest.current.front();return
       }
-      if(rows[at.index].tick!==shown){shown=rows[at.index].tick;set({id,tick:shown,on:true})}
+      const whole=Math.floor(at.position+1e-9),mark=latest.current.known(whole)?whole:rows[at.index].tick
+      if(mark!==shown){shown=mark;set({id,tick:shown,on:true})}
       next=requestAnimationFrame(paint)
     }
     next=requestAnimationFrame(paint)
@@ -86,7 +100,7 @@ export function useTimeline({id,frames,start,hz,speed,front}:{
   },[id,cursor.on,start,hz,speed])
   /** Playback position in ticks, between recorded frames, or null while nothing plays. */
   const clock=()=>cursor.on?position.current:null
-  return {index,clock,on:cursor.on,live:cursor.tick===null,seek,play,
+  return {index,tick,clock,on:cursor.on,live:cursor.tick===null,seek,play,
     hold:()=>set({id,tick:cursor.tick,on:false}),
     leave:()=>set({id,tick:start,on:false})}
 }

@@ -143,7 +143,7 @@ try{
   await hit('1×') // a busy machine samples slowly: do not let the tree trip end meanwhile
   // While match time runs, the axe moves. The idle villager only breathes: two pictures, one of them the first.
   const swings=new Set(),rests=new Map(),tree=byId('1',cutter.id).pos
-  for(let i=0;i<16;i++){swings.add(await pixels(tree));rests.set(await pixels(idler.pos),msg.frame.tick);await p.waitForTimeout(60)}
+  for(let i=0;i<16&&msg.frame.tick<45;i++){swings.add(await pixels(tree));rests.set(await pixels(idler.pos),msg.frame.tick);await p.waitForTimeout(60)}
   assert.ok(swings.size>=4,'axe '+swings.size)
   const beside=[...frames.values()].flatMap(f=>f.units.filter(u=>u.id!==idler.id&&!u.size&&Math.hypot(u.pos[0]-idler.pos[0],u.pos[1]-idler.pos[1])<2.5).map(u=>f.tick+' '+u.kind+' '+u.act+' '+u.pos))
   assert.ok(rests.size<=2&&(rests.size<2||rests.has(rest)),'idle villager at ticks '+[...rests.values()]+', beside it: '+beside.slice(0,6).join(' | '))

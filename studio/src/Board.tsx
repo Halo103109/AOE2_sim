@@ -3,7 +3,8 @@ import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer
 import {drawUnit,inkBounds} from './art/units'
 import {drawResource,drawTerrain} from './art/terrain'
 import {Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
-import {HOLD, Seen, describe, fading, idleWorker, look} from './activity'
+import type {Reel} from './reel'
+import {Seen, describe, fading, idleWorker, look} from './activity'
 import {Blast, effective, engagement, extent, falloff, Mark, marks, round} from './combat'
 
 type Props = {
@@ -14,7 +15,7 @@ type Props = {
   move:(keys:string[],delta:Point)=>void; paint:(cells:Point[])=>void
   undo?:()=>void; redo?:()=>void; error:(msg:string)=>void; resetId:string
   label:string; status:string; inEditor:boolean; follow:boolean
-  seen?:Map<string,Seen>; clock:()=>number|null
+  seen?:Map<string,Seen>; reel?:Reel|null; clock:()=>number|null
   exact:boolean // recorded frames: show stored positions, never a path between samples
 }
 type Drag = {origin:Point; start:Point; end:Point; keys:string[]; mode:'move'|'pan'|'box'|'stamp'|'paint'; path:Point[]}
@@ -219,10 +220,10 @@ export function Board(props:Props){
         ctx.drawImage(hide,0,0,w,h)
       }
       const now=performance.now(), anim=props.playing&&!props.exact?clamp((now-last.current.since)*props.hz*(props.speed||64)/1000,0,1):1
-      // Poses follow match time: between two live frames, or the playback position after a recorded one.
+      // Poses follow match time: between two live frames, or the playback position after the shown tick.
       // Every still picture is drawn at its own tick, however it was reached.
       const ticks=!props.playing?frame.tick:!props.exact?last.current.tick+(frame.tick-last.current.tick)*anim
-        :clamp(props.clock()??frame.tick,frame.tick,frame.tick+HOLD*props.hz)
+        :Math.max(frame.tick,props.clock()??frame.tick)
       const positions=new Map<string,Point>()
       for(const u of frame.units){
         const name=uid(u),before=last.current.from.get(name)
@@ -277,8 +278,8 @@ export function Board(props:Props){
           ctx.fillStyle='#fff6cd40';ctx.fill();ctx.strokeStyle=selectedHere?'#fff0ad':'#ffffffcc';ctx.lineWidth=1.75;ctx.stroke()
         }
         if(!u.finished)ctx.globalAlpha=.65
-        drawUnit(ctx,u.kind,u.group,x,y,size,c,look(u,props.seen?.get(name),frame.tick,ticks,props.hz,
-          type&&(u.aimIn||u.windupTicks)?effective(type,u,frame).windup:0,u.speed||type?.speed))
+        drawUnit(ctx,u.kind,u.group,x,y,size,c,look(u,props.seen?.get(name),u.act===undefined?frame.pictured??frame.tick:frame.tick,ticks,props.hz,
+          type&&(u.aimIn||u.windupTicks)?effective(type,u,frame).windup:0,u.speed||type?.speed,props.reel))
         ctx.globalAlpha=1
         if(size>=18&&!props.inEditor&&idleWorker(u,type)){
           ctx.save();ctx.font='600 10px system-ui,sans-serif';ctx.textAlign='left';ctx.globalAlpha=.8

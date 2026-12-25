@@ -1,4 +1,5 @@
 import type {CombatInfo, Values, Weapon} from './combat'
+import type {Actions} from './reel'
 
 export type Point = [number, number]
 export type Named = { kind: string; label: string }
@@ -51,6 +52,8 @@ export type Stats = {
     approximateCalls?:number; totalApproximateCalls?:number}
 }
 export type Frame = {
+  /** Tick of the recorded picture, if `tick` is a later one that has none of its own. */
+  pictured?: number
   tick: number; units: Fighter[]; stats: Stats[]
   nodes: {pos: Point; kind:string; amount:number}[]; forest?: Point[]
   // aim is where the shot itself ends. source, kind and start are missing in older recordings.
@@ -75,9 +78,12 @@ export type Meta = {
 export type Live = {
   type:'state'; status:Status; meta:Meta; frame:Frame; actual:number; saved:string|null
   points:number[]; pointsError:string; saveError:string|null; seat:number|null; ack?:number
+  actions?:Actions
 }
 export type Replay = {
   schema: 'sim.studio.v1'; meta: Meta; frames: Frame[]; sampleTicks:number; created:string
+  /** Every tick's deeds. Missing in recordings from before this field. */
+  actions?:Actions
   summary:{interventions:{tick:number;change:{op:string}}[]; status:Status; checksum:string}
 }
 export const colors = ['#4a9bff','#ef6359','#36c594','#eeba55','#ae8bff','#e78bb6','#65cfdc','#dd9149']

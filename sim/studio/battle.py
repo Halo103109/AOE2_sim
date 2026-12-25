@@ -133,7 +133,7 @@ class Battle:
                 alive[key] = (shot, w.tick, w.units[shot.source].pos)
         for key, (shot, _, _) in self.flight.items():
             if key not in alive and getattr(shot, "due", 0) <= w.tick:
-                self.hits.append(dict(pos=shot.aim, owner=str(shot.owner)))
+                self.hits.append(dict(pos=shot.aim, owner=str(shot.owner), source=f"u{shot.source}"))
         self.flight = alive
         if w.outcome:
             audit(w)

@@ -1,5 +1,5 @@
 // Every mobile type of the public rules on real worlds (sim/tests/studio_roster.py), in a real browser.
-// `node tests/roster.browser.mjs [parade fight economy service gallery]`: parts may run side by side.
+// `node tests/roster.browser.mjs [parade fight economy service pace gallery]`: parts may run side by side.
 // Needs aiohttp for $PYTHON and a Chromium in $STUDIO_BROWSER. PUBLIC STAND-IN data only.
 import {strict as assert} from 'node:assert'
 import {spawn,execFileSync} from 'node:child_process'
@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {chromium} from 'playwright-core'
 
-const SEEDS={parade:730001,fight:730002,economy:730003,service:730004}
+const SEEDS={parade:730001,fight:730002,economy:730003,service:730004,pace:730005}
 const parts=process.argv.slice(2).length?process.argv.slice(2):[...Object.keys(SEEDS),'gallery']
 const root=resolve(import.meta.dirname,'../..'),python=process.env.PYTHON||'python3'
 const dir=mkdtempSync(join(tmpdir(),'studio-roster-'))
@@ -187,13 +187,67 @@ try{
     }
     await close();step('trade, passengers, healing and a relic')
   }
+  if(parts.includes('pace')){
+    // An ordinary match, saved with its ordinary picture every fourth tick and played from the file.
+    await open('pace');await until(60)
+    const role=(kind,y,owner='1')=>frames.get(0).units.find(u=>u.owner===owner&&u.kind===kind&&Math.abs(u.pos[1]-y)<.1)
+    const quick=role('archer',4),sentry=role('archer',14),slow=role('mangonel',9)
+    const at=(rows,u,act)=>rows.filter(r=>'u'+r[1]===u.id&&r[3]===act).map(r=>r[0])
+    await hit('暂停并保存');await wait(()=>msg.saved,'saved');const name=msg.saved
+    const replay=await p.evaluate(n=>fetch('/api/replays/'+n).then(r=>r.json()),name)
+    assert.deepEqual(replay.frames.slice(0,4).map(f=>f.tick),[0,4,8,12])
+    const fired=at(replay.actions.acts,quick,'strike'),stones=at(replay.actions.acts,slow,'strike')
+    assert.ok(fired.length>10&&stones.length>=4);assert.deepEqual(at(replay.actions.acts,sentry,'strike'),[])
+    const between=fired.filter(t=>t%4);assert.ok(between.length>=fired.length/2,'most shots fall between two pictures')
+    step('a match with shots between its pictures is saved')
+    await hit('返回配置')
+    const view=async()=>{await hit('回放库');await p.locator('.replayList button').first().click();await wait(async()=>(await p.locator('.mapTitle').innerText()).includes('回放'),'replay')}
+    await view();assert.equal(await p.getByText('动作时序未记录').count(),0)
+    // A jump to a tick without a picture stops there and tells what happened.
+    await seek(between[1]);assert.equal((await read(quick)).实际活动,'攻击')
+    assert.match(await p.locator('.sceneFoot').innerText(),/位置与数值取自第 \d+ 拍/)
+    await shot('pace');const blow=(await pixels([quick]))[0]
+    await seek(between[1]+1);assert.notEqual((await pixels([quick]))[0],blow);assert.equal((await read(quick)).实际活动,'攻击间隔')
+    await seek(between[1]);assert.equal((await pixels([quick]))[0],blow)
+    await p.getByTitle('单步 · 物理拍').click();assert.equal(await shown(),between[1]+1,'a step is one tick')
+    step('jumps between the pictures')
+    for(const rate of ['1×','4×']){
+      await seek(0);await hit(rate);await play()
+      // Which shots were on the screen, and did the cancelled one ever leave?
+      const seen=await field.evaluate(async(c,ms)=>{
+        const out=new Set(),end=performance.now()+ms,small=document.querySelector('.sceneFoot small')
+        while(performance.now()<end){out.add(+small.innerText.match(/第 (\d+) 拍/)[1]);await new Promise(requestAnimationFrame)}
+        return [...out]
+      },rate==='1×'?11000:3500)
+      await play();const last=Math.max(...seen),due=fired.filter(t=>t<last)
+      assert.ok(due.length>=4,rate+' reached '+last)
+      const missed=due.filter(t=>!seen.includes(t));assert.ok(missed.length<=due.length*(rate==='1×'?0:.4),rate+' missed '+missed)
+    }
+    const leave=async()=>{await hit('载入配置');await hit('自由布兵');await p.getByText('开始演练').first().waitFor()}
+    await leave()
+    // The same file without its rows, as older versions wrote it.
+    await p.route('**/api/replays/*',async r=>{const res=await r.fetch(),{actions,...old}=await res.json();await r.fulfill({response:res,json:old})})
+    await view();await p.getByText('动作时序未记录').waitFor();await seek(4)
+    await p.getByTitle('单步 · 物理拍').click();assert.equal(await shown(),8,'without rows a step is one picture')
+    await p.unroute('**/api/replays/*');await leave();step('a saved match plays its shots between the pictures')
+  }
   if(parts.includes('gallery')){
-    await p.getByTitle('操作说明',{exact:true}).click();await hit('查看全部单位动作')
-    const rows=p.locator('.gallery section');await rows.first().waitFor()
-    assert.equal(await rows.count(),24)
+    const rows=p.locator('.gallery section')
     const captions=async kind=>(await p.locator('.gallery [data-kind='+kind+'] .poses span').allInnerTexts()).join()
-    // The board is the free placement mode, whose modules give a monk nothing to do.
-    assert.equal(await captions('archer'),'待机,移动,攻击');assert.equal(await captions('monk'),'待机,移动')
+    const show=async mode=>{
+      await hit(mode);await p.getByTitle('操作说明',{exact:true}).click();await hit('查看全部单位动作');await rows.first().waitFor()
+      assert.equal(await rows.count(),24);assert.ok((await p.locator('.hint[data-mode]').innerText()).startsWith(mode))
+    }
+    await show('常规对局')
+    assert.equal(await captions('monk'),'待机,移动,治疗')
+    for(const kind of ['trade_cart','trade_ship'])assert.equal(await captions(kind),'待机,移动,装上货物,卸下物资')
+    for(const word of ['采集浆果','宰取肉食','捕鱼','维修'])assert.ok((await captions('villager')).includes(word),word)
+    await p.getByTitle('关闭',{exact:true}).click()
+    // The modules of free placement give a monk and a trader nothing to do.
+    await show('自由布兵')
+    assert.equal(await captions('archer'),'待机,移动,攻击')
+    for(const kind of ['monk','trade_cart','trade_ship'])assert.equal(await captions(kind),'待机,移动')
+    for(const word of ['采集浆果','宰取肉食','维修'])assert.ok(!(await captions('villager')).includes(word),word)
     await p.getByLabel('朝向',{exact:true}).selectOption('0')
     const canvas=p.locator('.gallery canvas').first(),seen=new Set()
     await wait(async()=>seen.add(await canvas.evaluate(c=>c.toDataURL())).size>=6,'moving samples');await shot('gallery')
