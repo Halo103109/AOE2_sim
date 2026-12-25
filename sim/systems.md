@@ -12,6 +12,7 @@
 | `construction` | `sim.construction.Construction` | [construction.md](construction.md) 中的 JSON | `w.construction` |
 | `harvest` | `sim.harvest.Harvest.from_settings` | `sim.harvest.v1` 配置，另可加独立的 `farm_sources` | `w.harvest` |
 | `arrival` | `sim.arrival.Arrival` | `crowding_radii` 取 0 到 4，`building_edge` 为布尔值，详见[开局核验](../docs/script-host.md#较长开局的核验方法) | `w.systems.arrival` |
+| `navigation` | `sim.navigation.Navigation` | 空字典或 `{"invalidation": "affected_v1"}`，见下文[路径失效](#路径失效navigation) | `w.systems.navigation` |
 | `livestock` | `sim.livestock.Livestock` | 配合采集来源，见[羊群对象](../docs/script-host.md#一群牲畜与多个可选对象) | `w.livestock` |
 | `incoming` | `sim.incoming.Incoming` | 空字典。记录本席可见发射者向本席发射的弹道，见[来袭观测](../docs/script-host.md#来袭观测) | `w.systems.incoming` |
 | `objectives` | `sim.objectives.Objectives` | [objectives.md](objectives.md) 中的 JSON | `w.objectives` |
@@ -156,6 +157,38 @@ print(w.outcome, w.observe(1).modules, w.units[ally].hp)
 - **动态城门通行**（`sim/passage.py`）：`World._refresh` 在更新视野与记忆后调用 `Passage.update(w, owner, mapped, seen)`，对本席己方或当前可见的城门查询 `Relations.passable(w, owner, uid)`，雾中已记城门保持原记忆不泄露远端权限变更；同步更新寻路层 `w.routes[owner].walkable` 并为持有可见许可门的席位缓存物理层 `Passage.physical[owner]`（经 `World.travel_grid(owner)` 返回）。`combat.travel` 先在 `w.routes[u.owner]` 上规划路径，再与 `combat._sidestep`、`combat._steering`（及原生 `sim.native.engine.steering`）一起按 `w.travel_grid(u.owner)` 做实际移动与直线通行校验。
 - **可采伐树木动态阻挡**（`sim/passage.py`）：`World.resource(..., blocks=True)` 经 `Passage.validate` / `Passage.register` 将木节点登记进物理 `w.grid.forest`；每拍 `World.step` 在 `World._finish()` 之后调用 `Passage.harvested(w)`，当阻塞树木余量归零时发出 `tree_cleared` 并调用 `w.grid.set_forest` 开放物理格；各席寻路层 `w.routes[owner].forest` 由 `World._refresh` 调用 `Passage.update` 按本席资源记忆与已发现静态林地同步。
 - **开局地形生成**：`match.setup` 在开局书配置了 `landscape` 时调用 `sim.landscape.layout(cfg, reverse, book, seed)` 生成高程、浅滩与林地资源点，并按需带 `blocks` 与 `landscape_sources` 写入 `World.resource`。
+
+## 路径失效（navigation）
+
+默认引擎把本席寻路层的 `revision` 写进路径键，所以任何已知建筑变化都会让本席所有路径重算。重算可能选中另一条等长路线，远处盖一座房也会改变军队走法。启用 `navigation` 后改为按影响处理：
+
+| 本席已知变化 | 处理 |
+| --- | --- |
+| 新增障碍碰到剩余路径，含斜穿的转角两侧和单位所在格 | 只清掉这些路径，当拍重算 |
+| 新增障碍没有碰到剩余路径 | 保留路径，也保留“不可达”结论，因为多一个障碍不会让它变得可达 |
+| 任何格子开放（拆墙、开门、砍树、建筑消失） | 保守处理：本席该介质的路径和不可达结论全部重算。陆地和水域分开计 |
+| 通行没有变化（可通行农田、同位置升级） | 不处理 |
+
+- 只比较 `w.routes[owner]` 前后两次的阻挡格，不读物理地图。未侦察的变化不影响路径、寻路次数和模块状态。
+- 是否碰到由 `Grid.straight` 判定，与寻路使用同一套转角规则和同一后端（Python 或 Rust）。寻路本来就不计单位半径，这里也一样。带射程的路径只看到终点为止，终点与目标之间可以盖房。
+- 每步移动仍由 `World.travel_grid` 做实际通行检查，还没看到的障碍也不会被穿过。
+- 路径键的末位由 `World.route_version` 提供，未启用时就是原来的 `revision`。启用后恒为 0，由模块直接清掉失效的路径和不可达结论。新代码要缓存路径时应使用它。
+- 模块状态和配置都进入校验和，随命令回放、分叉、`sim.per.host_snapshot` 与 Studio 恢复点保存。
+
+**状态身份**：下一拍清掉哪些路径，取决于上一拍各席已知的阻挡格，只看当前地图无法得知。因此 `Navigation.state()` 的 `known_blocked` 按席位列出排序后的全部阻挡格，陆地和水域都在内（格子属于哪种介质由固定地形决定）。
+
+- 当前地图相同、但上一拍已知阻挡不同的两个世界，校验和不同。下一拍同步后，如果路径等其余状态也相同，校验和就重新一致。模块不保留累计次数。
+- 校验和只读取这份记录，不会提前同步，所以取样不影响后续走位。
+- 这份记录只供裁判和存档使用，不出现在任何席位的观察中。
+- 早期候选版（PR #86）的摘要缺少这些阻挡格。用它启用 `navigation` 录下的对局和快照会在载入时报不一致，不会被改写，需要用新版重录。未启用的旧文件不受影响。
+
+**启用策略**：默认关闭，旧录像、旧存档和冻结实验的结果不变，也不会自动迁移。新实验需在 `systems` 中显式写入，建议写全 `affected_v1`。以后若改变判定规则，应新增名称而不是改变它的含义。启用会改变走位，因此结果不能与未启用的训练或评估数据直接比较。
+
+```json
+{"navigation": {"invalidation": "affected_v1"}}
+```
+
+[测试](tests/test_path_invalidation.py)
 
 ## 审计与校验和
 
