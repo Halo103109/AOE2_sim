@@ -219,7 +219,8 @@ def import_routes(app, room, library, refresh):
         return await asyncio.to_thread(change, library.remove, (await data(req)).get("key"))
 
     async def cancel(req):
-        library.cancel((await data(req)).get("token"))
+        # A change may be waiting for another Studio. Never wait for it in the event loop.
+        await asyncio.to_thread(library.cancel, (await data(req)).get("token"))
         return {}
 
     app.router.add_get("/api/ai", listing)

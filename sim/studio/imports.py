@@ -7,6 +7,7 @@ of a handwritten registry (packages.package). Nothing here imports the web serve
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -17,9 +18,16 @@ from pathlib import Path
 import re
 from secrets import token_hex
 from threading import Lock, RLock
+from time import monotonic, sleep
 from uuid import uuid4
 from zipfile import BadZipFile, ZIP_STORED, ZipFile, ZipInfo
 import zlib
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 from .. import converted
 from ..per.host import inspect
@@ -41,12 +49,17 @@ MAX_HEAD = 1024**2
 MAX_FILES = 2048
 MAX_PACKAGES = 32
 MAX_ROWS = 60
+WAIT = 5  # Seconds to wait for another Studio that is writing.
+LOCK_AT = 2**30  # Windows locks a byte range. Far behind the note kept in the lock file.
 KEY = re.compile(r"pkg-[0-9a-f]{10}")
 SHA = re.compile(r"[0-9a-f]{64}")
+SCRATCH = re.compile(r"\.[0-9a-f]{32}\.tmp")
 BUILTIN = "内置 AI"
 _VERSION = re.compile(r"(?<![0-9A-Za-z])[vV]?(\d+(?:\.\d+)+[a-z]?)(?![0-9A-Za-z])")
 # Comments and unrelated strings come first, so a reference inside them is skipped.
-_REFERENCE = re.compile(r';[^\r\n]*|\(\s*(load|include)\s+("[^"\r\n]*")|"[^"\r\n]*"', re.I)
+# Like the loader, a form may span lines and hold comments. Possessive, so never quadratic.
+_GAP = r"(?:\s|;[^\r\n]*+)*+"
+_REFERENCE = re.compile(rf';[^\r\n]*|\({_GAP}(load|include){_GAP}("[^"\r\n]*")|"[^"\r\n]*"', re.I)
 
 
 class Conflict(ValueError):
@@ -245,28 +258,44 @@ class Discovery:
                     missing[key or "不安全的依赖路径"] = path
         return missing, includes
 
-    def roots(self, entry):
-        """Suggested lookup roots for one entry. xs_root is None when equally good ones differ."""
+    def roots(self, entry, per_root=None):
+        """Lookup roots for one entry, best guess first. The loader decides which one works.
+
+        Only the loader knows the active branch, so every XS root that fits any include can
+        be chosen. xs_root is the one to preselect, or None when the files point to several.
+        """
         choices = _folders(entry)
         walks = {root: self.walk(entry, root) for root in choices}
-        per_root = min(choices, key=lambda r: (len(walks[r][0]), choices.index(r)))
-        return dict(per_root=per_root, per_roots=choices, **self.xs(entry, per_root))
-
-    def xs(self, entry, per_root):
-        missing, includes = self.walk(entry, per_root)
-        score = {}
-        for folded, name in self.names.items():
-            for key in includes:
-                if folded.endswith(".xs") and ("/" + folded).endswith("/" + key):
-                    score.setdefault(name[:-len(key)].rstrip("/"), set()).add(key)
-        best = max(map(len, score.values()), default=0)
-        options = sorted(r for r, keys in score.items() if len(keys) == best)
+        if per_root is None:
+            per_root = min(choices, key=lambda r: (len(walks[r][0]), choices.index(r)))
+        missing, includes = walks[per_root]
+        fits = self.fits({key for _, found in walks.values() for key in found})
+        hits = {root: keys & includes.keys() for root, keys in fits.items()}
         beside = _join(per_root.rpartition("/")[0], "xs").casefold()
-        usual = [r for r in options if r.casefold() == beside]
-        root = usual[0] if usual else options[0] if len(options) == 1 else None if options else ""
-        absent = {key for folded, key in includes.items() if folded not in score.get(root, ())}
-        return dict(xs_root=root, xs_roots=options,
+        options = sorted(hits, key=lambda r: (-len(hits[r]), r.casefold() != beside, r))
+        best = [r for r in options if len(hits[r]) == len(hits[options[0]])]
+        if not options:
+            root = ""
+        elif len(options) == 1 or best[0].casefold() == beside or (
+                len(best) == 1 and hits[best[0]] == set().union(*hits.values())):
+            root = best[0]
+        else:
+            root = None
+        absent = {key for folded, key in includes.items() if folded not in hits.get(root, ())}
+        return dict(per_root=per_root, per_roots=choices, xs_root=root, xs_roots=options,
                     missing=sorted([*missing, *(absent if root is not None else ())])[:MAX_ROWS])
+
+    def fits(self, includes):
+        """Existing folders that hold at least one of these XS files, with the files they hold."""
+        roots = {}
+        for name in sorted(self.names.values()):
+            parts = name.split("/")
+            for n in range(len(parts)):
+                key = "/".join(parts[n:]).casefold()
+                if key in includes:
+                    root = "/".join(parts[:n])
+                    roots.setdefault(root.casefold(), (root, set()))[1].add(key)
+        return dict(roots.values())
 
 
 def guess(source):
@@ -324,6 +353,69 @@ def preflight(ai, profile, optional=()):
 
 # ---- Storage ----
 
+def _flock(fd):
+    """Try once. Either system drops the lock with the handle, so a crash cannot leave it held."""
+    if fcntl:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        os.lseek(fd, LOCK_AT, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+
+def _unlock(fd):
+    if fcntl:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    else:
+        os.lseek(fd, LOCK_AT, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def _locked(path):
+    """Exclude every other process and thread. The file itself stays: removing it would split the lock."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        _check(path)
+        end = monotonic() + WAIT
+        while True:
+            try:
+                _flock(fd)
+                break
+            except (BlockingIOError, PermissionError):  # Held elsewhere: Linux, Windows.
+                if monotonic() >= end:
+                    raise ValueError("另一个 Studio 正在修改导入清单，请稍后再试") from None
+                sleep(0.05)
+        try:
+            yield fd
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace(source, target):
+    """Windows refuses while another program briefly has the target open, so try again."""
+    for wait in (0.05, 0.1, 0.2, 0.4):
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            sleep(wait)
+    os.replace(source, target)
+
+
+def _sync(folder):
+    """Make a rename durable before the next step relies on it. Windows has no such call."""
+    if fcntl:
+        try:
+            fd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass  # Some filesystems refuse this. The file is complete either way.
+
+
 def _publish(path, data):
     """Write beside the target, then swap. A failure leaves the previous file intact."""
     scratch = path.with_name(f".{uuid4().hex}.tmp")
@@ -332,10 +424,11 @@ def _publish(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(scratch, path)
+        _replace(scratch, path)
     except BaseException:
         scratch.unlink(missing_ok=True)
         raise
+    _sync(path.parent)
 
 
 def _text(value, limit, label, *, empty=False):
@@ -372,8 +465,11 @@ class Library:
         self.stage = self._bridge = self._raw = None
         self.entries, self.error = {}, ""
         try:
-            self._raw = self._bytes()
-            self.entries = {k: self._entry(k, d) for k, d in self._parse(self._raw).items()}
+            for _ in range(5):
+                self._raw = self._bytes()
+                self.entries = {k: self._entry(k, d) for k, d in self._parse(self._raw).items()}
+                if self._bytes() == self._raw:
+                    break  # Otherwise another Studio replaced a package while it was being read.
         except (OSError, ValueError, RecursionError) as exc:
             # Keep a damaged registry for the user. It is never overwritten from here.
             self.error = f"导入清单无法读取，原文件未改动：{self.file}（{exc}）"
@@ -492,8 +588,7 @@ class Library:
                             ("require_civ", "适用文明")):
             if type(options.get(name)) is not bool:
                 raise ValueError(f"请明确选择{label}")
-        known = found.xs(entry, per_root)
-        if xs_root not in (known["xs_roots"] or [""]):
+        if xs_root not in (found.roots(entry, per_root)["xs_roots"] or [""]):
             raise ValueError("请选择 XS 根目录")
         civ = options.get("civ")
         if not isinstance(civ, str) or civ and (options["require_civ"] or civ not in self.pair.rules.civilizations):
@@ -550,30 +645,23 @@ class Library:
             data = dict(stage.spec, label=label, version=version, source=stage.source[:255],
                         origin=stage.origin, status=stage.report["status"],
                         imported=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-            self._unchanged()
-            created = self._store(stage)
-            try:
+            old = [self.entries[key].data["sha256"]] if replace else []
+            with self._writing(stage.digest, *old):
+                self._store(stage)
                 # Read back the saved file through the path used after a restart.
                 fresh = {**self.entries, key: Entry(data, self._load(data))}
                 self._save(fresh)
-            except BaseException:
-                if created:
-                    self._discard(stage.digest, self.entries)
-                raise
-            old, self.entries, self.stage = self.entries.get(key), fresh, None
-            if old:
-                self._discard(old.data["sha256"], fresh)
+                self.entries, self.stage = fresh, None
             return key
 
     def remove(self, key):
         with self.lock:
             if not isinstance(key, str) or key not in self.entries:
                 raise ValueError("只能删除通过 Studio 导入的脚本")
-            self._unchanged()
-            fresh = {k: e for k, e in self.entries.items() if k != key}
-            self._save(fresh)
-            old, self.entries = self.entries[key], fresh
-            self._discard(old.data["sha256"], fresh)
+            with self._writing(self.entries[key].data["sha256"]):
+                fresh = {k: e for k, e in self.entries.items() if k != key}
+                self._save(fresh)
+                self.entries = fresh
 
     def cancel(self, token):
         with self.lock:
@@ -593,6 +681,33 @@ class Library:
                 raise ValueError("本次选择已失效，请重新选择文件")
             return self.stage
 
+    @contextmanager
+    def _writing(self, *digests):
+        """One change, alone among all Studios sharing this folder, from the check to the cleanup.
+
+        The registry is the only truth: a package is stored before it and removed after it. The
+        packages involved are noted in the lock file first, so the next change can finish the
+        cleanup of a process that was killed halfway. Others are never touched.
+        """
+        self._ready()
+        self.root.mkdir(parents=True, exist_ok=True)
+        _check(self.root, True)
+        with _locked(self.root / ".lock") as fd:
+            self._unchanged()
+            os.lseek(fd, 0, os.SEEK_SET)
+            involved = {*SHA.findall(os.read(fd, MAX_HEAD).decode("ascii", "replace")), *digests}
+            self._note(fd, involved)
+            try:
+                yield
+            finally:
+                self._clean(fd, involved)
+
+    @staticmethod
+    def _note(fd, digests):
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, "".join(d + "\n" for d in sorted(digests)).encode())
+
     def _unchanged(self):
         self._ready()
         if self._bytes() != self._raw:
@@ -609,9 +724,8 @@ class Library:
         if os.path.lexists(path):
             _check(path)
             if path.read_bytes() == stage.payload:
-                return False
+                return
         _publish(path, stage.payload)
-        return True
 
     def _save(self, entries):
         raw = json.dumps(dict(schema=SCHEMA, packages={k: e.data for k, e in entries.items()}),
@@ -620,12 +734,21 @@ class Library:
         _publish(self.file, raw)
         self._raw = raw
 
-    def _discard(self, digest, entries):
-        """Remove one unreferenced package. A leftover file is harmless, so failure is not fatal."""
-        if all(e.data["sha256"] != digest for e in entries.values()):
-            try:
-                path = self._path(digest)
-                _check(path)
-                path.unlink()
-            except (OSError, ValueError):
-                pass
+    def _clean(self, fd, digests):
+        """Remove those packages the saved registry does not use, and unfinished writes.
+
+        A leftover file is harmless, so failure is not fatal. The next change tries again.
+        """
+        try:
+            kept = {d["sha256"] for d in self._parse(self._bytes()).values()}
+            for folder in (self.root, self.root / "packages"):
+                if os.path.lexists(folder):
+                    _check(folder, True)
+                    for path in folder.iterdir():
+                        if SCRATCH.fullmatch(path.name):
+                            path.unlink()
+                    for digest in digests - kept if folder != self.root else ():
+                        self._path(digest).unlink(missing_ok=True)
+            self._note(fd, ())
+        except (OSError, ValueError, RecursionError):
+            pass
