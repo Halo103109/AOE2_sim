@@ -57,6 +57,43 @@ def upgraded(w, p, name):
     return p.aliases.get(name, name)
 
 
+# The four helpers below apply a command that already passed every check and payment.
+# World.issue and the optional native command executor share them.
+def _enqueue(w, p, u, name, item, pop):
+    p.reserved += pop
+    u.queue.append(Job(name, max(1, w.ticks(item.seconds)), item.cost, pop))
+    w.event("queued", u.id, item=name, cost=item.cost)
+
+
+def _cancel_head(w, p, u):
+    job = u.queue.pop(0)
+    p.reserved -= job.pop
+    _credit(p, job.spent, "refund")
+    w.event("cancelled", u.id, item=job.item, refund=job.spent)
+
+
+def _place_foundation(w, u, order, item, fort=None):
+    uid = w.spawn(u.owner, order.item, order.point, hp=1, foundation=True)
+    if fort:
+        fort.record(w.units[uid])
+    construction = _system(w, "construction")
+    if construction is not None:
+        construction.register(w, w.units[uid], item.cost)
+    u.assign(Order(u.id, "finish", uid))
+    w.event("foundation", uid, builder=u.id, cost=item.cost)
+
+
+def _start_renewal(w, u, field, item):
+    field.builders_needed = max(1, w.ticks(item.seconds))
+    field.renewing = True
+    construction = _system(w, "construction")
+    if construction is not None:
+        construction.register(w, field, item.cost)
+    u.assign(Order(u.id, "finish", field.id))
+    w._dirty = True
+    w.event("reseeding", field.id, owner=u.owner, builder=u.id, cost=item.cost)
+
+
 def _queue(w, p, u, order):
     if u.builders_needed or len(u.queue) >= 5:
         return "queue_unavailable"
@@ -80,9 +117,7 @@ def _queue(w, p, u, order):
         return "population"
     if not _pay(p, item.cost):
         return "resources"
-    p.reserved += pop
-    u.queue.append(Job(name, max(1, w.ticks(item.seconds)), item.cost, pop))
-    w.event("queued", u.id, item=name, cost=item.cost)
+    _enqueue(w, p, u, name, item, pop)
     return ""
 
 
@@ -139,14 +174,7 @@ def _foundation(w, p, u, order):
         return "resources"
     if segments:
         fort.replace(w, segments)
-    uid = w.spawn(u.owner, order.item, order.point, hp=1, foundation=True)
-    if fort:
-        fort.record(w.units[uid])
-    construction = _system(w, "construction")
-    if construction is not None:
-        construction.register(w, w.units[uid], item.cost)
-    u.assign(Order(u.id, "finish", uid))
-    w.event("foundation", uid, builder=u.id, cost=item.cost)
+    _place_foundation(w, u, order, item, fort)
     return ""
 
 
@@ -182,14 +210,7 @@ def _renew(w, p, u, order):
         return "locked"
     if not _pay(p, item.cost):
         return "resources"
-    field.builders_needed = max(1, w.ticks(item.seconds))
-    field.renewing = True
-    construction = _system(w, "construction")
-    if construction is not None:
-        construction.register(w, field, item.cost)
-    u.assign(Order(u.id, "finish", field.id))
-    w._dirty = True
-    w.event("reseeding", field.id, owner=u.owner, builder=u.id, cost=item.cost)
+    _start_renewal(w, u, field, item)
     return ""
 
 
@@ -200,10 +221,7 @@ def command(w, u, order):
     if order.verb == "cancel":
         if not u.queue:
             return "empty"
-        job = u.queue.pop(0)
-        p.reserved -= job.pop
-        _credit(p, job.spent, "refund")
-        w.event("cancelled", u.id, item=job.item, refund=job.spent)
+        _cancel_head(w, p, u)
         return ""
     if order.verb == "build":
         return _foundation(w, p, u, order)
