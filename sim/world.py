@@ -16,7 +16,7 @@ from .map import Grid, accelerator
 from .model import IncomingView, LivestockIncomingView, ProjectileOwn, StanceOwn, StanceProjectileOwn
 from .model import LivestockThreatView, ThreatView, LivestockReactionView, ReactionView
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
-from .model import ROSTER_VIEWS, with_commands
+from .model import ROSTER_VIEWS, Row, with_commands
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
 from .passage import Passage
@@ -536,16 +536,22 @@ class World:
             or self.construction and self.construction.independent_rally and order.verb == "rally")
 
     def commissioned(self, order):
-        """Count one accepted command for a unit's task. Every executor of ``issue`` calls this."""
-        if order.actor in self.units and not isinstance(order, Tribute) and not self._setting(order):
-            count, _ = self.commanded.get(order.actor, (0, 0))
-            self.commanded[order.actor] = count + 1, self.tick
+        """Count one accepted command for a unit's task and return its ``Row.serial``.
+
+        Every executor of ``issue`` calls this once per accepted order, as it carries them out.
+        """
+        if order.actor not in self.units or isinstance(order, Tribute) or self._setting(order):
+            return None
+        count, _ = self.commanded.get(order.actor, (0, 0))
+        self.commanded[order.actor] = serial = count + 1, self.tick
+        return serial
 
     def issue(self, intents):
         """Freeze sight before resolving conflicting orders; tuple order breaks own budget ties.
 
         Seats settle by id, or by this tick's arrangement when order origins are
-        set. Receipts always return by seat id, then in each seat's tuple order.
+        set. Receipts always return by seat id, then in each seat's tuple order. Each is
+        a ``model.Row``, which also tells where an accepted command stands among its unit's.
         """
         engine = command_engine()
         return self._issue(intents) if engine is None else engine.issue(self, intents)
@@ -588,11 +594,9 @@ class World:
         for owner, o in sorted(pending, key=lambda pair: pair[0] if rank is None else rank[pair[0]]):
             conflict = not isinstance(o, Tribute) and counts[channel(owner, o)] > 1
             reason = "conflict" if conflict else self._install(owner, o)
-            result.append((owner, o.actor, reason))
+            result.append(Row.of(owner, o.actor, reason, None if reason else self.commissioned(o)))
             if o.verb == "retire" and not reason:
                 retired.append(o.actor)
-            if not reason:
-                self.commissioned(o)
             self.event("rejected" if reason else "accepted", o.actor, owner=owner, verb=o.verb,
                        target=o.target, point=o.point, item=o.item, reason=reason)
         # Retire only after validating simultaneous commands against frozen sight.

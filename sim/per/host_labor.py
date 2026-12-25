@@ -1,16 +1,27 @@
 """Which gatherers the labor helper of one script may direct.
 
 Control follows the command that the World really accepted last, never a proposal and never an
-order that merely looks the same. Two facts decide, and both belong to this seat: the receipts of
-the helper's own batch, and ``View.commands``, which counts the accepted commands of every own unit.
-So a repeat of the same order by the script or by another caller takes the worker over, while an
-order that was dropped as redundant before it was issued has no receipt and changes nothing.
+order that merely looks the same. Two facts decide, and both belong to this seat:
+
+- The receipt of the helper's own command. Its ``serial`` says that this was the n-th accepted
+  command for the worker, and at which tick. The World writes it while it executes the command.
+- ``View.commands``, which shows the same pair for the last accepted command of every own unit.
+
+The helper directs a worker while the two are equal. So it does not matter whether somebody else's
+command, even for the same order, was accepted before the helper's or after it: the later one wins.
+A refused command has no serial, and an order dropped as redundant before it was issued has no
+receipt. Neither changes anything.
+
+Without its receipt a command proves nothing. The helper then gains no worker. It keeps one that it
+had only if no command at all was accepted for it since. A receipt that arrives after the next pass
+over the workers comes too late and gives nothing back. In doubt a worker stays with whoever
+else may have commanded it, and the helper can only take it on again once it is idle.
 
 Everything lives in the script's memory, so scans stay transactional and forks, restarts and
 snapshots carry it along:
 
 ``helper_orders``   worker -> order of the helper that still stands
-``helper_marks``    worker -> its command count right after that order
+``helper_marks``    worker -> serial of that order
 ``helper_pending``  the last batch, until its receipts arrive
 
 Books without ``gather_access`` never come here. They keep the bookkeeping that their recordings
@@ -22,57 +33,61 @@ from __future__ import annotations
 SETTINGS = ("stance", "hold_inside", "rally")
 
 
-def _counts(view):
+def _serials(view):
     return {uid: (count, tick) for uid, count, tick in view.commands}
 
 
-def replies(orders, accepted):
-    """``{actor: accepted}`` for the one task order that a batch may hold per actor."""
-    return {o.actor: ok for o, ok in zip(orders, accepted, strict=True)
+def replies(orders, accepted, serials):
+    """``{actor: answer}`` for the one task order that a batch may hold per actor.
+
+    The answer is False if refused, else the serial, or True if the receipt has none.
+    """
+    return {o.actor: ok and (serial or True) for o, ok, serial in zip(orders, accepted, serials, strict=True)
             if o.verb not in SETTINGS and o.verb != "tribute"}
 
 
 def propose(memory, view, claims, sent=()):
     """Remember a batch before it is issued. ``claims`` are the helper's own orders in it.
 
-    ``sent`` names helper workers that the script now commands itself. Until a receipt says
-    otherwise they are no longer the helper's.
+    ``sent`` names workers that the script now commands itself. Until a receipt says otherwise
+    they are no longer the helper's.
     """
-    counts, orders, marks = _counts(view), memory.setdefault("helper_orders", {}), memory.setdefault("helper_marks", {})
+    seen, orders, marks = _serials(view), memory.setdefault("helper_orders", {}), memory.setdefault("helper_marks", {})
     lent = {uid: (orders.pop(uid), marks.pop(uid)) for uid in sent if uid in orders}
-    memory["helper_pending"] = dict(
-        tick=view.tick, lent=lent,
-        claims={uid: (order, counts.get(uid, (0, 0))[0]) for uid, order in claims.items()})
+    memory["helper_pending"] = dict(tick=view.tick, lent=lent, claims={
+        uid: (order, seen.get(uid, (0, 0))[0]) for uid, order in claims.items()})
 
 
-def settle(memory, answers):
-    """Apply receipts. A refused order takes and gives nothing."""
-    pending = memory.pop("helper_pending", None)
-    if pending is None:
-        return
+def settle(memory, tick, answers):
+    """Apply the receipts of the batch proposed at ``tick``. A refused order takes and gives nothing."""
+    pending = memory.get("helper_pending")
+    if pending is None or pending["tick"] != tick:
+        return      # too late: refresh() has already judged these workers without them
+    del memory["helper_pending"]
     orders, marks = memory["helper_orders"], memory["helper_marks"]
-    for uid, (order, count) in pending["claims"].items():
-        if answers.get(uid):
-            orders[uid], marks[uid] = order, count + 1
-    for uid, (order, count) in pending["lent"].items():
+    for uid, (order, mark) in pending["lent"].items():
         if not answers.get(uid):
-            orders[uid], marks[uid] = order, count
+            orders[uid], marks[uid] = order, mark
+    for uid, (order, count) in pending["claims"].items():
+        if answer := answers.get(uid):
+            orders.pop(uid, None), marks.pop(uid, None)
+            # A bare (seat, actor, reason) does not tell the place. It can only stand for the
+            # first command since the observation: any other one in between ends the claim.
+            serial = (count + 1, tick) if answer is True else answer
+            if serial[0] > count:
+                orders[uid], marks[uid] = order, serial
 
 
 def refresh(memory, view):
     """Drop every worker that has another order, or was commanded by anybody else since."""
     orders, marks = memory.setdefault("helper_orders", {}), memory.setdefault("helper_marks", {})
-    counts, tasks = _counts(view), {u.id: u.order for u in view.own}
-    if pending := memory.get("helper_pending"):
-        # No receipts were passed on. The same facts can be read off the units themselves.
-        now = {uid: counts.get(uid, (0, 0)) for part in ("claims", "lent") for uid in pending[part]}
-        moved = {uid for part in ("claims", "lent") for uid, (_, count) in pending[part].items()
-                 if now[uid][0] != count}
-        if moved or view.tick > pending["tick"]:
-            settle(memory, {uid: uid in pending["lent"] or tasks.get(uid) == pending["claims"][uid][0]
-                            and now[uid] == (pending["claims"][uid][1] + 1, pending["tick"])
-                            for uid in moved})
+    if pending := memory.pop("helper_pending", None):
+        # Never acknowledged, so nothing in it is a claim. Whom the script meant to command stays
+        # with the helper only if the serial below shows that no command was accepted.
+        for uid, (order, mark) in pending["lent"].items():
+            orders[uid], marks[uid] = order, mark
+    last, tasks = _serials(view), {u.id: u.order for u in view.own}
     for uid in [uid for uid, order in orders.items()
-                if tasks.get(uid) != order or counts.get(uid, (0, 0))[0] != marks.get(uid)]:
+                if tasks.get(uid) != order or uid not in marks or last.get(uid) != marks[uid]]:
         del orders[uid]
         marks.pop(uid, None)

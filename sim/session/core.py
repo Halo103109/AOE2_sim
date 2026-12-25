@@ -13,7 +13,7 @@ from ..run import report
 from . import codec
 from .codec import Limits, digest, require
 from .factory import construct, specification
-from .orders import Receipt, copy_policy, prepare, seat_list
+from .orders import Receipt, copy_policy, executed, prepare, seat_list
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,15 +221,16 @@ class Session:
                 "entity budget exceeded")
         receipts = {k: [] for k in active}
         submitted = ((k, order) for k, batch in batches.items() for order in batch)
-        for (seat, actor, reason), (k, order) in zip(raw, submitted, strict=True):
+        for row, (k, order) in zip(raw, submitted, strict=True):
+            seat, actor, reason = row
             require((seat, actor) == (k, order.actor), "inconsistent engine receipt")
             # Never expose private target translations, hidden blocker type or location.
             public = "rejected" if reason in ("occupied", "no_landing") else reason
-            receipts[k].append(Receipt(actor, order.verb, not reason, public))
+            receipts[k].append(executed(actor, order.verb, not reason, public, row.serial))
         views = {k: fresh.observe(k) for k in self.seats}
         entry = dict(ticks=ticks, external=list(self.external),
                      orders={str(k): [asdict(o) for o in batch] for k, batch in batches.items()},
-                     receipts=raw, checkpoint=_checkpoint(fresh, views, fresh.events))
+                     receipts=tuple(tuple(row) for row in raw), checkpoint=_checkpoint(fresh, views, fresh.events))
         world.events.extend(fresh.events)
         fresh.events = world.events
         self._world, self._views, self._batches = fresh, views, batches

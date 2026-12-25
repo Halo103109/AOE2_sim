@@ -12,7 +12,7 @@ from .host_loader import Script
 from .host_catalog import Catalog, LABOR
 from .host_services import Services
 from .host_groups import GROUP_CONSTANTS
-from .host_accounting import decisions
+from .host_accounting import decisions, serials
 from . import host_labor
 from .host_scenario import symbols
 from .host_vm import Machine
@@ -64,6 +64,7 @@ class HostController:
         # Shared helper supplies worker allocation and legal site searches only.
         self.support = Governor(seat.grid.rows, self.rules, config, config["default"],
                                 seat.home, (), seat.cap, seat.facing)
+        self.support.receipts = True
         self.name = "host-" + script.digest[:12]
         self.names, self.civilizations = {}, {}
         self.reset()
@@ -126,26 +127,33 @@ class HostController:
         """Apply the receipts of this scan or worker pass once, before the next one.
 
         ScriptMatch and probe call this automatically. Direct callers pass
-        the rows for this seat from World.issue in the same order as the batch.
+        the rows for this seat from World.issue in the same order as the batch,
+        and pass the rows themselves: they also hold the place of execution.
+        A second or outdated call is an error and changes nothing.
         """
+        receipts = tuple(receipts)
         if type(tick) is int and self._manager is not None and tick == self._manager[0]:
-            self._employ(self._manager[1], decisions(self.seat.owner, self._manager[1], receipts))
+            orders = self._manager[1]
+            self._employ(tick, orders, decisions(self.seat.owner, orders, receipts), serials(tick, receipts))
             self._manager = None
             return
         if (self._pending is None or type(tick) is not int or tick != self.last_view.tick):
             raise ValueError("expected receipts for the pending scan")
         accepted = decisions(self.seat.owner, self.orders, receipts)
+        executed = serials(tick, receipts)
         self._pending.settle(self.state.memory, accepted)
-        self._employ(self.orders, accepted)
+        answers = self._employ(tick, self.orders, accepted, executed)
+        if self.support.attempts:       # only a scan moves workers to another site
+            self.support.attempts.settle(answers)
         self._pending = None
 
-    def _employ(self, orders, accepted):
-        """Whom the helper directs, and which moves to another site count, follows the receipts."""
-        if self.auto_gather and self.support.gather_access is not None:
-            answers = host_labor.replies(orders, accepted)
-            host_labor.settle(self.state.memory, answers)
-            if self.support.attempts:
-                self.support.attempts.settle(answers)
+    def _employ(self, tick, orders, accepted, executed):
+        """Whom the helper directs follows the receipts. Returns the answer for every actor."""
+        if not self.auto_gather or self.support.gather_access is None:
+            return {}
+        answers = host_labor.replies(orders, accepted, executed)
+        host_labor.settle(self.state.memory, tick, answers)
+        return answers
 
     def allocate_idle(self, view: View):
         """Optional labor pass between scans. No PER execution or strategic decisions.

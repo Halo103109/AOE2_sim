@@ -178,6 +178,25 @@ class StanceProjectileOwn(ProjectileOwn):
     stance: int = 0
 
 
+class Row(tuple):
+    """One receipt of ``World.issue``: ``(seat, actor, reason)``, and ``serial`` beside it.
+
+    ``serial`` is ``(n, tick)`` if the World carried this order out as the n-th accepted command
+    for the task of that unit, else None. While ``View.commands`` shows the same pair for the unit,
+    no later command was accepted, whoever sent it. The World alone writes it, in the order of
+    execution. It is no element: equality, ``repr``, JSON and digests are those of the plain tuple.
+    Copies and pickles keep it. ``tuple(row)`` drops it.
+    """
+    serial = None
+
+    @classmethod
+    def of(cls, seat, actor, reason, serial=None):
+        row = cls((seat, actor, reason))
+        if serial is not None:
+            row.serial = serial
+        return row
+
+
 class _Commands:
     """``view.commands``: (own unit, accepted commands for its task so far, tick of the last one).
 

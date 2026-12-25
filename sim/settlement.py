@@ -94,6 +94,7 @@ class Governor:
     carriers = frozenset()
     # Memory of sites that workers could not walk to. None until the first observation.
     attempts = gather_access = None
+    receipts = False    # whether the host passes them on, see sim.reach
 
     def __init__(self, terrain, rules, book, name, home, opponents, cap, facing=1):
         self.facing = facing

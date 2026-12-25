@@ -223,9 +223,11 @@ class Reach:
             gov.gather_access[k] * view.hz for k in ("stall_s", "retry_s", "cooldown_s"))
         self.memory = gov.attempts.copy() if gov.attempts else Attempts()
         memory, now, alive = self.memory, view.tick, {u.id for u in view.own}
-        # A policy without receipts sees from its next View whether a move was accepted.
-        memory.settle({u.id: u.order.verb == "gather" and u.order.target == memory.leaving[u.id][2]
-                       for u in view.own if u.id in memory.leaving})
+        if not gov.receipts:
+            # The next View has to tell such a policy whether a move was accepted. A policy with
+            # receipts never guesses: a move that nobody confirmed is not counted.
+            memory.settle({u.id: u.order.verb == "gather" and u.order.target == memory.leaving[u.id][2]
+                           for u in view.own if u.id in memory.leaving})
         memory.leaving = {}
         memory.failed = {k: v for k, v in memory.failed.items()
                          if k[1] in alive and now - v[2] < self.retry}

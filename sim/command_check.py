@@ -252,6 +252,11 @@ def _attempt(issue, batch):
         return None, (type(exc).__name__, str(exc))
 
 
+def _serials(receipts):
+    """The execution order that rows carry beside their three elements, see ``model.Row``."""
+    return [r.serial for r in receipts or ()]
+
+
 def lockstep(api, make, batches, *, steps=2, label=""):
     """Issue each batch in both engines and compare everything after it. Returns a row."""
     left, names = make()
@@ -266,7 +271,7 @@ def lockstep(api, make, batches, *, steps=2, label=""):
             raise AssertionError(f"{where}: worlds diverged before the batch")
         reference = _attempt(left._issue, batch)
         actual = _attempt(lambda b: api.issue(right, b), batch)
-        if reference != actual:
+        if reference != actual or _serials(reference[0]) != _serials(actual[0]):
             raise AssertionError(f"{where}: receipts differ: {reference} vs {actual}")
         if reference[1] is None and expected is not None and [r[2] for r in reference[0]] != expected:
             raise AssertionError(f"{where}: expected {expected}, got {reference[0]}")
@@ -382,7 +387,8 @@ def late(path, name, make, seconds):
             for i, orders in enumerate((batch, batch, swapped)):
                 cursor = len(left.events)
                 reference, actual = left._issue(orders), right.issue(orders)
-                if (reference != actual or left.events[cursor:] != right.events[cursor:]
+                if (reference != actual or _serials(reference) != _serials(actual)
+                        or left.events[cursor:] != right.events[cursor:]
                         or left.checksum() != right.checksum()):
                     raise AssertionError(f"{name}, tick {left.tick}: pass {i} differs")
                 if i == 0:

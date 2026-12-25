@@ -52,6 +52,17 @@ class Journal:
             memory["escrow"][:] = [min(e, v) for e, v in zip(escrow, memory["remaining"])]
 
 
+def serials(tick, receipts):
+    """Where the World carried each command out, see ``model.Row``. None if a row does not tell.
+
+    A command for an observation is never executed before it, so an older row answers another batch.
+    """
+    found = [getattr(row, "serial", None) for row in receipts]
+    if any(serial is not None and serial[1] < tick for serial in found):
+        raise ValueError("stale command receipt")
+    return found
+
+
 def decisions(owner, orders, receipts):
     """Accept seat-local Session receipts or a single seat's World.issue rows."""
     flags = []

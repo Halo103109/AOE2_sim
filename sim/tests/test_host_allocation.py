@@ -61,7 +61,7 @@ class AllocationTests(TestCase):
             seat, rules=w.rules, auto_gather=True)
         first = ai(w.observe(1))
         self.assertEqual(first, (Order(worker, "gather", -1),))
-        w.advance({1: first}, until=1)
+        ai.acknowledge(0, w.advance({1: first}, until=1))      # control needs the receipt
         self.assertFalse(w.units[worker].cargo)
         self.assertEqual(ai(w.observe(1)), ())
         self.assertFalse(ai.assisted)
@@ -72,7 +72,7 @@ class AllocationTests(TestCase):
         w.step()
         next_order = ai(w.observe(1))
         self.assertEqual(next_order, (Order(worker, "gather", -2),))
-        w.advance({1: next_order}, until=3)
+        ai.acknowledge(4, w.advance({1: next_order}, until=3))
         stop = ai(w.observe(1))
         self.assertEqual(stop, (Order(worker, "idle"),))
         self.assertFalse(ai.assisted)
