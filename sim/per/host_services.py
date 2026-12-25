@@ -39,6 +39,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
         self.allow_approximate = controller.allow_approximate
         self.auto_gather = controller.auto_gather
+        self.shares_only = controller.shares_only
         self.batch_misses = controller.batch_misses
         self.own = {u.id: u for u in self.view.own}
         self.town_targets = None
@@ -107,7 +108,10 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             # The helper must not convert its previous assignments to idle.
             # No weighting instructions at all keep the legacy default plan.
             weights = [f.sn[k] for k in range(117, 121) if k in f.sn]
-            if not weights or max(weights) > 0:
+            if max(weights) > 0 if weights else not self.shares_only:
+                if self.shares_only:
+                    # The shares are the script's. Which worker takes which site is ours.
+                    f.approximate("labor:gatherer-shares")
                 self.bank.gather_unassigned()
             self.assisted = frozenset(sent.keys() - prior)
             for actor in protected:

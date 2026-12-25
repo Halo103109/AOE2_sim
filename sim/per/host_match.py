@@ -16,7 +16,7 @@ from ..rules import digest, integer
 from ..session import Limits, Session
 from ..session.orders import seat_list
 from .host_catalog import Catalog
-from .host_controller import for_match
+from .host_controller import for_match, labor
 from .host_restart import machine_digest
 from .host_scenario import load_for_match
 from .language import ScriptError
@@ -38,7 +38,7 @@ class Schedule:
     every: int = 2
     budget: int = 3_000_000
     allow_approximate: bool = False
-    auto_gather: bool = False
+    auto_gather: bool | str = False     # or host_controller.SHARES
     between_scans: bool = False
     batch_misses: bool = True
 
@@ -46,9 +46,12 @@ class Schedule:
         integer(self.every, 1)
         if integer(self.budget, 1) > 4_000_000:
             raise ValueError("invalid PER instruction budget")
-        if any(type(x) is not bool for x in (self.allow_approximate, self.auto_gather,
-                                               self.between_scans, self.batch_misses)):
+        if any(type(x) is not bool for x in (self.allow_approximate, self.between_scans, self.batch_misses)):
             raise ValueError("expected boolean scheduling options")
+        try:
+            labor(self.auto_gather)
+        except TypeError as exc:
+            raise ValueError(str(exc)) from None
         if self.between_scans and (not self.auto_gather or self.every < 2):
             raise ValueError("worker pass requires auto_gather and a gap between scans")
 

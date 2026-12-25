@@ -17,6 +17,17 @@ from .host_scenario import symbols
 from .host_vm import Machine
 
 
+# auto_gather=SHARES carries out positive gatherer percentages (SN 117-120) set by the script.
+# Unlike True, it never falls back to the opening's plan for a script that sets none.
+SHARES = "shares"
+
+
+def labor(value):
+    if type(value) is not bool and value != SHARES:
+        raise TypeError("auto_gather is True, False or 'shares'")
+    return value
+
+
 class HostController:
     """Stateful policy. No live World, referee callbacks or fallback opponent."""
 
@@ -25,11 +36,13 @@ class HostController:
                  constants=None, catalog=None, batch_misses=True, taunts=()):
         if not isinstance(script, Script) or not isinstance(seat, Seat):
             raise TypeError("expected an expanded Script and a public Seat")
-        if not all(type(v) is bool for v in (auto_gather, allow_approximate, detail, batch_misses)):
+        if not all(type(v) is bool for v in (allow_approximate, detail, batch_misses)):
             raise TypeError("expected boolean service options")
+        labor(auto_gather)
         self.script, self.seat = script, seat
         self.seed, self.budget, self.trace = seed, budget, trace
-        self.auto_gather, self.allow_approximate, self.detail = auto_gather, allow_approximate, detail
+        self.auto_gather, self.allow_approximate, self.detail = bool(auto_gather), allow_approximate, detail
+        self.shares_only = auto_gather == SHARES
         self.batch_misses = batch_misses
         # Immutable input schedule for this recipient. Source IDs are seats,
         # independent of any custom lobby-number mapping.
