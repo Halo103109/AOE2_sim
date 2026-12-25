@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from ..match import Match, openings
+from ..model import amended
 from ..rules import digest, integer
 from ..session import Limits, Session
 from ..session.orders import seat_list
@@ -343,7 +344,7 @@ class ScriptMatch:
             dest = seen if u.tick == view.tick else remembered
             dest.append(replace(u, pos=tuple(u.pos)))
         if seen or remembered:
-            view = replace(view, visible=(*view.visible, *seen), memory=(*view.memory, *remembered))
+            view = amended(view, visible=(*view.visible, *seen), memory=(*view.memory, *remembered))
         probe = deepcopy(controller)
         orders = tuple(probe(view))
         return dict(isolated=True, committed=False, extra_visible=len(seen),

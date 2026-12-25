@@ -16,7 +16,7 @@ from .map import Grid, accelerator
 from .model import IncomingView, LivestockIncomingView, ProjectileOwn, StanceOwn, StanceProjectileOwn
 from .model import LivestockThreatView, ThreatView, LivestockReactionView, ReactionView
 from .model import Contact, LivestockView, Node, Order, Own, Player, SystemsView, Tribute, Unit, View
-from .model import ROSTER_VIEWS
+from .model import ROSTER_VIEWS, with_commands
 from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
 from .passage import Passage
@@ -411,11 +411,11 @@ class World:
 
     def observe(self, owner):
         view = self._observe(owner)
-        if not self.public_roster:
-            return view
-        # Scoreboard facts only. Pending research and other seats' stock stay private.
-        rows = tuple((k, p.slot.civ, p.age, self.ages[k][p.age]) for k, p in self.players.items())
-        return ROSTER_VIEWS[type(view)](*(getattr(view, f.name) for f in fields(view)), rows)
+        if self.public_roster:
+            # Scoreboard facts only. Pending research and other seats' stock stay private.
+            rows = tuple((k, p.slot.civ, p.age, self.ages[k][p.age]) for k, p in self.players.items())
+            view = ROSTER_VIEWS[type(view)](*(getattr(view, f.name) for f in fields(view)), rows)
+        return with_commands(view, tuple((u.id, *self.commanded[u.id]) for u in view.own if u.id in self.commanded))
 
     def _observe(self, owner):
         self._refresh()
@@ -458,8 +458,7 @@ class World:
                     tuple(c for k, c in p.memory.items() if k not in p.visible),
                     tuple((sites[node], *row[1:]) for node, row in p.resources.items()), building,
                     tuple(k for k, other in self.players.items() if not other.defeated),
-                    p.slot.cap, p.slot.civ, tuple(sorted(p.disabled)),
-                    tuple((u.id, *self.commanded[u.id]) for u in own if u.id in self.commanded))
+                    p.slot.cap, p.slot.civ, tuple(sorted(p.disabled)))
         if self.systems is None:
             return view
         base = {f.name: getattr(view, f.name) for f in fields(View)}

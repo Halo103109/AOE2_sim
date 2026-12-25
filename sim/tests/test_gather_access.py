@@ -6,12 +6,14 @@ checks the scenes, and never tells the policy what it finds.
 """
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
+from dataclasses import asdict
 from functools import wraps
 import json
 from math import floor
 import os
 from pathlib import Path
+import pickle
 import random
 import subprocess
 import sys
@@ -22,6 +24,7 @@ from sim import Grid, Order, Rules, Slot, World
 from sim.accounting import summarize
 from sim.economy import audit
 from sim.match import Match, openings
+from sim.model import amended
 from sim.native import unified
 from sim.per import Seat, host_snapshot, parse
 from sim.per.controller import Controller
@@ -633,7 +636,10 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(b.outside(0, "near"), "")
         after = b.s.w.observe(seat)
         # Nothing but the count tells the two apart, and it is not part of recorded observations.
-        self.assertEqual(before, after)
+        self.assertEqual((before, repr(before), asdict(before)), (after, repr(after), asdict(after)))
+        self.assertNotIn("commands", asdict(after))
+        for same in (copy(after), deepcopy(after), pickle.loads(pickle.dumps(after)), amended(after)):
+            self.assertEqual((same, same.commands), (after, after.commands))
         self.assertEqual([y[1] - x[1] for x, y in zip(before.commands, after.commands)], [1, 0])
         b.s.shut([GAP])
         b.s.run(110, bot=b.bot)
