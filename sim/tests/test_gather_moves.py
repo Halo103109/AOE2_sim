@@ -8,23 +8,27 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from math import dist, floor
+from pathlib import Path
 import unittest
 
-from sim import Grid, Order, Rules, Slot, World
+from sim import Grid, Order, Rules, Slot, World, wildlife
+from sim.accounting import summarize
 from sim.economy import audit
 from sim.match import Match, openings, setup
 from sim.native import unified
 from sim.per import Seat, host_snapshot
+from sim.per.host_catalog import Catalog
 from sim.per.host_controller import HostController, SHARES
 from sim.per.host_match import Package, Schedule, ScriptMatch
 from sim.per.host_probe import probe
 from sim.per.language import ScriptError
 from sim.per.sources import MappingSource
-from sim.session import codec, graph
+from sim.session import ReplayError, codec, graph
 from sim.tests.test_gather_access import LIBRARY, legacy, mirrored
 from sim.tests.test_host_vm import script
 
 RULES = Rules.load()
+STD_RULES = Rules.load(Path(__file__).resolve().parents[1] / "standard.json")
 
 
 def _arrival_book(base=None, **arrival):
@@ -1009,6 +1013,547 @@ class DynamicObstacleReverificationTests(unittest.TestCase):
         self.assertEqual(ai.assisted, ai_fog.assisted)
 
 
+def _target_mover_script(dest, *, idx=1, filter_idle=True):
+    filt = "(up-remove-objects search-local object-data-action != -1)" if filter_idle else ""
+    return f"""
+    (defrule (true) =>
+      (set-strategic-number sn-food-gatherer-percentage 60)
+      (set-strategic-number sn-wood-gatherer-percentage 40)
+      (set-strategic-number sn-gold-gatherer-percentage 0)
+      (set-strategic-number sn-stone-gatherer-percentage 0)
+      {_point_goals(dest)}
+      (up-full-reset-search)
+      (up-find-local c: villager c: 4)
+      (up-set-target-object search-local c: {idx})
+      (up-get-object-data 0 61)
+      (disable-self))
+    (defrule (true) =>
+      (up-full-reset-search)
+      (up-add-object-by-id search-local g: 61)
+      {filt}
+      (up-target-point 50 action-move -1 -1))
+    """
+
+
+def _p2_tree_replacement_branch_play(seat, *, mode=SHARES, base=None, replacement="nonblocking",
+                                     after_populated=False, snapshot=False):
+    """Issue #108 P2 reproducer: blocking tree chopped and replaced on the exact same cell.
+
+    ``replacement`` is one of:
+    - ``"nonblocking"``: chop blocking tree to 0, spawn non-blocking wood (blocks=False) on same cell.
+    - ``"blocking"``: chop blocking tree to 0, spawn another real blocking tree (blocks=True) on same cell.
+    - ``"cleared"``: chop blocking tree to 0 with no replacement.
+    - ``"partial_chop"``: partially harvest original blocking tree (amount > 0, same node identity).
+    - ``"stay"``: original blocking tree untouched.
+    """
+    book = _arrival_book(base)
+    tc_inner = (11.5, 14.2) if seat == 1 else (48 - 11.5, 14.2)
+    nodes = {
+        "food": ("food", (12.5, 15.8) if after_populated else (12.5, 16.5), 400),
+        "wood": ("wood", (16.5, 16.5), 400),
+        "tree": ("wood", (12.5, 14.5), 20 if replacement == "partial_chop" else 2, True),
+    }
+    w, ai, workers, node_ids, _, at = _crowded_scene(
+        seat,
+        _target_mover_script(tc_inner, idx=1, filter_idle=not after_populated),
+        book=book,
+        crew=[(12.5, 15.5), (12.5, 15.05), (13.5, 14.5)],
+        nodes=nodes,
+        auto_gather=mode,
+        allow_approximate=True,
+    )
+    peer, mover, chopper = workers
+    assert w.issue({seat: (Order(peer, "guard"), Order(chopper, "guard"))})[0][2] == ""
+    _, batch0, rows0 = _scan_once(w, ai, seat)
+    assert batch0 == (Order(mover, "move", point=tc_inner),), batch0
+    assert rows0[0][2] == ""
+    w.step()
+    w.step()
+    assert w.units[mover].order.verb == "idle"
+    assert dist(w.units[mover].pos, at(12.5, 15.05)) <= 1e-8
+    serial0 = dict((u, (n, t)) for u, n, t in w.observe(seat).commands)[mover]
+    assert serial0 == (1, 0)
+
+    if after_populated:
+        # Promote edge_tree into stalled_moves and assign mover to the adjacent food node without moving.
+        _, pre_batch, _ = _scan_once(w, ai, seat)
+        assert len(pre_batch) == 1 and pre_batch[0].verb == "gather", pre_batch
+        assert mover in ai.assisted
+        assert "stalled_moves" in ai.state.memory
+        w.step()
+        w.step()
+        assert w.units[mover].order.verb == "gather"
+        assert dist(w.units[mover].pos, at(12.5, 15.05)) <= 1e-8
+
+    if snapshot:
+        options = dict(classes=host_snapshot.CLASSES, derived=host_snapshot.DERIVED,
+                       inputs={"world": w.rules, **host_snapshot.named_inputs(seat, ai)})
+        table = json.loads(codec.encode(graph.dump([w, ai], **options)))
+        w, ai = graph.load(table, **options)
+
+    old_tree = node_ids["tree"]
+    new_node = None
+    if replacement == "partial_chop":
+        assert w.issue({seat: (Order(chopper, "gather", old_tree),)})[0][2] == ""
+        for _ in range(6):
+            w.step()
+        assert 0 < w.nodes[old_tree].amount < 20
+        assert w.issue({seat: (Order(chopper, "guard"),)})[0][2] == ""
+    elif replacement in ("cleared", "nonblocking", "blocking"):
+        assert w.issue({seat: (Order(chopper, "gather", old_tree),)})[0][2] == ""
+        for _ in range(30):
+            w.step()
+            if w.nodes[old_tree].amount == 0:
+                break
+        assert w.nodes[old_tree].amount == 0
+        assert w.issue({seat: (Order(chopper, "move", point=at(16.5, 14.5)),)})[0][2] == ""
+        for _ in range(8):
+            w.step()
+        assert w.issue({seat: (Order(chopper, "guard"),)})[0][2] == ""
+        if replacement == "nonblocking":
+            new_node = w.resource("wood", at(12.5, 14.5), 400, blocks=False)
+        elif replacement == "blocking":
+            new_node = w.resource("wood", at(12.5, 14.5), 400, blocks=True)
+
+    serial_before = dict((u, (n, t)) for u, n, t in w.observe(seat).commands)[mover]
+    if not after_populated:
+        assert serial_before == serial0
+
+    # Independent same-observation branch probe: direct World.issue of the original move.
+    w_probe = deepcopy(w)
+    assert w_probe.issue({seat: (Order(mover, "move", point=tc_inner),)})[0][2] == ""
+    w_probe.step()
+    w_probe.step()
+    probe_pos = w_probe.units[mover].pos
+    probe_disp = dist(probe_pos, at(12.5, 15.05))
+
+    _, batch1, rows1 = _scan_once(w, ai, seat)
+    assisted1 = frozenset(ai.assisted)
+    stalled_after_scan1 = "stalled_moves" in ai.state.memory
+    w.step()
+    w.step()
+    mover_pos1 = w.units[mover].pos
+    disp1 = dist(mover_pos1, at(12.5, 15.05))
+
+    batch2, assisted2 = (), frozenset()
+    if replacement == "blocking":
+        # Scan 2 should now have re-proven edge_tree against the NEW blocking tree and yield to gather.
+        _, batch2, _ = _scan_once(w, ai, seat)
+        assisted2 = frozenset(ai.assisted)
+        w.step()
+        w.step()
+
+    audit(w)
+    return dict(
+        w=w, ai=ai, mover=mover, tc_inner=tc_inner, at=at, new_node=new_node,
+        serial0=serial0, serial_before=serial_before,
+        probe_pos=probe_pos, probe_disp=probe_disp,
+        batch1=batch1, rows1=rows1, assisted1=assisted1,
+        stalled_after_scan1=stalled_after_scan1,
+        mover_pos1=mover_pos1, disp1=disp1,
+        batch2=batch2, assisted2=assisted2,
+        checksum=w.checksum(), events=w.events, totals=w.players[seat].totals,
+        reconciliation=summarize(w)["reconciliation"]["errors"],
+    )
+
+
+class ResourceIdentityEvidenceTests(unittest.TestCase):
+    """Issue #108: dynamic move proofs bind resource/node identity, blocking class, layer and era."""
+
+    @mirrored
+    def test_p2_tree_replacement_nonblocking_vs_new_blocking_vs_stay_and_partial_chop(self, seat):
+        for mode in (True, SHARES):
+            for book_kind, base in (("new", None), ("legacy", legacy())):
+                with self.subTest(mode=mode, book=book_kind):
+                    # 1) Exact P2: blocking tree chopped & replaced by non-blocking wood (new node identity).
+                    nb = _p2_tree_replacement_branch_play(seat, mode=mode, base=base, replacement="nonblocking")
+                    self.assertEqual(nb["reconciliation"], [])
+                    self.assertEqual(nb["serial_before"], nb["serial0"])
+                    self.assertAlmostEqual(nb["probe_disp"], 0.55, places=6)
+                    self.assertLess(dist(nb["probe_pos"], nb["at"](12.5, 14.5)), 1e-6)
+                    self.assertEqual(nb["batch1"], (Order(nb["mover"], "move", point=nb["tc_inner"]),))
+                    self.assertNotIn(nb["mover"], nb["assisted1"])
+                    self.assertFalse(nb["stalled_after_scan1"])
+                    self.assertAlmostEqual(nb["disp1"], 0.55, places=6)
+                    self.assertLess(dist(nb["mover_pos1"], nb["at"](12.5, 14.5)), 1e-6)
+
+                    # 2) Cleared with no replacement: still preserves valid move (0.55 tiles in 2 ticks).
+                    clr = _p2_tree_replacement_branch_play(seat, mode=mode, base=base, replacement="cleared")
+                    self.assertEqual(clr["batch1"], (Order(clr["mover"], "move", point=clr["tc_inner"]),))
+                    self.assertAlmostEqual(clr["disp1"], 0.55, places=6)
+
+                    # 3) Replaced by ANOTHER real blocking tree: Scan 1 re-verifies (cannot trust old handle),
+                    #    stalls against new tree, and Scan 2 yields to helper/gather and delivers.
+                    blk = _p2_tree_replacement_branch_play(seat, mode=mode, base=base, replacement="blocking")
+                    self.assertEqual(blk["reconciliation"], [])
+                    self.assertLess(blk["probe_disp"], 1e-6)
+                    self.assertEqual(blk["batch1"], (Order(blk["mover"], "move", point=blk["tc_inner"]),))
+                    self.assertLess(blk["disp1"], 1e-6)
+                    self.assertEqual(len(blk["batch2"]), 1)
+                    self.assertEqual(blk["batch2"][0].verb, "gather")
+                    self.assertIn(blk["mover"], blk["assisted2"])
+                    _run_controller(blk["w"], blk["ai"], seat, 45)
+                    self.assertGreater(sum(blk["w"].players[seat].totals.get("delivered", (0,) * 4)), 0)
+                    self.assertEqual(summarize(blk["w"])["reconciliation"]["errors"], [])
+
+                    # 4) Original blocking tree stays untouched OR only partially chopped (same handle, amount > 0):
+                    #    bound edge_tree proof remains valid and immediately yields to helper/gather.
+                    for kind in ("stay", "partial_chop"):
+                        ctrl = _p2_tree_replacement_branch_play(seat, mode=mode, base=base, replacement=kind)
+                        self.assertEqual(ctrl["reconciliation"], [])
+                        self.assertEqual(len(ctrl["batch1"]), 1)
+                        self.assertEqual(ctrl["batch1"][0].verb, "gather")
+                        self.assertIn(ctrl["mover"], ctrl["assisted1"])
+
+        # Populated stalled_moves + adjacent helper/gather: chopping & replacing with non-blocking wood
+        # still drops the bound proof and executes the script's move cleanly; snapshot matches live.
+        for rep in ("nonblocking", "blocking", "stay"):
+            with self.subTest(after_populated=True, replacement=rep):
+                live = _p2_tree_replacement_branch_play(
+                    seat, mode=SHARES, replacement=rep, after_populated=True, snapshot=False)
+                restored = _p2_tree_replacement_branch_play(
+                    seat, mode=SHARES, replacement=rep, after_populated=True, snapshot=True)
+                self.assertEqual(restored["batch1"], live["batch1"])
+                self.assertEqual(restored["assisted1"], live["assisted1"])
+                self.assertEqual(restored["mover_pos1"], live["mover_pos1"])
+                self.assertEqual(restored["batch2"], live["batch2"])
+                self.assertEqual(restored["checksum"], live["checksum"])
+                self.assertEqual(restored["events"], live["events"])
+                self.assertEqual(restored["totals"], live["totals"])
+                if rep == "nonblocking":
+                    self.assertEqual(live["batch1"], (Order(live["mover"], "move", point=live["tc_inner"]),))
+                    self.assertAlmostEqual(live["disp1"], 0.55, places=6)
+                elif rep == "stay":
+                    self.assertEqual(live["batch1"], ())
+                    self.assertEqual(live["w"].units[live["mover"]].order.verb, "gather")
+                else:
+                    self.assertEqual(live["batch1"], (Order(live["mover"], "move", point=live["tc_inner"]),))
+                    self.assertEqual(live["batch2"][0].verb, "gather")
+
+    @mirrored
+    def test_open_and_edge_open_and_barrier_node_replacement_and_layer_era_boundaries(self, seat):
+        # 1) "open" proof: non-blocking wood on straight line replaced by blocking tree -> A* walks around!
+        diag_dest = (14.8, 13.8) if seat == 1 else (48 - 14.8, 13.8)
+        w1, ai1, workers1, nodes1, _, at = _crowded_scene(
+            seat, _target_mover_script(diag_dest, idx=1),
+            crew=[(14.8, 13.8), (15.1, 14.2), (14.5, 15.5)],
+            nodes={
+                "food": ("food", (12.5, 16.5), 400),
+                "wood": ("wood", (14.5, 14.5), 2, False),
+            },
+            auto_gather=SHARES,
+        )
+        peer1, mover1, chopper1 = workers1
+        self.assertEqual(w1.issue({seat: (Order(peer1, "guard"), Order(chopper1, "guard"))})[0][2], "")
+        _scan_once(w1, ai1, seat)
+        w1.step()
+        w1.step()
+        self.assertEqual(w1.units[mover1].order.verb, "idle")
+
+        # Control: non-blocking wood stays -> yields to gather.
+        w1_stay, ai1_stay = deepcopy((w1, ai1))
+        _, b1_stay, _ = _scan_once(w1_stay, ai1_stay, seat)
+        self.assertEqual(b1_stay[0].verb, "gather")
+        self.assertIn(mover1, ai1_stay.assisted)
+
+        # Replacement: non-blocking wood chopped & replaced by blocking tree -> move preserved and routes around!
+        w1_blk, ai1_blk = deepcopy((w1, ai1))
+        self.assertEqual(w1_blk.issue({seat: (Order(chopper1, "gather", nodes1["wood"]),)})[0][2], "")
+        for _ in range(30):
+            w1_blk.step()
+            if w1_blk.nodes[nodes1["wood"]].amount == 0:
+                break
+        self.assertEqual(w1_blk.nodes[nodes1["wood"]].amount, 0)
+        self.assertEqual(w1_blk.issue({seat: (Order(chopper1, "move", point=at(16.5, 16.5)),)})[0][2], "")
+        for _ in range(8):
+            w1_blk.step()
+        self.assertEqual(w1_blk.issue({seat: (Order(chopper1, "guard"),)})[0][2], "")
+        w1_blk.resource("wood", at(14.5, 14.5), 400, blocks=True)
+        _, b1_blk, _ = _scan_once(w1_blk, ai1_blk, seat)
+        self.assertEqual(b1_blk, (Order(mover1, "move", point=diag_dest),))
+        self.assertNotIn(mover1, ai1_blk.assisted)
+        w1_blk.step()
+        w1_blk.step()
+        self.assertGreater(dist(w1_blk.units[mover1].pos, at(15.1, 14.2)), 0.3)
+
+        # 2) "edge_open" proof: non-blocking wood on closer TC edge crowded by adjacent-cell scout,
+        #    replaced by blocking tree -> mover walks 0.45 tiles to the open fallback perimeter cell!
+        tc_inner = at(11.5, 14.2)
+        w2, ai2, workers2, nodes2, _, _ = _crowded_scene(
+            seat, _target_mover_script(tc_inner, idx=0),
+            crew=[(12.5, 15.05), (13.5, 14.5)],
+            nodes={
+                "food": ("food", (12.5, 16.5), 400),
+                "wood": ("wood", (12.5, 14.5), 2, False),
+            },
+            auto_gather=SHARES,
+        )
+        mover2, chopper2 = workers2
+        # Scout (radius 0.35) stands in cell (13, 14) at (13.01, 14.5): dist 0.51 < 0.35 + 0.25 = 0.60,
+        # crowding (12.5, 14.5) while keeping cell (12, 14) empty so a blocking tree can be placed there.
+        scout2 = w2.spawn(seat, "scout", at(13.01, 14.5))
+        self.assertEqual(w2.issue({seat: (Order(scout2, "guard"), Order(chopper2, "guard"))})[0][2], "")
+        _scan_once(w2, ai2, seat)
+        w2.step()
+        w2.step()
+        self.assertEqual(w2.units[mover2].order.verb, "idle")
+        self.assertLess(dist(w2.units[mover2].pos, at(12.5, 15.05)), 1e-8)
+
+        w2_stay, ai2_stay = deepcopy((w2, ai2))
+        _, b2_stay, _ = _scan_once(w2_stay, ai2_stay, seat)
+        self.assertEqual(b2_stay[0].verb, "gather")
+        self.assertIn(mover2, ai2_stay.assisted)
+
+        w2_blk, ai2_blk = deepcopy((w2, ai2))
+        self.assertEqual(w2_blk.issue({seat: (Order(chopper2, "gather", nodes2["wood"]),)})[0][2], "")
+        for _ in range(30):
+            w2_blk.step()
+            if w2_blk.nodes[nodes2["wood"]].amount == 0:
+                break
+        self.assertEqual(w2_blk.nodes[nodes2["wood"]].amount, 0)
+        self.assertEqual(w2_blk.issue({seat: (Order(chopper2, "move", point=at(16.5, 14.5)),)})[0][2], "")
+        for _ in range(8):
+            w2_blk.step()
+        self.assertEqual(w2_blk.issue({seat: (Order(chopper2, "guard"),)})[0][2], "")
+        w2_blk.resource("wood", at(12.5, 14.5), 400, blocks=True)
+        _, b2_blk, _ = _scan_once(w2_blk, ai2_blk, seat)
+        self.assertEqual(b2_blk, (Order(mover2, "move", point=tc_inner),))
+        self.assertNotIn(mover2, ai2_blk.assisted)
+        w2_blk.step()
+        w2_blk.step()
+        self.assertLess(dist(w2_blk.units[mover2].pos, at(12.5, 15.5)), 1e-6)
+
+        # 3) "edge_tree" barrier ("layer" mode): wide_dest is open, but a tree barrier cuts off all paths
+        #    around the TC to wide_dest. Replacing a barrier tree with non-blocking wood opens the path!
+        tc_north = at(10.5, 13.5)
+        w3, ai3, workers3, nodes3, _, _ = _crowded_scene(
+            seat, _target_mover_script(tc_north, idx=1),
+            crew=[(12.5, 14.5), (12.5, 14.05), (14.5, 13.5)],
+            nodes={
+                "food": ("food", (12.5, 16.5), 400),
+                "wood": ("wood", (16.5, 16.5), 400),
+                "bar": ("wood", (12.5, 13.5), 2, True),
+            },
+            auto_gather=SHARES,
+        )
+        peer3, mover3, chopper3 = workers3
+        # Wall off the west/south approach to (11.5, 12.5) so only the east corridor through (12, 13) reaches it.
+        for wx, wy in ((7, 13), (7, 14), (7, 15), (7, 16), (7, 17), (12, 12), (13, 12), (14, 12), (11, 11),
+                       (10, 11), (9, 11), (8, 11), (7, 11), (7, 12)):
+            w3.spawn(seat, "wall", at(wx + 0.5, wy + 0.5))
+        self.assertEqual(w3.issue({seat: (Order(peer3, "guard"), Order(chopper3, "guard"))})[0][2], "")
+        _scan_once(w3, ai3, seat)
+        w3.step()
+        w3.step()
+        self.assertEqual(w3.units[mover3].order.verb, "idle")
+        self.assertLess(dist(w3.units[mover3].pos, at(12.5, 14.05)), 1e-8)
+
+        w3_stay, ai3_stay = deepcopy((w3, ai3))
+        _, b3_stay, _ = _scan_once(w3_stay, ai3_stay, seat)
+        self.assertEqual(b3_stay[0].verb, "gather")
+        self.assertIn(mover3, ai3_stay.assisted)
+
+        w3_open, ai3_open = deepcopy((w3, ai3))
+        self.assertEqual(w3_open.issue({seat: (Order(chopper3, "gather", nodes3["bar"]),)})[0][2], "")
+        for _ in range(30):
+            w3_open.step()
+            if w3_open.nodes[nodes3["bar"]].amount == 0:
+                break
+        self.assertEqual(w3_open.nodes[nodes3["bar"]].amount, 0)
+        self.assertEqual(w3_open.issue({seat: (Order(chopper3, "move", point=at(16.5, 13.5)),)})[0][2], "")
+        for _ in range(8):
+            w3_open.step()
+        self.assertEqual(w3_open.issue({seat: (Order(chopper3, "guard"),)})[0][2], "")
+        w3_open.resource("wood", at(12.5, 13.5), 400, blocks=False)
+        _, b3_open, _ = _scan_once(w3_open, ai3_open, seat)
+        self.assertEqual(b3_open, (Order(mover3, "move", point=tc_north),))
+        self.assertNotIn(mover3, ai3_open.assisted)
+        w3_open.step()
+        w3_open.step()
+        self.assertGreater(dist(w3_open.units[mover3].pos, at(12.5, 14.05)), 0.3)
+
+        # 4) Building replacement & age/tech change invalidate prior bound evidence cleanly.
+        inside_house = at(14.5, 13.5)
+        w4, ai4, workers4, _, _, _ = _crowded_scene(
+            seat, _idle_move_script(inside_house), crew=[(15.5, 13.5)], auto_gather=SHARES)
+        mover4 = workers4[0]
+        house4 = w4.spawn(seat, "house", at(14, 14))
+        _scan_once(w4, ai4, seat)
+        w4.step()
+        w4.step()
+        self.assertEqual(w4.units[mover4].order.verb, "idle")
+
+        # 4a) House retired and replaced by a new house (new building id): old proof is dropped and re-verified.
+        w4_rep, ai4_rep = deepcopy((w4, ai4))
+        self.assertEqual(w4_rep.issue({seat: (Order(house4, "retire"),)})[0][2], "")
+        w4_rep.step()
+        w4_rep.spawn(seat, "house", at(14, 14))
+        _, b4_rep, _ = _scan_once(w4_rep, ai4_rep, seat)
+        self.assertEqual(b4_rep, (Order(mover4, "move", point=inside_house),))
+        self.assertNotIn(mover4, ai4_rep.assisted)
+        w4_rep.step()
+        w4_rep.step()
+        # Next scan re-proves against the new building id and yields to gather.
+        _, b4_rep2, _ = _scan_once(w4_rep, ai4_rep, seat)
+        self.assertEqual(b4_rep2[0].verb, "gather")
+
+        # 4b) Age/era change (advancing to Feudal Age) invalidates prior era-bound proof and re-verifies cleanly.
+        w4_era, ai4_era = deepcopy((w4, ai4))
+        w4_era.players[seat].stock[0] = 600
+        w4_era.spawn(seat, "mill", at(5, 10))
+        w4_era.spawn(seat, "lumber_camp", at(5, 14))
+        tc4 = next(u.id for u in w4_era.units.values() if u.owner == seat and u.kind == "town_center")
+        self.assertEqual(w4_era.issue({seat: (Order(tc4, "research", item="feudal"),)})[0][2], "")
+        for _ in range(280):
+            w4_era.step()
+            if w4_era.players[seat].age == 2:
+                break
+        self.assertEqual(w4_era.players[seat].age, 2)
+        _, b4_era, _ = _scan_once(w4_era, ai4_era, seat)
+        self.assertEqual(b4_era, (Order(mover4, "move", point=inside_house),))
+        self.assertNotIn(mover4, ai4_era.assisted)
+        w4_era.step()
+        w4_era.step()
+        _, b4_era2, _ = _scan_once(w4_era, ai4_era, seat)
+        self.assertEqual(b4_era2[0].verb, "gather")
+
+        # 5) Hidden fog tree replacement far outside sight never alters this seat's View or evidence.
+        w5, ai5, workers5, _, _, _ = _crowded_scene(
+            seat, _target_mover_script(tc_inner, idx=1),
+            crew=[(12.5, 15.5), (12.5, 15.05)],
+            nodes={
+                "food": ("food", (12.5, 16.5), 400),
+                "tree": ("wood", (12.5, 14.5), 400, True),
+            },
+            auto_gather=SHARES,
+        )
+        peer5, mover5 = workers5
+        self.assertEqual(w5.issue({seat: (Order(peer5, "guard"),)})[0][2], "")
+        _scan_once(w5, ai5, seat)
+        w5.step()
+        w5.step()
+        w5_fog, ai5_fog = deepcopy((w5, ai5))
+        w5_fog.resource("wood", at(38.5, 5.5), 400, blocks=True)
+        w5_fog.resource("wood", at(39.5, 5.5), 400, blocks=False)
+        self.assertEqual(w5.observe(seat), w5_fog.observe(seat))
+        _, b5_base, _ = _scan_once(w5, ai5, seat)
+        _, b5_fog, _ = _scan_once(w5_fog, ai5_fog, seat)
+        self.assertEqual(b5_base, b5_fog)
+        self.assertEqual(ai5.assisted, ai5_fog.assisted)
+
+    @mirrored
+    def test_legacy_unbound_proof_formats_are_safely_rejected_and_reverified(self, seat):
+        tc_inner = (11.5, 14.2) if seat == 1 else (48 - 11.5, 14.2)
+        w, ai, workers, _, _, at = _crowded_scene(
+            seat, _target_mover_script(tc_inner, idx=1),
+            crew=[(12.5, 15.5), (12.5, 15.05)],
+            nodes={
+                "food": ("food", (12.5, 16.5), 400),
+                "wood": ("wood", (12.5, 14.5), 400, False),
+            },
+            auto_gather=SHARES,
+        )
+        peer, mover = workers
+        self.assertEqual(w.issue({seat: (Order(peer, "guard"),)})[0][2], "")
+        # Run a dummy move so mover has serial (1, 0) while standing idle at (12.5, 15.05).
+        self.assertEqual(w.issue({seat: (Order(mover, "move", point=at(12.5, 15.05)),)})[0][2], "")
+        w.step()
+        serial = dict((u, (n, t)) for u, n, t in w.observe(seat).commands)[mover]
+        pos = w.units[mover].pos
+        legacy_payloads = (
+            # PR #107 unbound tuples
+            dict(stalled_moves={mover: (pos, {tc_inner: ("edge_tree", at(12.5, 14.5), at(12.5, 15.5))}, serial)}),
+            dict(stalled_moves={mover: (pos, {tc_inner: ("edge_open", at(12.5, 14.5), at(12.5, 15.5))}, serial)}),
+            dict(stalled_moves={mover: (pos, {tc_inner: ("open",)}, serial)}),
+            dict(stalled_moves={mover: (pos, {tc_inner: ()}, serial)}),
+            # PR #100 set-based stalled_moves and 3-tuple move_watch
+            dict(stalled_moves={mover: (pos, {tc_inner}, serial)},
+                 move_watch={mover: (pos, tc_inner, serial)}),
+        )
+        for idx, injected in enumerate(legacy_payloads):
+            with self.subTest(case=idx):
+                cw, cai = deepcopy((w, ai))
+                cai.state.memory.update(deepcopy(injected))
+                _, batch, _ = _scan_once(cw, cai, seat)
+                self.assertEqual(batch, (Order(mover, "move", point=tc_inner),))
+                self.assertNotIn(mover, cai.assisted)
+                self.assertNotIn("stalled_moves", cai.state.memory)
+                cw.step()
+                cw.step()
+                self.assertAlmostEqual(dist(cw.units[mover].pos, pos), 0.55, places=6)
+
+    def test_wildlife_script_match_host_snapshot_and_shares_move_coexistence(self):
+        """Merged main wildlife + host move evidence/shares coexist cleanly with safe save/restore."""
+        combined = json.loads((Path(__file__).resolve().parents[1] / "combined.json").read_text(encoding="utf8"))
+        wild_book = wildlife.opening(combined)
+        noop_with_shares = """
+        (defrule (true) =>
+          (set-strategic-number sn-food-gatherer-percentage 60)
+          (set-strategic-number sn-wood-gatherer-percentage 40)
+          (set-strategic-number sn-gold-gatherer-percentage 0)
+          (set-strategic-number sn-stone-gatherer-percentage 0)
+          (set-strategic-number 292 6)
+          (disable-self))
+        (defrule (true) =>
+          (up-full-reset-search)
+          (up-find-local c: villager c: 10)
+          (up-remove-objects search-local object-data-action != -1)
+          (up-set-target-object search-local c: 0)
+          (up-get-object-data 38 50)
+          (up-get-object-data 39 51)
+          (up-target-point 50 action-move -1 -1))
+        """
+        pack = Package(MappingSource({"p.per": noop_with_shares.encode()}), "p.per")
+        sched = Schedule(every=2, allow_approximate=True, auto_gather=SHARES)
+        cfg = Match(limit_s=180)
+        cat = Catalog(rules=STD_RULES)
+
+        # Default opening stays wildlife-free.
+        plain = ScriptMatch(cfg, {1: pack, 2: pack}, schedule=sched, catalog=cat, book=combined, seed=7)
+        self.assertIsNone(plain._game._world.livestock)
+        self.assertNotIn("wildlife", plain._game._world.observe(1).modules)
+
+        # Wildlife opening runs shares + move handling + hunting/gathering and round-trips via host_snapshot.
+        live = ScriptMatch(cfg, {1: pack, 2: pack}, schedule=sched, catalog=cat, book=wild_book, seed=7)
+        self.assertIsNotNone(live._game._world.livestock)
+        self.assertIn("wildlife", live._game._world.observe(1).modules)
+        live.run(24)
+        blob = host_snapshot.dumps(live)
+        template = ScriptMatch(cfg, {1: pack, 2: pack}, schedule=sched, catalog=cat, book=wild_book, seed=7)
+        restored = host_snapshot.loads(template, blob)
+        self.assertEqual(restored._game.checksum, live._game.checksum)
+        live.run(96)
+        restored.run(96)
+        self.assertEqual(restored._game.checksum, live._game.checksum)
+        self.assertEqual(restored._game._world.checksum(), live._game._world.checksum())
+        audit(live._game._world)
+        self.assertEqual(summarize(live._game._world)["reconciliation"]["errors"], [])
+        report = live.report()
+        ref = live._game.referee_report()
+        self.assertIn("wildlife", ref["systems"])
+        for seat_key in ("1", "2"):
+            self.assertGreater(report["scripts"][seat_key]["accepted"].get("helper/gather", 0), 0)
+        self.assertGreater(
+            sum(live._game._world.players[1].totals.get("delivered", (0,) * 4))
+            + sum(live._game._world.players[2].totals.get("delivered", (0,) * 4)),
+            0,
+        )
+
+        # Converted wildlife snapshot rejects mismatched rules fingerprint on restore.
+        conv_profile = wildlife.load()
+        conv_profile["provenance"] = dict(kind="converted", rules_sha256=STD_RULES.fingerprint)
+        conv_book = wildlife.opening(combined, conv_profile)
+        conv_live = ScriptMatch(cfg, {1: pack, 2: pack}, schedule=sched, catalog=cat, book=conv_book, seed=7)
+        conv_live.run(12)
+        env = json.loads(host_snapshot.dumps(conv_live))
+        tampered = deepcopy(env["payload"])
+        tampered["state"] = json.loads(json.dumps(tampered["state"]).replace(STD_RULES.fingerprint, "0" * 64))
+        bad_raw = codec.encode({"payload": tampered, "sha256": codec.digest(tampered)})
+        conv_tmpl = ScriptMatch(cfg, {1: pack, 2: pack}, schedule=sched, catalog=cat, book=conv_book, seed=7)
+        with self.assertRaises(ReplayError):
+            host_snapshot.loads(conv_tmpl, bad_raw)
+
+
 @unittest.skipUnless(LIBRARY, "set SIM_NATIVE_LIBRARY to a library built from sim/native")
 class NativeMoveTests(unittest.TestCase):
     @mirrored
@@ -1027,6 +1572,11 @@ class NativeMoveTests(unittest.TestCase):
             return (res["batch1"], res["assisted1"], res["stalled_after_scan1"],
                     res["mover_pos_after"], res["checksum"], res["events"])
 
+        def p2_tree_play(mode, replacement):
+            res = _p2_tree_replacement_branch_play(seat, mode=mode, replacement=replacement)
+            return (res["batch1"], res["assisted1"], res["stalled_after_scan1"],
+                    res["mover_pos1"], res["batch2"], res["assisted2"], res["checksum"], res["events"])
+
         for mode in (True, SHARES):
             expected = play(mode)
             with unified.use_modules(LIBRARY) as kit:
@@ -1038,6 +1588,13 @@ class NativeMoveTests(unittest.TestCase):
                 expected_p2 = p2_play(mode, clear_peer)
                 with unified.use_modules(LIBRARY) as kit:
                     self.assertEqual(p2_play(mode, clear_peer), expected_p2)
+                report = kit.report()
+                self.assertEqual({row["backend"] for name, row in report.items() if name in ("core", "command")},
+                                 {"rust"}, report)
+            for rep in ("nonblocking", "blocking", "cleared", "stay"):
+                expected_tree = p2_tree_play(mode, rep)
+                with unified.use_modules(LIBRARY) as kit:
+                    self.assertEqual(p2_tree_play(mode, rep), expected_tree)
                 report = kit.report()
                 self.assertEqual({row["backend"] for name, row in report.items() if name in ("core", "command")},
                                  {"rust"}, report)

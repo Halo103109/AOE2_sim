@@ -19,6 +19,7 @@ from math import dist
 from pathlib import Path
 import sys
 
+from ..converted import wildlife_opening
 from ..per.host_accept import failure, public_reason
 from ..per.host_catalog import LABOR
 from ..per.host_vm import Frame
@@ -400,7 +401,8 @@ def diagnose(config, profile, scripts, *, seconds=180, window_s=30, verify=False
         checks = interrupted(make, ticks, max(1, ticks // 2))
         others = [checks["paused"], checks["restored"]]
         if len(battle.s.scripts) == len(battle.s.seats):
-            checks["headless"] = headless(make(), ticks, scripts, profile.options)
+            book = wildlife_opening(profile) if battle.s.source.get("wildlife") else profile.options
+            checks["headless"] = headless(make(), ticks, scripts, book)
             others.append(checks["headless"])
         checks["identical"] = checks["pause_holds_time"] and all(x == result["state"] for x in others)
         result["verified"] = checks

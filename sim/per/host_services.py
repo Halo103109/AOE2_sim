@@ -1,7 +1,7 @@
 """Transactional world operations. Only observe one player's View and public terrain."""
 from __future__ import annotations
 
-from math import dist, floor, hypot
+from math import dist, floor, hypot, isclose
 
 from ..arrival import Arrival
 from ..map import Grid
@@ -53,8 +53,10 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         systems = controller.support.book.get("systems")
         self.arrival = (Arrival({} if systems["arrival"] is None else systems["arrival"])
                         if isinstance(systems, dict) and "arrival" in systems else None)
-        relations_cfg = (systems.get("relations") or {}) if isinstance(systems, dict) else {}
+        self._relations_known = isinstance(systems, dict) and "relations" in systems
+        relations_cfg = (systems.get("relations") or {}) if self._relations_known else {}
         self._gate_kinds = frozenset(relations_cfg.get("gates", ("gate",)))
+        self._wood_nodes_cache = None
         self._arrival_grids_cache = None
         self.own = {u.id: u for u in self.view.own}
         self.town_targets = None
@@ -109,6 +111,85 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             return (dest[0] + axis / (1 << 28), dest[1])
         return dest
 
+    def _wood_nodes(self):
+        """Map land '.' cell -> sorted tuple of (hid, source) for currently living known wood nodes."""
+        if self._wood_nodes_cache is None:
+            farms = {u.resource_id for u in self.view.own if u.resource_id}
+            sources = dict(getattr(self.view, "harvest_sources", ()))
+            by_cell = {}
+            for hid, kind, (x, y), amount, on, _ in self.view.resources:
+                if kind == "wood" and amount and on == "land" and hid not in farms:
+                    cell = (floor(x), floor(y))
+                    if self.grid.rows[cell[1]][cell[0]] == ".":
+                        by_cell.setdefault(cell, []).append((hid, sources.get(hid, "")))
+            self._wood_nodes_cache = {cell: tuple(sorted(nodes)) for cell, nodes in by_cell.items()}
+        return self._wood_nodes_cache
+
+    def _wood_identities(self, cells=None):
+        """Sorted tuple of ((cx, cy), hid, source) for living land wood nodes on ``cells`` (or all)."""
+        wood = self._wood_nodes()
+        if cells is None:
+            return tuple(sorted((cell, hid, src) for cell, nodes in wood.items() for hid, src in nodes))
+        return tuple(sorted((cell, hid, src) for cell in cells for hid, src in wood.get(cell, ())))
+
+    @staticmethod
+    def _straight_cells(a, b):
+        """Exact cells inspected by Grid.allows(b) and Grid.straight(a, b)."""
+        x, y = floor(a[0]), floor(a[1])
+        ex, ey = floor(b[0]), floor(b[1])
+        cells = {(ex, ey)}
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        sx, sy = (1 if dx >= 0 else -1), (1 if dy >= 0 else -1)
+        while (x, y) != (ex, ey):
+            vx = abs((x + (sx > 0) - a[0]) * dy) if x != ex else float("inf")
+            vy = abs((y + (sy > 0) - a[1]) * dx) if y != ey else float("inf")
+            corner = isclose(vx, vy, rel_tol=1e-12, abs_tol=1e-12)
+            if corner:
+                cells.add((x + sx, y))
+                cells.add((x, y + sy))
+            if corner or vx < vy:
+                x += sx
+            if corner or vy < vx:
+                y += sy
+            cells.add((x, y))
+        return cells
+
+    def _move_context(self, u, spec):
+        return (
+            u.kind,
+            spec.medium,
+            spec.radius,
+            self.view.age,
+            tuple(self.view.techs),
+            tuple(getattr(self.view, "modules", ())),
+        )
+
+    def _building_signature(self, building):
+        return (
+            building.id,
+            building.kind,
+            building.pos,
+            building.finished,
+            self.bank.types[building.kind].dimensions,
+        )
+
+    @staticmethod
+    def _layer_signature(wide, no_trees):
+        return (
+            tuple(sorted(no_trees.solid.items())),
+            tuple(sorted(no_trees.walkable)),
+            tuple(sorted(wide.walkable - no_trees.walkable)),
+        )
+
+    def _grid_with_forest(self, base, cells):
+        if not cells:
+            return base
+        layer = Grid(self.grid.rows, self.grid.heights)
+        layer.solid = dict(base.solid)
+        layer.walkable = set(base.walkable)
+        layer.set_forest(cells)
+        return layer
+
     def _arrival_grids(self):
         """Public route layers (wide, no_trees, narrow) for arrival re-verification.
 
@@ -118,16 +199,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         """
         if self._arrival_grids_cache is None:
             no_trees = KnownRoutes(self.view, self.catalog.rules, self.grid).grid
-            trees = {(floor(x), floor(y)) for _, kind, (x, y), amount, on, _ in self.view.resources
-                     if kind == "wood" and amount and on == "land"
-                     and self.grid.rows[floor(y)][floor(x)] == "."}
-            if trees:
-                narrow = Grid(self.grid.rows, self.grid.heights)
-                narrow.solid = dict(no_trees.solid)
-                narrow.walkable = set(no_trees.walkable)
-                narrow.set_forest(trees)
-            else:
-                narrow = no_trees
+            narrow = self._grid_with_forest(no_trees, self._wood_nodes().keys())
             relations = getattr(self.view, "relations", None)
             foreign_gates = set()
             if relations is not None:
@@ -136,7 +208,10 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                     self.own[uid].kind for uid, _, _ in relations.gates if uid in self.own
                 )
                 for c in (*self.view.visible, *self.view.memory):
-                    if c.kind in gate_names and self.catalog.rules.types[c.kind].footprint:
+                    if not self.catalog.rules.types[c.kind].footprint:
+                        continue
+                    if (c.kind in gate_names
+                            or (not self._relations_known and c.kind not in self.catalog.rules.supplies)):
                         foreign_gates.add((c.owner, c.id))
             if foreign_gates:
                 wide = Grid(self.grid.rows, self.grid.heights)
@@ -147,16 +222,18 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             self._arrival_grids_cache = (wide, no_trees, narrow)
         return self._arrival_grids_cache
 
-    def _edge_target(self, routes, building, u_pos, dest, medium, facing):
+    def _edge_candidates(self, routes, building, u_pos, dest, medium, facing):
         width, height = self.bank.types[building.kind].dimensions
         if not width:
-            return dest
+            return []
         x, y = building.pos
         cells = [p for p in routes.around(building.pos, max(width, height) * .71 + 1,
                                           medium, facing=facing)
                  if max(abs(p[0] - x) - width / 2, abs(p[1] - y) - height / 2) == .5]
-        for point in sorted(cells, key=lambda p: (dist(p, u_pos) + dist(p, dest),
-                                                  dist(p, u_pos))):
+        return sorted(cells, key=lambda p: (dist(p, u_pos) + dist(p, dest), dist(p, u_pos)))
+
+    def _edge_target(self, routes, building, u_pos, dest, medium, facing):
+        for point in self._edge_candidates(routes, building, u_pos, dest, medium, facing):
             if routes.straight(u_pos, point, medium) or routes.route(u_pos, point, medium, 0, facing):
                 return point
         return dest
@@ -192,7 +269,12 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         return None
 
     def _move_evidence(self, u, dest):
-        """Capture arrival context of a proposed direct worker move for later re-verification."""
+        """Capture arrival context of a proposed direct worker move for later re-verification.
+
+        Proofs bind the exact currently visible resource/node identities (seat-local handles,
+        cells, harvest sources), blocking class, own building identity, route layer, and era/tech
+        context so resource replacement or obstacle changes never reuse stale endpoints.
+        """
         if self.arrival is None or "arrival" not in getattr(self.view, "modules", ()):
             return ()
         dest = self._canonical_dest(dest)
@@ -200,37 +282,79 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             return ()
         spec = self.bank.types[u.kind]
         wide, no_trees, narrow = self._arrival_grids()
+        context = self._move_context(u, spec)
         building = self._own_building_at(wide, dest, spec.medium)
         if building is None:
-            if (self.arrival.radius
-                    and 1e-8 < hypot(u.pos[0] - dest[0], u.pos[1] - dest[1]) <= self.arrival.radius * spec.radius
-                    and no_trees.allows(dest, spec.medium)
-                    and no_trees.straight(u.pos, dest, spec.medium)
-                    and not (narrow.allows(dest, spec.medium) and narrow.straight(u.pos, dest, spec.medium))):
-                return ("open",)
+            if self._endpoint_reached(narrow, u, spec, dest):
+                return ("direct", 2, context, None)
+            if self._endpoint_reached(no_trees, u, spec, dest):
+                open_wood = self._wood_identities(self._straight_cells(u.pos, dest))
+                if open_wood:
+                    return ("open", 2, context, open_wood)
             return ()
         facing = self.seat.facing or 1
         wide_dest = self._edge_target(wide, building, u.pos, dest, spec.medium, facing)
         narrow_dest = (wide_dest if narrow is wide else
                        self._edge_target(narrow, building, u.pos, dest, spec.medium, facing))
+        b_sig = self._building_signature(building)
         if wide_dest == narrow_dest:
+            if self._endpoint_reached(narrow, u, spec, narrow_dest):
+                return ("direct", 2, context, b_sig)
             return ()
         no_trees_dest = (wide_dest if no_trees is wide else
                          self._edge_target(no_trees, building, u.pos, dest, spec.medium, facing))
         if no_trees_dest != wide_dest:
             return ()
+        skipped = []
+        for point in self._edge_candidates(wide, building, u.pos, dest, spec.medium, facing):
+            if point == narrow_dest:
+                break
+            if wide.straight(u.pos, point, spec.medium) or wide.route(u.pos, point, spec.medium, 0, facing):
+                skipped.append(point)
+        if not skipped or skipped[0] != wide_dest:
+            return ()
         wide_done = self._endpoint_reached(no_trees, u, spec, wide_dest)
         narrow_done = self._endpoint_reached(narrow, u, spec, narrow_dest)
         if not wide_done and narrow_done:
-            return ("edge_tree", wide_dest, narrow_dest)
+            if any(self._endpoint_reached(wide, u, spec, p) for p in skipped):
+                return ()
+            if wide is not no_trees:
+                wide_with_trees = self._grid_with_forest(wide, narrow.forest)
+                if self._edge_target(wide_with_trees, building, u.pos, dest, spec.medium, facing) != narrow_dest:
+                    return ()
+            wood = self._wood_nodes()
+            proven_cells = []
+            all_individual = True
+            for p in skipped:
+                cell = (floor(p[0]), floor(p[1]))
+                nodes = wood.get(cell, ())
+                if len(nodes) == 1:
+                    without_cell = self._grid_with_forest(no_trees, narrow.forest - {cell})
+                    if (without_cell.straight(u.pos, p, spec.medium)
+                            or without_cell.route(u.pos, p, spec.medium, 0, facing)):
+                        proven_cells.append((cell, nodes[0][0], nodes[0][1]))
+                        continue
+                all_individual = False
+                break
+            if all_individual and proven_cells:
+                return ("edge_tree", 2, "cells", context, b_sig, wide_dest, narrow_dest,
+                        tuple(sorted(proven_cells)))
+            return ("edge_tree", 2, "layer", context, b_sig, wide_dest, narrow_dest,
+                    self._layer_signature(wide, no_trees), self._wood_identities())
         if wide_done and not narrow_done:
-            return ("edge_open", wide_dest, narrow_dest)
+            if (any(self._endpoint_reached(wide, u, spec, p) for p in skipped[1:])
+                    or self._endpoint_reached(wide, u, spec, narrow_dest)):
+                return ()
+            open_wood = self._wood_identities(self._straight_cells(u.pos, wide_dest))
+            if open_wood:
+                return ("edge_open", 2, context, b_sig, wide_dest, narrow_dest, open_wood)
         return ()
 
     def _arrival_complete(self, u, dest, *, include_arrival, proof=None):
         """True iff World's combat.travel() is provably guaranteed to arrive with zero displacement.
 
-        Reads only this seat's public View, own units/buildings and opening book.
+        Reads only this seat's public View, own units/buildings and opening book. Legacy or
+        unbound proofs are refused explicitly so the script's move is preserved.
         """
         spec = self.bank.types[u.kind]
         dest = self._canonical_dest(dest)
@@ -239,28 +363,88 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         if (not include_arrival or self.arrival is None
                 or "arrival" not in getattr(self.view, "modules", ())):
             return False
+        if proof is not None:
+            if not (isinstance(proof, tuple) and len(proof) >= 4
+                    and proof[0] in ("direct", "open", "edge_tree", "edge_open") and proof[1] == 2):
+                return False
         wide, no_trees, narrow = self._arrival_grids()
+        context = self._move_context(u, spec)
         building = self._own_building_at(wide, dest, spec.medium)
         if building is not None:
             facing = self.seat.facing or 1
             wide_dest = self._edge_target(wide, building, u.pos, dest, spec.medium, facing)
             narrow_dest = (wide_dest if narrow is wide else
                            self._edge_target(narrow, building, u.pos, dest, spec.medium, facing))
+            b_sig = self._building_signature(building)
             if wide_dest == narrow_dest:
-                return self._endpoint_reached(narrow, u, spec, narrow_dest)
-            # Only disambiguate a wood node on a building perimeter when this exact move already
-            # proved whether that node blocks, no foreign gate interferes, and neither endpoint changed.
-            if proof in (("edge_tree", wide_dest, narrow_dest), ("edge_open", wide_dest, narrow_dest)):
-                no_trees_dest = (wide_dest if no_trees is wide else
-                                 self._edge_target(no_trees, building, u.pos, dest, spec.medium, facing))
-                if no_trees_dest == wide_dest:
-                    if proof[0] == "edge_tree":
-                        return self._endpoint_reached(narrow, u, spec, narrow_dest)
-                    return self._endpoint_reached(no_trees, u, spec, wide_dest)
+                if proof is None:
+                    return self._endpoint_reached(narrow, u, spec, narrow_dest)
+                if proof[0] == "direct" and len(proof) == 4:
+                    _, _, old_ctx, old_bsig = proof
+                    return (old_ctx == context and old_bsig == b_sig
+                            and self._endpoint_reached(narrow, u, spec, narrow_dest))
+                return False
+            if proof is None or proof[0] not in ("edge_tree", "edge_open"):
+                return False
+            no_trees_dest = (wide_dest if no_trees is wide else
+                             self._edge_target(no_trees, building, u.pos, dest, spec.medium, facing))
+            if no_trees_dest != wide_dest:
+                return False
+            if proof[0] == "edge_tree":
+                if len(proof) == 8 and proof[2] == "cells":
+                    _, _, _, old_ctx, old_bsig, old_wide, old_narrow, proven_cells = proof
+                    if (old_ctx != context or old_bsig != b_sig
+                            or old_wide != wide_dest or old_narrow != narrow_dest
+                            or not proven_cells):
+                        return False
+                    wood = self._wood_nodes()
+                    if not all((hid, src) in wood.get(cell, ()) for cell, hid, src in proven_cells):
+                        return False
+                    proven_wide = self._grid_with_forest(wide, {cell for cell, _, _ in proven_cells})
+                    if self._edge_target(proven_wide, building, u.pos, dest, spec.medium, facing) != narrow_dest:
+                        return False
+                    return self._endpoint_reached(narrow, u, spec, narrow_dest)
+                if len(proof) == 9 and proof[2] == "layer":
+                    _, _, _, old_ctx, old_bsig, old_wide, old_narrow, old_layer, old_wood = proof
+                    if (old_ctx != context or old_bsig != b_sig
+                            or old_wide != wide_dest or old_narrow != narrow_dest
+                            or not old_wood):
+                        return False
+                    if self._layer_signature(wide, no_trees) != old_layer:
+                        return False
+                    if not set(old_wood) <= set(self._wood_identities()):
+                        return False
+                    if wide is not no_trees:
+                        wide_with_trees = self._grid_with_forest(wide, narrow.forest)
+                        if (self._edge_target(wide_with_trees, building, u.pos, dest, spec.medium, facing)
+                                != narrow_dest):
+                            return False
+                    return self._endpoint_reached(narrow, u, spec, narrow_dest)
+                return False
+            if len(proof) == 7:
+                _, _, old_ctx, old_bsig, old_wide, old_narrow, proven_open = proof
+                if (old_ctx != context or old_bsig != b_sig
+                        or old_wide != wide_dest or old_narrow != narrow_dest
+                        or not proven_open):
+                    return False
+                current_open = self._wood_identities(self._straight_cells(u.pos, wide_dest))
+                if not set(current_open) <= set(proven_open):
+                    return False
+                return self._endpoint_reached(no_trees, u, spec, wide_dest)
             return False
-        if self._endpoint_reached(narrow, u, spec, dest):
-            return True
-        if proof == ("open",):
+        if proof is None:
+            return self._endpoint_reached(narrow, u, spec, dest)
+        if proof[0] == "direct" and len(proof) == 4:
+            _, _, old_ctx, old_bsig = proof
+            return (old_ctx == context and old_bsig is None
+                    and self._endpoint_reached(narrow, u, spec, dest))
+        if proof[0] == "open" and len(proof) == 4:
+            _, _, old_ctx, proven_open = proof
+            if old_ctx != context or not proven_open:
+                return False
+            current_open = self._wood_identities(self._straight_cells(u.pos, dest))
+            if not set(current_open) <= set(proven_open):
+                return False
             return self._endpoint_reached(no_trees, u, spec, dest)
         return False
 
@@ -269,7 +453,14 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         stalled = self.mem.get("stalled_moves")
         if not stalled:
             return
-        for uid, (pos, proofs, serial) in list(stalled.items()):
+        if not isinstance(stalled, dict):
+            self.mem.pop("stalled_moves", None)
+            return
+        for uid, entry in list(stalled.items()):
+            if not (isinstance(entry, tuple) and len(entry) == 3 and isinstance(entry[1], dict)):
+                del stalled[uid]
+                continue
+            pos, proofs, serial = entry
             u = self.own.get(uid)
             if u is None:
                 del stalled[uid]
@@ -289,7 +480,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         if self._arrival_complete(u, point, include_arrival=False):
             return True
         record = stalled.get(u.id)
-        if record is None:
+        if not (isinstance(record, tuple) and len(record) == 3 and isinstance(record[1], dict)):
             return False
         return self._arrival_complete(u, point, include_arrival=True, proof=record[1].get(point))
 

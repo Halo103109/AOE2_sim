@@ -308,6 +308,14 @@ class Causes(Case):
                     self.assertGreater(row["accepted_by"]["helper"], 0)
                     self.assertGreaterEqual(row["delivering_windows"], 2)
 
+    def test_wildlife_scene_verifies_identically_across_studio_and_headless_paths(self):
+        r = diagnose(self.config(wildlife=True), self.profile, {"p": package(ECONOMY, approximate=True)},
+                     seconds=120, window_s=30, verify=True)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["verified"]["identical"], r["verified"])
+        for path in ("paused", "restored", "headless"):
+            self.assertEqual(r["verified"][path], r["state"], path)
+
     def test_each_cause_from_its_evidence(self):
         base = dict(from_tick=0, to_tick=40, scans=20, workers=3, active_workers=0, stuck_workers=0,
                     idle_worker_ticks=120, delivered=[0.] * 4, gatherer_shares={}, accepted={}, rejected={},
