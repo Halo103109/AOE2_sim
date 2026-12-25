@@ -183,10 +183,10 @@ def _truncate_at_berth(start, path, berths, routes, medium):
     return path, goal
 
 
-def _blocked_key(drops, routes, u):
+def _blocked_key(drops, version, u):
     # Depot cells are part of the key so a moved zero-footprint depot retests.
     drop_ids = tuple(sorted((v.id, floor(v.x), floor(v.y)) for v in drops))
-    return ("dropoff_blocked", drop_ids, routes.revision, floor(u.x), floor(u.y))
+    return ("dropoff_blocked", drop_ids, version, floor(u.x), floor(u.y))
 
 
 def select_dropoff(w, u, drops, moves, *, reach=0.85):
@@ -197,6 +197,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
     """
     spec = w.spec(u)
     routes = w.routes[u.owner]
+    version = w.route_version(u.owner)
     physical = w.travel_grid(u.owner)
     axis = w.players[u.owner].slot.facing
     facing = axis or 1
@@ -232,7 +233,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
             return depot
 
     # 2. Reuse cached unreachable state until known obstacles or available depots change.
-    if u.blocked and u.path_goal == _blocked_key(ordered, routes, u):
+    if u.blocked and u.path_goal == _blocked_key(ordered, version, u):
         u.blocked += 1
         return None
 
@@ -244,7 +245,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
         return None
 
     # 4. Reuse active valid path on unchanged known map to avoid per-tick A*.
-    if u.path and len(u.path_goal) == 4 and u.path_goal[3] == routes.revision:
+    if u.path and len(u.path_goal) == 4 and u.path_goal[3] == version:
         gx, gy, gstop, _ = u.path_goal
         if gstop == 0.0 and _is_valid_berth_goal(routes, ordered, w, (gx, gy), spec.medium):
             travel(w, u, (gx, gy), 0.0, moves)
@@ -348,7 +349,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
         _, goal, stop, precomputed = best
         if precomputed is not None:
             u.path = list(precomputed)
-            u.path_goal = (goal[0], goal[1], stop, routes.revision)
+            u.path_goal = (goal[0], goal[1], stop, version)
             u.blocked = 0
         travel(w, u, goal, stop, moves)
         return None
@@ -356,7 +357,7 @@ def select_dropoff(w, u, drops, moves, *, reach=0.85):
     # No reachable depot on known routes: preserve cargo and report blocked once.
     w.event("blocked", u.id, pos=u.pos, destination=nearest.pos)
     u.path.clear()
-    u.path_goal = _blocked_key(ordered, routes, u)
+    u.path_goal = _blocked_key(ordered, version, u)
     u.blocked = 1
     return None
 

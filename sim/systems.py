@@ -25,6 +25,7 @@ from .aid import Aid
 from .exchange import Exchange, VERBS as EXCHANGE_VERBS
 from .harvest import Harvest
 from .livestock import Livestock
+from .navigation import Navigation
 from .fortifications import Fortifications
 from .incoming import Incoming
 from .posture import Posture, VERBS as POSTURE_VERBS
@@ -53,6 +54,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "harvest": _json_dict("harvest", Harvest.from_settings),
            "livestock": _json_dict("livestock", Livestock),
            "arrival": _json_dict("arrival", Arrival),
+           "navigation": _json_dict("navigation", Navigation),
            "incoming": _json_dict("incoming", Incoming),
            "fortifications": _json_dict("fortifications", Fortifications),
            "posture": _json_dict("posture", Posture),
@@ -105,6 +107,7 @@ class Systems:
         self.harvest = self.modules.get("harvest")
         self.livestock = self.modules.get("livestock")
         self.arrival = self.modules.get("arrival")
+        self.navigation = self.modules.get("navigation")
         self.incoming = self.modules.get("incoming")
         self.fortifications = self.modules.get("fortifications")
         self.posture = self.modules.get("posture")

@@ -456,7 +456,8 @@ def _board_transport(w, u, host, moves):
         travel(w, u, nearest_pt, 0., moves)
         return
 
-    if u.path and len(u.path_goal) == 4 and u.path_goal[2] == 0. and u.path_goal[3] == routes.revision:
+    version = w.route_version(u.owner)
+    if u.path and len(u.path_goal) == 4 and u.path_goal[2] == 0. and u.path_goal[3] == version:
         gx, gy = u.path_goal[0], u.path_goal[1]
         gcell = (floor(gx), floor(gy))
         if gcell in goals and round(hypot(gx - host.x, gy - host.y), 9) <= limit:
@@ -518,7 +519,7 @@ def _board_transport(w, u, host, moves):
 
     _, goal, precomputed = best
     u.path = list(precomputed)
-    u.path_goal = (goal[0], goal[1], 0., routes.revision)
+    u.path_goal = (goal[0], goal[1], 0., version)
     u.blocked = 0
     travel(w, u, goal, 0., moves)
 
