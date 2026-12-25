@@ -18,6 +18,17 @@ from .host_scenario import symbols
 from .host_vm import Machine
 
 
+# auto_gather=SHARES carries out positive gatherer percentages (SN 117-120) set by the script.
+# Unlike True, it never falls back to the opening's plan for a script that sets none.
+SHARES = "shares"
+
+
+def labor(value):
+    if type(value) is not bool and value != SHARES:
+        raise TypeError("auto_gather is True, False or 'shares'")
+    return value
+
+
 class HostController:
     """Stateful policy. No live World, referee callbacks or fallback opponent."""
 
@@ -26,11 +37,13 @@ class HostController:
                  constants=None, catalog=None, batch_misses=True, taunts=()):
         if not isinstance(script, Script) or not isinstance(seat, Seat):
             raise TypeError("expected an expanded Script and a public Seat")
-        if not all(type(v) is bool for v in (auto_gather, allow_approximate, detail, batch_misses)):
+        if not all(type(v) is bool for v in (allow_approximate, detail, batch_misses)):
             raise TypeError("expected boolean service options")
+        labor(auto_gather)
         self.script, self.seat = script, seat
         self.seed, self.budget, self.trace = seed, budget, trace
-        self.auto_gather, self.allow_approximate, self.detail = auto_gather, allow_approximate, detail
+        self.auto_gather, self.allow_approximate, self.detail = bool(auto_gather), allow_approximate, detail
+        self.shares_only = auto_gather == SHARES
         self.batch_misses = batch_misses
         # Immutable input schedule for this recipient. Source IDs are seats,
         # independent of any custom lobby-number mapping.
@@ -117,6 +130,16 @@ class HostController:
         return self.state.disabled
 
     @property
+    def labor_receipts(self):
+        """Whether helper worker ownership follows real receipts and execution serials.
+
+        Always active for ``auto_gather='shares'`` (even on legacy books without
+        ``gather_access``) and for books with ``gather_access``. Legacy books with
+        ``auto_gather=True/False`` keep their original bookkeeping unchanged.
+        """
+        return self.auto_gather and (self.shares_only or self.support.gather_access is not None)
+
+    @property
     def awaiting(self):
         """Tick of the batch that still has no receipts, or None."""
         if self._manager is not None:
@@ -143,13 +166,16 @@ class HostController:
         executed = serials(tick, receipts)
         self._pending.settle(self.state.memory, accepted)
         answers = self._employ(tick, self.orders, accepted, executed)
+        if self.auto_gather:
+            move_answers = answers if self.labor_receipts else host_labor.replies(self.orders, accepted, executed)
+            host_labor.settle_moves(self.state.memory, tick, move_answers)
         if self.support.attempts:       # only a scan moves workers to another site
             self.support.attempts.settle(answers)
         self._pending = None
 
     def _employ(self, tick, orders, accepted, executed):
         """Whom the helper directs follows the receipts. Returns the answer for every actor."""
-        if not self.auto_gather or self.support.gather_access is None:
+        if not self.labor_receipts:
             return {}
         answers = host_labor.replies(orders, accepted, executed)
         host_labor.settle(self.state.memory, tick, answers)
@@ -175,7 +201,7 @@ class HostController:
             return ()
         if view.hz != self.last_view.hz or view.tick <= self.last_view.tick:
             raise ValueError("expected an observation strictly after the last rule scan")
-        receipts = self.support.gather_access is not None
+        receipts = self.labor_receipts
         if receipts:
             host_labor.refresh(self.state.memory, view)
         weights = {LABOR[i]: self.strategic[i] for i in range(117, 121) if i in self.strategic}

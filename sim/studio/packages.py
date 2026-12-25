@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from ..per.host_catalog import Catalog
-from ..per.host_controller import for_match
+from ..per.host_controller import SHARES, for_match
 from ..per.host_map import SIZES, TYPE_TAGS
 from ..per.host_scenario import civ_name, load_for_match
 from ..per.sources import Archive, Directory
@@ -52,6 +52,16 @@ class LocalAI:
         return tuple(c for c in self.playable or sorted(rules.civilizations)
                      if c in rules.civilizations and civ_name(c) == need)
 
+    @property
+    def labor(self):
+        """Who sends idle workers to gather, as HostController's auto_gather.
+
+        Gatherer percentages are orders of the script. Without the helper they are still
+        carried out, by an approximate choice of worker and site. A strict package takes no
+        approximation, so there they have no effect. sim.studio.diagnose reports that case.
+        """
+        return True if self.gather else SHARES if self.approximate else False
+
     def check_civ(self, civ):
         """The seat is the only source of the actual civilization. Never fill it in here."""
         need = self.required
@@ -82,10 +92,11 @@ class LocalAI:
         script = self.load(cfg, owner, difficulty)
         civ = cfg.civs[owner-1] if cfg.civs else ""
         ai = for_match(script, cfg, owner, catalog=self.catalog or Catalog(rules=rules),
-                       allow_approximate=self.approximate, auto_gather=self.gather,
+                       allow_approximate=self.approximate, auto_gather=self.labor,
                        civ=civ, **settings)
         identity = dict(label=self.label, civ=civ, digest=script.digest, defines=sorted(script.defines),
-                        rules=len(script.rules), approximate=self.approximate, gather=self.gather)
+                        rules=len(script.rules), approximate=self.approximate, gather=self.gather,
+                        labor=self.labor)
         return ai, cfg.hz, identity
 
 

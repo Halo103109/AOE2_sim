@@ -24,10 +24,20 @@ snapshots carry it along:
 ``helper_marks``    worker -> serial of that order
 ``helper_pending``  the last batch, until its receipts arrive
 
-Books without ``gather_access`` never come here. They keep the bookkeeping that their recordings
-were made with.
+``move_pending``    the last scan's direct worker move orders, until their receipts arrive
+``move_watch``      worker -> (pos, point, serial, evidence) of accepted direct moves being checked
+``stalled_moves``   worker -> (pos, {point: evidence}, serial) of accepted direct moves proven to
+                    complete back to idle with zero displacement from ``pos``; each proof binds
+                    current visible resource/node identity, blocking class, layer and era/tech
+                    context and is re-verified against the current public View before yielding
+
+Books without ``gather_access`` keep their old ``helper_orders`` bookkeeping under
+``auto_gather=True/False``. ``auto_gather="shares"`` always uses receipt/serial ownership, even on
+books without ``gather_access``, without forcing reachability filtering on those books.
 """
 from __future__ import annotations
+
+from math import hypot
 
 # Settings beside the task of a unit. Their receipts say nothing about who directs it.
 SETTINGS = ("stance", "hold_inside", "rally")
@@ -91,3 +101,118 @@ def refresh(memory, view):
                 if tasks.get(uid) != order or uid not in marks or last.get(uid) != marks[uid]]:
         del orders[uid]
         marks.pop(uid, None)
+
+
+def propose_moves(memory, view, moves):
+    """Record direct script move orders for gatherers before they are issued.
+
+    ``moves`` maps ``uid -> (pos, point, evidence)``. Leaving ``memory`` untouched when empty keeps
+    all existing snapshots and digests identical whenever no direct worker move occurs.
+    """
+    if not moves:
+        memory.pop("move_pending", None)
+        return
+    seen = _serials(view)
+    memory["move_pending"] = dict(
+        tick=view.tick,
+        moves={uid: (pos, point, seen.get(uid, (0, 0))[0], evidence)
+               for uid, (pos, point, evidence) in moves.items()},
+    )
+
+
+def settle_moves(memory, tick, answers):
+    """Watch only direct worker moves that the World genuinely accepted at ``tick``."""
+    pending = memory.pop("move_pending", None)
+    if not isinstance(pending, dict) or pending.get("tick") != tick:
+        return
+    watch = memory.get("move_watch")
+    for uid, entry in pending.get("moves", {}).items():
+        if not (isinstance(entry, tuple) and len(entry) == 4):
+            continue
+        pos, point, count, evidence = entry
+        if answer := answers.get(uid):
+            serial = (count + 1, tick) if answer is True else answer
+            if serial[0] > count:
+                if watch is None:
+                    watch = memory["move_watch"] = {}
+                watch[uid] = (pos, point, serial, evidence)
+
+
+def refresh_moves(memory, view):
+    """Promote accepted direct worker moves that returned to idle with zero displacement.
+
+    Run after ``refresh()`` (when receipts are active), so ``helper_orders`` already reflects
+    only workers still owned by the helper. Any displacement, intervening non-helper command,
+    or legacy/unrecognized record shape clears the record safely.
+    """
+    # Unacknowledged moves prove nothing.
+    memory.pop("move_pending", None)
+    stalled = memory.get("stalled_moves")
+    watch = memory.get("move_watch")
+    if not stalled and not watch:
+        return
+    own = {u.id: u for u in view.own}
+    seen = _serials(view)
+    helper_orders = memory.get("helper_orders", {})
+    if stalled:
+        if not isinstance(stalled, dict):
+            memory.pop("stalled_moves", None)
+        else:
+            for uid, entry in list(stalled.items()):
+                if not (isinstance(entry, tuple) and len(entry) == 3 and isinstance(entry[1], dict)):
+                    del stalled[uid]
+                    continue
+                pos, _, serial = entry
+                u = own.get(uid)
+                if (u is None or u.inside or not u.finished
+                        or hypot(u.pos[0] - pos[0], u.pos[1] - pos[1]) > 1e-6):
+                    del stalled[uid]
+                    continue
+                # Keep proof only while idle at the same accepted serial, or while still on the
+                # helper's own gather assignment at the same tile (e.g. harvesting an adjacent node).
+                if u.order.verb == "idle":
+                    if seen.get(uid) != serial:
+                        del stalled[uid]
+                elif u.order != helper_orders.get(uid):
+                    del stalled[uid]
+            if not stalled:
+                memory.pop("stalled_moves", None)
+    if not watch:
+        return
+    if not isinstance(watch, dict):
+        memory.pop("move_watch", None)
+        return
+    for uid, entry in list(watch.items()):
+        if not (isinstance(entry, tuple) and len(entry) == 4):
+            del watch[uid]
+            continue
+        pos, point, serial, evidence = entry
+        u = own.get(uid)
+        if u is None or u.inside or not u.finished or seen.get(uid) != serial:
+            del watch[uid]
+            continue
+        if view.tick <= serial[1]:
+            continue
+        if hypot(u.pos[0] - pos[0], u.pos[1] - pos[1]) > 1e-6:
+            # Real movement happened: this order already made progress and is never zero-progress.
+            stalled = memory.get("stalled_moves")
+            if stalled and uid in stalled:
+                del stalled[uid]
+                if not stalled:
+                    memory.pop("stalled_moves", None)
+            del watch[uid]
+        elif u.order.verb == "idle":
+            # World accepted this move, no later command intervened, at least one tick passed,
+            # displacement was zero, and World already returned the worker to idle.
+            del watch[uid]
+            stalled = memory.setdefault("stalled_moves", {})
+            old = stalled.get(uid)
+            proofs = (dict(old[1]) if old and isinstance(old, tuple) and len(old) == 3
+                      and isinstance(old[1], dict) and hypot(old[0][0] - u.pos[0], old[0][1] - u.pos[1]) <= 1e-6
+                      else {})
+            proofs[point] = evidence
+            stalled[uid] = (u.pos, proofs, serial)
+        elif u.order.verb != "move":
+            del watch[uid]
+    if not watch:
+        memory.pop("move_watch", None)
