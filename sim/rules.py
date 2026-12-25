@@ -8,6 +8,8 @@ from math import isfinite
 from pathlib import Path
 from types import MappingProxyType
 
+from .native.research import current as research_kernel
+
 RESOURCES = ("food", "wood", "gold", "stone")
 Cost = tuple[int, int, int, int]
 FREE = (0, 0, 0, 0)
@@ -357,6 +359,9 @@ class Rules:
 
     def profile(self, civ="", researched=()):
         """Resolve both unit and technology definitions, income, supplies and legal lines."""
+        kernel = research_kernel()
+        if kernel is not None and (native := kernel.profile(self, civ, researched)) is not None:
+            return native
         if self.extended or civ:
             from .civilizations import derive
             return derive(self, civ, researched)

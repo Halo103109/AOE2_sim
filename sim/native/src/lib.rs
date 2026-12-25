@@ -23,6 +23,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod motion;
+pub mod research;
 pub mod routing;
 pub mod sight;
 

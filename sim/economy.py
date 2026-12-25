@@ -10,6 +10,7 @@ from math import floor, hypot
 from .combat import contact_goal, separation, travel
 from .dropoff import adjacent_berths, path_length, select_dropoff
 from .model import Job, Order
+from .native.research import current as research_kernel
 from .rules import RESOURCES, prerequisites, producers
 
 
@@ -58,6 +59,9 @@ def upgraded(w, p, name):
 
 
 def _queue(w, p, u, order):
+    kernel = research_kernel() if order.verb == "research" else None
+    if kernel is not None and (reason := kernel.admit(w, p, u, order.item)) is not None:
+        return reason or _enqueue(w, p, u, p.definitions[order.item], 0)
     if u.builders_needed or len(u.queue) >= 5:
         return "queue_unavailable"
     name = order.item
@@ -78,11 +82,15 @@ def _queue(w, p, u, order):
         return "locked"
     if pop and p.pop + p.reserved + pop > p.limit:
         return "population"
+    return _enqueue(w, p, u, item, pop)
+
+
+def _enqueue(w, p, u, item, pop):
     if not _pay(p, item.cost):
         return "resources"
     p.reserved += pop
-    u.queue.append(Job(name, max(1, w.ticks(item.seconds)), item.cost, pop))
-    w.event("queued", u.id, item=name, cost=item.cost)
+    u.queue.append(Job(item.name, max(1, w.ticks(item.seconds)), item.cost, pop))
+    w.event("queued", u.id, item=item.name, cost=item.cost)
     return ""
 
 
@@ -683,15 +691,12 @@ def plan(w, u, moves):
             u.assign(Order(u.id, "idle"))
 
 
-def _complete_tech(w, p, tech):
-    before = p.types
-    before_supplies = p.supplies
+def _convert_units(w, p, before):
+    """Move this seat's units and paid queues to its new definitions. Returns the changed ids."""
+    kernel = research_kernel()
+    if kernel is not None and (native := kernel.convert(w, p, before)) is not None:
+        return native
     changed = []
-    p.techs.append(tech.name)
-    w._configure(p)
-    if tech.new_age:
-        p.age = tech.new_age
-        w.ages[p.slot.id][p.age] = w.tick
     for actor in w.units.values():
         if actor.owner == p.slot.id:
             old = before[actor.kind]
@@ -711,6 +716,18 @@ def _complete_tech(w, p, tech):
                     pop = p.types[job.item].pop
                     p.reserved += pop - job.pop
                     job.pop = pop
+    return changed
+
+
+def _complete_tech(w, p, tech):
+    before = p.types
+    before_supplies = p.supplies
+    p.techs.append(tech.name)
+    w._configure(p)
+    if tech.new_age:
+        p.age = tech.new_age
+        w.ages[p.slot.id][p.age] = w.tick
+    changed = _convert_units(w, p, before)
     w.peak_pop[p.slot.id] = max(w.peak_pop[p.slot.id], p.pop)
     w.event("researched", 0, owner=p.slot.id, item=tech.name, age=p.age)
     bursts = _system(w, "bursts")

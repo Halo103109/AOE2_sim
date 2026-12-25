@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from itertools import combinations
 from math import comb
 
+from .native.research import current as research_kernel
 from .rules import FREE, RESOURCES, Cost, Rules, Spec, Tech, prerequisites, producers
 
 __all__ = [
@@ -487,6 +488,12 @@ def reachable_items(
         resolved = aliases.get(item, item)
         if resolved in types and resolved not in disabled:
             known.add(resolved)
+
+    kernel = research_kernel()
+    if kernel is not None:
+        native = kernel.reach(rules, aliases, disabled, known, max_age, allow_water)
+        if native is not None:
+            return native
 
     current_max_age = 1 if max_age is None else max_age
     cap_age = max_age
