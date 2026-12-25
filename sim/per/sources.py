@@ -95,15 +95,26 @@ class MappingSource(_Index):
 
 class Archive(_Index):
     def __init__(self, path, *, sha256=None):
-        super().__init__()
         p = Path(path)
         if _check(p) > 128 * 1024 * 1024:
             raise ScriptError("oversized archive")
         # Pin the entire input before inspecting member names and bytes.
-        from io import BytesIO
-        self.payload = p.read_bytes()
-        if sha256 is not None and digest(self.payload).hexdigest() != sha256:
+        payload = p.read_bytes()
+        if sha256 is not None and digest(payload).hexdigest() != sha256:
             raise ScriptError("archive digest mismatch")
+        self._open(payload)
+
+    @classmethod
+    def of(cls, payload):
+        """The same checks for an archive already in memory."""
+        self = cls.__new__(cls)
+        self._open(payload)
+        return self
+
+    def _open(self, payload):
+        from io import BytesIO
+        _Index.__init__(self)
+        self.payload = payload
         with ZipFile(BytesIO(self.payload)) as archive:
             if len(archive.infolist()) > 8192:
                 raise ScriptError("too many package entries")

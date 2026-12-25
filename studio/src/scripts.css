@@ -1,0 +1,18 @@
+.lobbyPanel h2 button{margin-left:12px;font-weight:400}
+.importPick{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:14px 0}
+.importActions{display:flex;gap:10px}
+.importError{display:flex;align-items:center;gap:10px;margin:12px 0;padding:9px 13px;font-size:13px;color:#efc883;background:#352e20;border:1px solid #775734;border-radius:7px;overflow-wrap:anywhere}
+.importError svg{flex:none}.importError span{flex:1;min-width:0}
+.importSource{margin-bottom:16px;line-height:1.8;overflow-wrap:anywhere}
+.importReport{margin-top:16px;padding:12px 15px;font-size:13px;background:#11212b;border:1px solid var(--line);border-left:3px solid var(--jade);border-radius:7px;overflow-wrap:anywhere}
+.importReport.limited{border-left-color:var(--gold)}.importReport.blocked{border-left-color:#ef6359}
+.importReport p{margin:8px 0}.importReport details small{display:block}
+.importReport details{margin:8px 0;max-height:180px;overflow:auto}.importReport summary{cursor:pointer}
+.importReport label.check{margin-top:10px}
+.levels{display:flex;flex-wrap:wrap;gap:6px;margin:9px 0}
+.levels span{padding:2px 8px;font-size:12px;border:1px solid var(--line);border-radius:5px;color:var(--jade)}
+.levels .empty{padding:2px 8px;color:var(--gold)}.levels .error{color:#ef8a80}
+.scriptRows{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.scriptRow{display:flex;align-items:center;gap:8px;padding:11px 14px;background:#10202a;border:1px solid var(--line);border-radius:7px}
+.scriptRow>div{flex:1;min-width:0;overflow-wrap:anywhere}.scriptRow small{display:block}
+.scriptRow span{font-size:12px;color:var(--gold)}

@@ -38,16 +38,20 @@ def options(parser, *, viewer=False):
         target.add_argument("--stdout-only", action="store_true", help="do not save a file")
 
 
+def base_directory(data_dir=None):
+    root = Path.cwd()
+    value = data_dir if data_dir is not None else setting(root, KEY)
+    if value is not None and not str(value).strip():
+        raise ValueError(f"empty {KEY}")
+    return root / (value or "data")
+
+
 def destination(args, kind, suffix=".json"):
     if args.output is not None:
         return args.output
     if getattr(args, "stdout_only", False):
         return None
-    root = Path.cwd()
-    value = args.data_dir if args.data_dir is not None else setting(root, KEY)
-    if value is not None and not str(value).strip():
-        raise ValueError(f"empty {KEY}")
-    base = root / (value or "data")
+    base = base_directory(args.data_dir)
     name = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}-{uuid4().hex[:10]}{suffix}"
     return base / "simulations" / kind / name
 

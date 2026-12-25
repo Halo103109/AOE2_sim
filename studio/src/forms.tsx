@@ -1,5 +1,5 @@
 import React,{ReactNode,useEffect,useState} from 'react'
-import { Plus, Minus, X, ChevronDown, Trash2, Shuffle, Dices, RotateCcw, Check, Swords, Hourglass, UsersRound, Settings2 } from 'lucide-react'
+import { Plus, Minus, X, ChevronDown, Trash2, Shuffle, Dices, RotateCcw, Check, Swords, Hourglass, UsersRound, Settings2, PackagePlus } from 'lucide-react'
 import {MapPreview} from './MapPreview'
 import {ages,tactics,formations,Mode,Seat,Setup,Catalog,colors,seat,preset} from './model'
 
@@ -100,7 +100,7 @@ export function FieldSettings({cfg,close,apply}:{cfg:Setup;close:()=>void;apply:
   </Modal>
 }
 const lands={open:'开阔陆地',coast:'海岸',islands:'群岛'}
-export function Lobby({cfg,catalog,change,start,ready}:{cfg:Setup;catalog:Catalog;change:(s:Setup)=>void;start:()=>void;ready:boolean}){
+export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog:Catalog;change:(s:Setup)=>void;start:()=>void;ready:boolean;manage:()=>void}){
   const strategies=options(catalog.strategies),difficulties=options(catalog.levels)
   const scripts={builtin:'内置 AI',...options(catalog.scripts)}
   const civs={'':'通用',...options(catalog.civs)}
@@ -113,7 +113,7 @@ export function Lobby({cfg,catalog,change,start,ready}:{cfg:Setup;catalog:Catalo
         <button className="outline" onClick={()=>change(preset('match'))}><RotateCcw/>恢复默认</button>
       </div>
       <div className="panel lobbyPanel">
-        <h2><UsersRound/>参战席位 <small>{cfg.seats.length} 席</small></h2>
+        <h2><UsersRound/>参战席位 <small>{cfg.seats.length} 席</small><button className="outline" onClick={manage}><PackagePlus/>外部 AI</button></h2>
         {cfg.seats.map((s,i)=>{
           function edit(p:Partial<Seat>){change(fieldSeat(cfg,i,p))}
           const per=catalog.scripts.find(a=>a.kind===s.ai)
@@ -140,7 +140,7 @@ export function Lobby({cfg,catalog,change,start,ready}:{cfg:Setup;catalog:Catalo
           </section>
         })}
         <button className="addSeat" disabled={cfg.seats.length>=32} onClick={add}><Plus/>添加席位</button>
-        <p className="hint">同队共享胜负，独立席位互为敌方。内置 AI 的难度只影响决策频率，实际表现取决于控制器。{catalog.scripts.length?'脚本仅列出已核验特色编号的文明。地图和资源标签用于兼容，脚本能力仍需实机验证。':'本次启动未挂载外部 PER 脚本。'}</p>
+        <p className="hint">同队共享胜负，独立席位互为敌方。内置 AI 的难度只影响决策频率，实际表现取决于控制器。{catalog.scripts.length?'脚本仅列出已核验特色编号的文明。地图和资源标签用于兼容，脚本能力仍需实机验证。':'可从「外部 AI」导入本机的 PER + XS 脚本。'}</p>
       </div>
     </div>
     <aside className="panel gameOptions">
