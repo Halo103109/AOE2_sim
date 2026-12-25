@@ -6,7 +6,7 @@ const load=async file=>{
   const out=await build({bundle:true,entryPoints:[file],format:'esm',write:false})
   return import('data:text/javascript;base64,'+Buffer.from(out.outputFiles[0].contents).toString('base64'))
 }
-const [a,art,m]=await Promise.all(['src/animals.ts','src/art/animals.ts','src/model.ts'].map(load))
+const [a,art,m,board]=await Promise.all(['src/animals.ts','src/art/animals.ts','src/model.ts','src/Board.tsx'].map(load))
 const beast=(more={})=>({id:'a1',species:'deer',behavior:'prey',act:'idle',pos:[5,5],hp:6,maxHp:6,food:150,...more})
 
 /** Every rectangle of one picture, with the marks around it. */
@@ -64,4 +64,16 @@ test('the option survives files, is off by default and must be a boolean',()=>{
   assert.ok(!('wildlife' in m.parseSetup(cfg,profiles)))
   assert.equal(m.parseSetup({...cfg,wildlife:true},profiles).wildlife,true)
   assert.throws(()=>m.parseSetup({...cfg,wildlife:1},profiles))
+})
+test('moving wildlife food sites keep the resting land cache, index shifts invalidate it',()=>{
+  const frame=(nodes,forest=[[1,1]])=>({tick:1,units:[],stats:[],nodes,forest})
+  const gold=(amount=500,x=20)=>({pos:[x,12],kind:'gold',amount})
+  const sheep=(x,amount=100)=>({pos:[x,8],kind:'food',amount,species:'sheep'})
+  const base=frame([sheep(5),gold(500)])
+  assert.equal(board.sameLand(base,frame([sheep(6.5),gold(400)])),true)
+  assert.equal(board.sameLand(base,frame([sheep(6.5,25),gold(400)])),true)
+  // Depleting an animal removes its node and shifts the gold node index, changing its visual seed.
+  assert.equal(board.sameLand(base,frame([gold(400)])),false)
+  assert.equal(board.sameLand(base,frame([sheep(5),gold(0)])),false)
+  assert.equal(board.sameLand(base,frame([sheep(5),gold(500)],[[1,1],[2,1]])),false)
 })

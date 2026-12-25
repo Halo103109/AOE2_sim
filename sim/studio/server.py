@@ -12,7 +12,7 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from ..converted import verified, wildlife_opening, TITLES, load_index, BOOK, WEAPONS
-from .archive import Store, encoded
+from .archive import Store, encoded, packed
 from .catalog import catalog, local_names
 from .imports import MAX_HEAD, MAX_UPLOAD, Conflict
 from .repertoire import deeds
@@ -55,12 +55,49 @@ async def page(req):
                         charset="utf-8", headers=HEADERS)
 
 
+def receipt(msg):
+    """Number of the painted picture, or None if this is another message."""
+    if msg.type != WSMsgType.TEXT or not msg.data.startswith('{"shown":') or len(msg.data) > 40:
+        return None
+    try:
+        data = json.loads(msg.data)
+    except ValueError:
+        return None
+    return data["shown"] if type(data["shown"]) is int and len(data) == 1 and data["shown"] >= 0 else None
+
+
 async def serve_channel(req, room):
     if room.attached:
         raise web.HTTPConflict(text="已有一个控制端")
     ws = web.WebSocketResponse(max_msg_size=1024**2, heartbeat=30, compress=False)
     room.attached = True
-    received = worker = None
+    received = worker = sending = None
+    # A page that sends receipts, {"shown": n}, is never more than ``room.window`` pictures behind.
+    # Another client gets one whenever the socket has taken the last.
+    pushed, shown = 0, None
+
+    async def incoming():
+        nonlocal shown
+        while True:
+            msg = await ws.receive()
+            seen = receipt(msg)
+            if seen is None:
+                return msg
+            shown = max(shown or 0, min(seen, pushed))
+
+    def listen():
+        room.waiting = False
+        task = asyncio.create_task(incoming())
+        # A running pulse stops after its current tick.
+        task.add_done_callback(lambda _: setattr(room, "waiting", True))
+        return task
+
+    def turn(wanted, number):
+        result = room.pulse(wanted=wanted)
+        return None if result is None else packed(dict(result, push=number)).decode()
+
+    def answer(payload):
+        return packed(room.command(payload)).decode()
 
     async def step(method, *args):
         nonlocal worker
@@ -79,16 +116,24 @@ async def serve_channel(req, room):
     try:
         await ws.prepare(req)
         await ws.send_str(encoded(room.message(meta=True)).decode())
-        received = asyncio.create_task(ws.receive())
+        received = listen()
         while not ws.closed:
             b = room.battle
             running = b and b.running
-            timeout = None if not running else .001 if not b.speed else min(.03, .5 / b.speed / b.world.hz)
+            timeout = (None if not running else 0 if not b.speed or room.clock.pending >= 1
+                       else min(.03, .5 / b.speed / b.world.hz))
             ready, _ = await asyncio.wait({received}, timeout=timeout)
             if not ready:
-                result = await step(room.pulse)
+                if sending is not None and sending.done():
+                    sending = sending.result()
+                wanted = sending is None and (shown is None or pushed - shown < room.window)
+                result = await step(turn, wanted, pushed + 1)
                 if result is not None:
-                    await ws.send_str(encoded(result).decode())
+                    if sending is not None:
+                        await sending       # the last picture of a run is always sent
+                    pushed += 1
+                    # The match goes on while a slow page takes this.
+                    sending = asyncio.create_task(ws.send_str(result))
                 continue
             msg = received.result()
             if msg.type != WSMsgType.TEXT:
@@ -96,7 +141,7 @@ async def serve_channel(req, room):
             payload = None
             try:
                 payload = json.loads(msg.data)
-                result = await step(room.command, payload)
+                result = await step(answer, payload)
             except (KeyError, ValueError, TypeError, ArithmeticError, OSError, RecursionError) as exc:
                 result = dict(type="error", message=str(exc)[:600] or "无效操作",
                               ack=payload.get("id") if isinstance(payload, dict) else None)
@@ -104,8 +149,10 @@ async def serve_channel(req, room):
                 LOG.exception("Studio command failed")
                 result = dict(type="error", message="指令失败，详情见本机服务日志",
                               ack=payload.get("id") if isinstance(payload, dict) else None)
-            await ws.send_str(encoded(result).decode())
-            received = asyncio.create_task(ws.receive())
+            if sending is not None:
+                sending = await sending
+            await ws.send_str(result if isinstance(result, str) else encoded(result).decode())
+            received = listen()
     except (ConnectionResetError, BrokenPipeError):
         # A closing browser can disappear between frame generation and the socket write.
         pass
@@ -116,9 +163,10 @@ async def serve_channel(req, room):
             worker.add_done_callback(release)
         else:
             release()
-        if received is not None:
-            received.cancel()
-            await asyncio.gather(received, return_exceptions=True)
+        tasks = [task for task in (received, sending) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     return ws
 
 

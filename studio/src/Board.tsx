@@ -18,6 +18,7 @@ type Props = {
   undo?:()=>void; redo?:()=>void; error:(msg:string)=>void; resetId:string
   label:string; status:string; inEditor:boolean; follow:boolean; names?:Record<string,string>
   seen?:Map<string,Seen>; reel?:Reel|null; clock:()=>number|null
+  calm?:boolean // one paint per picture, nothing in between
   exact:boolean // recorded frames: show stored positions, never a path between samples
 }
 type Drag = {origin:Point; start:Point; end:Point; keys:string[]; mode:'move'|'pan'|'box'|'stamp'|'paint'; path:Point[]}
@@ -85,6 +86,20 @@ function drawMark(ctx:CanvasRenderingContext2D,m:Mark,at:(p:Point)=>Point,t:numb
     ctx.restore()
   }
 }
+/** The same ground, trees and non-animal mines. Amounts only matter once a mine is empty. */
+export function sameLand(a:Frame,b:Frame){
+  if(a===b)return true
+  const p=a.forest||[],q=b.forest||[]
+  if(p.length!==q.length||!p.every((v,i)=>v[0]===q[i][0]&&v[1]===q[i][1]))return false
+  let i=0,j=0
+  for(;;i++,j++){
+    while(i<a.nodes.length&&(!a.nodes[i].amount||a.nodes[i].species))i++
+    while(j<b.nodes.length&&(!b.nodes[j].amount||b.nodes[j].species))j++
+    if(i===a.nodes.length||j===b.nodes.length)return i===a.nodes.length&&j===b.nodes.length
+    const v=a.nodes[i],w=b.nodes[j]
+    if(i!==j||v.kind!==w.kind||v.pos[0]!==w.pos[0]||v.pos[1]!==w.pos[1])return false
+  }
+}
 function preview(props:Props,p:Point|null,d:Drag|null){
   let pieces:Piece[]=[],keys:string[]=[]
   if(d?.mode==='move'){
@@ -127,21 +142,28 @@ export function Board(props:Props){
   const redraw=useRef(()=>{})
   const cols=props.rows[0].length, rows=props.rows.length
   const tile=Math.min(40,Math.floor(4096/Math.max(cols,rows)))
+  // By content: a reconnect brings equal rows in a new list, and this takes seconds on a slow machine.
+  const ground=props.rows.join('\n')
   const map=useMemo(()=>{
     const bitmap=document.createElement('canvas')
     bitmap.width=tile*cols;bitmap.height=tile*rows
     drawTerrain(bitmap.getContext('2d')!,props.rows,tile,props.seed)
     return bitmap
-  },[tile,cols,rows,props.rows,props.seed])
+  },[tile,cols,rows,ground,props.seed])
   const hide=useMemo(()=>document.createElement('canvas'),[])
-  const last=useRef<{data:Frame;from:Map<string,Fighter>;tick:number;since:number;beasts:Beast[]}>({data:props.frame,from:new Map(),tick:props.frame.tick,since:0,beasts:[]})
+  const land=useRef<{key:string;map:unknown;frame:Frame|null;picture:HTMLCanvasElement|null}>({key:'',map:null,frame:null,picture:null})
+  const last=useRef<{data:Frame;from:Map<string,Fighter>;tick:number;since:number;span:number;beasts:Beast[]}>({data:props.frame,from:new Map(),tick:props.frame.tick,since:0,span:0,beasts:[]})
   const facing=useRef(new Map<string,boolean>())
   useLayoutEffect(()=>{
     if(last.current.data!==props.frame){
       const old=last.current.data
       const next=props.playing&&props.frame.tick>old.tick
+      const now=performance.now()
+      // Move for as long as the next picture will take: the nominal time, or the last gap if that was longer.
+      const nominal=props.speed?(props.frame.tick-old.tick)*1000/props.hz/props.speed:0
+      const gap=last.current.from.size?Math.min(500,now-last.current.since):0
       last.current={data:props.frame,from:next?new Map(old.units.map(u=>[uid(u),u])):new Map(),
-        tick:next?old.tick:props.frame.tick,since:performance.now(),beasts:next&&old.wildlife||[]}
+        tick:next?old.tick:props.frame.tick,since:now,span:next&&!props.calm?Math.max(nominal,gap):0,beasts:next&&old.wildlife||[]}
     }
   },[props.frame,props.playing])
   function fit(){
@@ -191,27 +213,48 @@ export function Board(props:Props){
       pan.current=[px,py]
       const cam=camera.current={t,x:(w-cols*t)/2+px,y:(h-rows*t)/2+py,w,h}
       const at=(p:Point)=>project(p,cam)
-      ctx.save()
-      ctx.shadowColor='#020608cc';ctx.shadowBlur=22;ctx.fillStyle='#415335'
-      ctx.fillRect(cam.x,cam.y,t*cols,t*rows)
-      ctx.restore()
+      const frame=props.frame
+      function still(ctx:CanvasRenderingContext2D){
+        ctx.save()
+        ctx.shadowColor='#020608cc';ctx.shadowBlur=22;ctx.fillStyle='#415335'
+        ctx.fillRect(cam.x,cam.y,t*cols,t*rows)
+        ctx.restore()
+        ctx.save()
+        ctx.beginPath();ctx.rect(cam.x,cam.y,t*cols,t*rows);ctx.clip()
+        ctx.imageSmoothingEnabled=t<tile
+        ctx.drawImage(map,cam.x,cam.y,t*cols,t*rows)
+        if(grid){
+          ctx.beginPath();ctx.lineWidth=.75;ctx.strokeStyle='#1c281c50'
+          for(let i=1;i<cols;i++){ctx.moveTo(cam.x+i*t,cam.y);ctx.lineTo(cam.x+i*t,cam.y+t*rows)}
+          for(let i=1;i<rows;i++){ctx.moveTo(cam.x,cam.y+i*t);ctx.lineTo(cam.x+t*cols,cam.y+i*t)}
+          ctx.stroke()
+        }
+        for(const [i,p] of (frame.forest||[]).entries()){
+          drawResource(ctx,'wood',...at([p[0]+.5,p[1]+.5]),t*1.4,i+props.seed)
+        }
+        for(const [i,n] of frame.nodes.entries())if(n.amount&&!n.species){
+          const [x,y]=at(n.pos);drawResource(ctx,n.kind,x,y,t*1.5,i+props.seed)
+        }
+        ctx.restore()
+      }
+      // Ground, trees and mines stay the same over many paints. Keep them once the camera rests.
+      const layer=land.current,key=[canvas.width,canvas.height,dpi,cam.x,cam.y,t,grid,props.seed].join()
+      if(layer.key!==key||layer.map!==map||!layer.frame||!sameLand(layer.frame,frame)){
+        Object.assign(layer,{key,map,frame});if(layer.picture)layer.picture.width=0
+        still(ctx)
+      }else{
+        layer.frame=frame
+        const copy=layer.picture??=document.createElement('canvas')
+        if(copy.width!==canvas.width||copy.height!==canvas.height){
+          copy.width=canvas.width;copy.height=canvas.height
+          const c=copy.getContext('2d')!
+          c.setTransform(dpi,0,0,dpi,0,0);still(c)
+        }
+        ctx.setTransform(1,0,0,1,0,0);ctx.drawImage(copy,0,0);ctx.setTransform(dpi,0,0,dpi,0,0)
+      }
       ctx.save()
       ctx.beginPath();ctx.rect(cam.x,cam.y,t*cols,t*rows);ctx.clip()
       ctx.imageSmoothingEnabled=t<tile
-      ctx.drawImage(map,cam.x,cam.y,t*cols,t*rows)
-      if(grid){
-        ctx.beginPath();ctx.lineWidth=.75;ctx.strokeStyle='#1c281c50'
-        for(let i=1;i<cols;i++){ctx.moveTo(cam.x+i*t,cam.y);ctx.lineTo(cam.x+i*t,cam.y+t*rows)}
-        for(let i=1;i<rows;i++){ctx.moveTo(cam.x,cam.y+i*t);ctx.lineTo(cam.x+t*cols,cam.y+i*t)}
-        ctx.stroke()
-      }
-      const frame=props.frame
-      for(const [i,p] of (frame.forest||[]).entries()){
-        drawResource(ctx,'wood',...at([p[0]+.5,p[1]+.5]),t*1.4,i+props.seed)
-      }
-      for(const [i,n] of frame.nodes.entries())if(n.amount&&!n.species){
-        const [x,y]=at(n.pos);drawResource(ctx,n.kind,x,y,t*1.5,i+props.seed)
-      }
       if(props.fog){
         hide.width=canvas.width; hide.height=canvas.height
         const fog=hide.getContext('2d')!
@@ -222,7 +265,7 @@ export function Board(props:Props){
         }
         ctx.drawImage(hide,0,0,w,h)
       }
-      const now=performance.now(), anim=props.playing&&!props.exact?clamp((now-last.current.since)*props.hz*(props.speed||64)/1000,0,1):1
+      const now=performance.now(), anim=props.playing&&!props.exact?last.current.span?clamp((now-last.current.since)/last.current.span,0,1):1:1
       // Poses follow match time: between two live frames, or the playback position after the shown tick.
       // Every still picture is drawn at its own tick, however it was reached.
       const ticks=!props.playing?frame.tick:!props.exact?last.current.tick+(frame.tick-last.current.tick)*anim
@@ -355,7 +398,8 @@ export function Board(props:Props){
         ctx.globalAlpha=1
       }
       ctx.restore();ctx.strokeStyle='#cab89562';ctx.lineWidth=1;ctx.strokeRect(cam.x,cam.y,t*cols,t*rows)
-      if(props.playing)next=requestAnimationFrame(paint)
+      // A live picture that has arrived at its tick stays as it is until the next one.
+      if(props.playing&&(props.exact||anim<1))next=requestAnimationFrame(paint)
     }
     redraw.current=paint;paint()
     return ()=>{cancelAnimationFrame(next)}

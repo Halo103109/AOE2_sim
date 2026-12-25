@@ -22,6 +22,10 @@ class Pacer:
         self.pending = max(0., self.pending - ticks)
         return ticks
 
+    def defer(self, ticks):
+        """Due ticks that a stopped batch did not run stay due, within the same limit."""
+        self.pending = min(8., self.pending + ticks)
+
     def measure(self, now, delta, hz):
         self.advanced += delta / hz
         if now - self.start >= 1.:
