@@ -35,7 +35,8 @@ export type Fighter = {
   carrying?:number; cargo?:string
   // What really happened in the last tick. Own units only, missing in older recordings.
   // act: deed or reason for none. face: 0..7 clockwise from east. on: kind it refers to.
-  act?:string; face?:number; on?:string; struck?:number; aimIn?:number
+  // why: what stops a waiting gatherer (site, depot, no_depot).
+  act?:string; face?:number; on?:string; struck?:number; aimIn?:number; why?:string
 }
 export type Stats = {
   owner: string; team: number | null; forces: number; workers: number; fallen: number; fleet: number

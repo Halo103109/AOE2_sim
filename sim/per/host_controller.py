@@ -83,6 +83,7 @@ class HostController:
         self.machine = Machine(self.script, seat=self.seat.ids[self.seat.owner], seed=self.seed,
                                budget=self.budget, trace=self.trace)
         self._profile, self.last_view = None, None
+        self.support.attempts = None
         self._pending = None
         self.approximation_counts, self.first_approximation = {}, {}
         self.fired = self.blocked = self.orders = ()
@@ -171,6 +172,7 @@ class HostController:
         service = Services(scan, self)
         result = self.machine.scan(view.tick * 1000 // view.hz, service, detail=self.detail)
         self._profile, self.last_view = scan.profile, view
+        scan.frame.commit(self.support)
         self.steps, self.xs_calls = result.steps, result.xs_calls
         self.batched = result.batched
         self.approximation_counts = dict(result.approximation_counts)

@@ -94,6 +94,8 @@ export function describe(u:Fighter,seen:Seen|undefined,types:Map<string,Soldier>
   const order=u.order&&u.order!=='idle'?orders[u.order]||u.order:''
   return {activity:doing(u,seen,order),target,cargo,order}
 }
+const stops:Record<string,string>={site:'等待（无路可达资源点）',depot:'等待（载货，无路可达存放点）',
+  no_depot:'等待（载货，没有可用存放点）'}
 function doing(u:Fighter,seen:Seen|undefined,order:string){
   if(u.act===undefined){
     if(u.maxHp===undefined)return seen?.moving?'移动（按可见位移）':'未知（视野受限）'
@@ -111,7 +113,7 @@ function doing(u:Fighter,seen:Seen|undefined,order:string){
     case 'renewing':return '等待补种'
     case 'produce':return '生产或研究'
     case 'idle':return u.size?'空闲':u.order==='guard'?'驻守待命':'闲置'
-    case 'wait':return order?'等待（'+order+'尚未进行）':'等待'
+    case 'wait':return stops[u.why||'']||(order?'等待（'+order+'尚未进行）':'等待')
   }
   if(u.order==='gather')return '前往采集'
   if(u.order==='finish')return '前往建造'

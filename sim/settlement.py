@@ -7,6 +7,7 @@ from .harvest import Harvest
 from .map import Grid, CARDINAL
 from .model import Order
 from .progression import plan_step, progression_enabled
+from .reach import Reach, settings as access_settings
 from .rules import RESOURCES, integer, prerequisites, producers as production_sites
 
 try:
@@ -91,6 +92,8 @@ def _gather_capacity(spec, unit_spec, role, kind, medium, *, civ="", techs=()):
 class Governor:
     # Loaded workers this policy took off a stalled trip to reopen a drop-off.
     carriers = frozenset()
+    # Memory of sites that workers could not walk to. None until the first observation.
+    attempts = gather_access = None
 
     def __init__(self, terrain, rules, book, name, home, opponents, cap, facing=1):
         self.facing = facing
@@ -111,6 +114,7 @@ class Governor:
             raise ValueError("expected boolean siege_reserve")
         self.siege_site_extra = integer(economy.get("siege_site_extra", 0))
         self.site_fallback = _site_fallback(economy, rules)
+        self.gather_access = access_settings(economy)
         terrain_kind = book.get("terrain_kind")
         if terrain_kind is not None and (
             type(terrain_kind) is not str or terrain_kind not in ("open", "coast", "islands")
@@ -143,7 +147,9 @@ class Governor:
                 key: tick for key, tick in self.placements.get(view.owner, {}).items()
                 if key not in installed and 0 <= view.tick - tick < self.retry_s * view.hz
             }
-        orders = Decisions(self, view).orders()
+        decisions = Decisions(self, view)
+        orders = decisions.orders()
+        decisions.commit(self)
         if self.retry_s:
             for order in orders:
                 if order.verb == "build":
@@ -253,8 +259,33 @@ class Decisions:
             for u in self.by_type[self.book["worker"]]
             if not u.inside and u.order.verb not in ("finish", "board")
         ]
+        self.reach = Reach(gov, view, self.types, self.fields) if gov.gather_access else None
+        if self.reach:
+            self.reach.note([(u, self.known[u.order.target]) for u in view.own
+                             if not u.inside and u.order.verb == "gather"
+                             and u.order.target in self.known and not (u.cargo and self.halted(u))])
+        self._worksites = {}
         self.siege = self.siege_project() if gov.siege_reserve else None
         self.site_failed = False
+
+    def commit(self, gov):
+        """Keep what this observation taught about access. Budgets work on a copied policy."""
+        if self.reach:
+            gov.attempts = self.reach.memory
+
+    def shares(self):
+        """Relative labor weights of this plan. A resource without one gets no worker."""
+        return dict(zip(RESOURCES, self.book["labor"][self.age]))
+
+    def worksites(self, kind):
+        """Land sites of a resource that at least one worker can walk to, nearest home first."""
+        nodes = self.nodes["land", kind]
+        if not self.reach or not nodes or not self.workers:
+            return nodes
+        if kind not in self._worksites:
+            self._worksites[kind] = [n for n in nodes
+                                     if any(not self.reach.reason(u, n) for u in self.workers)]
+        return self._worksites[kind]
 
     def siege_project(self):
         """Use only observed production sites. Never invent units outside the plan."""
@@ -327,7 +358,7 @@ class Decisions:
         ):
             return None
         capacity = Counter(
-            {kind: sum(self.slots[n[0]] for n in self.nodes["land", kind]) for kind in RESOURCES}
+            {kind: sum(self.slots[n[0]] for n in self.worksites(kind)) for kind in RESOURCES}
         )
         pending = sum(not u.finished for u in self.by_type[field])
         count = sum(u.id not in self.sent for u in self.workers) + pending
@@ -631,7 +662,7 @@ class Decisions:
         for s in specs:
             if not self.affordable(s):
                 continue
-            nodes = [n for kind in s.accepts if kind in loads for n in self.nodes["land", kind]
+            nodes = [n for kind in s.accepts if kind in loads for n in self.worksites(kind)
                      if not self._unsafe_node(n[2])]
             patch = min(nodes, default=None, key=lambda n: (
                 n[0] not in self.claims, n[0] in self.fields, dist(n[2], gov.home)))
@@ -674,7 +705,7 @@ class Decisions:
         if rescue:
             wood = self.types[rescue].cost[1]
             arriving = sum(u.cargo for u in self.workers if u.cargo_kind == "wood")
-            if self.budget[1] + arriving >= wood or self.nodes["land", "wood"]:
+            if self.budget[1] + arriving >= wood or self.worksites("wood"):
                 self.wood_floor = wood
         available = [
             u
@@ -735,7 +766,7 @@ class Decisions:
                 continue
             depots = self.by_type[depot]
             uncovered = [
-                node for node in self.nodes["land", kind]
+                node for node in self.worksites(kind)
                 if node[0] not in self.fields
                 and node[3] > 0
                 and not self._unsafe_node(node[2])
@@ -801,7 +832,7 @@ class Decisions:
                     continue
             if name in self.book["depots"].values() and desired == home:
                 for kind in s.accepts:
-                    sites = [n for n in self.nodes["land", kind] if n[0] not in self.fields]
+                    sites = [n for n in self.worksites(kind) if n[0] not in self.fields]
                     if sites:
                         desired = sites[0][2]
                         break
@@ -840,11 +871,17 @@ class Decisions:
                 free[target] = 0  # A new owner can take over on the next observation.
         held = Counter()
         candidates = []
+        lost = {}  # worker -> site it cannot walk to
         for u in workers:
             if u.id in self.sent or u.inside or u.order.verb in ("finish", "board", "drop"):
                 continue
             target = u.order.target
             current = self.known.get(target) if u.order.verb == "gather" else None
+            if current and self.reach and self.stuck(u, current):
+                if self.reach.may_leave(u):
+                    lost[u.id] = current
+                    candidates.append((u, None))
+                continue  # Otherwise it was moved a moment ago. Let that settle first.
             if current and (u.cargo or (target in self.fields and target in free)):
                 if target in free:
                     held[current[1]] += 1
@@ -852,7 +889,30 @@ class Decisions:
                 continue
             candidates.append((u, current))
 
-        capacity = Counter({k: sum(free[n[0]] for n in nodes) for k, nodes in sites.items()})
+        if self.reach:
+            # Slots nobody can walk to are no capacity, and workers without any site no labor.
+            crew, candidates = candidates, []
+            opened, groups = {kind: set() for kind in RESOURCES}, {}
+            for u, current in crew:
+                key = ("lost", u.id) if u.id in lost else self.reach.group(u)
+                if key not in groups:
+                    groups[key] = False
+                    for kind, nodes in sites.items():
+                        found = [n[0] for n in nodes if free[n[0]] and self.suits(u, n, lost)]
+                        opened[kind].update(found)
+                        groups[key] |= bool(found)
+                mine = groups[key]
+                if mine or u.id not in lost and u.order.verb == "gather":
+                    candidates.append((u, current))
+                else:
+                    if u.id not in lost and (why := next(
+                            (why for nodes in sites.values() for n in nodes
+                             if free[n[0]] and (why := self.reach.reason(u, n))), "")):
+                        self.reach.wait(u, why)     # sites are open, but none to this worker
+                    self.rest(u, medium, lost)
+            capacity = Counter({k: sum(free[t] for t in found) for k, found in opened.items()})
+        else:
+            capacity = Counter({k: sum(free[n[0]] for n in nodes) for k, nodes in sites.items()})
         if medium == "water":
             quota = Counter(food=min(len(candidates), capacity["food"]))
         else:
@@ -867,24 +927,74 @@ class Decisions:
             else:
                 idle.append(u)
         for u in idle:
-            kind = max(RESOURCES, key=lambda k: quota[k])
-            if not quota[kind]:
-                if u.order.verb == "gather":
-                    self.send(u, "idle")
-                elif u.id in self.gov.carriers and any(
-                    d.finished and self.types[d.kind].medium == medium
-                    and u.cargo_kind in self.types[d.kind].accepts for d in self.view.own
-                ):
-                    # No site is left to send it back to, so return its kept load directly.
-                    self.send(u, "drop")
+            if self.reach:
+                node = self.accessible(u, sites, free, quota, lost)
+            else:
+                kind = max(RESOURCES, key=lambda k: quota[k])
+                node = min(
+                    (n for n in sites[kind] if free[n[0]]),
+                    key=lambda n: (n[0] not in self.fields, round(dist(u.pos, n[2]), 6)),
+                ) if quota[kind] else None
+            if not node:
+                self.rest(u, medium, lost)
                 continue
-            node = min(
-                (n for n in sites[kind] if free[n[0]]),
-                key=lambda n: (n[0] not in self.fields, round(dist(u.pos, n[2]), 6)),
-            )
-            self.send(u, "gather", node[0])
+            if self.send(u, "gather", node[0]) and u.id in lost:
+                self.reach.leave(u, self.reach.reason(u, lost[u.id]))
             free[node[0]] -= 1
-            quota[kind] -= 1
+            quota[node[1]] = max(0, quota[node[1]] - 1)
+
+    def rest(self, u, medium, lost):
+        """No site is left for this worker."""
+        if u.id in lost:
+            # Keep the order: the engine goes on by itself as soon as a way opens.
+            self.reach.wait(u, self.reach.reason(u, lost[u.id]))
+        elif u.order.verb == "gather":
+            self.send(u, "idle")
+        elif u.id in self.gov.carriers and any(
+            d.finished and self.types[d.kind].medium == medium
+            and u.cargo_kind in self.types[d.kind].accepts for d in self.view.own
+        ):
+            # No site is left to send it back to, so return its kept load directly.
+            self.send(u, "drop")
+
+    def stuck(self, u, node):
+        """Whether to take a worker off a site it cannot walk to. Never from a delivery."""
+        return bool(self.reach.reason(u, node)) and not (u.cargo and self.halted(u))
+
+    def suits(self, u, node, lost):
+        """A site this worker can walk to, without giving up a load it has already taken."""
+        if self.reach.reason(u, node):
+            return False
+        # With another resource it delivers first, which needs a drop-off within its reach.
+        return (u.id not in lost or not u.cargo or node[1] == u.cargo_kind
+                or self.reach.unloading(u, self.view.own))
+
+    def accessible(self, u, sites, free, quota, lost):
+        """Nearest site as usual, but only among those this worker can walk to."""
+        def nearest(kind):
+            return min(
+                (n for n in sites[kind] if free[n[0]] and self.suits(u, n, lost)),
+                key=lambda n: (n[0] not in self.fields, self.reach.rank(u, n),
+                               round(dist(u.pos, n[2]), 6)),
+                default=None)
+
+        planned = sorted((k for k in RESOURCES if quota[k]), key=lambda k: -quota[k])
+        if u.id in lost and u.cargo:
+            planned = [u.cargo_kind, *(k for k in planned if k != u.cargo_kind)]
+        for kind in planned:
+            if node := nearest(kind):
+                return node
+        if not planned and u.id not in lost:
+            return None
+        # Its share of the plan lies out of reach. Work on something the plan also wants,
+        # and stay there: the place cannot change with every step of the way.
+        shares = self.shares()
+        wanted = sorted((k for k in RESOURCES if shares.get(k)), key=lambda k: -shares[k])
+        current = self.known.get(u.order.target) if u.order.verb == "gather" else None
+        if (current and current[1] in wanted and free.get(current[0], 0)
+                and self.suits(u, current, lost)):
+            return current
+        return next((node for k in wanted if (node := nearest(k))), None)
 
     def gather(self):
         self.assign_sites(self.workers, "land")

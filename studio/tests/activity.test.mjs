@@ -70,6 +70,10 @@ test('one gather order reads as four different activities',()=>{
     say({act:'return',carrying:10,cargo:'wood'}).activity,say({act:'wait'}).activity],
     ['前往采集','砍伐木材','携货返回','等待（采集尚未进行）'])
   assert.deepEqual([say({act:'chop',on:'wood'}).target,say({act:'return',carrying:10,cargo:'wood'}).cargo],['木材','木材 10'])
+  // A held-up gatherer says what stops it. An unknown cause falls back to the plain text.
+  assert.deepEqual(['site','depot','no_depot'].map(why=>say({act:'wait',why}).activity),
+    ['等待（无路可达资源点）','等待（载货，无路可达存放点）','等待（载货，没有可用存放点）'])
+  assert.equal(say({act:'wait',why:'later'}).activity,say({act:'wait'}).activity)
   assert.equal(a.describe(own({act:'build',on:'house',order:'finish'}),undefined,types).target,'民居')
   assert.equal(a.describe(own({act:'idle'}),undefined,types).activity,'闲置')
 })
