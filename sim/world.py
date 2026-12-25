@@ -21,6 +21,15 @@ from .rules import Rules, RESOURCES, digest, integer, number
 from .systems import Systems
 from .passage import Passage
 
+try:
+    from .native.command import current as command_engine
+except ModuleNotFoundError as exc:
+    if exc.name not in (__package__ + ".native", __package__ + ".native.command"):
+        raise
+
+    def command_engine():
+        return None
+
 
 class World:
     def __init__(self, grid: Grid, slots, *, seed=0, rules=None, hz=4,
@@ -490,6 +499,11 @@ class World:
         Seats settle by id, or by this tick's arrangement when order origins are
         set. Receipts always return by seat id, then in each seat's tuple order.
         """
+        engine = command_engine()
+        return self._issue(intents) if engine is None else engine.issue(self, intents)
+
+    def _issue(self, intents):
+        """The Python reference behind ``issue``. Optional executors must match it exactly."""
         if self.outcome is not None:
             raise ValueError("closed world")
         self._refresh()

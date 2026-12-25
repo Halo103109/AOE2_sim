@@ -2,6 +2,8 @@
 
 [实现](__init__.py) · [测试](../tests/test_native_binding.py) · [模拟器](../README.md)
 
+命令校验、排序、资源预约和回执由单独启用的 [Rust 命令执行](command.md) 处理，本页的 `use_native` 不会打开它。
+
 Python 3.11 标准库通过 `ctypes` 访问可选的 [C ABI v1](abi.md)。默认走 Python。在 `use_native` 作用域中，`World` 打包可见性查询，`Grid` 处理寻路和长距离直线检查，`combat` 处理同拍移动与软碰撞。短距离直线检查留在 Python。控制器、订单、资源、伤害和结算在两种运行方式中相同。
 
 ## 加载策略与上下文边界
