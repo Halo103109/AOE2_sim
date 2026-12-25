@@ -1,8 +1,11 @@
 """Separate animals in the Studio: choice, preview, seat frames, replay files and branches. Public data only."""
+import asyncio
 from copy import deepcopy
 import json
 from io import BytesIO
 from math import dist
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from sim import converted, wildlife
@@ -13,7 +16,8 @@ from sim.studio.branch import bindings, freeze, restore
 from sim.studio.scenes import build
 from sim.tests import studio_standin as standin
 from sim.tests.test_studio_branch import MATCH, Case, signature
-from sim.tests.test_studio_parity import EXTRA
+from sim.tests.test_studio_parity import EXTRA, compare_service, server
+from sim.tests.test_studio_standin import MECHANICS, MODULE, batch
 
 WILD = dict(MATCH, wildlife=True)
 BEHAVIORS = {"herd", "prey", "defensive", "predator"}
@@ -141,3 +145,42 @@ class Branches(Case):
             battle.advance(24)
             self.assertFalse(battle.error)
         self.assertEqual(signature(copy), signature(original))
+
+
+@unittest.skipUnless(EXTRA, "Studio requires aiohttp")
+class Service(unittest.IsolatedAsyncioTestCase):
+    async def test_served_match_equals_the_headless_batch_and_seat_views_hide_animals(self):
+        from aiohttp import ClientSession
+        rows, forms = {}, []
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            standin.write(folder)
+            jobs = []
+            for reverse in (False, True):
+                form = dict(mode="match", seed=41, reverse=reverse, terrain="open", limit_s=20, spacing=40, cap=80,
+                            wildlife=True, seats=[dict(team=None, strategy="rush"), dict(team=None, strategy="boom")])
+                job = dict(id=f"wild-{int(reverse)}", mode="match", seed=41, reverse=reverse,
+                           book=wildlife.opening(standin.BOOK),
+                           config=dict(strategies=["rush", "boom"], terrain="open", limit_s=20, spacing=40, cap=80,
+                                       hz=2, interval=3))
+                forms.append((form, job))
+                jobs.append(job)
+            done = await asyncio.to_thread(batch, folder, jobs)
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout[-1000:])
+            rows = {r["id"]: r for r in json.loads(done.stdout)["rows"]}
+            async with server(folder, folder, module=MODULE) as url, ClientSession() as http, asyncio.timeout(90):
+                async with http.get(url + "/api/catalog") as r:
+                    catalog = await r.json()
+                self.assertEqual(catalog["match"]["wildlife"]["provenance"]["kind"], "illustrative")
+                self.assertNotIn("wildlife", catalog["arena"])
+                async with http.post(url + "/api/preview", json=forms[0][0], headers={"Origin": url}) as r:
+                    self.assertEqual({row[1] for row in (await r.json())["wildlife"]}, BEHAVIORS)
+                await compare_service(self, http, url, forms, rows, rules=standin.RULES.fingerprint, mechanics=MECHANICS)
+                async with http.ws_connect(url + "/control", origin=url) as ws:
+                    await ws.receive_json()
+                    await ws.send_json(dict(id=1, op="load", config=forms[0][0]))
+                    full = (await ws.receive_json())["frame"]["wildlife"]
+                    await ws.send_json(dict(id=2, op="view", seat=1))
+                    seat = (await ws.receive_json())["frame"]["wildlife"]
+                    self.assertTrue(0 < len(seat) < len(full))
+                    self.assertNotIn("predator", {a["behavior"] for a in seat})
