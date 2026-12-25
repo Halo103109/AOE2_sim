@@ -15,6 +15,7 @@ from ..converted import verified, TITLES, load_index, BOOK, WEAPONS
 from .archive import Store, encoded, packed
 from .catalog import catalog, local_names
 from .imports import MAX_HEAD, MAX_UPLOAD, Conflict
+from .repertoire import deeds
 from .room import Room
 from .scenes import DIFFICULTIES, build
 from .weapons import describe
@@ -178,14 +179,16 @@ def metadata_for(mode, pair, scripts):
     verified(mode, rules, pair.options)
     info = catalog(rules, pair.options if mode == "match" else None)
     local_names(info, load_index(pair))
-    weapons, combat = describe(rules, pair.options.get("systems") if mode == "match" else pair.options)
+    systems = pair.options.get("systems") if mode == "match" else pair.options
+    weapons, combat = describe(rules, systems)
+    acts = deeds(rules, systems)
     for row in info["units"]:
         spec = rules.types[row["kind"]]
         row.update(weapons[row["kind"]])
         row.update(radius=spec.radius, dimensions=list(spec.dimensions) if spec.footprint else [0, 0],
                    accuracy=spec.accuracy, reload=spec.reload, windup=spec.windup,
                    projectile=spec.projectile, seconds=spec.seconds,
-                   capacity=spec.capacity if spec.gathers else None)
+                   capacity=spec.capacity if spec.gathers else None, deeds=list(acts.get(row["kind"], ())))
     info.update(combat=combat, label=rules.label, rules=rules.fingerprint,
                 mechanics=BOOK if mode == "match" else WEAPONS,
                 provenance=TITLES[rules.fingerprint],

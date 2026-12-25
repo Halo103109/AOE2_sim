@@ -1,6 +1,8 @@
 import {useEffect,useRef,useState} from 'react'
 import {Catalog, Frame, Live, Replay} from './model'
 import {remember} from './playback'
+import {blank,extend,trim} from './reel'
+import type {Reel} from './reel'
 
 type Request = {resolve:(data:Live|null)=>void;reject:(err:Error)=>void;timeout:number}
 async function request<T>(path:string):Promise<T>{
@@ -31,7 +33,8 @@ export function useStudio(alert:(msg:string)=>void){
   const [catalog,setCatalog]=useState<{match:Catalog;arena:Catalog}>()
   const [live,setLive]=useState<Live|null>(null), [ready,setReady]=useState(false)
   const reload=()=>request<{match:Catalog;arena:Catalog}>('/api/catalog').then(setCatalog)
-  const history=useRef<Frame[]>([]),ws=useRef<WebSocket>(), state=useRef<Live|null>(null)
+  const history=useRef<Frame[]>([]),reel=useRef<Reel>(blank()),ws=useRef<WebSocket>(), state=useRef<Live|null>(null)
+  const limit=useRef(0)
   const tasks=useRef(new Map<number,Request>()), seq=useRef(0)
   useEffect(()=>{
     let closed=false, retry=0, failed=0
@@ -51,12 +54,17 @@ export function useStudio(alert:(msg:string)=>void){
         failed=0;setReady(true)
         if(msg.push)receipt(socket,msg.push)
         if(msg.type==='ready'){
-          history.current=[];setLive(null);state.current=null;pending?.resolve(null)
+          history.current=[];reel.current=blank();setLive(null);state.current=null;pending?.resolve(null)
         }else if(msg.type==='state'){
           const old=state.current
           const next:Live={...old,...msg,meta:msg.meta||old?.meta}
           if(!next.meta)return
-          history.current=remember(history.current,old,next)
+          const kept=remember(history.current,old,next)
+          // The deeds share the fate of the pictures: another run or view starts both anew.
+          if(kept!==history.current)reel.current=blank()
+          history.current=kept
+          if(next.actions)extend(reel.current,next.actions)
+          if(reel.current.size>(limit.current||4000)){trim(reel.current,kept[0].tick);limit.current=Math.max(4000,reel.current.size*1.5)}
           state.current=next;setLive(next);pending?.resolve(next)
         }
       }
@@ -82,7 +90,7 @@ export function useStudio(alert:(msg:string)=>void){
       socket.send(JSON.stringify({id,op,...data}))
     })
   }
-  return {live,latest:state,ready,catalog,history,send,reload}
+  return {live,latest:state,ready,catalog,history,reel,send,reload}
 }
 
 export function saveFile(value:unknown, filename:string){

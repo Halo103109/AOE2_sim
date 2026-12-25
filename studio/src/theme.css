@@ -353,3 +353,11 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
   button.unitTile{min-height:64px;gap:0;padding-bottom:2px}
   .lobby{padding-top:12px}
 }
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:10px;margin-top:12px}
+.gallery section{border:1px solid #334652;background:#1b2b36;padding:8px 10px;overflow-x:auto}
+.gallery header{display:flex;justify-content:space-between;gap:8px;font-size:13px}
+.gallery small{color:#93a4ad}
+.poses{width:max-content}
+.poses canvas{display:block}
+.poses div{display:flex}
+.poses span{flex:none;text-align:center;font-size:11px;color:#c3cdd2}

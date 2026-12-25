@@ -18,7 +18,7 @@ from sim.tests.studio_activity import scene
 from sim.tests.test_studio_branch import ARENA, MATCH
 from sim.tests.test_studio_inspection import frozen
 
-KEYS = {"act", "face", "on", "struck", "aimIn"}
+KEYS = {"act", "face", "on", "struck", "aimIn", "why"}
 E, SE, S, SW, W, NW, N, NE = range(8)
 
 
@@ -289,7 +289,9 @@ class Unchanged(Case):
                 self.assertEqual(battle.world.counts, plain.world.counts)
 
                 def old(frame):
-                    return dict(frame, units=[{k: v for k, v in u.items() if k not in KEYS} for u in frame["units"]])
+                    out = dict(frame, units=[{k: v for k, v in u.items() if k not in KEYS} for u in frame["units"]])
+                    out.pop("fallen", None)      # display only, too: the last pictures of the dead
+                    return out
                 self.assertEqual(old(battle.snapshot()), old(plain.snapshot()))
                 self.assertTrue(battle.tracks)
 
