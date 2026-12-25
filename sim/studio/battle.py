@@ -9,7 +9,7 @@ from ..converted import TITLES, BOOK, WEAPONS
 from ..economy import audit
 from ..projectiles import Flight
 from ..run import report
-from .activity import carry_over, rows, witness
+from .activity import carry_over, fallen, rows, witness
 from .inspection import details
 from .weapons import auras, effective, explosions
 
@@ -133,7 +133,7 @@ class Battle:
                 alive[key] = (shot, w.tick, w.units[shot.source].pos)
         for key, (shot, _, _) in self.flight.items():
             if key not in alive and getattr(shot, "due", 0) <= w.tick:
-                self.hits.append(dict(pos=shot.aim, owner=str(shot.owner)))
+                self.hits.append(dict(pos=shot.aim, owner=str(shot.owner), source=f"u{shot.source}"))
         self.flight = alive
         if w.outcome:
             audit(w)
@@ -196,7 +196,10 @@ class Battle:
         boosted = auras(w) if seat is None else {}
         view["defs"] = effective(w, view["units"])
         # Own units only, from what their own seat knows. A contact never gets these keys.
-        acts = {k: rows(w, self.tracks, k) for k in (w.players if seat is None else (seat,))}
+        seats = tuple(w.players) if seat is None else (seat,)
+        acts = {k: rows(w, self.tracks, k) for k in seats}
+        if dead := fallen(self.tracks, seats):
+            view["fallen"] = dead
         for item in view["units"]:
             if "maxHp" not in item:
                 continue

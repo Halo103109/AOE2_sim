@@ -1,7 +1,7 @@
 """State and command protocol. State is private to each world. Views are immutable."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, make_dataclass
+from dataclasses import dataclass, field, fields, make_dataclass, replace
 from .rules import Cost, FREE, Spec, Tech, integer, cost
 
 Point = tuple[float, float]
@@ -178,8 +178,58 @@ class StanceProjectileOwn(ProjectileOwn):
     stance: int = 0
 
 
+class Row(tuple):
+    """One receipt of ``World.issue``: ``(seat, actor, reason)``, and ``serial`` beside it.
+
+    ``serial`` is ``(n, tick)`` if the World carried this order out as the n-th accepted command
+    for the task of that unit, else None. While ``View.commands`` shows the same pair for the unit,
+    no later command was accepted, whoever sent it. The World alone writes it, in the order of
+    execution. It is no element: equality, ``repr``, JSON and digests are those of the plain tuple.
+    Copies and pickles keep it. ``tuple(row)`` drops it.
+    """
+    serial = None
+
+    @classmethod
+    def of(cls, seat, actor, reason, serial=None):
+        row = cls((seat, actor, reason))
+        if serial is not None:
+            row.serial = serial
+        return row
+
+
+class _Commands:
+    """``view.commands``: (own unit, accepted commands for its task so far, tick of the last one).
+
+    An accepted repeat of the same order changes nothing else that a seat can see. The rows follow
+    from the receipts and are no dataclass field: equality, ``repr``, ``asdict`` and every digest
+    of an observation stay what they were before the rows existed. Copies and pickles keep them.
+    ``dataclasses.replace`` knows fields only, so use ``amended`` to change a view.
+    """
+    __slots__ = ("commands",)
+
+    def __post_init__(self):
+        object.__setattr__(self, "commands", ())
+
+    def __reduce__(self):
+        return _view, (type(self), tuple(getattr(self, f.name) for f in fields(self)), self.commands)
+
+
+def _view(cls, values, commands):
+    return with_commands(cls(*values), commands)
+
+
+def with_commands(view, rows):
+    """Attach the rows to a view that nobody else holds yet."""
+    object.__setattr__(view, "commands", rows)
+    return view
+
+
+def amended(view, **changes):
+    return with_commands(replace(view, **changes), view.commands)
+
+
 @dataclass(frozen=True, slots=True)
-class View:
+class View(_Commands):
     tick: int
     hz: int
     owner: int

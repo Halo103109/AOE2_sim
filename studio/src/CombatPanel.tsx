@@ -2,6 +2,7 @@ import React,{useState} from 'react'
 import {ages,Catalog,Fighter,Frame,Meta,Seat,Soldier} from './model'
 import {canTarget,className,effective,engagement,falloff,fieldNames,marks,round,scope,segment,sources,strike,Strike,target,Values} from './combat'
 import {Pick} from './forms'
+import {dated} from './activity'
 
 type Props={spec:Soldier;unit?:Fighter;frame:Frame;types:Map<string,Soldier>;catalog:Catalog;seat:Seat
   editing:boolean;seatView:boolean;meta?:Meta}
@@ -121,7 +122,7 @@ function Shots({unit,spec,frame,types}:{unit:Fighter;spec:Soldier;frame:Frame;ty
   return <div data-testid="shots">
     <h4>实际射击</h4>
     {row('当前状态',state||'没有目标')}
-    {state&&row('目标位置',spot(unit.aimPoint!),'目标当前所在的中心，不是落点')}
+    {state&&row('目标位置',spot(unit.aimPoint!)+dated(unit.aimTick),unit.aimTick===undefined?'目标当前所在的中心，不是落点':'目标在该拍所在的中心，不是落点')}
     {flying.length?flying.slice(0,4).map((m,i)=><React.Fragment key={i}>{row(m.label,spot(m.at),'弹丸自身的终点，已含散布和预判')}</React.Fragment>)
       :row('飞行中','无')}
     {flying.length>4&&<small>另有 {flying.length-4} 发在飞行中。</small>}

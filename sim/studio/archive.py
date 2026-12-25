@@ -17,6 +17,7 @@ from ..output import destination
 from ..per.host_restart import publish
 from ..session.codec import ReplayError
 from .branch import Saved, header, pack
+from .film import BUDGET, Film
 
 NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[a-f0-9]{10}\.json\.gz")
 MAX_RAW = 48 * 1024**2
@@ -28,17 +29,23 @@ def encoded(obj):
 
 
 class Tape:
-    """Keep the whole timeline. When full, halve temporal resolution, not world steps."""
-    def __init__(self, battle, *, budget=MAX_RAW):
+    """Keep the whole timeline. When full, halve temporal resolution, not world steps.
+
+    ``film`` hears of every tick and is never thinned with the pictures. Its rows say when each deed
+    happened between two of them.
+    """
+    def __init__(self, battle, *, budget=MAX_RAW, rows=BUDGET):
         self.meta = battle.info()
         self.stride = 1 if battle.s.mode == "arena" else 2 * battle.world.hz
         self.budget = budget
         self.frames = []
         self.size = self.packed = 0
+        self.film = Film(battle, budget=rows)
         self.capture(battle, True)
 
     def capture(self, battle, force=False):
         tick = battle.world.tick
+        self.film.note(battle)
         if not force and not battle.closed and tick % self.stride:
             return
         frame = encoded(battle.snapshot())
@@ -67,7 +74,9 @@ class Tape:
             if i:
                 stream.write(b",")
             stream.write(zlib.decompress(blob))
-        stream.write(b"]}")
+        stream.write(b'],"actions":')
+        self.film.write(stream)
+        stream.write(b"}")
 
 
 class _Hashed:

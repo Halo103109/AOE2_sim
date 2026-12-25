@@ -21,7 +21,7 @@ from math import floor, hypot, isfinite
 
 from .. import combat, contention, economy
 from ..map import CARDINAL
-from ..model import Order, Tribute
+from ..model import Order, Row, Tribute
 from ..rules import producers
 from . import ABI_VERSION, _DOUBLE_P, _double_ptr, _validate_path
 
@@ -469,7 +469,7 @@ class CommandAPI:
         return sequence, receipts
 
     def _settle(self, w, sequence, receipts):
-        reasons, retired = [], []
+        reasons, retired, serials = [], [], []
         while (start := len(reasons)) < len(sequence):
             owner, o, conflict = sequence[start]
             cause = "" if conflict else self._outside(w, o)
@@ -498,7 +498,7 @@ class CommandAPI:
                                 self._apply(w, owner, o, ACTIONS[action])
                                 self._actions[ACTIONS[action]] += 1
                             self._native[o.verb, reason or "accepted"] += 1
-                            self._record(w, owner, o, reason, reasons, retired)
+                            self._record(w, owner, o, reason, reasons, retired, serials)
                         booked = [v for p in w.players.values() for v in (p.reserved, *p.stock)]
                         if booked != ledger.tolist():
                             raise RuntimeError("native command ledger differs from the world")
@@ -510,23 +510,24 @@ class CommandAPI:
                     continue
             reason = "conflict" if conflict else w._install(owner, o)
             self._count(cause, o, reason)
-            self._record(w, owner, o, reason, reasons, retired)
+            self._record(w, owner, o, reason, reasons, retired, serials)
         # Retire only after validating simultaneous commands against frozen sight.
         for actor in retired:
             if actor in w.units:
                 w.kill(w.units[actor], 0, reason="retired")
         if w._auras:
             w._aura_specs = None
-        return tuple((sequence[i][0], sequence[i][1].actor, reasons[i]) for i in receipts)
+        return tuple(Row.of(sequence[i][0], sequence[i][1].actor, reasons[i], serials[i]) for i in receipts)
 
     def _count(self, cause, o, reason):
         self._python[cause, str(o.verb), reason or "accepted"] += 1
 
     @staticmethod
-    def _record(w, owner, o, reason, reasons, retired):
+    def _record(w, owner, o, reason, reasons, retired, serials):
         reasons.append(reason)
         if o.verb == "retire" and not reason:
             retired.append(o.actor)
+        serials.append(None if reason else w.commissioned(o))
         w.event("rejected" if reason else "accepted", o.actor, owner=owner, verb=o.verb,
                 target=o.target, point=o.point, item=o.item, reason=reason)
 

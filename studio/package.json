@@ -6,12 +6,13 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "npm run check && node build.mjs",
-    "test": "node --test tests/model.test.mjs tests/imports.test.mjs tests/combat.test.mjs tests/playback.test.mjs tests/activity.test.mjs",
+    "test": "node --test tests/model.test.mjs tests/imports.test.mjs tests/combat.test.mjs tests/playback.test.mjs tests/activity.test.mjs tests/reel.test.mjs",
     "test:e2e": "node tests/browser.mjs",
     "test:imports": "node tests/imports.browser.mjs",
     "test:e2e:combat": "node tests/combat.browser.mjs",
     "test:playback": "node tests/playback.browser.mjs",
-    "test:activity": "node tests/activity.browser.mjs"
+    "test:activity": "node tests/activity.browser.mjs",
+    "test:roster": "node tests/roster.browser.mjs"
   },
   "dependencies": {
     "lucide-react": "0.468.0",

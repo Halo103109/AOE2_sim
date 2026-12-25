@@ -26,14 +26,16 @@ class Room:
         self.clock.reset(time.monotonic())
         self.last_frame = 0.
 
-    def message(self, *, meta=False, ack=None):
+    def message(self, *, meta=False, ack=None, whole=False):
         if not self.battle:
             return dict(type="ready", ack=ack)
         b = self.battle
         result = dict(type="state", status=b.status(), actual=self.clock.actual,
                       seat=self.seat, frame=b.snapshot(self.seat), ack=ack,
                       saved=self.saved, saveError=self.save_error,
-                      points=self.points.ticks, pointsError=self.points.reason)
+                      points=self.points.ticks, pointsError=self.points.reason,
+                      # What happened on every tick since the last message, also on ticks without a picture.
+                      actions=self.tape.film.news(self.seat, whole=meta or whole))
         if meta:
             result.update(meta=b.info())
         return result
@@ -168,7 +170,7 @@ class Room:
         if op in ("play", "pause", "speed"):
             self.reset_timer()
         self.finish()
-        return self.message(meta=op == "sync", ack=request_id)
+        return self.message(meta=op == "sync", ack=request_id, whole=op == "view")
 
     def pulse(self):
         b = self.battle
