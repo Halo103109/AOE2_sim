@@ -251,7 +251,7 @@ class Live(unittest.TestCase):
         b = Battle(build(ARENA, self.profiles["arena"]))
         tape = Tape(b, budget=10000)
         b.advance(39, sampled=tape.capture)
-        saved = self.room.store.save(tape, b)
+        saved = self.room.store.save(tape, b).name
         data = json.loads(self.room.store.read(saved))
         self.assertGreater(data["sampleTicks"], 1)
         self.assertEqual((data["frames"][0]["tick"], data["frames"][-1]["tick"]), (0, 39))

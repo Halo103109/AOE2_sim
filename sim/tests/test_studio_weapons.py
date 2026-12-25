@@ -159,9 +159,9 @@ class Effective(unittest.TestCase):
     def test_saved_replay_keeps_definitions(self):
         battle = driver(self.world())
         with TemporaryDirectory() as folder, standin.pinned():
-            battle.info = lambda: dict(config={})
+            battle.info = lambda: dict(config={}, run=battle.run)
             store, tape = Store(folder), Tape(battle)
-            name = store.save(tape, battle)
+            name = store.save(tape, battle).name
             replay = json.loads(store.read(name))
         self.assertEqual(replay["frames"][0]["defs"]["1"]["knight"], {"attack": 11})
 

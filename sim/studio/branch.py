@@ -11,7 +11,7 @@ once more and must give the same digest, otherwise nothing is returned.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from importlib.resources import files
 import json
@@ -24,12 +24,13 @@ from ..per.host_snapshot import CLASSES, DERIVED, engine_digest, named_content, 
 from ..session import codec, graph
 from ..session.codec import ReplayError, keys, require
 
-SCHEMA = "sim.studio.points.v1"
+SCHEMA = "sim.studio.points.v2"
+UNBOUND = "sim.studio.points.v1"      # named its replay, but did not cover the content
 MAX_PACKED = 24 * 1024**2
 MAX_POINTS = 256
 MAX_STATE = 256 * 1024**2
 _CLASSES = {**CLASSES, **graph.registry((armies, formations))}
-_COUNTERS = ("decisions", "orders", "failed", "approximations", "latest", "hits", "interventions")
+_COUNTERS = ("decisions", "orders", "failed", "approximations", "latest", "hits", "impacts", "interventions")
 _PARTS = ("world", "controllers", "flight", *_COUNTERS)
 
 
@@ -166,9 +167,18 @@ def find(rows, tick, reason=""):
     raise ValueError(f"第 {tick} 拍没有保存完整状态，不能从这里分支{hint}。{reason}")
 
 
-def pack(battle, points, replay):
+@dataclass(frozen=True, slots=True)
+class Saved:
+    """Identity of one written replay file."""
+    name: str
+    sha256: str     # of the complete gzip file
+    run: str
+
+
+def pack(battle, points, saved):
     """One JSON header line, then the compressed points. Listing reads only the header."""
-    body = dict(schema=SCHEMA, version=version(), replay=replay, run=battle.run["id"],
+    require(saved.run == battle.run["id"], "回放与恢复点不属于同一场对局")
+    body = dict(schema=SCHEMA, version=version(), replay=asdict(saved), run=battle.run["id"],
                 mode=battle.s.mode, config=battle.s.source, bindings=bindings(battle),
                 points=[[p.tick, p.state, len(p.blob)] for p in points.rows])
     head = codec.encode(dict(payload=body, sha256=codec.digest(body)))
@@ -176,19 +186,25 @@ def pack(battle, points, replay):
 
 
 def header(stream, replay):
-    """Check and return the header. The stream then stands at the first point."""
+    """Check and return the header. The stream then stands at the first point.
+
+    ``replay`` is a file name. The caller compares the file itself with ``body["replay"]``.
+    """
     try:
         line = stream.readline(4 * 1024**2)
         require(line.endswith(b"\n"), "header")
         data = json.loads(line)
         keys(data, "payload", "sha256")
         body = data["payload"]
-        require(codec.digest(body) == data["sha256"] and body["schema"] == SCHEMA
-                and body["replay"] == replay, "header")
+        require(codec.digest(body) == data["sha256"] and body["schema"] in (SCHEMA, UNBOUND), "header")
         keys(body, "schema", "version", "replay", "run", "mode", "config", "bindings", "points")
+        if bound := body["schema"] == SCHEMA:
+            keys(body["replay"], "name", "sha256", "run")
+            require(body["replay"]["name"] == replay and body["replay"]["run"] == body["run"], "header")
         require(all(type(n) is int and n >= 0 for t, _, size in body["points"] for n in (t, size)), "header")
     except (ValueError, TypeError, KeyError, RecursionError) as exc:
         raise ReplayError("恢复点文件已损坏，或不属于这份回放") from exc
+    require(bound, "恢复点由旧版保存，没有绑定回放内容，只能观看，不能从中分支")
     require(body["version"] == version(), "恢复点由另一版本的模拟器保存，不能精确恢复")
     return body
 

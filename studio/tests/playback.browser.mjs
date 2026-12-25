@@ -2,7 +2,7 @@
 // Starts its own disposable server. Needs aiohttp for $PYTHON and a Chromium in $STUDIO_BROWSER.
 import {strict as assert} from 'node:assert'
 import {spawn,execFileSync} from 'node:child_process'
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {copyFileSync,mkdtempSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {chromium} from 'playwright-core'
@@ -94,6 +94,17 @@ try{
   assert.deepEqual(ops().slice(mark),[],'playback does not call the simulator')
   await p.getByTitle('单步 · 物理拍').click();assert.ok(await shown()>held);await consistent()
 
+  // The same with a real pointer: press the thumb, move, release, then Space.
+  const box=await bar.boundingBox(),y=box.y+box.height/2,x=part=>box.x+box.width*part
+  const thumb=async()=>8+(box.width-16)*+await bar.inputValue()/await max()
+  await p.mouse.move(box.x+await thumb(),y);await p.mouse.down()
+  await p.mouse.move(x(.7),y,{steps:6});const far=await shown()
+  await p.mouse.move(x(.3),y,{steps:6});await p.mouse.up()
+  const near=await shown();assert.ok(near<far&&near>0,'the pointer moves the cursor: '+far+' to '+near);await consistent()
+  await p.keyboard.press('Space');await wait(async()=>await shown()>near+2,'playback after a pointer drag')
+  await p.keyboard.press('Space');assert.match(await badge(),/历史画面/)
+  assert.deepEqual(ops().slice(mark),[],'dragging does not call the simulator');assert.equal(msg.frame.tick,front)
+
   step('history playback')
   // Rate changes only affect pacing of recorded frames.
   for(const rate of ['0.25×','16×','1×']){
@@ -174,6 +185,18 @@ try{
   await p.getByRole('dialog').getByText('第 '+(tick+3)+' 拍 · 当前画面').click()
   await wait(()=>msg.type==='state'&&msg.frame.tick===tick+3,'resumed');assert.equal(meta.run.parent.replay,original)
   await hit('返回配置');await wait(()=>msg.type==='ready','left again')
+
+  // Another complete recording under the original's name: it plays, but offers no branch.
+  const store=join(dir,readdirSync(dir,{recursive:true}).find(f=>f.endsWith(original))),keep=join(dir,'original')
+  const other=readdirSync(join(store,'..')).find(f=>f.endsWith('.json.gz')&&f!==original)
+  copyFileSync(store,keep);copyFileSync(join(store,'..',other),store)
+  await hit('回放库');await p.locator('.replayList button',{hasText:original}).click();await button('载入配置').waitFor()
+  mark=sent.length;assert.equal(await p.locator('.sceneFoot small',{hasText:'可精确恢复'}).count(),0)
+  await hit('从此处分支');await p.getByRole('dialog').getByText('回放文件与恢复点不配对',{exact:false}).waitFor();await shot('unpaired')
+  assert.equal(await p.getByRole('dialog').locator('button.example').count(),0)
+  await p.keyboard.press('Escape');if(await p.getByRole('dialog').count())await p.getByRole('dialog').getByRole('button').first().click()
+  assert.deepEqual(ops().slice(mark),[]);copyFileSync(keep,store)
+  await hit('载入配置')
 
   step('saved replay')
   // A finished battle replays its record. Neither the end nor repeated Space starts another one.

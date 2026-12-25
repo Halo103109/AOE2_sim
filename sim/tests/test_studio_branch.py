@@ -6,25 +6,30 @@ stay equal to the original under equal input, and never change it.
 from __future__ import annotations
 
 import asyncio
+import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from sim import converted
 from sim.per.host_restart import machine_digest
 from sim.per.sources import MappingSource
 from sim.session import ReplayError
 from sim.studio import branch
-from sim.studio.archive import Store
+from sim.studio.archive import Store, _Hashed
 from sim.studio.battle import Battle
 from sim.studio.branch import Point, Points, bindings, encode, freeze, restore
 from sim.studio.packages import LocalAI
 from sim.studio.room import Room
+from sim.studio.imports import Library
 from sim.studio.scenes import build
 from sim.tests import studio_standin as standin
 from sim.tests import test_host_process_restart as fixture
+from sim.tests.test_studio_imports import folder as packed
 from sim.tests.test_studio_parity import EXTRA, server
 
 ROWS = ["." * 30] * 18
@@ -35,6 +40,10 @@ ARENA = dict(mode="arena", seed=5, limit_s=60, rows=ROWS, victory="last_standing
 MATCH = dict(mode="match", seed=11, limit_s=240, spacing=30, terrain="open", stock=[500, 500, 300, 200],
              seats=[dict(strategy="rush", difficulty="extreme"), dict(strategy="boom", difficulty="hard")])
 ISLANDS = dict(MATCH, terrain="islands", seats=[dict(age=3, difficulty="extreme"), dict(age=3, difficulty="extreme")])
+# Ground shots of the elite skirmisher explode, so frames carry ``impacts``.
+BLASTS = dict(ARENA, victory="sandbox",
+              units=[dict(owner=1, kind="elite_skirmisher", pos=[9, y]) for y in (5, 7, 9, 11)]
+              + [dict(owner=2, kind="knight", pos=[14, y]) for y in (6, 9)])
 SCRIPTED = dict(MATCH, seats=[dict(ai="p"), dict(ai="p"), dict(difficulty="extreme", strategy="rush")])
 
 
@@ -114,6 +123,23 @@ class State(Case):
         # A reset controller is what a frame-based restart would give. It must not pass as equal.
         copy.s.controllers[1].reset()
         self.assertNotEqual(signature(copy)["state"], signature(original)["state"])
+
+    def test_first_restored_frame_keeps_the_explosions_of_its_tick(self):
+        original = self.fresh(BLASTS)
+        for _ in range(60):
+            original.advance(1)
+            if any(hit.get("exploded") for hit in original.impacts):
+                break
+        hits = original.snapshot()["impacts"]
+        exploded = [hit for hit in hits if hit.get("exploded")]
+        self.assertTrue(exploded and all(hit["kind"] == "elite_skirmisher" and hit["source"] for hit in exploded))
+        copy = restore(freeze(original), self.fresh(BLASTS))
+        self.assertEqual(copy.snapshot(), original.snapshot())
+        self.assertEqual(copy.snapshot()["impacts"], hits)
+        self.assertNotIn("impacts", copy.snapshot(1))       # still a referee fact
+        original.advance(1)
+        copy.advance(1)
+        self.assertEqual(signature(copy), signature(original))
 
     def test_two_branches_and_the_original_are_isolated(self):
         original = self.fresh(ARENA)
@@ -272,6 +298,161 @@ class Rooms(Case):
             with self.assertRaisesRegex(ValueError, "回放编号无效"):
                 self.send("branch", room, replay=name, tick=4)
 
+    def record(self, seed, ticks=12):
+        """One saved public match. Two seeds give two real, valid pairs."""
+        battle = self.load(dict(MATCH, seed=seed), ticks)
+        name = self.send("save")["saved"]
+        self.send("clear")
+        return name, battle
+
+    def unpaired(self, name, text="不配对", room=None):
+        """Watching works, listing and branching give the reason, and no battle starts."""
+        room = room or self.new_room()
+        before = self.files()
+        with self.assertRaisesRegex(ValueError, text), room.store.points(name):
+            pass
+        with self.assertRaisesRegex(ValueError, text):
+            self.send("branch", room, replay=name, tick=12)
+        self.assertIsNone(room.battle)
+        self.assertEqual(self.files(), before)
+
+    def test_points_belong_to_the_content_of_one_replay(self):
+        (a, _), (b, second) = self.record(11), self.record(17)
+        store = self.room.store
+        first, other = ((store.root / n).read_bytes() for n in (a, b))
+        with store.points(a) as (_, body):
+            self.assertEqual(body["replay"], dict(name=a, sha256=sha256(first).hexdigest(), run=body["run"]))
+            self.assertEqual(json.loads(store.read(a))["meta"]["run"]["id"], body["run"])
+        # The complete, valid recording B under the name of A, beside the untouched points of A.
+        (store.root / a).write_bytes(other)
+        shown = json.loads(store.read(a))
+        self.assertEqual((shown["meta"]["run"]["id"], shown["meta"]["config"]["seed"]), (second.run["id"], 17))
+        self.unpaired(a)
+        # The points of B do not become those of A by their name either.
+        kept = store._points(a).read_bytes()
+        store._points(a).write_bytes(store._points(b).read_bytes())
+        self.unpaired(a, "不属于这份回放")
+        store._points(a).write_bytes(kept)
+        # The same recording in another gzip container, then one with a single changed value.
+        for raw in (gzip.compress(gzip.decompress(first)),
+                    gzip.compress(gzip.decompress(first).replace(b'"seed":11', b'"seed":12', 1))):
+            (store.root / a).write_bytes(raw)
+            self.assertTrue(store.read(a))
+            self.unpaired(a)
+        (store.root / a).write_bytes(first[:-9])
+        self.unpaired(a)
+        (store.root / a).unlink()
+        self.unpaired(a, "找不到该回放")
+        (store.root / a).write_bytes(first)
+        for name, seed in ((a, 11), (b, 17)):
+            state = self.send("branch", room := self.new_room(), replay=name, tick=12)
+            self.assertEqual((state["meta"]["config"]["seed"], room.battle.world.tick), (seed, 12))
+
+    def test_a_copied_pair_continues_exactly_from_another_folder(self):
+        name, original = self.record(11)
+        with TemporaryDirectory() as folder:
+            target = Store(folder)
+            target.root.mkdir(parents=True)
+            for path in (self.room.store.root / name, self.room.store._points(name)):
+                shutil.copyfile(path, target.root / path.name)
+            room = Room(self.profiles, target, self.scripts)
+            self.send("branch", room, replay=name, tick=12)
+            for _ in range(6):
+                self.assertEqual(signature(room.battle), signature(original))
+                original.advance(1)
+                room.battle.advance(1)
+
+    def test_points_without_a_binding_are_refused_by_name(self):
+        name, _ = self.record(11)
+        path = self.room.store._points(name)
+        head, blobs = path.read_bytes().split(b"\n", 1)
+
+        def rewrite(**changes):
+            body = dict(json.loads(head)["payload"], **changes)
+            path.write_bytes(branch.codec.encode(dict(payload=body, sha256=branch.codec.digest(body))) + b"\n" + blobs)
+        rewrite(schema=branch.UNBOUND, replay=name)
+        self.unpaired(name, "旧版保存，没有绑定")
+        bound = json.loads(head)["payload"]["replay"]
+        for replay in (name, None, {}, dict(bound, run="0" * 32), dict(bound, name="other")):
+            rewrite(replay=replay)
+            self.unpaired(name, "已损坏，或不属于")
+        rewrite(replay=dict(bound, sha256="0" * 64))
+        self.unpaired(name)
+        rewrite(schema="sim.studio.points.v3")
+        self.unpaired(name, "已损坏")
+        rewrite()
+        self.assertEqual(self.send("branch", self.new_room(), replay=name, tick=12)["status"]["tick"], 12)
+
+    def test_replay_from_before_points_can_be_watched_only(self):
+        name, _ = self.record(11)
+        path = self.room.store.root / name
+        self.room.store._points(name).unlink()
+        old = json.loads(self.room.store.read(name))
+        del old["meta"]["run"]
+        path.write_bytes(gzip.compress(json.dumps(old, separators=(",", ":")).encode()))
+        self.assertEqual(json.loads(self.room.store.read(name)), old)
+        self.unpaired(name, "没有精确恢复点")
+
+    def test_failed_save_leaves_nothing_and_the_match_as_it_was(self):
+        original = self.load(ARENA, 40)
+        before = signature(original)
+        real = _Hashed.write
+
+        def full(on_byte):
+            def write(stream, data):
+                if stream.stream.tell() + len(data) > on_byte:
+                    raise OSError("disk full")
+                return real(stream, data)
+            return patch.object(_Hashed, "write", write)
+        for limit in (0, 400):
+            with full(limit), self.assertRaisesRegex(OSError, "disk full"):
+                self.send("save")
+            self.assertEqual((self.files(), self.room.saved), ({}, None))
+        with patch("sim.studio.archive.publish", side_effect=OSError("disk full")):
+            state = self.send("save")
+        self.assertIn("恢复点未能保存", state["saveError"])
+        self.assertEqual(list(self.files()), [state["saved"]])
+        self.unpaired(state["saved"], "没有精确恢复点")
+        again = self.send("save")        # a retry completes the same pair
+        self.assertEqual((again["saved"], again["saveError"]), (state["saved"], None))
+        self.assertEqual(signature(original), before)
+        self.assertEqual(self.send("branch", self.new_room(), replay=again["saved"], tick=40)["status"]["tick"], 40)
+
+    def test_imported_ai_continues_exactly_and_is_never_replaced(self):
+        base = self.folder / "imports"
+        standin.write(base)
+        library = Library(base, converted.load("match", base))
+
+        def bring(source, replace=None):
+            chosen = library.select(packed({"p.per": source}))
+            roots = chosen["roots"][chosen["entry"]]
+            report = library.check(dict(token=chosen["token"], entry=chosen["entry"], per_root=roots["per_root"],
+                                        xs_root=roots["xs_root"], civ="", require_civ=False,
+                                        approximate=False, gather=False))
+            return library.commit(dict(token=chosen["token"], check=report["id"], label="公开导入", version="1",
+                                       replace=replace, accept=False))
+        source = (b"(defrule (true) => (set-goal 1 1) (enable-timer 1 4) (disable-self))\n"
+                  b"(defrule (timer-triggered 1) => (disable-timer 1) (set-goal 2 1))\n")
+        key = bring(source)
+        self.scripts = library.scripts()
+        self.room.scripts = self.scripts
+        original = self.load(dict(MATCH, seats=[dict(ai=key), {}]), 30)
+        name = self.send("save")["saved"]
+        room = self.new_room()
+        self.send("branch", room, replay=name, tick=30)
+        original.advance(20)
+        room.battle.advance(20)
+        self.assertEqual(signature(room.battle), signature(original))
+        self.assertEqual(room.battle.latest[1]["steps"], original.latest[1]["steps"])
+        bring(source.replace(b"2 1", b"2 7"), replace=key)
+        self.scripts = library.scripts()
+        with self.assertRaisesRegex(ValueError, "脚本或开局与原对局不同"):
+            self.send("branch", self.new_room(), replay=name, tick=30)
+        library.remove(key)
+        self.scripts = library.scripts()
+        with self.assertRaisesRegex(ValueError, "控制器"):
+            self.send("branch", self.new_room(), replay=name, tick=30)
+
     def test_intervention_replaces_the_point_of_its_tick(self):
         self.load(ARENA, 6)
         self.send("pause")
@@ -344,6 +525,26 @@ class Service(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await get("/api/replays/" + parent["replay"]), kept)
                 status, body = await get("/api/points/" + parent["replay"])
                 self.assertEqual((status, json.loads(body)), (200, dict(points=[0, 12], reason="")))
+                # Another real match under this name: still a replay, no longer a place to branch from.
+                async with http.ws_connect(url + "/control", origin=url) as ws:
+                    await ws.receive_json()
+                    await send(ws, "load", config=dict(MATCH, seed=17, seats=[dict(ai="p"), {}]))
+                    for _ in range(12):
+                        await send(ws, "tick")
+                    second = await send(ws, "save")
+                    await send(ws, "clear")
+                    root = next(d.rglob(parent["replay"])).parent
+                    (root / parent["replay"]).write_bytes((root / second["saved"]).read_bytes())
+                    status, body = await get("/api/replays/" + parent["replay"])
+                    self.assertEqual((status, json.loads(body)["meta"]["config"]["seed"]), (200, 17))
+                    status, body = await get("/api/points/" + parent["replay"])
+                    self.assertEqual((status, json.loads(body)["points"]), (200, []))
+                    self.assertIn("不配对", json.loads(body)["reason"])
+                    refused = await send(ws, "branch", replay=parent["replay"], tick=12)
+                    self.assertEqual(refused["type"], "error")
+                    self.assertIn("不配对", refused["message"])
+                    right = await send(ws, "branch", replay=second["saved"], tick=12)
+                    self.assertEqual((right["meta"]["config"]["seed"], right["status"]["tick"]), (17, 12))
                 for name in ("other.json", parent["replay"].replace("Z-", "Z-0")[:-9] + ".json.gz"):
                     status, body = await get("/api/points/" + name)
                     self.assertEqual((status, json.loads(body)["points"]), (200, []))

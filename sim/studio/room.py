@@ -18,8 +18,7 @@ class Room:
         self.scripts = scripts or {}
         self.battle = self.tape = self.points = self.seat = None
         self.clock = Pacer()
-        self.saved = self.save_error = None
-        self.points_saved = False
+        self.changed()
         self.last_frame = 0.
         self.attached = False
 
@@ -46,7 +45,7 @@ class Room:
         self.reset_timer()
 
     def changed(self):
-        self.saved = self.save_error = None
+        self.file = self.saved = self.save_error = None
         self.points_saved = False
 
     def sample(self, battle):
@@ -58,11 +57,12 @@ class Room:
             return
         if self.saved is None:
             self.points.capture(self.battle, True)
-            self.saved = self.store.save(self.tape, self.battle)
+            self.file = self.store.save(self.tape, self.battle)
+            self.saved = self.file.name
             self.save_error = None
         if not self.points_saved:
             try:
-                self.store.save_points(self.saved, self.battle, self.points)
+                self.store.save_points(self.file, self.battle, self.points)
                 self.points_saved, self.save_error = True, None
             except (OSError, ValueError) as exc:
                 # The replay is complete on its own. Only branching from it later is lost.
