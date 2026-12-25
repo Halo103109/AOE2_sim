@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import gzip
 import json
@@ -11,6 +12,8 @@ from uuid import uuid4
 import zlib
 
 from ..output import destination
+from ..per.host_restart import publish
+from .branch import header, pack
 
 NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[a-f0-9]{10}\.json\.gz")
 MAX_RAW = 48 * 1024**2
@@ -86,6 +89,25 @@ class Store:
             raise ValueError("回放名冲突，请再保存一次") from None
         return name
 
+    def _points(self, name):
+        if not NAME.fullmatch(name):
+            raise ValueError("回放编号无效")
+        return self.root / (name.removesuffix(".json.gz") + ".points")
+
+    def save_points(self, name, battle, points):
+        """A companion of one saved replay. The replay itself is never opened for writing."""
+        publish(self._points(name), pack(battle, points, name), mode=0o600)
+
+    @contextmanager
+    def points(self, name):
+        """Yield the open file and its checked header."""
+        self._locate(name)
+        path = self._points(name)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("这份回放没有精确恢复点，只能观看，不能从中分支")
+        with path.open("rb") as stream:
+            yield stream, header(stream, name)
+
     def listing(self):
         if not self.root.is_dir():
             return []
@@ -93,13 +115,17 @@ class Store:
                         and not p.is_symlink() and p.is_file()), reverse=True)
         return names[:100]
 
-    def read(self, name):
-        if not NAME.fullmatch(name):
+    def _locate(self, name):
+        if type(name) is not str or not NAME.fullmatch(name):
             raise ValueError("回放编号无效")
         path = self.root / name
         if (path.is_symlink() or not path.is_file() or path.resolve().parent != self.root.resolve()
                 or path.stat().st_size > 64 * 1024**2):
             raise ValueError("找不到该回放")
+        return path
+
+    def read(self, name):
+        path = self._locate(name)
         cap = 64 * 1024**2
         with gzip.open(path, "rb") as stream:
             body = stream.read(cap + 1)

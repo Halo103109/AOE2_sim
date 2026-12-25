@@ -44,14 +44,16 @@ export type Frame = {
 }
 export type Outcome = {status: 'draw'|'win'|'timeout'; winners: number[]}
 export type Status = {tick:number; speed:number; running:boolean; result:Outcome|null; error:string; edits:number}
+export type Run = {id:string; parent:null|{run:string;replay:string;tick:number;state:string;checksum:string}}
 export type Meta = {
+  run?:Run
   config:Setup; rows:string[]; limit:number; hz:number; initial:string; periods:Record<string,number>
   scripts:Record<string,{label:string;digest:string;rules:number;approximate:boolean;gather:boolean}>
   rules:string; label:string; provenance:string; mechanics:string
 }
 export type Live = {
   type:'state'; status:Status; meta:Meta; frame:Frame; actual:number; saved:string|null
-  saveError:string|null; seat:number|null; ack?:number
+  points:number[]; pointsError:string; saveError:string|null; seat:number|null; ack?:number
 }
 export type Replay = {
   schema: 'sim.studio.v1'; meta: Meta; frames: Frame[]; sampleTicks:number; created:string

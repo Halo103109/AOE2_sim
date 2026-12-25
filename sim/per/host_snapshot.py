@@ -33,13 +33,13 @@ from .language import ScriptError
 from .xs_host import XS
 
 SCHEMA = "sim.per.snapshot.v1"
-_CLASSES = graph.registry(
+CLASSES = graph.registry(
     (aid, arrival, attack_clock, auras, battlefield, bursts, civilizations, construction, endgame, exchange,
      fortifications, growth, harvest, incoming, islands, livestock, maps, model, objectives, passage,
      posture, projectiles, relations, settlement, shelter, systems, volley),
     (Spec, Tech, World, Receipt, Seat, Journal, HostController, _Policy, Trace, Machine, State, XS))
 # Decoded rule tables hold operator functions. The next scan builds them again.
-_DERIVED = frozenset({("per.host_vm.Machine", "_predicates")})
+DERIVED = frozenset({("per.host_vm.Machine", "_predicates")})
 _SESSION = {"world": "_world", "views": "_views", "log": "_log", "count": "_count", "last": "_last",
             "batches": "_batches", "native": "_native", "policies": "_policies"}
 
@@ -52,29 +52,36 @@ def engine_digest():
     return startup.ENGINE
 
 
+def named_inputs(seat, ai):
+    """Trusted objects of one HostController that a state table refers to by name."""
+    return {f"{seat}/script": ai.script, f"{seat}/symbols": ai.machine.resolved,
+            f"{seat}/xs": ai.state.xs.library, f"{seat}/catalog": ai.catalog,
+            f"{seat}/rules": ai.catalog.rules}
+
+
+def named_content(ai):
+    """What those names stand for. Catalog tables can be edited on a manual fork."""
+    tables = dict(vars(ai.catalog))
+    # Immutable and derived from the index that Catalog.digest covers.
+    tables.pop("inventory")
+    tables["rules"] = tables["rules"].fingerprint
+    return ai.script.digest, ai.machine.resolved, tables
+
+
 def _inputs(match):
     """Objects that a snapshot refers to by name. They must match on both sides."""
     result = {"idle": _hold, "rules": match._game._world.rules}
     for seat in match._scripts:
         policy = match._policy(seat)
-        ai = policy.ai
-        result.update({f"{seat}/schedule": policy.schedule, f"{seat}/script": ai.script,
-                       f"{seat}/symbols": ai.machine.resolved, f"{seat}/xs": ai.state.xs.library,
-                       f"{seat}/catalog": ai.catalog, f"{seat}/rules": ai.catalog.rules})
+        result.update({f"{seat}/schedule": policy.schedule, **named_inputs(seat, policy.ai)})
     return result
 
 
 def _bindings(match):
-    """Content of the named inputs. Catalog tables can be edited on a manual fork."""
     result = {"rules": match._game._world.rules.fingerprint}
     for seat in match._scripts:
         policy = match._policy(seat)
-        ai, tables = policy.ai, dict(vars(policy.ai.catalog))
-        # Immutable and derived from the index that Catalog.digest covers.
-        tables.pop("inventory")
-        tables["rules"] = tables["rules"].fingerprint
-        result[str(seat)] = codec.digest(_tree((
-            policy.schedule, ai.script.digest, ai.machine.resolved, tables)))
+        result[str(seat)] = codec.digest(_tree((policy.schedule, *named_content(policy.ai))))
     return result
 
 
@@ -86,7 +93,7 @@ def payload(match):
     return dict(schema=SCHEMA, engine=engine_digest(), inputs=match._input_digest, bindings=_bindings(match),
                 session=game.checksum, events=codec.digest(game._world.events),
                 machines={str(k): machine_digest(match._policy(k).ai) for k in match._scripts},
-                state=graph.dump(state, classes=_CLASSES, inputs=_inputs(match), derived=_DERIVED))
+                state=graph.dump(state, classes=CLASSES, inputs=_inputs(match), derived=DERIVED))
 
 
 def dumps(match):
@@ -134,7 +141,7 @@ def _restore(template, envelope, expected):
         # The caller's template stays untouched. Named inputs come from a private copy.
         live = template.fork()
         game = live._game
-        state = graph.load(body["state"], classes=_CLASSES, inputs=_inputs(live), derived=_DERIVED)
+        state = graph.load(body["state"], classes=CLASSES, inputs=_inputs(live), derived=DERIVED)
         keys(state, *_SESSION)
         for name, field in _SESSION.items():
             setattr(game, field, state[name])

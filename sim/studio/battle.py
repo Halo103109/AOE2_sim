@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from uuid import uuid4
 
 from .. import viewer
 from ..converted import TITLES, BOOK, WEAPONS
@@ -15,7 +16,9 @@ SPEEDS = (.25, .5, 1, 2, 4, 8, 16, 0)  # zero requests uncapped playback
 class Battle:
     """Use the same public policies, World.issue and World.step as sim.run."""
 
-    def __init__(self, scenario):
+    def __init__(self, scenario, *, parent=None):
+        # Names one run and, for a branch, the exact state that it started from.
+        self.run = dict(id=uuid4().hex, parent=parent)
         self.s = scenario
         self.world = scenario.world
         self.running = False
@@ -37,7 +40,7 @@ class Battle:
 
     def info(self):
         return dict(config=self.s.source, rows=list(self.world.grid.rows), hz=self.world.hz,
-                    limit=self.world.limit, initial=self._initial, periods=self.s.periods,
+                    limit=self.world.limit, initial=self._initial, run=self.run, periods=self.s.periods,
                     scripts=self.s.scripts, rules=self.world.rules.fingerprint,
                     provenance=TITLES[self.world.rules.fingerprint],
                     mechanics=BOOK if self.s.mode == "match" else WEAPONS,

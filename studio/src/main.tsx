@@ -1,9 +1,11 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import { Activity, ArrowLeft, BarChart3, Castle, Check, ChevronDown, CircleAlert, Crosshair, Download, Eraser, FastForward,
-  Flag, FolderOpen, Gauge, History, Map as MapIcon, MousePointer2, Pause, Pencil, Play, Plus, Redo2, RotateCcw, Save, Settings2, SkipForward, Swords, Upload, X, Shield, Clock3, StepForward, BookOpen, ChevronRight, BookMarked, Sparkles, Anchor, Binary} from 'lucide-react'
+  Flag, FolderOpen, Gauge, History, Map as MapIcon, MousePointer2, Pause, Pencil, Play, Plus, Redo2, RotateCcw, Save, Settings2, SkipForward, Swords, Upload, X, Shield, Clock3, StepForward, GitBranch, BookOpen, ChevronRight, BookMarked, Sparkles, Anchor, Binary} from 'lucide-react'
 import {Board} from './Board'
-import {useStudio,readReplay,listReplays,saveFile} from './connect'
+import {useStudio,readReplay,readPoints,listReplays,saveFile} from './connect'
+import {useTimeline} from './playback'
+import {BranchDialog,Diagnostics,Lineage} from './History'
 import {Setup, Catalog, Frame, Piece, Soldier, Mode, Point, preset, uid, valid, snap, paint, teamMap, parseSetup, rates, fmtSpeed, time, Replay, Meta} from './model'
 import {Palette, draftFrame} from './Palette'
 import {Lobby,Modal,ArmySettings,FieldSettings,Pick} from './forms'
@@ -11,7 +13,7 @@ import {Rail,SeatStats} from './Rail'
 import Trends from './Trends'
 import './theme.css'
 
-type Dialog='army'|'field'|'stats'|'files'|'examples'|'replays'|'help'|'clear'|null
+type Dialog='army'|'field'|'stats'|'files'|'examples'|'replays'|'help'|'clear'|'branch'|null
 const examples=[
   ['pass','塔前交锋','弩兵、骑士和冲车迎战长枪兵、掷矛手与箭塔',Castle],
   ['duel','远程对射','32 名步弓手迎战 32 名掷矛手',Crosshair],
@@ -31,7 +33,7 @@ function Studio(){
 
 function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profiles:{match:Catalog;arena:Catalog};toast:(v:string)=>void}){
   const catalog=profiles.arena
-  const {ready,send,live,history}=api
+  const {ready,send,live,latest,history}=api
   const arenaTypes=useMemo(()=>new Map(catalog.units.map(u=>[u.kind,u])),[catalog])
   const matchTypes=useMemo(()=>new Map(profiles.match.units.map(u=>[u.kind,u])),[profiles])
   const [arena,setArena]=useState(()=>{const d=preset('arena','pass',arenaTypes);return d.units.every(u=>arenaTypes.has(u.kind))?d:preset('arena','empty')})
@@ -43,9 +45,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   const importRef=useRef<HTMLInputElement>(null)
   const [manipulate,edit]=useState(false),[speed,rate]=useState(1)
   const [replays,files]=useState<string[]>([])
-  const [record,open]=useState<Replay|null>(null),[index,seek]=useState(0),[autoplay,playback]=useState(false)
-  const [rewind,look]=useState<number|null>(null)
-  const playing=record?autoplay:!!live?.status.running
+  const [record,open]=useState<Replay&{name:string;points:number[];reason:string}|null>(null)
   const meta=record?.meta||live?.meta
   const cfg=meta?.config||(mode==='arena'?arena:lobby)
   const editing=!meta, standard=cfg.mode==='match', closed=!!live?.status.result||!!live?.status.error
@@ -53,14 +53,19 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   const types=standard?matchTypes:arenaTypes
   const ghost=useMemo(()=>draftFrame(arena,arenaTypes),[arena,arenaTypes])
   const frames=record?.frames||history.current
-  const frame=record?record.frames[index]:(rewind===null?live?.frame:frames[rewind])||live?.frame||ghost
+  const pace=record?speed:live?.status.speed??speed,hz=meta?.hz??4
+  // One cursor over recorded frames. The simulator only runs at the live front.
+  const line=useTimeline({id:record?record.name:meta?.run?.id||'draft',frames,start:record?record.frames[0].tick:null,
+    hz,speed:pace,front:()=>{if(live&&!record&&!closed)run(true)}})
+  const replaying=!!record||!line.live
+  const playing=line.on||!replaying&&!!live?.status.running
+  const frame=(replaying?frames[line.index]:live?.frame)||live?.frame||ghost
   const seats=cfg.seats
   const colors=useMemo(()=>teamMap(seats,'color'),[seats]),names=useMemo(()=>teamMap(seats,'name'),[seats])
   const selected=frame.units.filter(u=>selection.includes(uid(u)))
-  const pausedEdit=!!live&&!closed&&!playing&&manipulate&&rewind===null&&live.seat===null
+  const pausedEdit=!!live&&!closed&&!playing&&manipulate&&line.live&&live.seat===null
   const allowed=isDraft||pausedEdit
-  const pace=live?.status.speed??speed,hz=meta?.hz??4
-  const markTick=record?index:rewind??Math.max(0,frames.length-1)
+  const points=record?record.points:live?.points||[]
   const manual=!!(record?.summary.interventions.length||live?.status.edits)
   function clear(){select([]);arm(null);terrain(null);track(false)}
   function setPanel(n:number){clear();setOwner(n)}
@@ -78,7 +83,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   function resetForm(c:Setup){
     clear();setOwner(1);countChange(1);chooseMode(c.mode)
     if(c.mode==='arena'){change(c)}else setLobby(c)
-    show(null);edit(false);look(null)
+    show(null);edit(false)
   }
   async function req(op:string,data:Record<string,unknown>={}){
     try{return await send(op,data)}catch(e){toast((e as Error).message);return undefined}
@@ -96,28 +101,48 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       if(live&&!live.saved&&(live.frame.tick>0||live.status.edits)&&await req('save')===undefined)return
       const state=await req('load',{config,speed:pace})
       if(!state)return
-      clear();show(null);open(null);look(null);playback(false);edit(false);setOwner(1)
+      clear();show(null);open(null);edit(false);setOwner(1)
       await req('play')
     }finally{setBusy(false)}
   }
   function scrub(n:number){
-    if(record){playback(false);seek(n)}
-    else{if(playing)void req('pause');look(n===frames.length-1?null:n)}
-    clear();edit(false)
+    if(!record&&wanted())run(false)
+    line.seek(n);clear();edit(false)
+  }
+  // Commands are answered in order. Until then a second click acts on the intended state, not the old one.
+  const intent=useRef<{on:boolean}|null>(null)
+  const wanted=()=>intent.current?.on??!!latest.current?.status.running
+  function run(on:boolean){
+    const mine=intent.current={on}
+    void req(on?'play':'pause').finally(()=>{if(intent.current===mine)intent.current=null})
   }
   function toggle(){
     if(editing)return void begin()
-    if(record){
-      if(index===record.frames.length-1)seek(0)
-      playback(!autoplay);return
-    }
-    if(closed)return void begin()
-    clear();edit(false);look(null);void req(playing?'pause':'play')
+    if(line.on)return line.hold()
+    clear();edit(false)
+    // A finished run or replay starts over from its record. Only 重新演练 starts another match.
+    if(record||closed)return line.play(line.index===frames.length-1?0:line.index)
+    if(!line.live)return line.play()
+    run(!wanted())
+  }
+  function toBranch(){
+    if(line.on)line.hold()
+    else if(!replaying&&wanted())run(false)
+    clear();edit(false);show('branch')
+  }
+  async function branch(tick:number){
+    if(busy)return
+    setBusy(true)
+    try{
+      const next=await req('branch',record?{replay:record.name,tick,speed:pace}:{tick})
+      if(!next)return
+      clear();open(null);edit(false);show(null);setOwner(1)
+      toast('已从 '+time(tick/hz)+' 创建分支，原对局保留在回放库')
+    }finally{setBusy(false)}
   }
   function setSpeed(n:number){rate(n);if(live)void req('speed',{speed:n})}
   function step(decision=false){
-    if(record){playback(false);seek(Math.min(index+1,frames.length-1));return}
-    if(rewind!=null){scrub(Math.min(rewind+1,frames.length-1));return}
+    if(replaying)return line.seek(line.index+1)
     if(live&&!playing&&!closed)void req(decision?'decision':'tick')
   }
   async function leave(){
@@ -128,7 +153,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         if(!live.saved&&(live.frame.tick>0||live.status.edits)&&await req('save')===undefined)return
         if(await req('clear')===undefined)return
       }
-      playback(false);open(null);resetForm(cfg)
+      open(null);resetForm(cfg)
     }finally{setBusy(false)}
   }
 
@@ -184,13 +209,13 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   async function inspect(name:string){
     setBusy(true)
     try{
-      const data=await readReplay(name)
+      const [data,exact]=await Promise.all([readReplay(name),readPoints(name)])
       if(data.schema!=='sim.studio.v1'||!data.frames.length)throw Error('回放文件格式无效')
       const profile=profiles[data.meta.config.mode]
       if(!profile||data.meta.rules!==profile.rules||data.meta.mechanics!==profile.mechanics)
         throw Error('此回放没有使用当前核验的转换档和配套机制')
       parseSetup(data.meta.config,profiles,true)
-      clear();look(null);setOwner(1);edit(false);seek(0);playback(false);show(null);open(data)
+      clear();setOwner(1);edit(false);show(null);open({...data,...exact,name})
     }catch(e){toast((e as Error).message)}finally{setBusy(false)}
   }
   async function loadFile(file:File){
@@ -199,25 +224,12 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     catch(e){toast((e as Error).message)}
   }
   useEffect(()=>{
-    if(!record||!autoplay)return
-    let reqId=0
-    const start=performance.now(),origin=record.frames[index].tick
-    let n=index
-    function tick(now:number){
-      const target=origin+(now-start)*hz*(pace||128)/1000
-      while(n+1<record!.frames.length&&record!.frames[n+1].tick<=target)n++
-      seek(n)
-      if(n>=record!.frames.length-1)playback(false)
-      else reqId=requestAnimationFrame(tick)
-    }
-    reqId=requestAnimationFrame(tick)
-    return ()=>cancelAnimationFrame(reqId)
-  },[autoplay,record,pace,hz])
-  useEffect(()=>{
     function key(e:KeyboardEvent){
-      if(dialog||e.repeat||['INPUT','TEXTAREA','SELECT'].includes((e.target as Element)?.tagName))return
-      if(e.key==='Escape'){clear();edit(false);look(null)}
-      else if(e.code==='Space'){e.preventDefault();toggle()}
+      const el=e.target as HTMLElement
+      // The timeline keeps focus after a drag. Space must still start playback there.
+      if(dialog||e.repeat||el?.matches?.('input:not([type=range]),textarea,select'))return
+      if(e.key==='Escape'){clear();edit(false);if(!record)line.leave()}
+      else if(e.code==='Space'){e.preventDefault();if(el?.tagName==='BUTTON')el.blur();toggle()}
       else if(e.key==='Delete'||e.key==='Backspace')remove()
       else if(e.ctrlKey||e.metaKey){
         if(e.key==='d'){e.preventDefault();duplicate()}
@@ -228,16 +240,16 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     return ()=>window.removeEventListener('keydown',key)
   })
   const state=live?.status
-  const result=record?index===record.frames.length-1?record.summary.status.result:null:state?.result
+  const result=record?line.index===record.frames.length-1?record.summary.status.result:null:state?.result
   const resultText=result?.status==='win'?result.winners.map(k=>names[k]).join('、')+' 获胜':result?.status==='draw'?'平局':'达到时限 · 未决'
-  const badge=record?'回放':rewind!==null?'历史画面':isDraft?'部署':closed?'已结束':playing?'演练中':pausedEdit?'人工干预':'暂停'
+  const badge=line.on?'回放中':record?'回放 · 暂停':replaying?'历史画面 · 暂停':isDraft?'部署':closed?'实时 · 已结束':playing?'实时推演':pausedEdit?'人工干预':'实时 · 暂停'
   const title=isDraft?cfg.rows[0].length+' × '+cfg.rows.length:time(frame.tick/hz)
   const bodyLeft=pausedEdit||isDraft?<Palette cfg={cfg} types={standard?matchTypes:arenaTypes} owner={owner} choose={setPanel} settings={()=>show('army')} brush={brush} arm={setBrush} mark={mark}
     terrain={t=>{clear();terrain(t===mark?null:t)}} count={count} setCount={countChange} live={pausedEdit}/>:meta&&<aside className="panel watch">
       <div className="panelTitle"><h2><Crosshair/>观战</h2><button className="icon" title="统计" onClick={()=>show('stats')}><BarChart3/></button></div>
       <div className="panelScroll">
         {live&&<Pick label="观察视角" value={String(live.seat??'all')} options={{all:'全图视角',...names}}
-          onChange={v=>{clear();look(null);void req('view',{seat:v==='all'?null:+v})}}/>}
+          onChange={v=>{clear();line.leave();void req('view',{seat:v==='all'?null:+v})}}/>}
         <h3 className="subhead">参战阵营</h3>
         {frame.stats.map(row=><button key={row.owner} className="factionSummary" style={{'--team':colors[row.owner]} as React.CSSProperties}
             onClick={()=>setKeys(frame.units.filter(u=>u.owner===row.owner).map(uid))}>
@@ -250,12 +262,14 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         <div className="infoRow"><span>随机种子</span><b>{cfg.seed}</b></div>
         <div className="infoRow"><span>物理频率</span><b>{meta.hz} Hz</b></div>
         <div className="infoRow"><span>干预记录</span><b>{record?.summary.interventions.length??state?.edits??0} 次</b></div>
+        <Lineage meta={meta}/>
         {manual&&<p className="warn">本场含人工操作</p>}
         {live&&<>
-          {!closed&&!playing&&rewind===null&&!live.seat&&<button className="outline full" onClick={()=>{clear();edit(true)}}><Pencil/>干预演练</button>}
+          {!closed&&!playing&&line.live&&!live.seat&&<button className="outline full" onClick={()=>{clear();edit(true)}}><Pencil/>干预演练</button>}
           <button className="outline full" disabled={!ready||!!live.saved} onClick={()=>void req('save')}><Save/>{live.saved?'已保存回放':'暂停并保存'}</button>
           {live.saveError&&<p className="warn">{live.saveError}</p>}
           {playing&&<p className="hint">暂停后可在全图视角增援或移动部队。</p>}
+          <Diagnostics live={live} frames={frames} shown={frame} source={badge} connected={ready}/>
         </>}
       </div>
     </aside>
@@ -296,21 +310,22 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
              {isDraft?<><button title="地图与规则" onClick={()=>show('field')}><Settings2/>战场设置</button>
                <button title="清空全部单位" disabled={!cfg.units.length} onClick={()=>show('clear')}><Eraser/>清空</button></>:
                <>{pausedEdit&&<button className="accent" onClick={()=>{clear();edit(false)}}><Check/>完成干预</button>}
-               {rewind!==null&&<button className="accent" onClick={()=>scrub(frames.length-1)}>返回当前</button>}
+               {live&&!record&&replaying&&<button className="accent" onClick={line.leave}>返回实时</button>}
+               <button className="branch" disabled={busy||!ready} title="从完整保存的状态开始新的对局，原对局不变" onClick={toBranch}><GitBranch/>从此处分支</button>
                {live&&<button disabled={busy} onClick={()=>void begin()}><RotateCcw/>重新演练</button>}</>}
             </div>
           </div>
           <Board rows={meta?.rows||cfg.rows} seed={cfg.seed} types={types} colors={colors} frame={frame} selection={selection} select={setKeys}
             brush={allowed?brush:null} mark={mark} interactive={allowed} inEditor={isDraft} count={count} owner={owner}
-            cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} speed={pace} hz={hz}
-            fog={!!live?.seat} label={title} status={badge} resetId={meta?.initial||'draft'} follow={follow}
+            cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} exact={replaying} speed={pace} hz={hz}
+            fog={!!live?.seat} label={title} status={badge} resetId={meta?.run?.id||meta?.initial||'draft'} follow={follow}
             undo={past.current.length?()=>historyMove():undefined} redo={future.current.length?()=>historyMove(true):undefined}/>
-          {state?.error?<div className="errorBar"><CircleAlert/>{state.error}</div>:result&&rewind===null?<div className="resultBar"><Flag/>{resultText}<button onClick={()=>show('stats')}>查看统计 <ChevronRight/></button></div>:null}
+          {state?.error?<div className="errorBar"><CircleAlert/>{state.error}</div>:result&&(record||line.live)?<div className="resultBar"><Flag/>{resultText}<button onClick={()=>show('stats')}>查看统计 <ChevronRight/></button></div>:null}
           <div className="sceneFoot">
             {allowed?<><MousePointer2/><span>{brush?'点击地图部署 · 右键结束':mark?'拖动绘制地形 · 右键结束':'拖动框选 · 滚轮缩放 · Alt 拖动平移'}</span><small>{isDraft?'Ctrl + D 复制 · Del 删除':'本次修改会被记录'}</small></>:<>
               <Clock3/><span>{time(frame.tick/hz)} / {time((meta?.limit||0)/hz)}</span>
-              <input type="range" aria-label="时间轴" min={0} max={Math.max(1,frames.length-1)} value={markTick} onChange={e=>scrub(+e.target.value)} disabled={frames.length<=1}/>
-              <small>第 {frame.tick} 拍</small>
+              <input type="range" aria-label="时间轴" min={0} max={Math.max(1,frames.length-1)} value={line.index} onChange={e=>scrub(+e.target.value)} disabled={frames.length<=1}/>
+              <small>第 {frame.tick} 拍{points.includes(frame.tick)?' · 可精确恢复':''}</small>
             </>}
           </div>
         </main>
@@ -320,16 +335,16 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       </div>
       <footer className="bar">
         <div className="transport">
-          <button className="play" title={playing?'暂停 · Space':closed?'重新演练':'开始 · Space'} disabled={busy||!record&&!ready} onClick={toggle}>
-            {playing?<Pause fill="currentColor"/>:closed?<RotateCcw/>:<Play fill="currentColor"/>}
+          <button className="play" title={playing?'暂停 · Space':editing?'开始 · Space':replaying?'从此处回放 · Space':closed?'从头回放 · Space':'继续推演 · Space'} disabled={busy||!record&&line.live&&!ready} onClick={toggle}>
+            {playing?<Pause fill="currentColor"/>:closed&&line.live&&!record?<RotateCcw/>:<Play fill="currentColor"/>}
           </button>
-          <button title="单步 · 物理拍" disabled={editing||playing||closed&&rewind===null} onClick={()=>step()}><StepForward/></button>
-          <button title="下一决策点" disabled={editing||playing||!!record||rewind!==null||closed} onClick={()=>step(true)}><SkipForward/></button>
+          <button title="单步 · 物理拍" disabled={editing||playing||(record?line.index===frames.length-1:line.live&&closed)} onClick={()=>step()}><StepForward/></button>
+          <button title="下一决策点" disabled={editing||playing||replaying||closed} onClick={()=>step(true)}><SkipForward/></button>
           <b className="clock">{time(frame.tick/hz)}</b>
         </div>
         <div className="rateGroup"><Gauge/><span>倍速</span><div className="rateButtons">{rates.map(r=><button key={r} aria-pressed={pace===r} onClick={()=>setSpeed(r)}>{fmtSpeed(r)}</button>)}</div></div>
         <div className="rateEnd">
-         {live&&playing?<><i className="dot on"/>实际 <b>{live.actual?live.actual+'×':'测量中'}</b></>:record?'回放模式':isDraft?<><span className="key">Space</span>开始 / 暂停</>:<span>{state?.result?'演练结束':'已暂停'}</span>}
+         {live&&playing&&!replaying?<><i className="dot on"/>实际 <b>{live.actual?live.actual+'×':'测量中'}</b></>:replaying?<span>{line.on?'按 '+fmtSpeed(pace)+' 回放':'历史画面'}{live&&!record?' · 前沿 '+time(live.frame.tick/hz):''}</span>:isDraft?<><span className="key">Space</span>开始 / 暂停</>:<span>{state?.result?'演练结束':'已暂停'}</span>}
         </div>
       </footer>
     </>}
@@ -349,10 +364,14 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         onSeek={(tick:number)=>{const at=frames.findIndex(f=>f.tick>=tick);scrub(at>=0?at:frames.length-1);show(null)}}/>
       <p className="hint">{record?'按存档采样帧显示走势。':'显示当前视角最近的观测。完整走势请在回放库查看。'}{manual?' 本场含人工干预。':''}</p>
     </Modal>}
+    {dialog==='branch'&&meta&&<BranchDialog tick={frame.tick} hz={hz} busy={busy||!ready} saved={!!record} close={()=>show(null)} start={t=>void branch(t)}
+      points={live&&!record&&line.live&&!playing&&!closed&&!live.pointsError?[...new Set([...points,frame.tick])]:points}
+      reason={record?record.reason:live?.pointsError||''}/>}
     {dialog==='help'&&<Modal title="演练指南" close={()=>show(null)}>
       <div className="guide"><p><b>自由布兵</b>　选阵营，再点兵种和地图。框选部队后可以拖动、修改属性、复制或删除。用阵营设置调整队伍、科技和阵型。</p>
       <p><b>操控</b>　空格开始或暂停。滚轮缩放，Alt 拖动平移。右键或 Esc 取消放置。Ctrl + D 复制，Ctrl + Z 撤销，Ctrl + Y 重做。</p>
-      <p><b>临场调整</b>　暂停时选择全图视角，点击「干预演练」。增援和移动会写入回放记录。拖动时间轴只查看历史，继续播放会回到当前战局。</p>
+      <p><b>临场调整</b>　暂停时选择全图视角，点击「干预演练」。增援和移动会写入回放记录。拖动时间轴查看历史后，继续会按所选倍速回放已记录的画面，播到前沿再接着推演。「返回实时」直接回到前沿。</p>
+      <p><b>从此处分支</b>　用当时完整保存的世界和 AI 状态另开一局。只有画面的时刻会列出邻近的精确恢复点。原对局和回放不变。</p>
       <p><b>常规对局</b>　内置策略通过决策间隔调整难度。挂载的 PER 脚本接收各自的难度条件。所有 AI 只读取本席视野。</p>
       <p><b>数据</b>　两个模式共用同一套联合转换档。目录展示基础属性，开战后可点选单位查看科技和文明生效后的属性。</p>
       <p><b>记录</b>　「保存场景」导出开局配置。完整对局结束或返回配置时写入本机回放库。保存回放会包含全图信息。</p></div>

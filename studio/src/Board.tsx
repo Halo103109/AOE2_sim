@@ -12,6 +12,7 @@ type Props = {
   move:(keys:string[],delta:Point)=>void; paint:(cells:Point[])=>void
   undo?:()=>void; redo?:()=>void; error:(msg:string)=>void; resetId:string
   label:string; status:string; inEditor:boolean; follow:boolean
+  exact:boolean // recorded frames: show stored positions, never a path between samples
 }
 type Drag = {origin:Point; start:Point; end:Point; keys:string[]; mode:'move'|'pan'|'box'|'stamp'|'paint'; path:Point[]}
 type Camera = {x:number;y:number;t:number;w:number;h:number}
@@ -167,7 +168,7 @@ export function Board(props:Props){
         }
         ctx.drawImage(hide,0,0,w,h)
       }
-      const now=performance.now(), anim=props.playing?clamp((now-last.current.since)*props.hz*(props.speed||64)/1000,0,1):1
+      const now=performance.now(), anim=props.playing&&!props.exact?clamp((now-last.current.since)*props.hz*(props.speed||64)/1000,0,1):1
       const positions=new Map<string,Point>()
       for(const u of frame.units){
         const name=uid(u),before=last.current.from.get(name)
