@@ -5,6 +5,7 @@ import { Activity, ArrowLeft, BarChart3, Castle, Check, ChevronDown, CircleAlert
 import {Board} from './Board'
 import {useStudio,readReplay,readPoints,listReplays,saveFile} from './connect'
 import {useTimeline} from './playback'
+import {observe} from './activity'
 import {BranchDialog,Diagnostics,Lineage} from './History'
 import {Setup, Catalog, Frame, Piece, Soldier, Mode, Point, preset, uid, valid, snap, paint, teamMap, parseSetup, rates, fmtSpeed, time, Replay, Meta} from './model'
 import {Palette, draftFrame} from './Palette'
@@ -61,6 +62,9 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   const replaying=!!record||!line.live
   const playing=line.on||!replaying&&!!live?.status.running
   const frame=(replaying?frames[line.index]:live?.frame)||live?.frame||ghost
+  const at=replaying?line.index:frames.length-1
+  // Only frames up to the shown one. The draft is not a recorded frame and has no past.
+  const seen=useMemo(()=>frames[at]===frame?observe(frames,at,hz,types):undefined,[frame,frames,at,hz,types])
   const seats=cfg.seats
   const colors=useMemo(()=>teamMap(seats,'color'),[seats]),names=useMemo(()=>teamMap(seats,'name'),[seats])
   const selected=frame.units.filter(u=>selection.includes(uid(u)))
@@ -318,7 +322,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
           </div>
           <Board rows={meta?.rows||cfg.rows} seed={cfg.seed} types={types} colors={colors} frame={frame} selection={selection} select={setKeys}
             brush={allowed?brush:null} mark={mark} interactive={allowed} inEditor={isDraft} count={count} owner={owner}
-            cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} exact={replaying} speed={pace} hz={hz}
+            cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} exact={replaying} seen={seen} clock={line.clock} speed={pace} hz={hz}
             fog={!!live?.seat} label={title} status={badge} resetId={meta?.run?.id||meta?.initial||'draft'} follow={follow}
             undo={past.current.length?()=>historyMove():undefined} redo={future.current.length?()=>historyMove(true):undefined}/>
           {state?.error?<div className="errorBar"><CircleAlert/>{state.error}</div>:result&&(record||line.live)?<div className="resultBar"><Flag/>{resultText}<button onClick={()=>show('stats')}>查看统计 <ChevronRight/></button></div>:null}
@@ -330,7 +334,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
             </>}
           </div>
         </main>
-        <Rail cfg={cfg} frame={frame} catalog={profiles[cfg.mode]} types={types} selected={selected} brush={allowed?brush:null} field={()=>show('field')}
+        <Rail cfg={cfg} frame={frame} seen={seen} catalog={profiles[cfg.mode]} types={types} selected={selected} brush={allowed?brush:null} field={()=>show('field')}
           manage={()=>show('army')} clear={clear} setOwner={setPanel} owner={owner} onSelect={setKeys} patch={patch} copy={duplicate}
           remove={remove} editing={isDraft} meta={meta} follow={follow} toggleFollow={()=>track(!follow)} stats={()=>show('stats')} seatView={!!live?.seat&&!record}/>
       </div>
@@ -375,6 +379,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       <p><b>临场调整</b>　暂停时选择全图视角，点击「干预演练」。增援和移动会写入回放记录。拖动时间轴查看历史后，继续会按所选倍速回放已记录的画面，播到前沿再接着推演。「返回实时」直接回到前沿。</p>
       <p><b>从此处分支</b>　用当时完整保存的世界和 AI 状态另开一局。只有画面的时刻会列出邻近的精确恢复点。原对局和回放不变。</p>
       <p><b>常规对局</b>　内置策略通过决策间隔调整难度。挂载的 PER 脚本接收各自的难度条件。所有 AI 只读取本席视野。</p>
+      <p><b>单位动作</b>　动作来自每拍实际执行的结果：走路、砍树、采矿、建造、携货和攻击各不相同，空手站立表示没有作业。小字 z 标出闲置的村民。敌方单位只按看得见的位移显示走动，其余活动未知。</p>
       <p><b>数据</b>　两个模式共用同一套联合转换档。点选兵种可查看基础攻击、克制加成、范围和逐项伤害计算，开战后点选单位查看科技和文明生效后的属性。地图左下角可切换攻击范围和范围伤害圈。</p>
       <p><b>记录</b>　「保存场景」导出开局配置。完整对局结束或返回配置时写入本机回放库。保存回放会包含全图信息。</p></div>
       <div className="infoCard">{profiles[cfg.mode].provenance} · {profiles[cfg.mode].units.length} 个对象类型 · {profiles[cfg.mode].rules.slice(0,12)}<br/>模拟器用于实验，结果仍需实机校准。</div>

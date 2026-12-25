@@ -32,6 +32,10 @@ export type Fighter = {
   armor?: number; shield?: number; finished?: boolean; crew?: number; queue?: string[]
   windupTicks?:number; cooldownTicks?:number; targetKind?:string; destination?:Point; aimPoint?:Point; targetOwner?:number
   action?:string; aura?:Partial<Values>
+  carrying?:number; cargo?:string
+  // What really happened in the last tick. Own units only, missing in older recordings.
+  // act: deed or reason for none. face: 0..7 clockwise from east. on: kind it refers to.
+  act?:string; face?:number; on?:string; struck?:number; aimIn?:number
 }
 export type Stats = {
   owner: string; team: number | null; forces: number; workers: number; fallen: number; fleet: number
@@ -78,7 +82,7 @@ export const rates = [.25,.5,1,2,4,8,16,0]
 export const orders:Record<string,string> = {
   idle:'待命',attack:'攻击',move:'移动',patrol:'巡逻',guard:'防守',train:'训练',build:'建造',
   research:'研究',gather:'采集',repair:'修理',renew:'补种',trade:'贸易',unload:'卸载',board:'登船',
-  stop:'停止',rally:'集结',garrison:'驻扎',attack_move:'攻击移动'
+  stop:'停止',finish:'建造',drop:'返回卸货',heal:'治疗',assault:'攻击移动',rally:'集结',garrison:'驻扎',attack_move:'攻击移动'
 }
 export const time = (sec:number) => [Math.floor(sec/60),Math.floor(sec%60)].map(n=>String(n).padStart(2,'0')).join(':')
 export const uid = (unit:Fighter)=> unit.owner+':'+unit.id

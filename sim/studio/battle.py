@@ -9,6 +9,7 @@ from ..converted import TITLES, BOOK, WEAPONS
 from ..economy import audit
 from ..projectiles import Flight
 from ..run import report
+from .activity import carry_over, rows, witness
 from .inspection import details
 from .weapons import auras, effective, explosions
 
@@ -35,6 +36,7 @@ class Battle:
         self.flight = {}
         self.hits = []
         self.impacts = []
+        self.tracks = {}
         self._initial = self.world.checksum()
 
     @property
@@ -75,6 +77,7 @@ class Battle:
         fresh, details = amend(self.world, change)
         if len(fresh.units) > 4096:
             raise ValueError("本场单位数量超过实时演练预算")
+        self.tracks = carry_over(self.tracks, self.world, fresh)
         self.world = self.s.world = fresh
         self.interventions.append(dict(tick=fresh.tick, change=change, details=details))
         return details
@@ -114,7 +117,7 @@ class Battle:
                     self.failed[seat] += 1
             for seat, receipts in scans.items():
                 self.s.controllers[seat].acknowledge(w.tick, receipts)
-        with explosions(w) as self.impacts:
+        with explosions(w) as self.impacts, witness(w, self.tracks):
             w.step()
         # Legacy Shot has an aim and due tick, but no continuous trajectory.
         # Rendering estimates a segment, never mutating collision or hit timing.
@@ -192,11 +195,14 @@ class Battle:
         inspected = details(w) if seat is None else {}
         boosted = auras(w) if seat is None else {}
         view["defs"] = effective(w, view["units"])
+        # Own units only, from what their own seat knows. A contact never gets these keys.
+        acts = {k: rows(w, self.tracks, k) for k in (w.players if seat is None else (seat,))}
         for item in view["units"]:
             if "maxHp" not in item:
                 continue
             k = int(item["owner"])
             spec = w.players[k].types[item["kind"]]
+            item.update(acts[k].get(int(item["id"][1:]), {}))
             if seat is None:
                 key = k, int(item["id"][1:])
                 item.update(inspected.get(key, {}))

@@ -219,6 +219,46 @@ class Pixels {
     this.under(layer);
   }
 
+  over(layer: Pixels): void {
+    layer.data.forEach((c, i) => {
+      if (c !== EMPTY) this.data[i] = c;
+    });
+  }
+
+  /** Draws a held piece in the plane of the side view, then turns it to the heading. */
+  held(view: View, draw: (p: Pixels) => void): void {
+    const flat = new Pixels(this.width, this.height);
+    draw(flat);
+    this.part((q) => {
+      const { x: gx, y: gy } = TURN[view];
+      for (let y = -MARGIN; y < this.height + MARGIN; y++) {
+        for (let x = -MARGIN; x < this.width + MARGIN; x++) {
+          const c = flat.at(x, y);
+          if (c === EMPTY) continue;
+          const [across, down] = [Math.round((x - 14) * gx), Math.round((x - 14) * gy)];
+          q.set(14 + across + GRIP[view], y + down, String.fromCharCode(c));
+        }
+      }
+    });
+  }
+
+  /** The whole side view seen at an angle: narrower, with the front nearer or farther. */
+  turned(view: View, pivot: number): Pixels {
+    if (view === 'e') return this;
+    const out = new Pixels(this.width, this.height);
+    const { x: gx, y: gy } = TURN[view];
+    for (let x = -MARGIN; x < this.width + MARGIN; x++) {
+      const from = Math.round(pivot + (x - pivot) / gx);
+      if (from < -MARGIN || from >= this.width + MARGIN) continue;
+      const down = Math.round((from - pivot) * gy);
+      for (let y = -MARGIN; y < this.height + MARGIN; y++) {
+        const c = this.at(from, y);
+        if (c !== EMPTY) out.set(x, y + down, String.fromCharCode(c));
+      }
+    }
+    return out;
+  }
+
   under(layer: Pixels): void {
     layer.data.forEach((c, i) => {
       if (c !== EMPTY && this.data[i] === EMPTY) this.data[i] = c;
@@ -232,6 +272,46 @@ class Pixels {
 
 type Frame = number | null;
 
+/** Five drawn headings. The other three are mirror images, so nothing depends on the owner. */
+type View = 'e' | 'se' | 's' | 'n' | 'ne';
+/** Where forward points on the picture: across, and down towards the viewer. */
+const TURN: Readonly<Record<View, { readonly x: number; readonly y: number }>> = {
+  e: { x: 1, y: 0 }, se: { x: 0.8, y: 0.32 }, s: { x: 0.3, y: 0.6 }, n: { x: 0.3, y: -0.6 }, ne: { x: 0.8, y: -0.32 },
+};
+/** The weapon hand moves to the other side when somebody faces the viewer. */
+const GRIP: Readonly<Record<View, number>> = { e: 0, se: 0, s: -6, n: 5, ne: 1 };
+/** Headings 0..7, clockwise from east. */
+const HEADINGS: readonly (readonly [View, boolean])[] = [
+  ['e', false], ['se', false], ['s', false], ['se', true], ['e', true], ['ne', true], ['n', false], ['ne', false],
+];
+
+export type Motion = 'idle' | 'walk' | 'chop' | 'mine' | 'farm' | 'forage' | 'hunt' | 'fish' | 'gather'
+  | 'build' | 'repair' | 'heal' | 'aim' | 'strike' | 'produce';
+
+interface Pose {
+  readonly view: View;
+  readonly act: Motion;
+  /** Position in the stride, or null when standing. */
+  readonly go: Frame;
+  /** Position in a blow or a piece of work: before 0.5 it is prepared, then carried out. */
+  readonly hit: Frame;
+  readonly load: string;
+}
+
+const away = (view: View): boolean => view === 'n' || view === 'ne';
+const endOn = (view: View): boolean => view === 'n' || view === 's';
+
+/** Angle of a swung tool: drawn back, brought down fast, returned. */
+function swing(f: Frame, rest: number, back: number, down: number): number {
+  if (f === null) return rest;
+  if (f < 0.5) return rest + (back - rest) * (f / 0.5);
+  if (f < 0.65) return back + (down - back) * ((f - 0.5) / 0.15);
+  return down + (rest - down) * ((f - 0.65) / 0.35);
+}
+
+/** -1 drawn back, 1 fully extended. */
+const thrust = (f: Frame): number => swing(f, 0, -1, 1);
+
 const wave = (f: Frame, offset = 0): number => (f === null ? 0 : Math.sin((f + offset) * Math.PI * 2));
 
 /** 0 → 1 → 0 strike: slow wind-up, quick release. */
@@ -241,7 +321,7 @@ function strike(f: Frame): number {
 }
 
 // ---------------------------------------------------------------------------
-// People. 28x32 grid, feet on row 27, facing right.
+// People. 28x32 grid, feet on row 27, facing right unless a view says otherwise.
 // ---------------------------------------------------------------------------
 
 const FOOT = 27;
@@ -276,34 +356,99 @@ interface Outfit {
   readonly legs?: string;
   /** Drawn behind the figure, `lift` is the walking bob. */
   readonly back?: (p: Pixels, lift: number) => void;
-  /** Drawn over the figure. */
+  readonly shield?: readonly string[];
+  /** Held in front of the figure. */
   readonly front?: (p: Pixels, lift: number) => void;
 }
 
-function drawLegs(p: Pixels, x: number, f: Frame, color: string): void {
+function drawLegs(p: Pixels, x: number, o: Pose, color: string): void {
+  const facing = endOn(o.view);
   const leg = (hip: number, offset: number, shade: string): void => {
-    const swing = wave(f, offset) * 2.4;
-    const raise = f !== null && Math.cos((f + offset) * Math.PI * 2) > 0.35 ? 1 : 0;
-    for (let n = 0; n < 4; n++) p.rect(hip + Math.round((swing * n) / 4), FOOT - 6 + n, 2, 1, shade);
-    const foot = hip + Math.round(swing);
-    p.rect(foot, FOOT - 2 - raise, 3, 2, 'L');
-    p.set(foot, FOOT - 2 - raise, 'l');
+    const stride = wave(o.go, offset) * 2.4;
+    const raise = o.go !== null && Math.cos((o.go + offset) * Math.PI * 2) > 0.35 ? (facing ? 2 : 1) : 0;
+    const across = facing ? 0 : stride * TURN[o.view].x;
+    const down = Math.round(stride * TURN[o.view].y);
+    const foot = FOOT - 2 - raise + down;
+    const top = FOOT - 6;
+    for (let y = top; y < foot; y++) p.rect(hip + Math.round((across * (y - top)) / 4), y, 2, 1, shade);
+    const at = hip + Math.round(across);
+    p.rect(at, foot, facing ? 2 : 3, 2, 'L');
+    p.set(at, foot, 'l');
   };
-  leg(x + 4, 0.5, 'V');
-  leg(x + 1, 0, color);
+  const narrow = o.view === 'e' ? 1 : 0;
+  leg(x + 4 - narrow, 0.5, 'V');
+  leg(x + 1 + narrow, 0, color);
 }
 
-function person(f: Frame, outfit: Outfit): Pixels {
+/** Hair, coif or helmet beside and behind the face: light and shaded. */
+const SIDES: Readonly<Record<Head, string>> = {
+  straw: 'hH', leather: 'hH', steel: 'MN', plumed: 'MN', kettle: 'MN', hood: '23', band: 'hH', tonsure: 'hH', helm: 'MN',
+};
+
+/** HEADS look half right. The other headings keep the hat and get their own face, or none. */
+function headArt(head: Head, view: View): readonly string[] {
+  const rows = HEADS[head];
+  if (view === 'se') return rows;
+  const [h, d] = [SIDES[head].charAt(0), SIDES[head].charAt(1)];
+  const hat = rows.slice(0, 4).map((row) => (endOn(view) ? `${row.slice(0, 7)}.` : row));
+  const neck = head === 'hood' ? '..2233..' : '..SSSS..';
+  const back = `.${h.repeat(5)}${d}.`;
+  if (view === 'n') return [...hat, back, back, back, neck];
+  if (head === 'helm') {
+    if (view === 'ne') return [...hat, back, '.MMMMMk.', back, '..NNNN..'];
+    return [...hat, ...(view === 's' ? ['.MggggN.', '.MkkkkN.', '.MMMMMN.'] : ['.MMMgGg.', '.MMMkkk.', '.MMMMMN.']), '..NNNN..'];
+  }
+  const beard = head === 'tonsure' ? 'h' : 's';
+  if (view === 'ne') return [...hat, `.${h.repeat(5)}s.`, `.${h.repeat(5)}s.`, `.${h.repeat(4)}${d}S.`, neck];
+  if (view === 's') return [...hat, `.${h}ssss${d}.`, `.${h}kssk${d}.`, `.S${beard.repeat(4)}S.`, neck];
+  return [...hat, `.${h}${h}${d}sss.`, `.${h}${h}${d}sksS`, `.${h}${d}s${beard}${beard}s.`, '...SSS..'];
+}
+
+function bodyArt(body: Body, view: View): readonly string[] {
+  const rows = BODIES[body];
+  if (view === 'e') return rows.map((row) => [0, 2, 3, 4, 5, 7].map((i) => row.charAt(i)).join(''));
+  return away(view) ? rows.map((row) => row.replace(/g/g, 'L')) : rows;
+}
+
+/** What a worker brings home, as large as the head so that it reads from afar. */
+const LOADS: Readonly<Record<string, readonly string[]>> = {
+  wood: ['.wwwwwwf', 'fWWWWWWf', '.wwwwwwf', 'fVVVVVVf', '.WWWWWW.'],
+  food: ['..x.v.x.', '.xvxxvxx', 'FfFfFfFE', 'EFfFfFFE', '.EEEEEE.'],
+  gold: ['...gg...', '.gyggGg.', 'gGggyGGG', 'LlLllLLL', '.LLLLLL.'],
+  stone: ['...rr...', '.rrRrRR.', 'rRrrRRQQ', 'LlLllLLL', '.LLLLLL.'],
+};
+const LOAD_AT: Readonly<Record<View, Point>> = { e: [3, 13], se: [3, 13], s: [10, 17], n: [10, 14], ne: [6, 14] };
+
+function person(o: Pose, outfit: Outfit): Pixels {
   const p = new Pixels(28, 32);
-  const lift = f === null ? 0 : -Math.round(Math.abs(wave(f)));
+  const lift = o.go === null ? 0 : -Math.round(Math.abs(wave(o.go)));
   const x = 9;
-  if (outfit.back) outfit.back(p, lift);
+  const behind = away(o.view);
+  const front = (): void => {
+    const shield = outfit.shield;
+    if (shield) p.part((q) => q.art({ e: 6, se: 4, s: 16, n: 5, ne: 3 }[o.view], 15 + lift, shield));
+    if (outfit.front) outfit.front(p, lift);
+  };
+  const back = (): void => {
+    if (!outfit.back) return;
+    const layer = new Pixels(p.width, p.height);
+    outfit.back(layer, lift);
+    const shift = { e: 1, se: 0, s: 1, n: 5, ne: 2 }[o.view];
+    for (let j = -MARGIN; j < p.height + MARGIN; j++) for (let i = -MARGIN; i < p.width + MARGIN; i++) {
+      const c = layer.at(i, j);
+      if (c !== EMPTY) p.set(i + shift, j, String.fromCharCode(c));
+    }
+  };
+  // Whatever is in the hands is hidden by the body of somebody who walks away.
+  if (behind) front(); else back();
   p.part((q) => {
-    drawLegs(q, x + 1, f, outfit.legs ?? 'W');
-    q.art(x, 14 + lift, BODIES[outfit.body]);
+    drawLegs(q, x + 1, o, outfit.legs ?? 'W');
+    q.art(o.view === 'e' ? x + 1 : x, 14 + lift, bodyArt(outfit.body, o.view));
   });
-  p.part((q) => q.art(x, 6 + lift, HEADS[outfit.head]));
-  if (outfit.front) outfit.front(p, lift);
+  p.part((q) => q.art(x, 6 + lift, headArt(outfit.head, o.view)));
+  if (behind) back(); else front();
+  const load = LOADS[o.load];
+  if (load) p.part((q) => q.art(LOAD_AT[o.view][0], LOAD_AT[o.view][1] + lift, load));
   p.shadow(14, FOOT, 9, 3);
   return p;
 }
@@ -327,59 +472,127 @@ function polar(x: number, y: number, degrees: number, length: number): Point {
   return [x + Math.cos(a) * length, y + Math.sin(a) * length];
 }
 
-function villager(f: Frame): Pixels {
-  return person(f, {
+/** One tool per kind of work. Without work the hands are empty: an axe means wood is being cut. */
+function villager(o: Pose): Pixels {
+  const f = o.hit;
+  return person(o, {
     head: 'straw', body: 'tunic', legs: 'D',
-    front: (p, lift) => p.part((q) => {
-      const angle = f === null ? -72 : -92 + strike(f) * 82;
-      const [hx, hy] = [18, 18 + lift];
-      const [tx, ty] = polar(hx, hy, angle, 7);
-      q.line(hx, hy, tx, ty, 'w');
-      // Axe head sits square to the haft.
-      const [bx, by] = polar(tx, ty, angle + 90, 2);
-      const [cx, cy] = polar(tx, ty, angle + 180, 2);
-      q.line(tx, ty, bx, by, 'M', 2);
-      q.line(cx, cy, bx, by, 'm');
-      hand(q, hx - 1, hy);
-    }),
-  });
-}
-
-const ROUND_SHIELD = ['..VVV..', '.V121V.', 'V12223V', 'V12m23V', 'V22233V', '.V333V.', '..VVV..'];
-const KITE_SHIELD = ['MmmmmN', 'm1gg3N', 'm1gg3N', 'mgggGN', 'm1gg3N', 'm2gG4N', '.m23N.', '..NN..'];
-
-function swordsman(f: Frame, tier: 0 | 1 | 2): Pixels {
-  const head = (['leather', 'steel', 'plumed'] as const)[tier];
-  const body = (['jerkin', 'mail', 'plate'] as const)[tier];
-  return person(f, {
-    head, body, legs: tier ? 'N' : 'W',
     front: (p, lift) => {
-      p.part((q) => (tier ? q.art(5, 15 + lift, KITE_SHIELD) : q.art(4, 15 + lift, ROUND_SHIELD)));
-      p.part((q) => {
-        const angle = f === null ? -68 : -88 + strike(f) * 66;
-        const [hx, hy] = [18, 18 + lift];
-        const [tx, ty] = polar(hx, hy, angle, tier ? 9 : 8);
-        const [ex, ey] = polar(hx, hy, angle, 3);
-        q.line(hx, hy, tx, ty, 'M', 2);
-        q.line(ex, ey, tx, ty, 'm');
-        const [ax, ay] = polar(ex, ey, angle - 90, 2);
-        const [bx, by] = polar(ex, ey, angle + 90, 2);
-        q.line(ax, ay, bx, by, tier ? 'g' : 'W');
+      if (f === null) return;
+      const [hx, hy] = [18, 18 + lift];
+      p.held(o.view, (q) => {
+        const haft = (angle: number, length: number): Point => {
+          const tip = polar(hx, hy, angle, length);
+          q.line(hx, hy, tip[0], tip[1], 'w');
+          return tip;
+        };
+        switch (o.act) {
+          case 'chop': {
+            const angle = swing(f, -60, -130, 8);
+            const [tx, ty] = haft(angle, 8);
+            const [bx, by] = polar(tx, ty, angle + 90, 2);
+            const [cx, cy] = polar(tx, ty, angle + 180, 2);
+            q.line(tx, ty, bx, by, 'M', 2);
+            q.line(cx, cy, bx, by, 'm');
+            break;
+          }
+          case 'mine': {
+            const angle = swing(f, -50, -120, 32);
+            const [tx, ty] = haft(angle, 8);
+            const [ax, ay] = polar(tx, ty, angle + 105, 4);
+            const [bx, by] = polar(tx, ty, angle - 105, 4);
+            q.line(tx, ty, ax, ay, 'N');
+            q.line(tx, ty, bx, by, 'M');
+            break;
+          }
+          case 'farm': {
+            const angle = swing(f, 30, -15, 48);
+            const [tx, ty] = haft(angle, 10);
+            const [bx, by] = polar(tx, ty, angle + 90, 3);
+            const [ex, ey] = polar(hx, hy, angle + 180, 5);
+            q.line(hx, hy, ex, ey, 'w');
+            q.line(tx, ty, bx, by, 'M', 2);
+            break;
+          }
+          case 'build':
+          case 'repair': {
+            const angle = swing(f, -40, -105, 18);
+            const [tx, ty] = haft(angle, 6);
+            const [ax, ay] = polar(tx, ty, angle + 90, 2);
+            const [bx, by] = polar(tx, ty, angle - 90, 1);
+            q.line(ax, ay, bx, by, 'N', 2);
+            if (o.act === 'repair' && f >= 0.6 && f < 0.85) {
+              q.set(tx + 3, ty - 2, 'y'); q.set(tx + 4, ty + 1, 'i'); q.set(tx + 1, ty + 4, 'y');
+            }
+            break;
+          }
+          case 'fish': {
+            const [tx, ty] = haft(-38, 11);
+            q.line(tx, ty, tx + 1, 25 + Math.round(wave(f)), 'c');
+            break;
+          }
+          case 'forage':
+          case 'gather': {
+            // Picking by hand: the arm goes out and back.
+            const out = Math.round(strike(f) * 4);
+            q.line(hx - 2, hy - 1, hx + out, hy + 2 - out, 'C', 2);
+            if (o.act === 'forage') {
+              q.set(hx + out + 1, hy + 1 - out, 'x');
+              q.art(18, 23, ['x.xvx.', 'FfFfFE', '.EEEE.']);
+            }
+            hand(q, hx + out, hy + 1 - out);
+            return;
+          }
+          case 'strike': {
+            // Self-defence with a stick, unlike any tool.
+            const [tx, ty] = haft(swing(f, -30, -120, 20), 7);
+            q.rect(tx - 1, ty - 1, 3, 3, 'W');
+            break;
+          }
+          default: {
+            // Knife work on an animal.
+            const [tx, ty] = polar(hx, hy, swing(f, 5, -70, 35), 5);
+            q.line(hx, hy, tx, ty, 'm');
+          }
+        }
         hand(q, hx - 1, hy);
       });
     },
   });
 }
 
-function spearman(f: Frame, pike: boolean): Pixels {
-  return person(f, {
+const ROUND_SHIELD = ['..VVV..', '.V121V.', 'V12223V', 'V12m23V', 'V22233V', '.V333V.', '..VVV..'];
+const KITE_SHIELD = ['MmmmmN', 'm1gg3N', 'm1gg3N', 'mgggGN', 'm1gg3N', 'm2gG4N', '.m23N.', '..NN..'];
+
+function swordsman(o: Pose, tier: 0 | 1 | 2): Pixels {
+  const head = (['leather', 'steel', 'plumed'] as const)[tier];
+  const body = (['jerkin', 'mail', 'plate'] as const)[tier];
+  return person(o, {
+    head, body, legs: tier ? 'N' : 'W', shield: tier ? KITE_SHIELD : ROUND_SHIELD,
+    front: (p, lift) => p.held(o.view, (q) => {
+      const angle = swing(o.hit, -68, -140, 12);
+      const [hx, hy] = [18, 18 + lift];
+      const [tx, ty] = polar(hx, hy, angle, tier ? 9 : 8);
+      const [ex, ey] = polar(hx, hy, angle, 3);
+      q.line(hx, hy, tx, ty, 'M', 2);
+      q.line(ex, ey, tx, ty, 'm');
+      const [ax, ay] = polar(ex, ey, angle - 90, 2);
+      const [bx, by] = polar(ex, ey, angle + 90, 2);
+      q.line(ax, ay, bx, by, tier ? 'g' : 'W');
+      hand(q, hx - 1, hy);
+    }),
+  });
+}
+
+function spearman(o: Pose, pike: boolean): Pixels {
+  return person(o, {
     head: pike ? 'kettle' : 'leather', body: pike ? 'mail' : 'jerkin',
+    ...(pike ? {} : { shield: ROUND_SHIELD }),
     front: (p, lift) => {
-      if (!pike) p.part((q) => q.art(4, 15 + lift, ROUND_SHIELD));
-      p.part((q) => {
-        // Upright at rest, levelled and thrust while active.
-        const angle = f === null ? -84 : -60;
-        const reach = (pike ? 14 : 11) + strike(f) * 2.5;
+      p.held(o.view, (q) => {
+        // Upright at rest and on the march, levelled and thrust in a fight.
+        const angle = o.hit === null ? -84 : -22;
+        const reach = (pike ? 14 : 11) + thrust(o.hit) * 3;
         const [hx, hy] = [18, 18 + lift];
         const [tx, ty] = polar(hx, hy, angle, reach);
         const [bx, by] = polar(hx, hy, angle + 180, 20 - reach);
@@ -397,14 +610,15 @@ function spearman(f: Frame, pike: boolean): Pixels {
   });
 }
 
-function archer(f: Frame): Pixels {
-  return person(f, {
+function archer(o: Pose): Pixels {
+  return person(o, {
     head: 'hood', body: 'jerkin', legs: 'E',
     back: (p, lift) => p.part((q) => {
       q.art(5, 11 + lift, ['m.c.m', '.c.c.', 'LllL.', '.LllL', '.LlLL', '..LLL']);
     }),
-    front: (p, lift) => p.part((q) => {
-      const pull = f === null ? 0 : Math.round(Math.min(1, f / 0.6) * 4) * (f < 0.75 ? 1 : 0);
+    front: (p, lift) => p.held(o.view, (q) => {
+      const f = o.hit;
+      const pull = f === null ? 0 : Math.round(Math.min(1, f / 0.6) * 4) * (f < 0.65 ? 1 : 0);
       const y = 18 + lift;
       const nock = 19 - pull;
       q.line(19, y - 7, nock, y, 'c');
@@ -412,7 +626,7 @@ function archer(f: Frame): Pixels {
       q.art(19, y - 8, [
         'Ww..', '.Ww.', '..w.', '..Ww', '...w', '...w', '...w', '..LL', '..LL', '...w', '...w', '..Ww', '..w.', '.Ww.', 'Ww..',
       ]);
-      if (f !== null && f < 0.75) {
+      if (f !== null && f < 0.65) {
         q.line(nock, y, nock + 6, y, 'w');
         q.rect(nock + 6, y, 2, 1, 'm');
       }
@@ -421,11 +635,12 @@ function archer(f: Frame): Pixels {
   });
 }
 
-function crossbowman(f: Frame): Pixels {
-  return person(f, {
+function crossbowman(o: Pose): Pixels {
+  return person(o, {
     head: 'kettle', body: 'mail', legs: 'E',
     back: (p, lift) => p.part((q) => q.art(6, 13 + lift, ['c.c.', 'LlL.', 'LlL.', 'LlL.', 'LLL.'])),
-    front: (p, lift) => p.part((q) => {
+    front: (p, lift) => p.held(o.view, (q) => {
+      const f = o.hit;
       const y = 18 + lift - (f !== null && f > 0.6 && f < 0.8 ? 1 : 0);
       const loaded = f === null || f < 0.65;
       q.rect(12, y, 11, 2, 'W');
@@ -440,8 +655,8 @@ function crossbowman(f: Frame): Pixels {
   });
 }
 
-function skirmisher(f: Frame, elite: boolean): Pixels {
-  return person(f, {
+function skirmisher(o: Pose, elite: boolean): Pixels {
+  return person(o, {
     head: elite ? 'steel' : 'band', body: elite ? 'mail' : 'jerkin',
     back: (p, lift) => p.part((q) => {
       q.line(4, 8 + lift, 11, 20 + lift, 'w');
@@ -450,12 +665,13 @@ function skirmisher(f: Frame, elite: boolean): Pixels {
       q.rect(6, 4 + lift, 2, 3, 'M');
     }),
     front: (p, lift) => {
+      const f = o.hit;
       // Tall hide shield, the skirmisher's signature silhouette.
-      p.part((q) => q.art(4, 14 + lift, [
+      p.part((q) => q.art({ e: 6, se: 4, s: 15, n: 4, ne: 3 }[o.view], 14 + lift, [
         '..11..', '.1222.', '122223', '12cc23', '1cgGc3', '1cGGc3', '12cc23', '122233', '.2233.', '..33..',
       ], elite ? { c: 'm' } : {}));
-      p.part((q) => {
-        const thrown = f !== null && f > 0.7;
+      p.held(o.view, (q) => {
+        const thrown = f !== null && f > 0.62;
         const draw = f === null ? 0 : Math.min(1, f / 0.6);
         const hx = f === null ? 19 : Math.round(17 + draw * 3);
         const hy = (f === null ? 17 : 11) + lift;
@@ -474,43 +690,46 @@ function skirmisher(f: Frame, elite: boolean): Pixels {
   });
 }
 
-function monk(f: Frame): Pixels {
+function monk(o: Pose): Pixels {
   const p = new Pixels(28, 32);
-  const sway = Math.round(wave(f));
-  const lift = f === null ? 0 : -Math.round(Math.abs(wave(f)));
-  p.part((q) => {
-    q.rect(11 + sway, FOOT - 2, 3, 2, 'L');
-    q.rect(15 - sway, FOOT - 2, 3, 2, 'L');
-    q.art(8, 14 + lift, [
-      '..bb12bd..', '.bbb12bdd.', 'bbbb123bdd', 'bbbb123bdd', '.bbb123dd.', '.ccccccC..',
-      '.bbb123dd.', 'bbbb123ddd', 'bbbb123ddd', 'bbbb223ddd', 'bbddggdddd',
-    ]);
-  });
-  p.part((q) => q.art(9, 6 + lift, HEADS.tonsure));
-  p.part((q) => {
+  const f = o.hit;
+  const sway = endOn(o.view) ? 0 : Math.round(wave(o.go));
+  const step = endOn(o.view) ? Math.round(wave(o.go)) : 0;
+  const lift = o.go === null ? 0 : -Math.round(Math.abs(wave(o.go)));
+  const staff = (): void => p.held(o.view, (q) => {
     // Staff rises and shines through the chant.
     const raise = Math.round(strike(f) * 3) - lift;
     q.line(20, 8 - raise, 20, 26 - raise, 'w');
     q.art(18, 3 - raise + 1, ['.ggg.', 'gG.Gg', 'g.1.g', 'gG.Gg', '.gGg.']);
     q.line(17, 17 + lift, 19, 17 - raise, 'b', 2);
     hand(q, 19, 17 - raise);
+    if (f !== null && strike(f) > 0.5) {
+      for (const [dx, dy] of [[-5, 0], [5, 0], [-4, -3], [4, -3], [-4, 4], [4, 4]] as const) q.set(20 + dx, 7 - raise + dy, 'y');
+    }
   });
-  if (f !== null && strike(f) > 0.5) {
-    const y = 6 - Math.round(strike(f) * 3) + lift + 1;
-    for (const [dx, dy] of [[-5, 0], [5, 0], [-4, -3], [4, -3], [-4, 4], [4, 4]] as const) p.set(20 + dx, y + dy, 'y');
-  }
+  if (away(o.view)) staff();
+  p.part((q) => {
+    q.rect(11 + sway, FOOT - 2 + step, 3, 2, 'L');
+    q.rect(15 - sway, FOOT - 2 - step, 3, 2, 'L');
+    q.art(8, 14 + lift, [
+      '..bb12bd..', '.bbb12bdd.', 'bbbb123bdd', 'bbbb123bdd', '.bbb123dd.', '.ccccccC..',
+      '.bbb123dd.', 'bbbb123ddd', 'bbbb123ddd', 'bbbb223ddd', 'bbddggdddd',
+    ]);
+  });
+  p.part((q) => q.art(9, 6 + lift, headArt('tonsure', o.view)));
+  if (!away(o.view)) staff();
   p.shadow(14, FOOT, 9, 3);
   return p;
 }
 
 /** Unknown units: a cloaked soldier carrying a team banner. */
-function standardBearer(f: Frame): Pixels {
-  return person(f, {
+function standardBearer(o: Pose): Pixels {
+  return person(o, {
     head: 'leather', body: 'jerkin',
-    front: (p, lift) => p.part((q) => {
+    front: (p, lift) => p.held(o.view, (q) => {
       q.line(19, 2 + lift, 19, 25 + lift, 'w');
       q.set(19, 1 + lift, 'g');
-      banner(q, 20, 3 + lift, 7, 6, f);
+      banner(q, 20, 3 + lift, 7, 6, o.go ?? o.hit);
       hand(q, 18, 18 + lift);
     }),
   });
@@ -581,74 +800,135 @@ interface Mount {
   readonly torso: readonly string[];
   readonly pale?: boolean;
   readonly barded?: boolean;
+  readonly shield?: readonly string[];
   readonly front: (p: Pixels, x: number, y: number) => void;
+}
+
+/** A horse from the front and from behind. 1, 2 and 3 become coat colours without barding. */
+const HORSE_FRONT = [
+  '..B....B..', '..BaBBaA..', '..aajjaA..', '..kajjak..', '..aajjaA..', '...ajjA...', '.12kjjk23.', '1222AA2223', '1222222223',
+  '1222222233', '.12222233.', '.g3g3g3g..',
+];
+const HORSE_BACK = [
+  '...1222...', '..122223..', '.12222223.', '1222BB2233', '1222BB2223', '.222BB223.', '.a2aBBa3A.', '..aABBAA..', '...ABBA...',
+];
+const BARE = { 1: 'a', 2: 'a', 3: 'A', g: 'A' } as const;
+
+function horseEnd(p: Pixels, cx: number, y: number, o: Pose, pale: boolean, barded: boolean): void {
+  const swap = { ...(barded ? {} : BARE), ...(pale ? { ...PALE_COAT, ...(barded ? {} : { 1: 'j', 2: 'j', 3: 'J', g: 'J' }) } : {}) };
+  p.part((q) => {
+    for (const [hip, offset] of [[-4, 0], [2, 0.5]] as const) {
+      const raise = o.go === null ? 0 : Math.max(0, Math.round(Math.sin((o.go + offset) * Math.PI * 2) * 3));
+      q.rect(cx + hip, y + 8, 2, HOOF - y - 8 - raise, pale ? 'J' : 'A');
+      q.rect(cx + hip, HOOF - 2 - raise, 2, 2, pale ? 'N' : 'o');
+    }
+    q.art(cx - 5, y, o.view === 's' ? HORSE_FRONT : HORSE_BACK, swap);
+  });
 }
 
 const RIDER_MAIL = ['.M1222N.', 'mM12223N', 'mM12223N', 'lM12233N', '.LlggLL.', '.N1223N.', '..MMN...', '..MNN...', '..LLL...'];
 const RIDER_LIGHT = ['.c1222C.', 'cc12223C', 'cl12223C', 'sl1223LS', '.LlggLL.', '.D1223D.', '..DDL...', '..DLL...', '..LLL...'];
 
-function mounted(f: Frame, mount: Mount): Pixels {
+function mounted(o: Pose, mount: Mount): Pixels {
   const p = new Pixels(38, 38);
+  const f = o.go;
   const lift = Math.round(wave(f, 0.2) * 1.2);
   const [x, y] = [6, 14 + lift];
-  const coat = mount.pale ? PALE_COAT : {};
-  p.part((q) => {
-    horseLegs(q, x, y + 13, f, mount.pale ? ['j', 'K', 'N'] : ['a', 'B', 'o']);
-    q.art(x, y, HORSE, coat);
-    if (mount.barded) q.art(x, y + 5, BARDING);
-    else {
-      q.art(x + 5, y + 6, ['.1222222.', '12222223.', '122222233', '.g3g3g3g.']);
+  const { x: gx, y: gy } = TURN[o.view];
+  /** The rider's seat, moved together with the turned horse. */
+  const seat: Point = endOn(o.view) ? [13, y - 4] : [x + 5 + Math.round((1 - gx) * 2), y - 4 - Math.round(gy * 2)];
+  const rider = (): void => {
+    p.part((q) => q.art(seat[0], seat[1], away(o.view) ? mount.torso.map((row) => row.replace(/g/g, 'L')) : mount.torso));
+    p.part((q) => q.art(seat[0], seat[1] - 8, headArt(mount.head, o.view)));
+  };
+  const arms = (): void => {
+    const flat = new Pixels(p.width, p.height);
+    // Arms are drawn around the hand of the side view, 19 pixels in.
+    mount.front(flat, 19, y);
+    const turned = new Pixels(p.width, p.height);
+    const [dx, dy] = [{ e: 0, se: -1, s: -5, n: 4, ne: 0 }[o.view], 0];
+    for (let j = -MARGIN; j < p.height + MARGIN; j++) for (let i = -MARGIN; i < p.width + MARGIN; i++) {
+      const c = flat.at(i, j);
+      if (c !== EMPTY) turned.set(17 + Math.round((i - 17) * gx) + dx, j + Math.round((i - 17) * gy) + dy, String.fromCharCode(c));
     }
-    q.line(x + 15, y + 7, x + 21, y + 5, 'L'); // reins
-  });
-  p.part((q) => q.art(x + 5, y - 4, mount.torso));
-  p.part((q) => q.art(x + 5, y - 12, HEADS[mount.head]));
-  mount.front(p, x + 13, y);
-  p.shadow(17, HOOF, 15, 3.5);
+    turned.outline();
+    p.over(turned);
+    const shield = mount.shield;
+    if (shield) p.part((q) => q.art({ e: 9, se: 9, s: 20, n: 10, ne: 9 }[o.view], y - 2, shield));
+  };
+  if (away(o.view)) arms();
+  if (endOn(o.view)) {
+    if (o.view === 's') rider();
+    horseEnd(p, 17, o.view === 's' ? y : y + 3, o, !!mount.pale, !!mount.barded);
+    if (o.view === 'n') rider();
+  } else {
+    const side = new Pixels(p.width, p.height);
+    const coat = mount.pale ? PALE_COAT : {};
+    side.part((q) => {
+      horseLegs(q, x, y + 13, f, mount.pale ? ['j', 'K', 'N'] : ['a', 'B', 'o']);
+      q.art(x, y, HORSE, coat);
+      if (mount.barded) q.art(x, y + 5, BARDING);
+      else {
+        q.art(x + 5, y + 6, ['.1222222.', '12222223.', '122222233', '.g3g3g3g.']);
+      }
+      q.line(x + 15, y + 7, x + 21, y + 5, 'L'); // reins
+    });
+    p.over(side.turned(o.view, 17));
+    rider();
+  }
+  if (!away(o.view)) arms();
+  p.shadow(17, HOOF, endOn(o.view) ? 9 : 15, endOn(o.view) ? 5 : 3.5);
   return p;
 }
 
-function scout(f: Frame): Pixels {
-  return mounted(f, {
+function scout(o: Pose): Pixels {
+  return mounted(o, {
     head: 'band', torso: RIDER_LIGHT,
-    front: (p, x, y) => p.part((q) => {
+    front: (q, x, y) => {
+      // A light spear with a pennant: raised to ride, lowered to strike.
+      if (o.hit !== null) {
+        const reach = Math.round(thrust(o.hit) * 3);
+        q.line(x - 7 + reach, y + 1, x + 11 + reach, y - 3, 'w');
+        q.rect(x + 11 + reach, y - 4, 3, 1, 'm');
+        hand(q, x - 1 + reach, y - 1);
+        return;
+      }
       q.line(x + 1, y - 13, x - 1, y + 5, 'w');
       q.rect(x + 1, y - 14, 1, 2, 'm');
-      banner(q, x + 2, y - 12, 8, 5, f);
+      banner(q, x + 2, y - 12, 8, 5, o.go);
       hand(q, x - 1, y);
-    }),
-  });
-}
-
-function knight(f: Frame, elite: boolean): Pixels {
-  return mounted(f, {
-    head: elite ? 'helm' : 'steel', torso: RIDER_MAIL, pale: elite, barded: true,
-    front: (p, x, y) => {
-      p.part((q) => {
-        // Couched lance, driven forward on the strike.
-        const reach = Math.round(strike(f) * 3);
-        const rise = f === null ? 11 : 4;
-        const run = f === null ? 6 : 12;
-        q.line(x - 5 + reach, y + 2 + rise / 3, x + run + reach, y - rise, 'w');
-        q.line(x + run - 1 + reach, y - rise, x + run + 1 + reach, y - rise - 1, 'm', 2);
-        q.rect(x - 1 + reach, y - 1, 2, 3, 'g');
-      });
-      p.part((q) => q.art(x - 10, y - 2, KITE_SHIELD));
     },
   });
 }
 
-function horseArcher(f: Frame): Pixels {
-  return mounted(f, {
+function knight(o: Pose, elite: boolean): Pixels {
+  return mounted(o, {
+    head: elite ? 'helm' : 'steel', torso: RIDER_MAIL, pale: elite, barded: true,
+    shield: KITE_SHIELD,
+    front: (q, x, y) => {
+      // Lance upright to ride, couched and driven forward on the strike.
+      const reach = Math.round(thrust(o.hit) * 3);
+      const rise = o.hit === null ? 11 : 4;
+      const run = o.hit === null ? 6 : 12;
+      q.line(x - 5 + reach, y + 2 + rise / 3, x + run + reach, y - rise, 'w');
+      q.line(x + run - 1 + reach, y - rise, x + run + 1 + reach, y - rise - 1, 'm', 2);
+      q.rect(x - 1 + reach, y - 1, 2, 3, 'g');
+    },
+  });
+}
+
+function horseArcher(o: Pose): Pixels {
+  return mounted(o, {
     head: 'hood', torso: RIDER_LIGHT,
-    front: (p, x, y) => p.part((q) => {
-      const pull = f !== null && f < 0.7 ? Math.round(f * 5) : 0;
+    front: (q, x, y) => {
+      const f = o.hit;
+      const pull = f !== null && f < 0.65 ? Math.round(f * 5) : 0;
       q.line(x + 1, y - 7, x - pull, y - 1, 'c');
       q.line(x - pull, y - 1, x + 1, y + 5, 'c');
       q.art(x + 1, y - 7, ['Ww.', '.w.', '.Ww', '..w', '..w', '..L', '..L', '..w', '..w', '.Ww', '.w.', 'Ww.']);
-      if (f !== null && f < 0.7) q.line(x - pull, y - 1, x + 6 - pull, y - 1, 'm');
+      if (f !== null && f < 0.65) q.line(x - pull, y - 1, x + 6 - pull, y - 1, 'm');
       hand(q, x - 1 - pull, y - 1);
-    }),
+    },
   });
 }
 
@@ -758,55 +1038,145 @@ function flames(p: Pixels, x: number, y: number, f: Frame, big: boolean): void {
     : [['..x.', '.xix', 'xiyi', 'xyyx', '.ii.'], ['.x..', 'xix.', 'iyix', 'xyyi', '.ii.']][flick] ?? []);
 }
 
-function ship(f: Frame, hull: Hull, fittings: (p: Pixels) => void, after?: (p: Pixels) => void): Pixels {
+/** Fittings of a ship seen along its keel. t runs from 0 at the bow to 1 at the stern. */
+interface EndOn {
+  readonly half: number;
+  readonly sails?: readonly { readonly t: number; readonly w: number; readonly h: number; readonly cloth?: Rig['cloth'] }[];
+  readonly oars?: boolean;
+  readonly guns?: boolean;
+  readonly fire?: boolean;
+  readonly castle?: boolean;
+  readonly deck?: (p: Pixels, row: (t: number) => number) => void;
+}
+
+function shipEnd(o: Pose, e: EndOn): Pixels {
+  const p = new Pixels(46, 44);
+  const toward = o.view === 's';
+  const [cx, top, bottom] = [23, 17, 38];
+  const span = bottom - top;
+  const row = (t: number): number => Math.round(toward ? bottom - t * span : top + t * span);
+  const half = (t: number): number => Math.max(1, Math.round(e.half * Math.min(1, Math.sqrt(t * 2.4)) * (t > 0.75 ? 1 - (t - 0.75) : 1)));
+  p.part((q) => {
+    for (let y = top; y <= bottom; y++) {
+      const w = half(toward ? (bottom - y) / span : (y - top) / span);
+      // Planking below the near rim, then the deck itself on top of it.
+      for (let x = -w; x < w; x++) for (let n = 1; n <= 4; n++) q.set(cx + x, y + n, n === 1 ? '2' : n === 2 ? '3' : 'V');
+      for (let x = -w; x < w; x++) {
+        const edge = Math.min(x + w, w - 1 - x);
+        q.set(cx + x, y, edge === 0 ? 'V' : edge === 1 ? '1' : (x + y * 2) % 5 === 0 ? 'W' : 'w');
+      }
+    }
+  });
+  if (e.oars) p.part((q) => {
+    const pull = Math.round(wave(o.go) * 2);
+    for (const t of [0.35, 0.5, 0.65, 0.8]) for (const side of [-1, 1]) {
+      const [x, y] = [cx + side * half(t), row(t) + 1];
+      q.line(x, y, x + side * 6, y + 2 + pull, 'w');
+      q.rect(x + side * 6, y + 2 + pull, 2, 2, 'c');
+    }
+  });
+  if (e.castle) p.part((q) => { q.rect(cx - 5, row(0.9) - 6, 10, 6, 'W'); q.rect(cx - 5, row(0.9) - 4, 10, 2, '2'); for (let x = -5; x < 5; x += 3) q.rect(cx + x, row(0.9) - 8, 2, 2, 'w'); });
+  if (e.guns) p.part((q) => { for (const t of [0.4, 0.6, 0.8]) for (const side of [-1, 1]) q.rect(cx + side * half(t) - (side < 0 ? 2 : 0), row(t) + 1, 3, 2, 'N'); });
+  const deck = e.deck;
+  if (deck) p.part((q) => deck(q, row));
+  if (e.fire) {
+    p.part((q) => q.line(cx - 1, row(0.35), cx - 1, row(0.08), 'G', 3));
+    flames(p, cx - 4, toward ? bottom + (o.hit === null ? 3 : 8) : top + 2, o.hit ?? o.go, o.hit !== null);
+  }
+  for (const sail of [...(e.sails ?? [])].sort((a, b) => row(a.t) - row(b.t))) {
+    const base = row(sail.t);
+    p.part((q) => { q.rect(cx - 1, base - sail.h - 7, 2, sail.h + 7, 'W'); q.rect(cx - 1, base - sail.h - 7, 1, sail.h + 7, 'w'); });
+    p.part((q) => {
+      const left = cx - Math.floor(sail.w / 2);
+      for (let j = 0; j < sail.h; j++) for (let i = 0; i < sail.w; i++) {
+        const belly = Math.round(Math.sin(((i + 0.5) / sail.w) * Math.PI) * (1.6 + wave(o.go) * 0.5));
+        const tone = i / sail.w < 0.3 ? 0 : i / sail.w < 0.75 ? 1 : 2;
+        const team = sail.cloth === 'striped' ? Math.floor(i / 3) % 2 === 0
+          : sail.cloth === 'plain' ? j > sail.h * 0.35 && j < sail.h * 0.68 : !(j === 1 || j === sail.h - 2);
+        q.set(left + i, base - sail.h - 4 + j + (toward ? belly : 0), (team ? '123' : 'cCD').charAt(tone));
+      }
+      q.line(left - 1, base - sail.h - 5, left + sail.w, base - sail.h - 5, 'V');
+    });
+    p.part((q) => banner(q, cx, base - sail.h - 10, 6, 3, o.go));
+  }
+  if (e.guns && o.hit !== null && o.hit > 0.5 && o.hit < 0.8) p.part((q) => { q.oval(cx + e.half + 3, row(0.6), 4, 3, 'z'); q.oval(cx + e.half + 2, row(0.6), 2, 2, 'y'); });
+  const water = new Pixels(p.width, p.height);
+  water.oval(cx, (top + bottom) / 2 + 3, e.half + 4, span / 2 + 3, '#');
+  const drift = o.go === null ? 0 : Math.floor(o.go * 6);
+  for (let y = top + 4; y <= bottom + 3; y++) if ((y + (toward ? drift : 6 - drift)) % 6 < 3) for (const side of [-1, 1]) {
+    water.set(cx + side * (half(Math.min(1, Math.max(0.05, toward ? (bottom + 3 - y) / span : (y - top) / span))) + 2), y, 'u');
+  }
+  p.under(water);
+  return p;
+}
+
+function ship(o: Pose, hull: Hull, fittings: (p: Pixels) => void, end: EndOn, after?: (p: Pixels) => void): Pixels {
+  if (endOn(o.view)) return shipEnd(o, end);
   const p = new Pixels(46, 44);
   p.part((q) => drawHull(q, hull));
   fittings(p);
   if (after) after(p);
-  drawFoam(p, hull, f);
-  return p;
+  drawFoam(p, hull, o.go);
+  return p.turned(o.view, 23);
 }
 
 const crate = (p: Pixels, x: number, y: number): void => p.art(x, y, ['wwwwV', 'wWWWV', 'wWwWV', 'VVVVV']);
 const barrel = (p: Pixels, x: number, y: number): void => p.art(x, y, ['.ww.', 'NMMN', 'wwWV', 'NMNN', '.WV.']);
 
-function fishingShip(f: Frame): Pixels {
-  return ship(f, { from: 9, to: 37, deck: 28, stern: 3, bow: 5 }, (p) => {
-    drawSail(p, { x: 26, top: 11, width: 10, height: 11, cloth: 'striped' }, f);
+function fishingShip(o: Pose): Pixels {
+  return ship(o, { from: 9, to: 37, deck: 28, stern: 3, bow: 5 }, (p) => {
+    drawSail(p, { x: 26, top: 11, width: 10, height: 11, cloth: 'striped' }, o.go);
     p.part((q) => {
       // Fisher with a net over the side.
       q.art(12, 13, HEADS.straw);
       q.art(12, 21, BODIES.tunic.slice(0, 5));
     });
     p.part((q) => {
-      const dip = Math.round(strike(f) * 3);
+      // The net is only over the side while fish are really being caught.
+      if (o.act !== 'fish') { q.art(28, 22, ['.CcC.', 'CcCcC', 'cCcCc']); return; }
+      const dip = Math.round(strike(o.hit) * 3);
       q.line(13, 24, 6, 20 + dip, 'w');
       for (let j = 0; j < 9; j++) for (let i = 0; i < 6; i++) if ((i + j) % 2 === 0) q.set(3 + i, 22 + dip + j, 'C');
     });
+  }, {
+    half: 6, sails: [{ t: 0.4, w: 11, h: 9, cloth: 'striped' }],
+    deck: (q, row) => {
+      q.art(19, row(0.85) - 9, headArt('straw', o.view));
+      if (o.act !== 'fish') return;
+      const dip = Math.round(strike(o.hit) * 3);
+      q.line(27, row(0.75), 33, row(0.75) + dip, 'w');
+      for (let y = 0; y < 8; y++) for (let x = 0; x < 6; x++) if ((x + y) % 2 === 0) q.set(31 + x, row(0.75) + 1 + dip + y, 'C');
+    },
   });
 }
 
-function transportShip(f: Frame): Pixels {
-  return ship(f, { from: 3, to: 42, deck: 27, stern: 6, bow: 6 }, (p) => {
+function transportShip(o: Pose): Pixels {
+  return ship(o, { from: 3, to: 42, deck: 27, stern: 6, bow: 6 }, (p) => {
     p.part((q) => {
       for (const x of [9, 13, 30, 34]) q.art(x, 19, ['.mM.', 'mMMN', '.sS.', '1223', '1223', '2233']);
     });
-    drawSail(p, { x: 22, top: 8, width: 14, height: 11, cloth: 'plain' }, f);
+    drawSail(p, { x: 22, top: 8, width: 14, height: 11, cloth: 'plain' }, o.go);
+  }, {
+    half: 9, sails: [{ t: 0.5, w: 16, h: 9, cloth: 'plain' }],
+    deck: (q, row) => { for (const t of [0.3, 0.85]) for (const x of [17, 21, 25]) q.art(x, row(t) - 4, ['.mM.', 'mMMN', '.sS.', '1223']); },
   });
 }
 
-function tradeShip(f: Frame): Pixels {
-  return ship(f, { from: 4, to: 41, deck: 27, stern: 7, bow: 6 }, (p) => {
-    drawSail(p, { x: 23, top: 8, width: 15, height: 13, cloth: 'striped' }, f);
+function tradeShip(o: Pose): Pixels {
+  return ship(o, { from: 4, to: 41, deck: 27, stern: 7, bow: 6 }, (p) => {
+    drawSail(p, { x: 23, top: 8, width: 15, height: 13, cloth: 'striped' }, o.go);
     p.part((q) => { crate(q, 9, 21); crate(q, 13, 23); });
     p.part((q) => { barrel(q, 32, 21); q.art(28, 23, ['.gg.', 'gGgG', 'GgGG']); });
+  }, {
+    half: 8, sails: [{ t: 0.5, w: 16, h: 11, cloth: 'striped' }],
+    deck: (q, row) => { crate(q, 18, row(0.85) - 3); barrel(q, 24, row(0.85) - 4); q.art(21, row(0.25) - 2, ['.gg.', 'gGgG', 'GgGG']); },
   });
 }
 
-function galley(f: Frame, war: boolean): Pixels {
+function galley(o: Pose, war: boolean): Pixels {
   const hull: Hull = { from: 2, to: 42, deck: 28, stern: war ? 9 : 7, bow: war ? 5 : 8 };
-  return ship(f, hull, (p) => {
-    drawSail(p, { x: war ? 26 : 22, top: 8, width: war ? 16 : 15, height: 14 }, f);
+  return ship(o, hull, (p) => {
+    drawSail(p, { x: war ? 26 : 22, top: 8, width: war ? 16 : 15, height: 14 }, o.go);
     if (war) {
       // Fighting castle at the stern and a bronze ram.
       p.part((q) => {
@@ -817,16 +1187,16 @@ function galley(f: Frame, war: boolean): Pixels {
       });
       p.part((q) => q.art(39, 30, ['gG...', 'ggggG', 'GGG..']));
     }
-  }, (p) => {
-    drawOars(p, hull, f);
+  }, { half: war ? 8 : 7, oars: true, castle: war, sails: [{ t: 0.45, w: war ? 18 : 15, h: 12 }] }, (p) => {
+    drawOars(p, hull, o.go);
     if (war) p.part((q) => { for (let x = 13; x < 36; x += 6) q.art(x, 28, ['.mm.', 'm12M', 'm23N', '.NN.']); });
   });
 }
 
-function fireShip(f: Frame, heavy: boolean): Pixels {
+function fireShip(o: Pose, heavy: boolean): Pixels {
   const hull: Hull = { from: 3, to: 38, deck: 28, stern: 7, bow: 3 };
-  return ship(f, hull, (p) => {
-    if (heavy) drawSail(p, { x: 15, top: 10, width: 13, height: 12 }, f);
+  return ship(o, hull, (p) => {
+    if (heavy) drawSail(p, { x: 15, top: 10, width: 13, height: 12 }, o.go);
     p.part((q) => {
       // Bronze siphon over a glowing brazier.
       q.rect(24, 20, 7, 6, 'N');
@@ -838,32 +1208,38 @@ function fireShip(f: Frame, heavy: boolean): Pixels {
     });
     if (!heavy) p.part((q) => {
       q.rect(9, 13, 1, 12, 'w');
-      banner(q, 10, 13, 9, 6, f);
+      banner(q, 10, 13, 9, 6, o.go);
       barrel(q, 16, 22);
     });
-    if (f !== null) flames(p, 38, 24, f, true);
-    else flames(p, 39, 21, f, false);
-    flames(p, 26, 19, f, false);
-  }, (p) => drawOars(p, hull, f));
+    if (o.hit !== null) flames(p, 38, 24, o.hit, true);
+    else flames(p, 39, 21, o.go, false);
+    flames(p, 26, 19, o.go, false);
+  }, {
+    half: 7, oars: true, fire: true, sails: heavy ? [{ t: 0.7, w: 14, h: 10 }] : [],
+    deck: (q, row) => { if (!heavy) { barrel(q, 21, row(0.7) - 3); q.rect(20, row(0.9) - 13, 1, 12, 'w'); banner(q, 21, row(0.9) - 13, 8, 5, o.go); } },
+  }, (p) => drawOars(p, hull, o.go));
 }
 
-function cannonGalleon(f: Frame): Pixels {
-  return ship(f, { from: 2, to: 42, deck: 27, stern: 11, bow: 7 }, (p) => {
-    drawSail(p, { x: 13, top: 9, width: 11, height: 11 }, f);
-    drawSail(p, { x: 28, top: 7, width: 13, height: 13 }, f);
-  }, (p) => {
+function cannonGalleon(o: Pose): Pixels {
+  return ship(o, { from: 2, to: 42, deck: 27, stern: 11, bow: 7 }, (p) => {
+    drawSail(p, { x: 13, top: 9, width: 11, height: 11 }, o.go);
+    drawSail(p, { x: 28, top: 7, width: 13, height: 13 }, o.go);
+  }, { half: 8, guns: true, sails: [{ t: 0.35, w: 15, h: 11 }, { t: 0.8, w: 12, h: 9 }] }, (p) => {
     p.part((q) => {
       for (const x of [12, 19, 26, 33]) { q.rect(x, 30, 3, 3, 'N'); q.rect(x + 1, 31, 1, 1, 'k'); }
     });
-    if (f !== null && f > 0.55 && f < 0.85) p.part((q) => { q.oval(35, 32, 4, 3, 'z'); q.oval(34, 32, 2, 2, 'y'); });
+    if (o.hit !== null && o.hit > 0.5 && o.hit < 0.8) p.part((q) => { q.oval(35, 32, 4, 3, 'z'); q.oval(34, 32, 2, 2, 'y'); });
   });
 }
 
-function demolitionShip(f: Frame): Pixels {
-  return ship(f, { from: 6, to: 40, deck: 28, stern: 4, bow: 4 }, (p) => {
-    p.part((q) => { q.rect(11, 12, 1, 14, 'w'); banner(q, 12, 12, 9, 6, f); });
+function demolitionShip(o: Pose): Pixels {
+  return ship(o, { from: 6, to: 40, deck: 28, stern: 4, bow: 4 }, (p) => {
+    p.part((q) => { q.rect(11, 12, 1, 14, 'w'); banner(q, 12, 12, 9, 6, o.go); });
     p.part((q) => { for (const x of [17, 22, 27]) barrel(q, x, 22); barrel(q, 20, 18); barrel(q, 25, 18); });
-    flames(p, 24, 18, f, false);
+    flames(p, 24, 18, o.hit ?? o.go, false);
+  }, {
+    half: 7,
+    deck: (q, row) => { for (const [x, t] of [[18, 0.4], [24, 0.4], [18, 0.65], [24, 0.65], [21, 0.9]] as const) barrel(q, x, row(t) - 3); flames(q, 19, row(0.5) - 3, o.hit ?? o.go, false); },
   });
 }
 
@@ -886,17 +1262,38 @@ function wheel(p: Pixels, x: number, f: Frame, r = 4): void {
   });
 }
 
-function engine(draw: (p: Pixels) => void, reach = 18): Pixels {
+function engine(o: Pose, draw: (p: Pixels) => void, end: (p: Pixels) => void, reach = 18): Pixels {
   const p = new Pixels(42, 38);
+  if (endOn(o.view)) {
+    end(p);
+    p.shadow(20, AXLE, 12, 5);
+    return p;
+  }
   draw(p);
   p.shadow(20, AXLE, reach, 4);
-  return p;
+  return p.turned(o.view, 20);
 }
 
-function ram(f: Frame): Pixels {
-  return engine((p) => {
+/** Two wheels seen along the axle's road, with treads that move only when rolling. */
+function wheelsEnd(p: Pixels, half: number, go: Frame, tall = 8): void {
+  p.part((q) => {
+    for (const x of [20 - half - 3, 20 + half]) {
+      q.rect(x, AXLE - tall, 3, tall, 'W');
+      for (let y = 0; y < tall; y++) if ((y + Math.floor((go ?? 0) * 8)) % 4 === 0) q.rect(x, AXLE - tall + y, 3, 1, 'V');
+    }
+  });
+}
+
+/** Near-far position of a throwing arm's tip on the picture. */
+function armEnd(view: View, x: number, y: number, degrees: number, length: number): Point {
+  const a = (degrees * Math.PI) / 180;
+  return [x, y + Math.sin(a) * length + Math.cos(a) * length * TURN[view].y];
+}
+
+function ram(o: Pose): Pixels {
+  return engine(o, (p) => {
     p.part((q) => {
-      const push = Math.round(strike(f) * 5) - 2;
+      const push = Math.round(thrust(o.hit) * 3);
       q.rect(24 + push, 21, 12, 4, 'W');
       q.rect(24 + push, 21, 12, 1, 'w');
       q.art(34 + push, 20, ['NMM.', 'NMmM', 'NMMM', 'NMMM', 'NNM.', 'NNN.']);
@@ -908,41 +1305,71 @@ function ram(f: Frame): Pixels {
       q.quad([16, 6], [23, 6], [25, 19], [14, 19], (s, t) => (t > 11 ? 'g' : s < 3 ? '1' : s < 8 ? '2' : '3'));
       q.rect(9, 5, 22, 2, 'V');
     });
-    for (const x of [9, 19, 29]) wheel(p, x, f);
+    for (const x of [9, 19, 29]) wheel(p, x, o.go);
+  }, (p) => {
+    wheelsEnd(p, 9, o.go);
+    p.part((q) => {
+      q.rect(12, 18, 16, 10, 'k');
+      for (let y = 0; y < 15; y++) {
+        const half = 2 + Math.round(y * 0.7);
+        for (let x = -half; x < half; x++) q.set(20 + x, 5 + y, y > 12 ? 'L' : Math.abs(x + 0.5) < 3 ? (x < 0 ? '1' : '2') : (x + y) % 5 === 0 ? 'L' : 'l');
+      }
+    });
+    // The log is only seen from the side that it strikes.
+    if (o.view === 's') p.part((q) => {
+      const y = 24 + Math.round(thrust(o.hit) * 3);
+      q.oval(20, y, 4, 4, 'N'); q.oval(20, y, 2.6, 2.6, 'M'); q.oval(19.5, y - 0.5, 1.4, 1.4, 'm');
+    });
   });
 }
 
-function mangonel(f: Frame, heavy: boolean): Pixels {
-  return engine((p) => {
+/** Angle of the mangonel's arm: cocked, thrown, wound down again. */
+function throwing(f: Frame): number {
+  return f === null ? -150 : f < 0.5 ? -165 : f < 0.65 ? -165 + ((f - 0.5) / 0.15) * 85 : -80 - ((f - 0.65) / 0.35) * 70;
+}
+
+function mangonel(o: Pose, heavy: boolean): Pixels {
+  return engine(o, (p) => {
     p.part((q) => {
       q.quad([8, 19], [32, 19], [36, 25], [4, 25], (s) => (s % 6 === 0 ? 'V' : 'w'));
       q.rect(4, 25, 33, 3, 'W');
       q.rect(4, 27, 33, 1, 'V');
     });
-    const swing = f === null ? -150 : f < 0.6 ? -165 : f < 0.75 ? -80 : -80 - (f - 0.75) * 340;
+    const f = o.hit;
     p.part((q) => {
       q.line(15, 23, 25, 9, 'W', 3);
       q.line(33, 23, 26, 9, 'V', 2);
       q.rect(22, 8, 7, 3, 'l');
     });
     p.part((q) => {
-      const [x, y] = polar(20, 22, swing, 17);
+      const [x, y] = polar(20, 22, throwing(f), 17);
       q.line(20, 22, x, y, 'w', 2);
       q.oval(x + 1, y, 3.4, 2.6, 'V');
-      if (f === null || f < 0.65) q.oval(x + 1, y - 1.5, 2.6, 2.4, (s) => (s < 0 ? 'r' : 'Q'));
+      if (f === null || f < 0.55) q.oval(x + 1, y - 1.5, 2.6, 2.4, (s) => (s < 0 ? 'r' : 'Q'));
       q.rect(18, 20, 5, 4, heavy ? 'M' : 'l');
     });
     p.part((q) => q.art(23, 19, ['1111111', '1222223', '.12223.', '..123..']));
-    pennant(p, 28, 1, 8, f);
-    for (const x of [9, 31]) wheel(p, x, f, heavy ? 5 : 4);
+    pennant(p, 28, 1, 8, o.go);
+    for (const x of [9, 31]) wheel(p, x, o.go, heavy ? 5 : 4);
+  }, (p) => {
+    const f = o.hit;
+    wheelsEnd(p, 9, o.go, heavy ? 10 : 8);
+    p.part((q) => { q.rect(11, 19, 18, 9, 'W'); q.rect(11, 19, 18, 1, 'w'); q.rect(11, 26, 18, 2, 'V'); q.rect(16, 22, 8, 4, '2'); });
+    p.part((q) => { q.line(13, 22, 15, 9, 'W', 2); q.line(26, 22, 24, 9, 'V', 2); q.rect(14, 8, 13, 3, 'l'); });
+    p.part((q) => {
+      const [x, y] = armEnd(o.view, 20, 21, throwing(f), 17);
+      q.line(19, 21, x - 1, y, 'w', 2);
+      q.oval(x, y, 3.4, 2.6, 'V');
+      if (f === null || f < 0.55) q.oval(x, y - 1.5, 2.6, 2.4, (a) => (a < 0 ? 'r' : 'Q'));
+    });
   });
 }
 
-function scorpion(f: Frame): Pixels {
-  return engine((p) => {
+function scorpion(o: Pose): Pixels {
+  return engine(o, (p) => {
     p.part((q) => { q.line(18, 21, 11, 28, 'W', 2); q.line(20, 21, 29, 28, 'V', 2); });
     p.part((q) => {
-      const loose = f !== null && f > 0.65;
+      const loose = o.hit !== null && o.hit > 0.55;
       q.line(8, 21, 30, 15, 'W', 3);
       q.line(8, 21, 30, 15, 'w');
       q.art(25, 7, ['.NM..', '..NM.', '..wW.', '...wW', '...wW', '...wW', '...wW', '...wW', '...wW', '..wW.', '..wW.', '..NM.', '.NM..']);
@@ -951,13 +1378,39 @@ function scorpion(f: Frame): Pixels {
       if (!loose) { q.line(17, 17, 35, 12, 'm'); q.rect(34, 11, 3, 2, 'm'); }
     });
     p.part((q) => q.art(12, 19, ['11111', '12223', '12223', '.123.', '..2..']));
-    pennant(p, 9, 6, 15, f);
-    for (const x of [10, 29]) wheel(p, x, f);
+    pennant(p, 9, 6, 15, o.go);
+    for (const x of [10, 29]) wheel(p, x, o.go);
+  }, (p) => {
+    const [ahead, loose] = [o.view === 's' ? 1 : -1, o.hit !== null && o.hit > 0.55];
+    wheelsEnd(p, 7, o.go);
+    p.part((q) => { q.rect(18, 14, 4, 13, 'W'); q.rect(18, 14, 1, 13, 'w'); q.rect(14, 24, 12, 3, 'V'); q.rect(16, 20, 8, 3, '2'); });
+    p.part((q) => {
+      for (let i = -10; i <= 10; i++) q.rect(20 + i, 17 - ahead * Math.round((i * i) / 18), 1, 2, Math.abs(i) > 7 ? 'N' : 'W');
+      const back = loose ? 17 - ahead * 5 : 17 - ahead * 9;
+      q.line(10, 17 - ahead * 5, 20, back, 'c');
+      q.line(20, back, 30, 17 - ahead * 5, 'c');
+      if (!loose) { q.line(20, 17 - ahead * 9, 20, 17 + ahead * 7, 'm'); q.rect(19, 17 + ahead * 7, 3, 2, 'M'); }
+    });
   });
 }
 
-function trebuchet(f: Frame): Pixels {
+function trebuchet(o: Pose): Pixels {
   const p = new Pixels(42, 48);
+  const f = o.hit;
+  const angle = f === null || f < 0.5 ? 140 : f < 0.7 ? 140 + ((f - 0.5) / 0.2) * 120 : 260 - ((f - 0.7) / 0.3) * 120;
+  if (endOn(o.view)) {
+    p.part((q) => { q.rect(9, 38, 24, 3, 'W'); q.rect(9, 38, 24, 1, 'w'); q.rect(9, 41, 24, 2, 'V'); });
+    p.part((q) => { q.line(10, 38, 15, 14, 'w', 3); q.line(30, 38, 25, 14, 'W', 3); q.rect(14, 13, 14, 3, 'V'); });
+    p.part((q) => {
+      const [x, y] = armEnd(o.view, 21, 15, angle, 21);
+      const [, by] = armEnd(o.view, 21, 15, angle + 180, 8);
+      q.line(20, by, x - 1, y, 'w', 2);
+      q.rect(16, by, 10, 7, 'Q'); q.rect(16, by, 10, 2, 'R'); q.rect(16, by + 3, 10, 2, '2');
+      q.oval(x, y + 2, 2.5, 2.5, 'r');
+    });
+    p.shadow(21, 42, 14, 5);
+    return p;
+  }
   p.part((q) => { q.rect(5, 38, 32, 3, 'W'); q.rect(5, 38, 32, 1, 'w'); q.rect(9, 41, 28, 2, 'V'); });
   p.part((q) => {
     q.line(9, 38, 20, 14, 'w', 3);
@@ -965,7 +1418,6 @@ function trebuchet(f: Frame): Pixels {
     q.line(14, 30, 28, 30, 'V', 2);
   });
   p.part((q) => {
-    const angle = f === null ? 140 : f < 0.55 ? 140 : f < 0.75 ? 140 + ((f - 0.55) / 0.2) * 120 : 260 - ((f - 0.75) / 0.25) * 120;
     const [x, y] = polar(21, 15, angle, 21);
     const [bx, by] = polar(21, 15, angle + 180, 8);
     q.line(bx, by, x, y, 'w', 2);
@@ -974,14 +1426,14 @@ function trebuchet(f: Frame): Pixels {
     q.rect(bx - 4, by + 3, 9, 2, '2');
     q.oval(x + 1, y + 2, 2.5, 2.5, 'r');
   });
-  p.part((q) => { q.rect(20, 5, 1, 10, 'w'); banner(q, 21, 4, 9, 5, f); });
+  p.part((q) => { q.rect(20, 5, 1, 10, 'w'); banner(q, 21, 4, 9, 5, o.go); });
   p.shadow(21, 42, 19, 4);
-  return p;
+  return p.turned(o.view, 21);
 }
 
-function bombard(f: Frame): Pixels {
-  return engine((p) => {
-    const kick = f !== null && f > 0.6 && f < 0.85 ? -2 : 0;
+function bombard(o: Pose): Pixels {
+  return engine(o, (p) => {
+    const kick = o.hit !== null && o.hit > 0.5 && o.hit < 0.8 ? -2 : 0;
     p.part((q) => { q.line(4, 28, 20, 22, 'W', 3); q.line(4, 28, 20, 22, 'w'); });
     p.part((q) => {
       q.line(12 + kick, 21, 32 + kick, 13, 'N', 6);
@@ -991,14 +1443,40 @@ function bombard(f: Frame): Pixels {
       q.rect(35 + kick, 13, 2, 6, 'k');
     });
     if (kick) p.part((q) => { q.oval(37, 14, 3.5, 3.5, 'z'); q.oval(36, 15, 2, 2, 'y'); });
-    pennant(p, 7, 10, 17, f);
-    wheel(p, 20, f, 5);
+    pennant(p, 7, 10, 17, o.go);
+    wheel(p, 20, o.go, 5);
+  }, (p) => {
+    const toward = o.view === 's';
+    const shot = o.hit !== null && o.hit > 0.5 && o.hit < 0.8;
+    wheelsEnd(p, 6, o.go, 10);
+    p.part((q) => { q.rect(14, 23, 12, 4, 'W'); q.rect(14, 23, 12, 1, 'w'); q.rect(16, 25, 8, 2, '2'); });
+    p.part((q) => {
+      const y = 18 + (shot ? (toward ? -1 : 1) : 0);
+      q.rect(16, toward ? y - 5 : y - 7, 8, 9, 'N'); q.rect(17, toward ? y - 5 : y - 7, 2, 9, 'M');
+      q.rect(16, y - 3, 8, 1, 'g');
+      q.oval(20, y + 2, 4.5, 4.5, 'N'); q.oval(20, y + 2, 3.2, 3.2, toward ? 'M' : 'G');
+      q.oval(20, y + 2, 2, 2, toward ? 'k' : 'g');
+    });
+    if (shot) p.part((q) => { const y = toward ? 27 : 7; q.oval(20, y, 4.5, 3.5, 'z'); q.oval(20, y, 2.4, 2, 'y'); });
   });
 }
 
-function siegeTower(f: Frame): Pixels {
+function siegeTower(o: Pose): Pixels {
   const p = new Pixels(42, 58);
   const ground = 51;
+  if (endOn(o.view)) {
+    p.part((q) => {
+      q.quad([12, 12], [30, 12], [32, 48], [10, 48], (a, b) => (b % 8 === 0 ? 'V' : a % 4 === 0 ? 'W' : 'w'));
+      q.rect(12, 9, 18, 3, 'W');
+      for (let x = 12; x < 30; x += 4) q.rect(x, 7, 2, 2, 'w');
+      q.quad([16, 26], [26, 26], [26, 42], [16, 42], (a, b) => (b > 13 ? 'g' : a < 3 ? '1' : a < 7 ? '2' : '3'));
+      // The drop bridge is on the front.
+      if (o.view === 's') { q.rect(16, 15, 10, 8, 'k'); q.rect(16, 21, 10, 3, 'W'); }
+    });
+    p.part((q) => { q.rect(20, 0, 1, 8, 'w'); banner(q, 21, 0, 8, 5, o.go); });
+    p.shadow(21, ground - 2, 14, 5);
+    return p;
+  }
   p.part((q) => {
     q.quad([9, 14], [23, 17], [24, 48], [7, 45], (s, t) => (t % 8 === 0 ? 'V' : s % 4 === 0 ? 'W' : 'w'));
     q.quad([23, 17], [33, 13], [35, 44], [24, 48], (s, t) => (t % 8 === 0 || s % 4 === 0 ? 'V' : 'W'));
@@ -1006,17 +1484,35 @@ function siegeTower(f: Frame): Pixels {
     q.quad([11, 20], [21, 22], [21, 37], [11, 35], (s, t) => (t > 12 ? 'g' : s < 3 ? '1' : s < 8 ? '2' : '3'));
     q.rect(26, 23, 5, 6, 'k');
   });
-  p.part((q) => { q.rect(20, 2, 1, 10, 'w'); banner(q, 21, 2, 8, 5, f); });
+  p.part((q) => { q.rect(20, 2, 1, 10, 'w'); banner(q, 21, 2, 8, 5, o.go); });
   for (const [x, y] of [[11, 46], [22, 49], [32, 45]] as const) p.part((q) => { q.oval(x, y, 3.5, 3.5, 'W'); q.oval(x, y, 2, 2, 'V'); });
   p.shadow(21, ground - 2, 17, 5);
-  return p;
+  return p.turned(o.view, 21);
 }
 
-function tradeCart(f: Frame): Pixels {
+function tradeCart(o: Pose): Pixels {
   const p = new Pixels(46, 38);
-  const lift = Math.round(wave(f, 0.2) * 0.8);
+  const lift = Math.round(wave(o.go, 0.2) * 0.8);
+  if (endOn(o.view)) {
+    const toward = o.view === 's';
+    const canvas = new Pixels(p.width, p.height);
+    wheelsEnd(canvas, 8, o.go, 10);
+    canvas.part((q) => {
+      q.rect(12, 21, 16, 7, 'W'); q.rect(12, 21, 16, 1, 'w');
+      for (let x = -9; x < 9; x++) {
+        const height = Math.round(12 * Math.sqrt(1 - Math.pow((x + 0.5) / 9.5, 2)));
+        for (let y = 0; y < height; y++) q.set(20 + x, 21 - y, height - y < 4 || Math.abs(x + 0.5) > 6 ? (Math.floor((x + 9) / 3) % 2 ? '2' : 'c') : 'k');
+      }
+      q.art(16, 17, ['.gg.gg..', 'gGgGgGg.', 'GgGGgGG.', 'GGGGGGG.']);
+    });
+    const at = (dy: number): void => { for (let y = -MARGIN; y < p.height + MARGIN; y++) for (let x = -MARGIN; x < p.width + MARGIN; x++) { const c = canvas.at(x, y); if (c !== EMPTY) p.set(x + 3, y + dy, String.fromCharCode(c)); } };
+    // Whichever of the two is farther away is drawn first.
+    if (toward) { at(-6); horseEnd(p, 23, 14 + lift, o, false, false); } else { horseEnd(p, 23, 2 + lift, { ...o, view: 'n' }, false, false); at(0); }
+    p.shadow(23, AXLE + 1, 13, 5);
+    return p;
+  }
   p.part((q) => {
-    horseLegs(q, 23, 26 + lift, f, ['a', 'B', 'o']);
+    horseLegs(q, 23, 26 + lift, o.go, ['a', 'B', 'o']);
     // Short-coupled draught pony: barrel trimmed from the war horse.
     q.art(20, 13 + lift, HORSE.map((row) => `..${row.slice(5)}`));
     q.art(26, 19 + lift, ['1222', '1223', '1223', '2233']);
@@ -1033,9 +1529,9 @@ function tradeCart(f: Frame): Pixels {
     }
   });
   p.part((q) => { q.art(17, 17, ['.gg.', 'gGgG', 'GgGG', 'GGGG']); });
-  wheel(p, 13, f, 5);
+  wheel(p, 13, o.go, 5);
   p.shadow(22, AXLE + 1, 20, 4);
-  return p;
+  return p.turned(o.view, 23);
 }
 
 // ---------------------------------------------------------------------------
@@ -1612,7 +2108,7 @@ const dock: Building = (f) => site((s) => {
 
 interface Model {
   readonly structure: boolean;
-  readonly draw: (f: Frame) => Sprite;
+  readonly draw: (o: Pose) => Sprite;
 }
 
 interface Sprite {
@@ -1623,49 +2119,49 @@ interface Sprite {
   readonly layers: readonly { readonly color: string; readonly rects: readonly number[] }[];
 }
 
-const mobile = (paint: (f: Frame) => Pixels, ground: number): Model => ({
+const mobile = (paint: (o: Pose) => Pixels, ground: number): Model => ({
   structure: false,
-  draw: (f) => { const p = paint(f); return bake(p, p.width / 2, ground); },
+  draw: (o) => { const p = paint(o); return bake(p, p.width / 2, ground); },
 });
 
 const building = (paint: Building): Model => ({
   structure: true,
-  draw: (f) => { const s = paint(f); return bake(s.p, s.cx, s.cy); },
+  draw: (o) => { const s = paint(o.hit); return bake(s.p, s.cx, s.cy); },
 });
 
-const foot = (paint: (f: Frame) => Pixels): Model => mobile(paint, FOOT);
-const rider = (paint: (f: Frame) => Pixels): Model => mobile(paint, HOOF - 1);
-const vessel = (paint: (f: Frame) => Pixels): Model => mobile(paint, WATERLINE - 1);
-const siege = (paint: (f: Frame) => Pixels): Model => mobile(paint, AXLE - 1);
+const foot = (paint: (o: Pose) => Pixels): Model => mobile(paint, FOOT);
+const rider = (paint: (o: Pose) => Pixels): Model => mobile(paint, HOOF - 1);
+const vessel = (paint: (o: Pose) => Pixels): Model => mobile(paint, WATERLINE - 1);
+const siege = (paint: (o: Pose) => Pixels): Model => mobile(paint, AXLE - 1);
 
 const MODELS = {
   villager: foot(villager),
-  militia: foot((f) => swordsman(f, 0)),
-  swordsman: foot((f) => swordsman(f, 1)),
-  champion: foot((f) => swordsman(f, 2)),
-  spearman: foot((f) => spearman(f, false)),
-  pikeman: foot((f) => spearman(f, true)),
+  militia: foot((o) => swordsman(o, 0)),
+  swordsman: foot((o) => swordsman(o, 1)),
+  champion: foot((o) => swordsman(o, 2)),
+  spearman: foot((o) => spearman(o, false)),
+  pikeman: foot((o) => spearman(o, true)),
   archer: foot(archer),
   crossbowman: foot(crossbowman),
-  skirmisher: foot((f) => skirmisher(f, false)),
-  elite_skirmisher: foot((f) => skirmisher(f, true)),
+  skirmisher: foot((o) => skirmisher(o, false)),
+  elite_skirmisher: foot((o) => skirmisher(o, true)),
   monk: foot(monk),
   scout: rider(scout),
-  knight: rider((f) => knight(f, false)),
-  cavalier: rider((f) => knight(f, true)),
+  knight: rider((o) => knight(o, false)),
+  cavalier: rider((o) => knight(o, true)),
   horse_archer: rider(horseArcher),
   fishing_ship: vessel(fishingShip),
   transport: vessel(transportShip),
   trade_ship: vessel(tradeShip),
-  galley: vessel((f) => galley(f, false)),
-  war_galley: vessel((f) => galley(f, true)),
-  fire_ship: vessel((f) => fireShip(f, false)),
-  heavy_fire_ship: vessel((f) => fireShip(f, true)),
+  galley: vessel((o) => galley(o, false)),
+  war_galley: vessel((o) => galley(o, true)),
+  fire_ship: vessel((o) => fireShip(o, false)),
+  heavy_fire_ship: vessel((o) => fireShip(o, true)),
   cannon_galleon: vessel(cannonGalleon),
   demolition_ship: vessel(demolitionShip),
   ram: siege(ram),
-  mangonel: siege((f) => mangonel(f, false)),
-  onager: siege((f) => mangonel(f, true)),
+  mangonel: siege((o) => mangonel(o, false)),
+  onager: siege((o) => mangonel(o, true)),
   scorpion: siege(scorpion),
   trebuchet: mobile(trebuchet, 41),
   bombard: siege(bombard),
@@ -1800,21 +2296,58 @@ function bake(p: Pixels, anchorX: number, anchorY: number): Sprite {
   };
 }
 
-const MOBILE_FRAMES = 8;
+const MOBILE_FRAMES = 10;
 const STRUCTURE_FRAMES = 6;
 
-/** Bounded by construction: one idle and a few active frames per model. */
+/** What a unit is doing on the picture. Everything is optional: nothing known means standing. */
+export interface Look {
+  /** 0..7, clockwise from east. Buildings keep one orientation. */
+  readonly face?: number | null;
+  readonly act?: Motion;
+  /** 0..1 in the stride or work cycle. A shot is prepared below 0.5 and carried out above it. */
+  readonly phase?: number;
+  /** Resource kind on a worker's shoulder. */
+  readonly load?: string;
+}
+
+/** Seen half from the front, whoever owns the unit, until a heading is known. */
+const DEFAULT_FACE = 1;
+const COMBAT: readonly Motion[] = ['aim', 'strike'];
+
+/** Motions that a model has artwork for. Others show it standing instead of doing something else. */
+function motionFor(name: ModelName, act: Motion): Motion {
+  if (act === 'idle' || act === 'walk' || COMBAT.includes(act)) return act;
+  if (name === 'villager') return act === 'heal' || act === 'produce' ? 'idle' : act;
+  if (name === 'monk' && act === 'heal' || name === 'fishing_ship' && act === 'fish') return act;
+  return 'idle';
+}
+
+/** Bounded by construction: headings x motions x frames per model, baked on first use. */
 const sprites = new Map<string, Sprite>();
 
-function spriteFor(name: ModelName, phase: number, active: boolean): Sprite {
+function spriteFor(name: ModelName, look: Look): Sprite {
   const model: Model = MODELS[name];
-  const count = model.structure ? STRUCTURE_FRAMES : MOBILE_FRAMES;
-  const cycle = Number.isFinite(phase) ? phase - Math.floor(phase) : 0;
-  const frame = active ? Math.min(count - 1, Math.floor(cycle * count)) : -1;
-  const key = `${name}:${frame}`;
+  const cycle = look.phase !== undefined && Number.isFinite(look.phase) ? look.phase - Math.floor(look.phase) : 0;
+  const act = look.act ?? 'idle';
+  if (model.structure) {
+    const frame = act === 'produce' ? Math.min(STRUCTURE_FRAMES - 1, Math.floor(cycle * STRUCTURE_FRAMES)) : -1;
+    return cached(`${name}:${frame}`, () => model.draw({ view: 'e', act, go: null, hit: frame < 0 ? null : frame / STRUCTURE_FRAMES, load: '' }));
+  }
+  const motion = motionFor(name, act);
+  const view = HEADINGS[look.face ?? DEFAULT_FACE]?.[0] ?? 'se';
+  const frame = motion === 'idle' ? -1 : Math.min(MOBILE_FRAMES - 1, Math.floor(cycle * MOBILE_FRAMES));
+  const at = frame < 0 ? null : frame / MOBILE_FRAMES;
+  const load = name === 'villager' && (motion === 'idle' || motion === 'walk') && look.load && LOADS[look.load] ? look.load : '';
+  const kind = COMBAT.includes(motion) ? 'strike' : motion;
+  return cached(`${name}:${view}:${kind}:${frame}:${load}`, () => model.draw({
+    view, act: kind, load, go: motion === 'walk' ? at : null, hit: motion === 'walk' ? null : at,
+  }));
+}
+
+function cached(key: string, draw: () => Sprite): Sprite {
   let sprite = sprites.get(key);
   if (!sprite) {
-    sprite = model.draw(active ? frame / count : null);
+    sprite = draw();
     sprites.set(key, sprite);
   }
   return sprite;
@@ -1826,7 +2359,7 @@ export function inkBounds(kind:string, group:string) {
   const name=resolveModel(kind,group);
   const old=bounds.get(name);
   if(old)return old;
-  const s=spriteFor(name,0,false);
+  const s=spriteFor(name,{});
   let a=Infinity,b=Infinity,c=-Infinity,d=-Infinity;
   for(const layer of s.layers) {
     for(let i=0;i<layer.rects.length;i+=4){
@@ -1853,18 +2386,16 @@ function evenScale(scale: number): number {
  * @param size   total sprite width in CSS pixels (within 10%, see `evenScale`);
  *               height follows the artwork
  * @param color  any CSS colour, used for tabards, sails, roofs and banners
- * @param facing negative faces left; buildings keep one orientation
- * @param phase  position 0..1 in the movement or attack cycle
- * @param active false draws the idle pose
+ * @param look   heading, motion and load
  */
 export function drawUnit(
   ctx: CanvasRenderingContext2D, kind: string, group: string, x: number, y: number,
-  size: number, color: string, facing: number, phase: number, active: boolean,
+  size: number, color: string, look: Look = {},
 ): void {
   if (!(size > 0) || !Number.isFinite(size + x + y)) return;
   const name = resolveModel(kind, group);
-  const sprite = spriteFor(name, phase, active);
-  const mirrored = facing < 0 && !MODELS[name].structure;
+  const sprite = spriteFor(name, look);
+  const mirrored = !MODELS[name].structure && HEADINGS[look.face ?? DEFAULT_FACE]?.[1] === true;
 
   ctx.save();
   const tones = teamTones(ctx, color);

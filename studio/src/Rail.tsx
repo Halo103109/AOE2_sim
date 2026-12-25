@@ -5,9 +5,10 @@ import {Portrait} from './Board'
 import {Numeric, Pick, options} from './forms'
 import {CombatPanel} from './CombatPanel'
 import {effective, target as bonusName} from './combat'
+import {describe, Seen} from './activity'
 
 type Props={
-  cfg:Setup; frame:Frame; types:Map<string,Soldier>; catalog:Catalog; selected:Fighter[]
+  cfg:Setup; frame:Frame; seen?:Map<string,Seen>; types:Map<string,Soldier>; catalog:Catalog; selected:Fighter[]
   brush:Soldier|null; field:()=>void; manage:()=>void; clear:()=>void
   setOwner:(n:number)=>void; owner:number; onSelect:(keys:string[])=>void
   patch:(p:Partial<Piece>)=>void; copy:()=>void; remove:()=>void
@@ -24,6 +25,7 @@ export function Rail(p:Props){
   const target=first&&!p.brush?first:null
   const actual=spec&&target?.maxHp?target:undefined
   const now=spec&&effective(spec,actual,frame)
+  const doing=target&&describe(target,p.seen?.get(uid(target)),types)
   const multiple=n>1&&selected.some(u=>u.kind!==first.kind)
   const owners=Object.fromEntries(cfg.seats.map((s,i)=>[String(i+1),s.name]))
   const buckets=cfg.seats.map((s,i)=>{
@@ -74,9 +76,11 @@ export function Rail(p:Props){
           {!!spec.garrison&&<label>驻军人数<Numeric label="驻军人数" value={first.crew??0} max={spec.garrison} onChange={garrison=>p.patch({garrison})}/></label>}</>}
           <div className="editActions"><button className="outline" onClick={p.copy}><Copy/>复制</button><button className="outline danger" onClick={p.remove}><Trash2/>删除</button></div>
         </div>:<>
-          <Property label="当前行动" value={target?.order?(orders[target.order]||target.order):'视野受限'}/>
+          {doing&&!multiple&&<><Property label="实际活动" value={doing.activity}/>
+            {doing.order&&<Property label="当前命令" value={doing.order}/>}
+            {doing.cargo&&<Property label="携带" value={doing.cargo}/>}
+            {doing.target&&<Property label="目标" value={doing.target}/>}</>}
           {target&&<Property label="当前坐标" value={target.pos.map(x=>x.toFixed(1)).join(' , ')}/>}
-          {target?.targetKind&&<Property label="目标" value={types.get(target.targetKind)?.label||target.targetKind}/>}
           {target?.destination&&<Property label="目的地" value={target.destination.map(x=>x.toFixed(1)).join(' , ')}/>}
           {target?.windupTicks!=null&&p.meta&&<Property label="攻击前摇" value={fmt(target.windupTicks/p.meta.hz)+' 秒'}/>}
           {target?.cooldownTicks!=null&&p.meta&&<Property label="攻击冷却" value={fmt(target.cooldownTicks/p.meta.hz)+' 秒'}/>}
