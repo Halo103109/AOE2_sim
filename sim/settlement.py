@@ -9,6 +9,19 @@ from .model import Order
 from .progression import plan_step, progression_enabled
 from .rules import RESOURCES, integer, prerequisites, producers as production_sites
 
+try:
+    from .native.ai import current_ai, python_path
+except ModuleNotFoundError as exc:
+    # A reduced Python-only distribution may omit the optional package.
+    if exc.name != __package__ + ".native":
+        raise
+
+    def current_ai():
+        return None
+
+    def python_path(reason):
+        pass
+
 
 def _detect_shore(terrain, terrain_kind, home):
     if terrain_kind == "open":
@@ -280,6 +293,11 @@ class Decisions:
         """Allocate only open positions, accounting for workers already committed."""
         held = held or Counter()
         weights = dict(zip(RESOURCES, self.book["labor"][self.age]))
+        ai = current_ai()
+        if ai is not None:
+            native = ai.quotas(RESOURCES, weights, count, capacity, held, wood)
+            if native is not None:
+                return native
         quota = Counter(wood=min(count, capacity["wood"], max(0, wood - held["wood"])))
         for _ in range(count - quota["wood"]):
             choices = [k for k in RESOURCES if weights[k] and quota[k] < capacity[k]]
@@ -373,6 +391,28 @@ class Decisions:
                 return True
         return False
 
+    def threatened(self, p, width):
+        return self.gov.avoid_fire and self.exposed(p, width) or any(
+            dist(p, e.pos) < self.opts["danger"]
+            and self.types[e.kind].attack
+            and not self.types[e.kind].gathers
+            for e in self.enemies
+        )
+
+    def aim(self, group, production):
+        """Native target choices for fight(), or None without the optional library."""
+        ai = current_ai()
+        if ai is None or not group or not self.enemies:
+            return None
+        base = self.book["base"]
+        return ai.targets([
+            (*u.pos, s.reach, s.sight, s.medium == "water", s.group == "siege")
+            for u in group for s in (self.types[u.kind],)
+        ], [
+            (*e.pos, e.hp, s.medium == "water", bool(s.footprint), e.kind in production, e.kind == base)
+            for e in self.enemies for s in (self.types[e.kind],)
+        ])
+
     def site(self, name, center, extra=0):
         """Leave at least a one-tile aisle between buildings when possible."""
         grid, spec = self.gov.grid, self.types[name]
@@ -404,6 +444,20 @@ class Decisions:
         shift, vertical = (n % 2 / 2 for n in spec.dimensions)
         r = (12 if name == self.book["field"] else 8) + extra
         origin = floor(cx * self.gov.facing)
+        ai = current_ai()
+        if ai is not None:
+            native = ai.sites(
+                grid, spec, center, r, self.gov.facing, occupied, margin, self.opts["danger"],
+                [e.pos for e in self.enemies
+                 if self.types[e.kind].attack and not self.types[e.kind].gathers],
+                [(*pos, s.footprint, s.reach) for pos, s in self.defenses] if self.gov.avoid_fire else ())
+            if native is not None:
+                # Every point that could be the best is listed. Decide with exact distances.
+                points = [p for p, unsure in native if not (unsure and self.threatened(p, width))]
+                if not points:
+                    return None, set()
+                return min(points, key=lambda p: dist(p, center) + (
+                    0 if margin.isdisjoint(grid.footprint(p, spec.dimensions)) else 6)), occupied
         buildable = getattr(grid, "buildable", grid.open)
         for i in range(origin - r, origin + r + 1):
             for j in range(floor(cy) - r, floor(cy) + r + 1):
@@ -417,14 +471,7 @@ class Decisions:
                     grid.open(x + dx, y + dy, "land") for x, y in cells for dx, dy in CARDINAL
                 ):
                     continue
-                if self.gov.avoid_fire and self.exposed(p, width):
-                    continue
-                if any(
-                    dist(p, e.pos) < self.opts["danger"]
-                    and self.types[e.kind].attack
-                    and not self.types[e.kind].gathers
-                    for e in self.enemies
-                ):
+                if self.threatened(p, width):
                     continue
                 score = dist(p, center) + (0 if margin.isdisjoint(cells) else 6)
                 candidates.append((score, p))
@@ -1021,10 +1068,14 @@ class Decisions:
         """Simple observable opposition. Explicitly a baseline, not a trained controller."""
         production = {s.producer for s in self.types.values() if s.producer}
         for group in (self.land, self.ships):
-            for u in group:
+            picks = self.aim(group, production)
+            for i, u in enumerate(group):
                 s = self.types[u.kind]
                 sea = s.medium == "water"
-                opponents = [
+                if picks is not None and picks[i] >= 0:
+                    self.send(u, "attack", self.enemies[picks[i]].id)
+                    continue
+                opponents = [] if picks is not None and picks[i] == -1 else [
                     x
                     for x in self.enemies
                     if self.types[x.kind].medium == s.medium
