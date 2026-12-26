@@ -62,6 +62,17 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
         async with self.client.get(self.url+"/api/maps/"+body["id"]) as r:
             self.assertIsNone((await r.json())["preview"])
 
+    async def test_editor_terrain_flag_is_explicit_and_scoped(self):
+        for name, mode in (("test.rms", "1"), ("test.aoe2record", "1"),
+                           ("test.aoe2scenario", "0"), ("test.aoe2scenario", "true")):
+            answer = await self.upload(name, b"x", baseTerrain=mode)
+            self.assertRegex(answer["message"], "选项|参数")
+        with patch("sim.maps.library.Library.add", return_value=dict(blocked=True)) as add:
+            await self.upload("a.aoe2scenario", b"a", 200, baseTerrain="1")
+            add.assert_called_once_with("a.aoe2scenario", b"a", base_terrain=True)
+            await self.upload("b.aoe2scenario", b"b", 200)
+            add.assert_called_with("b.aoe2scenario", b"b")
+
     async def test_explicit_bundle_and_real_preview_path(self):
         files = {"groves.rms": SAMPLE, **DEPENDENCY}
         bundle = json.dumps({k: base64.b64encode(v).decode("ascii") for k, v in files.items()})

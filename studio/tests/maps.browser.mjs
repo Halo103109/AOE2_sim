@@ -40,8 +40,9 @@ async function shot(name){
   mkdirSync(dir,{recursive:true})
   await p.screenshot({path:join(dir,'map-'+name+'.png')})
 }
-async function importFile(file,{generated=true,seed=null,dependency=null}={}){
+async function importFile(file,{generated=true,seed=null,dependency=null,baseTerrain=false}={}){
   await label('选择地图文件').setInputFiles(file)
+  if(baseTerrain)await label('可定制地形').selectOption('base')
   if(seed!==null)await label('地图种子').fill(String(seed))
   if(dependency){
     await label('生成人数').selectOption('4')
@@ -52,6 +53,9 @@ async function importFile(file,{generated=true,seed=null,dependency=null}={}){
   await hit('导入并预览')
   const res=await imported
   assert.ok(res.ok(),'Import failed with '+res.status())
+  // When re-importing the same filename with a new interpretation the old
+  // heading can still be present until the selection is committed.
+  await p.locator('.mapImport').waitFor({state:'detached'})
   await p.getByRole('heading',{name:basename(file),exact:true}).waitFor()
   if(generated)await label('本机地图预览').waitFor()
   else await p.getByText(/未生成地图。/).waitFor()
@@ -246,6 +250,17 @@ try{
   const template=process.env.AOE2_MAP_TEMPLATE
   if(template){
     await hit('本机地图库')
+    await label('扫描地图目录').setInputFiles(template)
+    await p.locator('.mapIncludes summary').click()
+    assert.equal(await label('grove.inc').isChecked(),false)
+    await label('grove.inc').check()
+    await hit('导入并预览')
+    await p.locator('.mapImport').waitFor({state:'detached'})
+    await p.getByRole('heading',{name:'groves.rms',exact:true}).waitFor()
+    const selected=await label('本机地图').inputValue()
+    const chosen=await (await p.request.get(url+'api/maps/'+selected)).json()
+    assert.deepEqual(Object.keys(chosen.source.dependencies),['grove.inc'])
+    assert.equal(chosen.source.generated,true)
     const record=await importFile(join(template,'groves.rms'),{seed:771,dependency:join(template,'grove.inc')})
     assert.equal(record.blocked,false)
     assert.deepEqual(record.slots.map(p=>p.team),[2,2,4,4])
@@ -267,8 +282,92 @@ try{
     await hit('返回配置')
     await wait(()=>msg.type==='ready')
   }
+  let ocean=null
+  const editor=process.env.AOE2_MAP_EDITOR
+  if(editor){
+    // Public editor output (Black Sea__s000). No terrain mod or scripts are loaded.
+    await hit('本机地图库')
+    const strict=await importFile(editor)
+    assert.ok(strict.blocked)
+    assert.ok(strict.issues.some(i=>i.code==='terrain_97'&&i.level==='block'))
+    assert.ok(await button('使用这张地图').isDisabled())
+    await shot('coast-strict')
+    const scene=await importFile(editor,{baseTerrain:true})
+    assert.notEqual(scene.id,strict.id)
+    assert.ok(scene.source.baseTerrain)
+    assert.equal(scene.blocked,false)
+    assert.equal(scene.trainingEligible,false)
+    assert.equal(scene.players,8)
+    assert.deepEqual(scene.preview.terrainIds,strict.preview.terrainIds)
+    assert.equal(scene.counts.trees,6362)
+    assert.equal(scene.counts.nodes,6953)
+    assert.equal(scene.counts.units,40)
+    assert.ok(scene.issues.some(i=>i.code==='large_forest'))
+    assert.ok(scene.issues.some(i=>i.code==='base_terrain_97'&&i.level==='review'))
+    // A previous consent must not be remembered on file selection.
+    await label('选择地图文件').setInputFiles(editor)
+    assert.equal(await label('可定制地形').inputValue(),'strict')
+    await hit('取消')
+    const bounds=await label('本机地图预览').boundingBox()
+    assert.ok(Math.abs(bounds.width/bounds.height-scene.width/scene.height)<.005)
+    await p.locator('.mapFoot input').check()
+    await shot('coast')
+    await hit('使用这张地图')
+    for(let i=1;i<=8;i++){
+      const key=i===1?ai:'builtin'
+      if(await label('控制器 '+i).inputValue()!==key)await label('控制器 '+i).selectOption(key)
+      assert.equal(await label('文明 '+i).inputValue(),scene.slots[i-1].civ)
+    }
+    await label('出生位置预览').waitFor()
+    await hit('开始对局')
+    await wait(()=>meta?.config?.mapKey===scene.id&&msg?.status?.running&&msg.status.tick>=2)
+    assert.equal(meta.trainingEligible,false)
+    assert.ok(meta.scripts['1'])
+    assert.deepEqual(meta.rows,scene.preview.rows)
+    assert.deepEqual(meta.heights,scene.preview.heights)
+    const initial=meta.initial
+    await p.locator('.play').click()
+    await wait(()=>!msg.status.running)
+    const full=msg.frame.nodes.length
+    const forest=msg.frame.forest.length
+    await shot('coast-live')
+    await label('观察视角').selectOption('1')
+    await wait(()=>msg.seat===1)
+    const known=msg.frame.nodes.length
+    assert.ok(known<full&&msg.frame.forest.length<forest)
+    let hidden=0
+    for(const [y,row] of msg.frame.explored.entries()){
+      for(let x=0;x<row.length;x++){
+        const explored=row[x]==='1'
+        if(!explored&&scene.preview.rows[y][x]!=='.')hidden++
+        assert.equal(meta.rows[y][x],explored?scene.preview.rows[y][x]:'.')
+        assert.equal(meta.heights[y][x],explored?scene.preview.heights[y][x]:0)
+      }
+    }
+    assert.ok(hidden>0)
+    await shot('coast-fog')
+    await hit('暂停并保存')
+    await wait(()=>!!msg.saved)
+    const saved=msg.saved,point=msg.status.tick
+    await hit('返回配置')
+    await wait(()=>msg.type==='ready')
+    await label('换边席位甲').selectOption('0')
+    await label('换边席位乙').selectOption('7')
+    await hit('交换 AI')
+    assert.equal(await label('控制器 8').inputValue(),ai)
+    assert.equal(await label('控制器 1').inputValue(),'builtin')
+    await label('出生位置预览').waitFor()
+    await shot('coast-swap')
+    await hit('开始对局')
+    await wait(()=>meta?.config?.mapKey===scene.id&&msg?.status?.running&&msg.status.tick>=2)
+    assert.ok(meta.scripts['8'])
+    assert.equal(meta.initial,initial)
+    await hit('返回配置')
+    await wait(()=>msg.type==='ready')
+    ocean={id:scene.id,initial,full,known,hidden,forest,saved,point,swapped:true}
+  }
   assert.deepEqual(errors,[])
-  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,hiddenRelief,name,tick,swapped:true,branch:true,communityId,errors}))
+  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,hiddenRelief,name,tick,swapped:true,branch:true,communityId,ocean,errors}))
 }catch(e){
   await shot('failure')
   console.error('errors',errors,'page',(await p.locator('body').innerText()).slice(-850))

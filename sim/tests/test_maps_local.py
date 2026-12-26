@@ -84,6 +84,63 @@ def assert_ai_pair(self, root, card):
             self.assertGreater(sum(seat["totals"]["delivered"]), 0)
 
 
+@unittest.skipUnless(os.getenv("AOE2_MAP_EDITOR") and PROFILES, "needs the public eight-seat DE editor fixture")
+class RealEditorOpening(unittest.TestCase):
+    def test_strict_and_explicit_terrain_match_the_same_original_file(self):
+        from sim.economy import audit
+        path = Path(os.environ["AOE2_MAP_EDITOR"])
+        data = path.read_bytes()
+        self.assertEqual(sha256(data).hexdigest(),
+                         "83f94bb1c76a300f7ea4bd74e8a29bfee2d5501d10cfddd240dd2756724c796b")
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        rules = converted.load("match", Path(PROFILES))
+        library = Library(rules, folder)
+        strict = library.add(path.name, data)
+        self.assertTrue(strict["blocked"])
+        self.assertEqual({i["code"]: i["count"] for i in strict["issues"] if i["level"] == "block"},
+                         {"terrain_86": 2, "terrain_87": 2, "terrain_97": 2})
+        locked = library.get(strict["id"])
+        with self.assertRaisesRegex(ValueError, "只能预览"):
+            build(lobby(locked, strict["id"], acknowledge=True), rules, maps=library)
+        card = library.add(path.name, data, base_terrain=True)
+        self.assertFalse(card["blocked"])
+        self.assertFalse(card["trainingEligible"])
+        self.assertTrue(card["source"]["baseTerrain"])
+        self.assertNotEqual(strict["id"], card["id"])
+        self.assertEqual(card["source"]["sha256"], strict["source"]["sha256"])
+        self.assertEqual(card["counts"], dict(units=40, nodes=6953, trees=6362, relics=0,
+                                              animals=112, water=15364, fords=3665))
+        self.assertIn("large_forest", {i["code"] for i in card["issues"]})
+        doc = library.get(card["id"])
+        self.assertEqual(doc["original"], locked["original"])
+        self.assertEqual(doc["terrainIds"], locked["terrainIds"])
+        self.assertEqual(doc["scenario"]["map"]["heights"], locked["scenario"]["map"]["heights"])
+        self.assertEqual(doc["scenario"]["nodes"], locked["scenario"]["nodes"])
+        self.assertEqual(doc["scenario"]["units"], locked["scenario"]["units"])
+        grid = doc["scenario"]["map"]["rows"]
+        old = locked["scenario"]["map"]["rows"]
+        changes = Counter((doc["terrainIds"][y][x], a, b) for y in range(240)
+                          for x, (a, b) in enumerate(zip(old[y], grid[y], strict=True)) if a != b)
+        self.assertEqual(changes, {(86, "#", "."): 2, (87, "#", "."): 2, (97, "#", "~"): 2})
+        cfg = lobby(doc, card["id"], acknowledge=True)
+        world = build(cfg, rules, maps=library).world
+        audit(world)
+        view = preview(doc)
+        self.assertEqual(world.grid.rows, tuple(view["rows"]))
+        self.assertEqual(world.grid.heights, tuple(map(tuple, view["heights"])))
+        self.assertEqual(world.grid.forest, set(map(tuple, view["forest"])))
+        self.assertEqual(Counter((n.amount, *n.pos) for n in world.nodes.values()),
+                         Counter((amount, *pos) for _, amount, pos in view["sites"]))
+        self.assertEqual(Counter((u.owner, u.kind, *u.pos) for u in world.units.values()),
+                         Counter((i, k, *p) for i, k, p in view["units"]))
+        self.assertEqual(len(world.players), 8)
+        for i, player in world.players.items():
+            self.assertEqual(player.stock, [0, 0, 0, 0])
+            self.assertEqual(Counter(u.kind for u in world.units.values() if u.owner == i),
+                             {"town_center": 1, "villager": 3, "scout": 1})
+            self.assertLess(len(world.observe(i).resources), 6953)
+
+
 @unittest.skipUnless(SAMPLES and PROFILES, "needs a real recording and a verified live-v1 folder")
 class RealOpening(unittest.TestCase):
     @classmethod

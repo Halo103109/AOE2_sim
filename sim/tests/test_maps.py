@@ -59,6 +59,23 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(program.branches[0]["chance"], 100)
         self.assertFalse(any(i["level"] == "block" for i in issues))
 
+    def test_nested_unquoted_drs_paths_are_single_logical_names(self):
+        main = (b"#include_drs includes/scaling.inc/*edge*/\n"
+                b"<LAND_GENERATION> create_player_lands { base_size WIDTH }")
+        _, bad = parse(main)
+        self.assertEqual([i["message"] for i in bad if i["code"] == "missing_include"],
+                         ["未提供依赖 includes/scaling.inc"])
+        self.assertFalse(any(i["code"] == "unsupported" for i in bad))
+        files = {"includes/scaling.inc": b"#include mix/Values.inc// not an instruction\n",
+                 "Includes/mix/values.inc": b"/*comment*/#const WIDTH 6"}
+        program, rows = parse(main, files)
+        self.assertFalse(rows)
+        self.assertEqual(set(program.dependencies), {"includes/scaling.inc", "includes/mix/values.inc"})
+        self.assertEqual(program.blocks[0].attributes["base_size"], 6)
+        for name in ("../unsafe.inc", "folder/../wrong.inc", "/absolute.inc", "C:/unrelated.inc"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parse(("#include "+name).encode("ascii"))
+
     def test_random_arms_and_untaken_tail(self):
         script = (b"<LAND_GENERATION> start_random percent_chance 40 create_land { base_size 4 } "
                   b"percent_chance 30 create_land { base_size 5 } end_random create_player_lands {}")
@@ -295,6 +312,57 @@ class OpeningTest(unittest.TestCase):
         self.assertTrue(result["blocked"])
         self.assertIn("missing_start", {i["code"] for i in result["issues"]})
 
+    def test_editor_base_terrain_is_explicit_local_and_still_blocks_unknown_tiles(self):
+        from sim.maps.projection import project
+        doc = self.opening()
+        ids = [84, 85, 86, 87, 93, 94, 97, 98, 99, 65000]
+        raw = dict(source=dict(format="aoe2scenario"), width=80, height=80,
+                   players=doc["original"]["players"], objects=doc["original"]["objects"],
+                   tiles=[[k, z] for z, k in enumerate(ids)]+[[0, 0]]*(6400-len(ids)))
+        strict = project(raw, self.profile)
+        opted = project(raw, self.profile, base_terrain=True)
+        self.assertNotIn("baseTerrain", raw["source"])
+        self.assertNotIn("baseTerrain", strict["source"])
+        self.assertTrue(opted["source"]["baseTerrain"])
+        self.assertEqual(opted["terrainIds"], strict["terrainIds"])
+        self.assertEqual(opted["scenario"]["map"]["heights"], strict["scenario"]["map"]["heights"])
+        self.assertEqual(strict["scenario"]["map"]["rows"][0][:10], "#"*10)
+        self.assertEqual(opted["scenario"]["map"]["rows"][0][:10], "....==~~~#")
+        self.assertTrue(all(terrain_symbol(k) is None for k in ids))
+        self.assertEqual({i["code"] for i in opted["issues"] if i["level"] == "block"}, {"terrain_65000"})
+        self.assertEqual(sum(i["count"] for i in opted["issues"] if i["code"].startswith("base_terrain_")), 9)
+        self.assertEqual(strict, project(raw, self.profile))
+        for ext in ("rms", "aoe2record"):
+            with self.assertRaisesRegex(ValueError, "仅适用于编辑器"):
+                self.library.add("other."+ext, b"ignored", base_terrain=True)
+        with self.assertRaisesRegex(ValueError, "仅适用于编辑器"):
+            self.library.add("a.aoe2scenario", b"ignored", base_terrain=1)
+
+    def test_extra_capacity_is_only_for_blocking_trees(self):
+        from sim.maps.projection import assemble, capacity_error
+        from sim.maps.rms import Builder
+        self.assertIsNone(capacity_error(4096, 0))
+        self.assertIsNone(capacity_error(8192, 4096))
+        self.assertTrue(capacity_error(8193, 8193))
+        self.assertTrue(capacity_error(8192, 4095))
+        # Account for grouped placement before any per-object loops.
+        b = Builder(SimpleNamespace(base=0), 80, 2, 1, self.profile, Issues(), [0, 0])
+        b.check_capacity(349, 8192)
+        with self.assertRaisesRegex(ValueError, "4096"):
+            b.check_capacity(83, 4097)
+        b.place(349, 0, (1.5, 1.5), [(1, 1)])
+        b.check_capacity(83, 4096)
+        with self.assertRaisesRegex(ValueError, "8192"):
+            b.check_capacity(349, 8192)
+        cfg = self.opening()["scenario"]
+        nodes = [dict(source="forest", blocks=False)]*(4097-len(cfg["units"]))
+        def inspect(tree):
+            nodes[0] = dict(source="forest", blocks=tree)
+            result = assemble(self.profile, {}, dict(cfg, nodes=nodes), Issues())
+            return {(i["level"], i["code"]) for i in result["issues"]}
+        self.assertIn(("block", "budget"), inspect(False))
+        self.assertIn(("review", "large_forest"), inspect(True))
+
     def test_unknown_wood_and_external_scenario_script_block(self):
         from sim.maps.projection import project
         doc = self.opening()
@@ -305,6 +373,30 @@ class OpeningTest(unittest.TestCase):
         reasons = {i["code"] for i in result["issues"] if i["level"] == "block"}
         self.assertTrue({"external_xs", "object_60001"} <= reasons)
         self.assertEqual(result["scenario"]["nodes"], [])
+
+    def test_hunting_quantity_unknown_and_coastal_lots_are_reported_separately(self):
+        from sim.maps.projection import project
+        doc = self.opening()
+        spec = self.profile.rules.types[self.opts["base"]]
+        cells = [[0, 0]] * 6400
+        from sim.map import Grid
+        positions = [o["pos"] for o in doc["original"]["objects"] if o["id"] == 109]
+        for pos in positions:
+            x, y = Grid.footprint(pos, spec.dimensions)[0]
+            cells[y*80+x] = [2, 0]
+        prey = dict(id=2340, owner=0, ref=90001, pos=[3.5, 4.5])
+        raw = dict(source=dict(format="aoe2scenario"), width=80, height=80,
+                   players=doc["original"]["players"], tiles=cells,
+                   objects=[*doc["original"]["objects"], prey])
+        result = project(raw, self.profile)
+        blocked = {i["code"] for i in result["issues"] if i["level"] == "block"}
+        self.assertEqual(blocked, {"lot_terrain_1_2", "lot_terrain_2_2", "missing_amount_2340"})
+        self.assertIn(["mouflon", [3.5, 4.5], 0, 2340, None], result["markers"]["animals"])
+        self.assertFalse(any(x["label"] == "o90001" for x in result["scenario"]["nodes"]))
+        prey["amount"] = 67  # An arbitrary measured remainder must override all defaults.
+        measured = project(raw, self.profile)
+        node = next(n for n in measured["scenario"]["nodes"] if n["label"] == "o90001")
+        self.assertEqual((node["source"], node["amount"]), ("hunt", 67))
 
     def test_individual_footprint_diagnostics_keep_the_file_positions(self):
         from sim.maps.projection import project

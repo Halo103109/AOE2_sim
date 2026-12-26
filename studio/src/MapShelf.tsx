@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react'
 import {AlertTriangle,Check,FilePlus2,FolderOpen,Map as Atlas,Shuffle} from 'lucide-react'
 import type {Catalog,Setup} from './model'
 import {MapCanvas} from './MapPreview'
-import {queryMaps,selectMap,swapControls,type MapCard,type MapDetail,type MapList} from './mapModel'
+import {nearbyIncludes,queryMaps,selectMap,swapControls,type MapCard,type MapDetail,type MapList} from './mapModel'
 
 const labels:Record<string,string>={aoe2scenario:'场景',aoe2record:'录像开局',rms:'随机脚本'}
 const order={block:0,review:1,info:2}
@@ -35,6 +35,7 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
       <h3 title={card.name}>{card.name}</h3>
       <div className="mapSize">{card.width} × {card.height}　{card.players} 席　高程 {card.levels.join('–')}</div>
       <p>{names}</p>
+      {source.baseTerrain&&<p className="mapCaution">可定制地形按基础通行解释，未加载地形模组。</p>}
       {source.format==='rms'&&<p>已解析 {source.blocks} 个代码块 · 同种子原版一致性未验证</p>}
       {card.issues.some(i=>i.code==='no_workers')&&<p className="mapCaution">脚本未放置开局村民，部分 AI 可能无法启动经济。</p>}
       <div className="mapNumbers">
@@ -74,8 +75,10 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
   const [card,setCard]=useState<MapDetail>()
   const [error,warn]=useState(''),[busy,setBusy]=useState(false)
   const [files,scan]=useState<File[]>([]),[index,pick]=useState(0),[deps,include]=useState<File[]>([])
+  const [candidates,remember]=useState<File[]>([])
   const [size,resize]=useState(120),[players,slots]=useState(2),[seed,roll]=useState(cfg.seed)
   const [teams,arrange]=useState('')
+  const [baseTerrain,setBaseTerrain]=useState(false)
   const [accepted,ack]=useState(false)
   const folder=useRef<HTMLInputElement>(null)
   useEffect(()=>{
@@ -98,34 +101,44 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
   },[selected])
   const file=files[index]
   const rms=file&&/\.rms$/i.test(file.name)
+  const scenario=file&&/\.aoe2scenario$/i.test(file.name)
+  const options=React.useMemo(()=>rms?nearbyIncludes(file,candidates):[],[rms,file,candidates])
+  function clearFiles(){
+    scan([]);include([]);remember([]);setBaseTerrain(false)
+  }
   function stage(input:HTMLInputElement){
-    const found=Array.from(input.files||[]).filter(f=>supported.test(f.name))
+    const all=Array.from(input.files||[])
+    const found=all.filter(f=>supported.test(f.name))
+    remember(found.length?all.filter(f=>/\.(inc|def)$/i.test(f.name)):[])
     warn(found.length?'':'没有找到可识别的地图文件')
-    scan(found);pick(0);include([]);input.value='';ack(false)
+    scan(found);pick(0);include([]);setBaseTerrain(false);input.value='';ack(false)
   }
   async function add(){
     warn('');setBusy(true);ack(false)
     try{
       if(file.size>64*1024**2)throw Error('所选文件超过 64 MiB')
       const q=new URLSearchParams({name:file.name})
+      if(scenario&&baseTerrain)q.set('baseTerrain','1')
       let body:BodyInit=file
       if(rms){
         q.set('players',String(players));q.set('size',String(size));q.set('seed',String(seed))
         if(teams.trim())q.set('teams',teams.trim().replaceAll('，',','))
+        if(deps.length>64)throw Error('最多选择 64 个依赖')
         if(file.size+deps.reduce((n,f)=>n+f.size,0)>2*1024**2)throw Error('脚本及依赖不得超过 2 MiB')
         if(deps.length){
           q.set('bundle','1')
           const names:Record<string,string>=Object.create(null)
           for(const item of [file,...deps]){
-            if(item.name in names)throw Error('有同名依赖，请用命令行逐个指定逻辑名称')
-            names[item.name]=await encoded(item)
+            const name=options.find(x=>x.file===item)?.name||item.name
+            if(name in names)throw Error('依赖重名，请扫描脚本所在目录并按相对路径选择')
+            names[name]=await encoded(item)
           }
           body=JSON.stringify(names)
         }
       }
       const item=await queryMaps<MapCard>('/import?'+q,{method:'POST',body})
       setList(old=>({...old,maps:[item,...old.maps.filter(x=>x.id!==item.id)]}))
-      choose(item.id);scan([]);include([])
+      choose(item.id);clearFiles()
     }catch(e){warn((e as Error).message)}
     finally{setBusy(false)}
   }
@@ -138,8 +151,14 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
       <small>只读取选中的文件，数据留在本机。</small>
     </div>
     {file&&<div className="mapImport">
-      <label>候选文件 · {files.length}<select aria-label="候选地图" value={index} onChange={e=>{pick(+e.target.value);include([])}}>
+      <label>候选文件 · {files.length}<select aria-label="候选地图" value={index} disabled={busy}
+        onChange={e=>{pick(+e.target.value);include([]);setBaseTerrain(false)}}>
         {files.map((f,i)=><option key={i} value={i}>{f.webkitRelativePath||f.name}</option>)}</select></label>
+      {scenario&&<label>可定制地形<select aria-label="可定制地形" value={baseTerrain?'base':'strict'}
+        disabled={busy} onChange={e=>setBaseTerrain(e.target.value==='base')}>
+        <option value="strict">遇到时只预览</option>
+        <option value="base">按基础通行解释（无地形模组）</option>
+      </select></label>}
       {rms&&<>
         <label>尺寸<select aria-label="生成尺寸" value={size} onChange={e=>resize(+e.target.value)}>
           {[80,120,144,168,200,220,240,252].map(n=><option key={n}>{n}</option>)}</select></label>
@@ -150,15 +169,25 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
         <label>队伍 · 空白为独立<input type="text" aria-label="生成队伍" value={teams} maxLength={40}
           placeholder={players===4?'1,1,2,2':'0 表示独立'} onChange={e=>arrange(e.target.value)}/></label>
         <label className="mapDeps">附加依赖 · {deps.length}<input type="file" multiple aria-label="脚本依赖"
-          onChange={e=>include(Array.from(e.target.files||[]))}/></label>
+          disabled={busy} onChange={e=>{include(Array.from(e.target.files||[]));e.target.value=''}}/></label>
       </>}
       <button disabled={busy} className="outline" onClick={add}>{busy?'正在解析…':'导入并预览'}</button>
-      <button disabled={busy} onClick={()=>scan([])}>取消</button>
+      <button disabled={busy} onClick={clearFiles}>取消</button>
+      {!!options.length&&<details className="mapIncludes" key={index}>
+        <summary>目录中的依赖 · {options.length} 个候选</summary>
+        <small>只读取勾选的文件。路径相对于当前 RMS，子目录名会保留。</small>
+        <div>{options.map(({name,file:f})=><label className="check" key={name}>
+          <input type="checkbox" checked={deps.includes(f)} disabled={busy||deps.length>=64&&!deps.includes(f)}
+            onChange={e=>include(e.target.checked?[...deps,f]:deps.filter(x=>x!==f))}/>{name}
+        </label>)}</div>
+      </details>}
+      {rms&&!options.length&&<small className="mapDepsHint">带子目录的依赖请用「扫描目录」，再勾选文件。</small>}
     </div>}
     {!!list.maps.length&&<div className="mapSelect"><label>本机收藏 · {list.maps.length}</label>
       <select value={selected} aria-label="本机地图" disabled={busy} onChange={e=>{choose(e.target.value);warn('')}}>
         {list.maps.map(m=><option key={m.id} value={m.id}>{m.name}　{m.width}×{m.height} · {m.players} 席
-          {m.source.seed!=null?' · 种子 '+m.source.seed:''}{m.source.generated===false?' · 未生成':m.blocked?' · 仅预览':''}　{m.id.slice(0,7)}</option>)}
+          {m.source.seed!=null?' · 种子 '+m.source.seed:''}{m.source.baseTerrain?' · 基础通行':''}
+          {m.source.generated===false?' · 未生成':m.blocked?' · 仅预览':''}　{m.id.slice(0,7)}</option>)}
       </select></div>}
     {error&&<p className="warn" role="alert">{error}</p>}
     {list.errors.map(e=><p className="warn" key={e.id}>{e.id.slice(0,8)} · {e.message}</p>)}

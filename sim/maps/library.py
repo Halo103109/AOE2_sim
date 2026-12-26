@@ -152,17 +152,19 @@ class Library:
                     errors.append(dict(id=path.stem, message=str(exc)[:240]))
         return dict(maps=maps, errors=errors, formats=EXTENSIONS)
 
-    def add(self, name, data, **options):
+    def add(self, name, data, *, base_terrain=False, **options):
         ext = Path(filename(name)).suffix.lower()
         if not data or len(data) > MAX_BINARY:
             raise ValueError("文件为空或超过 64 MiB")
+        if type(base_terrain) is not bool or base_terrain and ext != ".aoe2scenario":
+            raise ValueError("基础地形解释仅适用于编辑器场景")
         if ext == ".rms":
             from .rms import generate
             doc = generate(name, data, self.profile, **options)
         elif options:
             raise ValueError("固定地图不接受生成参数")
         else:
-            doc = project(read_binary(data, ext), self.profile)
+            doc = project(read_binary(data, ext), self.profile, base_terrain=base_terrain)
         return self.store(name, doc)
 
     def store(self, name, doc):

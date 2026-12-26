@@ -33,6 +33,8 @@ def parser():
         item.add_argument("--dependency", action="append", default=[], metavar="NAME=FILE",
                           help="explicit local RMS dependency, repeat for each include")
         if name == "import":
+            item.add_argument("--base-terrain", action="store_true",
+                              help="editor scenarios only: opt in to DE base passability for known moddable terrain IDs")
             item.add_argument("--teams", help="RMS team per seat, e.g. 1,1,2,2 (0 for independent)")
             for field in ("seed", "players", "size"):
                 item.add_argument("--"+field, type=int)
@@ -120,7 +122,7 @@ def dispatch(args):
                    if getattr(args, k) is not None}
         if deps:
             options["dependencies"] = deps
-        return maps.add(args.file.name, data, **options)
+        return maps.add(args.file.name, data, base_terrain=args.base_terrain, **options)
     from .diagnostics import run
     if args.builtin_only:
         return run(maps, {}, args)

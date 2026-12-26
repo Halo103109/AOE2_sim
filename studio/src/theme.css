@@ -380,6 +380,11 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
 .mapImport label:first-child{flex:1;min-width:175px}
 .mapImport input:not([type=file]){display:block;width:120px;height:36px;color:var(--ink);background:var(--inset);border:1px solid #344853;border-radius:6px;padding:0 8px}
 .mapImport select,.mapImport input:not([type=file]){margin-top:5px}
+.mapIncludes,.mapDepsHint{flex-basis:100%;min-width:0;font-size:12px;color:#b6c6cd}
+.mapIncludes summary{color:var(--gold);cursor:pointer;font-size:13px}
+.mapIncludes>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px;max-height:145px;overflow:auto;padding:7px 0}
+.mapIncludes label.check{overflow-wrap:anywhere;white-space:normal}
+.mapImport .mapIncludes input[type=checkbox]{flex:none;width:15px;height:15px;margin:0;accent-color:var(--gold)}
 .mapSelect{margin:9px 0 14px}
 .mapSelect select{flex:1}
 .mapSelect select,.mapSwap select,.mapImport select{appearance:auto;padding-right:6px}

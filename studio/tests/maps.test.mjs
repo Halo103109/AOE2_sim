@@ -10,6 +10,17 @@ const card={id:'9'.repeat(64),rules:'mock',blocked:false,slots:[slot(1,'celts'),
 const catalog={rules:'mock',civs:card.slots.map(({civ})=>({kind:civ})),levels:[{kind:'moderate'}],
   strategies:[{kind:'balanced'}],scripts:[{kind:'test',label:'Test',playable:['celts']}],units:[],techs:[]}
 
+test('directory dependencies keep subfolders without selecting adjacent maps or reading bytes',()=>{
+  const file=webkitRelativePath=>({webkitRelativePath,arrayBuffer(){throw Error('unexpected read')}})
+  const items=['r/one/includes/shared.inc','r/one/data/shared.inc','r/one/extra.DEF',
+    'r/two/other.inc','r/one/../sibling.inc','r/one/.backup/private.inc','r/one/map.rms',
+    'r/one/.secret.inc','r/one/code.xs','r/one/units.dat','r/one/file.txt'].map(file)
+  const chosen=m.nearbyIncludes(file('r/one/map.rms'),items)
+  assert.deepEqual(chosen.map(d=>d.name).sort(),['data/shared.inc','extra.DEF','includes/shared.inc'])
+  assert.deepEqual(m.nearbyIncludes(file(''),items),[])
+  assert.deepEqual(m.nearbyIncludes(file('r/other/script.rms'),items),[])
+})
+
 test('swap keeps owners, civilizations, resources and orientation with the map',()=>{
   const old=m.preset('match')
   Object.assign(old.seats[0],{name:'A',ai:'test',strategy:'rush',difficulty:'hard'})

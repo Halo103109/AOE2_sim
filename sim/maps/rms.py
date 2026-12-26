@@ -14,7 +14,7 @@ import random
 from .. import converted
 from ..map import Grid
 from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, SOURCE_IDS, SOURCES,
-                         Issues, assemble, project, terrain_symbol)
+                         Issues, assemble, capacity_error, project, terrain_symbol)
 from .rms_parser import Reader
 from .setup import create
 
@@ -76,6 +76,7 @@ class Builder:
         self.cliff_paths = []
         self.exclusions = set()
         self.forest = set()
+        self.tree_count = 0
         self.objects = []
         self.catalog = converted.script_catalog(profile)[0]
         self.budget = 14_000_000
@@ -431,11 +432,17 @@ class Builder:
                 if (x, y) not in self.occupied:
                     self.tiles[y][x] = paint.get(self.tiles[y][x], self.tiles[y][x])
 
+    def check_capacity(self, oid, extra):
+        trees = self.tree_count + (extra if SOURCE_IDS.get(oid) == "forest" else 0)
+        error = capacity_error(len(self.objects) + extra, trees)
+        if error:
+            raise ValueError(error)
+
     def place(self, oid, owner, pos, cells):
-        if len(self.objects) >= MAX_ENTITIES:
-            raise ValueError(f"对象总量超过 {MAX_ENTITIES}，未截断")
+        self.check_capacity(oid, 1)
         self.occupied.update(cells)
         if SOURCE_IDS.get(oid) == "forest":
+            self.tree_count += 1
             self.forest.update(cells)
         self.objects.append(dict(id=oid, owner=owner, pos=list(pos), ref=len(self.objects)+1))
 
@@ -496,8 +503,7 @@ class Builder:
             groups *= self.count
         if not number or not groups:
             return
-        if number*groups*len(origins)+len(self.objects) > MAX_ENTITIES:
-            raise ValueError(f"对象总量超过 {MAX_ENTITIES}，未截断")
+        self.check_capacity(oid, number*groups*len(origins))
         loose = a.get("set_loose_grouping", False)
         if loose and a.get("set_tight_grouping"):
             raise ValueError("对象分组模式相互冲突")

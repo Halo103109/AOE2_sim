@@ -14,10 +14,25 @@ export type MapCard = {
   issues:Issue[];blocked:boolean;tags:[string,string|null];rules:string
   counts:Record<string,number>;supply:Record<string,number>;trainingEligible:false
   source:{format:string;version:string;build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
-    parsed?:boolean;generated?:boolean;statements?:number;blocks?:number}
+    parsed?:boolean;generated?:boolean;statements?:number;blocks?:number;baseTerrain?:boolean}
 }
 export type MapDetail = MapCard & {preview:Terrain|null}
 export type MapList = {maps:MapCard[];errors:{id:string;message:string}[]}
+
+// Metadata only. Never read the contents of directory candidates until the
+// user selects them. Names are relative to the RMS, not to the drive or scan.
+export function nearbyIncludes(script:File,candidates:File[]){
+  const path=script.webkitRelativePath
+  if(!path||!path.includes('/'))return []
+  const base=path.slice(0,path.lastIndexOf('/')+1)
+  return candidates.flatMap(file=>{
+    const item=file.webkitRelativePath
+    if(!item.startsWith(base)||!/\.(inc|def)$/i.test(item))return []
+    const name=item.slice(base.length)
+    if(name.split('/').some(k=>!k||k.startsWith('.'))||/[\\:]/.test(name))return []
+    return [{file,name}]
+  }).sort((a,b)=>a.name.localeCompare(b.name))
+}
 
 export function selectMap(cfg:Setup,card:MapCard):Setup{
   if(card.blocked)throw Error('本地图只能预览')

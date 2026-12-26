@@ -11,7 +11,7 @@ import json
 import math
 
 from .. import converted
-from ..map import Grid
+from ..map import Grid, SYMBOL
 from ..per.host_map import TYPE_TAGS
 from ..per.host_scenario import civ_name
 from .binary import dimensions, MAX_OBJECTS
@@ -20,18 +20,25 @@ from . import cliffs
 SCHEMA = "sim.fixed-map.v1"
 PROJECTION = 1
 MAX_ENTITIES = 4096
+# Fixed trees are resource nodes, not mobile actors. A densely forested
+# layout gets a separate allowance without increasing the non-tree limit.
+MAX_WITH_TREES = 8192
 WATER = {1, 15, 22, 23, 57, 58, 95, 96, 114, 116, 130}
 FORD = {4, 26, 28, 54, 59, 90, 111, 115}
 BEACH = {2, 37, 51, 52, 53, 91, 107, 108, 109}
 ROCK = {47}
 # Mod-defined terrain cannot be inferred safely from the id alone.
 LAND = set(range(134)) - WATER - FORD - BEACH - ROCK - {68, *range(84, 88), *range(93, 100)}
+# AoE2ScenarioParser 0.9.9 TerrainId.MODDABLE_* base families. Use only for
+# editor files on explicit request. This does not load a mod's definitions.
+BASE_TERRAIN = {84: ".", 85: ".", 86: ".", 87: ".", 93: "=", 94: "=", 97: "~", 98: "~", 99: "~"}
+BASE_NAMES = {".": "草地", "=": "浅滩", "~": "水域"}
 TREES = {284, 302, 348, 349, 350, 351, *range(399, 412), 413, 414, 768, 1051, 1052, 1053, 1054, 1063, 1144,
          1146, 1248, 1249, 1250, 1347, 1348, 1349, 1350, 1717, 1984, 2016, 2017, 2025,
          2027, 2028, 2567, 2570, 2580, 2583, 2599, 2731, 2732}
 HERDS = {594: "sheep", 1060: "goat", 705: "cow", 1596: "cow", 1598: "cow", 1600: "cow",
          305: "llama", 1963: "llama", 833: "turkey", 1142: "buffalo", 1243: "goose", 1245: "pig"}
-GAME = {48: "boar", 65: "deer", 1026: "ostrich", 1019: "zebra", 1239: "ibex", 1796: "gazelle",
+GAME = {48: "boar", 65: "deer", 1026: "ostrich", 1019: "zebra", 1239: "ibex", 1796: "gazelle", 2340: "mouflon",
         1301: "elephant", 1139: "rhino", 2100: "hare", 2737: "elk",
         2084: "wild_chicken", 2086: "wild_chicken", 2088: "wild_chicken"}
 WILD = {96: "hawk", 126: "wolf", 89: "wolf", 486: "bear", 1031: "crocodile", 1029: "lion", 1137: "tiger",
@@ -51,7 +58,7 @@ SOURCES = {
 # Elk and wild chicken quantities measured in DE 188329, still estimates
 # when an editor file does not include a quantity or specify a build.
 SCENARIO_AMOUNTS = {48: 340, 705: 150, 1596: 150, 1598: 150, 1600: 150, 1301: 400, 1139: 400,
-                    2737: 380, 2084: 75, 2086: 75, 2088: 75}
+                    2737: 380, 2084: 75, 2086: 75, 2088: 75, 2340: None}
 SOURCE_IDS = {66: "gold_vein", 102: "stone_vein", 59: "berry", 1059: "berry", 69: "shore_fish",
               **dict.fromkeys({53, 450, 455, 456, 457, 458}, "deep_fish"),
               **dict.fromkeys(TREES, "forest"), **dict.fromkeys(HERDS, "herd"), **dict.fromkeys(GAME, "hunt")}
@@ -232,6 +239,9 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
                 return
         else:
             amount = SCENARIO_AMOUNTS.get(oid, fallback)
+            if amount is None:
+                issues.add("block", f"missing_amount_{oid}", f"猎物 {ANIMALS[oid]}（{oid}）缺少食物储量，保留位置，未估算", where)
+                return
             issues.add("review", f"assume_{oid}", f"对象 {oid} 未给储量，使用待标定值 {amount}", where)
         if type(amount) not in (int, float) or not 1 <= amount <= 10**7 or amount != int(amount):
             issues.add("block", "resource_amount", f"对象 {oid} 的储量不能精确表示", where)
@@ -327,7 +337,34 @@ def _courtyard(raw, bases, issues):
     return needed
 
 
-def project(raw, profile):
+def _editor_lots(catalog, actors, cells, ids, issues):
+    """Report all incompatible terrain under placed buildings, not only the first spawn failure."""
+    if len(actors) > MAX_ENTITIES:
+        return  # capacity_error blocks these inputs
+    for actor in actors:
+        spec = catalog.rules.types[actor["kind"]]
+        if not spec.footprint:
+            continue
+        try:
+            tiles = Grid.footprint(actor["pos"], spec.dimensions)
+        except ValueError:
+            continue  # Already recorded by _project_object with raw coordinates.
+        for x, y in tiles:
+            if not (0 <= y < len(cells) and 0 <= x < len(cells[y])):
+                issues.add("block", "lot_bounds", "原始建筑占地超出地图边界", [actor["label"], x, y])
+                continue
+            symbol = cells[y][x]
+            k = ids[y][x]
+            if symbol == "#" and terrain_symbol(k) is None:
+                continue  # Unresolved terrain already blocks this preview.
+            if symbol != SYMBOL[spec.medium]:
+                seat = actor["owner"]
+                issues.add("block", f"lot_terrain_{seat}_{k}",
+                           f"席位 {seat} 的建筑 {actor['kind']} 占地包含不可建造的地形 {k}，未改位",
+                           [actor["label"], x, y])
+
+
+def project(raw, profile, *, base_terrain=False):
     """Build a map and a coverage report without dropping unknown entries from the source."""
     w, h = raw["width"], raw["height"]
     dimensions(w, h)
@@ -336,6 +373,10 @@ def project(raw, profile):
     issues = Issues()
     catalog, _ = converted.script_catalog(profile)
     src = raw["source"]
+    if type(base_terrain) is not bool or base_terrain and src["format"] != "aoe2scenario":
+        raise ValueError("基础地形解释仅适用于编辑器场景")
+    if base_terrain:
+        src = dict(src)  # Keep the raw editor metadata reusable for strict comparisons.
     if src.get("build") != 188329:
         issues.add("review", "version", "原始版本未知或与 DAT 188329 不同，不能认定原版一致")
     if src.get("triggers"):
@@ -373,7 +414,19 @@ def project(raw, profile):
         for x, (k, z) in enumerate(raw["tiles"][w*y:w*(y+1)]):
             k = exact_int(k, 0, 65535, "地形编号")
             symbol = terrain_symbol(k)
-            if symbol is None:
+            if src["format"] == "aoe2scenario" and k in BASE_TERRAIN:
+                base = BASE_TERRAIN[k]
+                label = BASE_NAMES[base]
+                if base_terrain:
+                    symbol = base
+                    src["baseTerrain"] = True
+                    issues.add("review", f"base_terrain_{k}",
+                               f"可定制地形 {k} 按基础{label}解释，未读取模组定义", [x, y])
+                else:
+                    symbol = "#"
+                    issues.add("block", f"terrain_{k}",
+                               f"可定制地形 {k}。确认未改动通行后才可按基础{label}重新导入", [x, y])
+            elif symbol is None:
                 issues.add("block", f"terrain_{k}", f"未识别地形 {k}，禁止开局", [x, y])
                 symbol = "#"  # An explicit blocked preview, never passable grass.
             if k in BEACH:
@@ -427,10 +480,20 @@ def project(raw, profile):
                 cliff_parts.append(obj)
     if cliff_parts:
         cliffs.connect(cliff_parts, cells, issues)
+    if src["format"] == "aoe2scenario":
+        _editor_lots(catalog, scenario["units"], cells, ids, issues)
     scenario["map"]["rows"] = ["".join(r) for r in cells]
     return assemble(profile, src, scenario, issues, terrainIds=ids, markers=annotations,
                     **({"townCenterCore": 618} if courtyard else {}),
                     original=dict(players=raw["players"], objects=raw["objects"]))
+
+
+def capacity_error(total, trees):
+    if total > MAX_WITH_TREES:
+        return f"单位和资源总量超过 {MAX_WITH_TREES} 个，未截断"
+    if total - trees > MAX_ENTITIES:
+        return f"树木以外的对象超过 {MAX_ENTITIES} 个，未截断"
+    return None
 
 
 def assemble(profile, source, scenario, issues, **layers):
@@ -444,8 +507,14 @@ def assemble(profile, source, scenario, issues, **layers):
     for seat in scenario["slots"]:
         if str(seat["id"]) not in starts:
             issues.add("block", "missing_start", f"席位 {seat['id']} 缺少城镇中心，未自动补建")
-    if len(scenario["nodes"]) + len(scenario["units"]) > MAX_ENTITIES:
-        issues.add("block", "budget", f"地图单位和资源数量超过 {MAX_ENTITIES} 个，未截断")
+    total = len(scenario["nodes"]) + len(scenario["units"])
+    trees = sum(n["source"] == "forest" and n["blocks"] for n in scenario["nodes"])
+    error = capacity_error(total, trees)
+    if error:
+        issues.add("block", "budget", error)
+    elif total > MAX_ENTITIES:
+        issues.add("review", "large_forest",
+                   f"含 {trees} 棵阻挡树，共 {total} 个单位和资源点，回放和恢复可能较慢")
     if len({p["cap"] for p in scenario["slots"]}) > 1:
         issues.add("block", "population", "各席人口上限不同，当前对局接口不能统一表示")
     return dict(schema=SCHEMA, revision=PROJECTION, rules=profile.rules.fingerprint, source=source,

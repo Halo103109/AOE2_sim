@@ -105,6 +105,42 @@ $first.players | ConvertTo-Json -Depth 8
 - `compare` 逐份处理录像。缺失、损坏、没有种子或不兼容的输入会给出 `error`，并计入 `failedInputs`。检查每行的 `reference.blocked`、`generated.blocked` 和 `delta`。无法开局的布局不做资源距离和路径差值。即使读取阶段没有错误，布局也可能因覆盖范围而被拦截。
 - 参考 [RMS 参数](https://docs.racket-lang.org/aoe2-rms/attributes.html) 和 [起始村民说明](https://twharris.dev/2021/04/11/aoe2-random-map-scripting-part-1-the-basics/)。条件、分组与缩放均以本机测试覆盖为限。没有可核验的同脚本实录时不得认定原版一致。
 
+### 有子目录的显式依赖
+
+在 Studio 里用「扫描目录」选择脚本所在的上级目录，先选主 RMS，再展开「目录中的依赖」。只勾选当前脚本所需的 `.inc` 和 `.def`。文件名相对于主 RMS，保留中间目录。单独点击「附加依赖」选择文件时，浏览器只提供文件名。命令行可按相对路径逐一配对。
+
+```powershell
+& $py -m sim.maps import 'D:\Private\map.rms' --players 8 --size 240 --seed 771 --dependency 'includes/scaling.inc=D:\Private\includes\scaling.inc'
+```
+
+`#include_drs includes/scaling.inc` 现在可以识别未加引号的斜杠路径。缺少依赖时会报告逻辑名称与所在文件、行号。不读取游戏包，不搜索同名文件，不从磁盘补依赖。以[黑海的公开 RMS](https://github.com/lukeschlather/aoe2-realworld-maps/blob/0e01d4b0b4553a11fc4881b79eb721414972fa3a/reports/20260809-052633_mod_report_data_sysa_n10/Black%20Sea/Black%20Sea.rms) 为例，本机缺 21 个依赖，生成仍被拦截。下面的同名固定场景独立导入。
+
+### 实测大型编辑器场景
+
+[Real World Maps 的黑海样本](https://github.com/lukeschlather/aoe2-realworld-maps/blob/0e01d4b0b4553a11fc4881b79eb721414972fa3a/reports/20260809-052633_mod_report_data_sysa_n10/Black%20Sea/Black%20Sea__s000.aoe2scenario) 是公开的 1.58 编辑器输出，文件摘要以 `83f94bb1c76a` 开头。使用合法持有的原始文件，不可将 Git LFS 指针文本当成场景。`s000` 是样本序号，不能当作地图种子。原始编辑器库存均为零，导入不补物资。初次使用先看诊断结果。
+
+```powershell
+$env:AOE2_MAP_EDITOR = 'D:\Private\Black Sea__s000.aoe2scenario'
+$file = $env:AOE2_MAP_EDITOR
+$strict = & $py -m sim.maps import $file | ConvertFrom-Json
+$strict.issues | Where-Object level -eq block
+$m = & $py -m sim.maps import $file --base-terrain | ConvertFrom-Json
+if (!$m -or $m.blocked) { throw '请先核对地图差异' }
+$controllers = 'immortal,builtin,builtin,builtin,builtin,builtin,builtin,builtin'
+$a = & $py -m sim.maps play $m.id --ai $controllers --seed 771 --ticks 240 --checkpoint 120 --save --ack-diagnostic | ConvertFrom-Json
+$b = & $py -m sim.maps play $m.id --ai $controllers --swap 1,8 --seed 771 --ticks 240 --save --ack-diagnostic | ConvertFrom-Json
+$r = & $py -m sim.maps resume $a.replay --from-tick 120 --ticks 120 --ack-diagnostic | ConvertFrom-Json
+if (!$a -or !$b -or !$r) { throw '运行或恢复失败' }
+$a.initial -eq $b.initial
+$a.state -eq $r.state
+$a.orderedEvents -eq $r.orderedEvents
+```
+
+- 默认保守解释。可定制地形会阻止开局。如果清楚脚本未改变地形通行，才在导入前选择「按基础通行解释（无地形模组）」或加 `--base-terrain`。这只影响本次 `.aoe2scenario` 导入。按 [TerrainId 的基础类别](https://github.com/KSneijders/AoE2ScenarioParser/blob/130823ddb471e42a4d868e1278a8d4be13e557ba/AoE2ScenarioParser/datasets/terrains.py) 将 84–87 视为草地、93–94 视为浅滩、97–99 视为水域。原始编号和高度不变，每种近似分别报告。没有确认地形模组时请保留默认设置。
+- 黑海样本中 6 格涉及上述选项。两种解释分别存储。基础通行模式实测 240 × 240、8 席、40 个单位及建筑、6,953 个资源点和 6,362 棵阻挡树，支持真实 Immortal、换边、保存和精确点恢复。它不能证明同一作者的 RMS 在本机能运行，或地形通行已经原版标定。
+- 对[盘羊 2340](https://airef.github.io/tables/objects-bfg.html) 仅使用实测储量，缺失时标出位置并拦截开局。建筑覆盖模拟器不可建造地形时保留场景原位置，按席位、地形和冲突格报告。不能把海滩改成陆地来启动。
+- 可选实测用例为 `sim.tests.test_maps_local.RealEditorOpening`。设置上面的 `AOE2_MAP_EDITOR` 及 `AOE2_TEST_PROFILES` 后执行。浏览器测试也识别此变量。所有场景与日志保留在本机。
+
 ## 支持边界
 
 | 输入 | 当前能做 | 限制 |
@@ -130,7 +166,7 @@ $first.players | ConvertTo-Json -Depth 8
 ### 从地图到推演
 
 1. `sim.maps.binary` 或 `sim.maps.rms` 读取源。地图库保存内容寻址的 `sim.fixed-map.v1` 文档，内含 `sim.scenario.v1`、地形编号、规范化原对象、原玩家设置、动物与遗迹标记、开局位置和差异。二进制原文件、聊天、账号与原始脚本不写进地图库。规范化数据也应保密。
-2. `sim.maps.projection` 识别资源和实体。复合城镇中心的子对象归入主建筑。未知对象、地形、无城镇中心、无法表示的储量、坐标和外交等会阻塞开局。按原因计数并保留最多 4 个定位示例。原始文件 64 MiB、解压内容 128 MiB、原始对象 60,000、地图 250,000 格、运行单位和资源共 4,096 个。RMS 主文件加最多 64 个依赖合计 2 MiB。
+2. `sim.maps.projection` 识别资源和实体。复合城镇中心的子对象归入主建筑。未知对象、地形、无城镇中心、无法表示的储量、坐标和外交等会阻塞开局。按原因计数并保留最多 4 个定位示例。原始文件 64 MiB、解压内容 128 MiB、原始对象 60,000、地图 250,000 格、非树木单位与资源合计最多 4,096 个，加入阻挡树后总量最多 8,192 个，未放宽动态单位限制。RMS 主文件加最多 64 个依赖合计 2 MiB。
 3. `sim.maps.setup` 直接调用 `scenario.reset`，使用 `Grid` 的高程、地形、森林和建筑阻挡。地形纹理按通行类别显示，海滩和浅滩近似为陆海可通行且不能建造的格。坡线来自相邻高程，尚未逐格标定原版坡形、悬崖边缘、碰撞半径、单位朝向或模组属性。开局使用征服胜利。
 4. 动物保留原编号、位置、归属与可得数量。导入的家畜按原对象标签绑定现有食物源，开局沿用原席位和中立归属。主人可以看到自己的家畜，家畜不额外揭开周围地形。之后认领和移动沿用模拟器逻辑。早期已导入的文档若没有归属绑定，保留旧行为，须重新导入源文件才会采用新绑定。RMS 仍按生成规则认领。不叠加野生动物生成。猛兽和遗迹目前仅标出来源位置，不执行袭击、赶鹿、引猪、遗迹拾取或胜利逻辑。
 5. 全图预览和裁判可查看地图。AI 只得到自己的探索记录、可知资源和单位视野。没有侦察到的地形在策略网格中暂作普通低地，不能由此获知真实海岸、森林或高地。敌方未知出生方向以地图中心作为探索目标。真实世界负责物理通行和碰撞。局部视角隐藏未探索地形，记住已知地形。Studio 是本地裁判工具，允许切换回全图，不能用作隔离不同用户权限的联机服务。

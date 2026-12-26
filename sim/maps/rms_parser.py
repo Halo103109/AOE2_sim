@@ -71,7 +71,10 @@ FLAGS = {k for group in ATTRS.values() for k in group if k.startswith("set_")}
 ARITY = {**dict.fromkeys(FLAGS, 0), "find_closest": 0, "land_position": 2, "height_limits": 2,
          "replace_terrain": 2, "terrain_cost": 2, "terrain_size": 3, "default_terrain_size": 2}
 RND = re.compile(r"rnd\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)", re.I)
-TOKEN = re.compile(r'/\*|\*/|//|[{}]|"[^"\r\n]*"|<[^<>\r\n]+>|(?:rnd)?\([^()\r\n]*\)|[^\s{}()"/<>]+|\S', re.I)
+# An unquoted include path may contain single slashes. A comment delimiter
+# still ends the current word even without separating whitespace.
+WORD = r'(?:[^\s{}()"/<>*]|/(?![/*])|\*(?!/))+'
+TOKEN = re.compile(r'/\*|\*/|//|[{}]|"[^"\r\n]*"|<[^<>\r\n]+>|(?:rnd)?\([^()\r\n]*\)|'+WORD+r'|\S', re.I)
 
 
 @dataclass(frozen=True)

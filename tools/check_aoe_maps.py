@@ -78,6 +78,7 @@ def differences(a, b):
     record = a if a["source"]["format"] == "aoe2record" else b
     checks = 0
     mismatch = defaultdict(Counter)
+    no_estimate = Counter()
     ambiguous = 0
     for obj in record["objects"]:
         oid = obj["id"]
@@ -92,11 +93,14 @@ def differences(a, b):
             continue
         measured = obj["amount"]
         assumed = SCENARIO_AMOUNTS.get(oid, SOURCES[source][2])
+        if assumed is None:
+            no_estimate[oid] += 1
+            continue
         checks += 1
         if measured != assumed:
             mismatch[oid][(assumed, measured)] += 1
     result["editorQuantityCheck"] = dict(
-        compared=checks, excludedAmbiguous=ambiguous,
+        compared=checks, excludedAmbiguous=ambiguous, excludedNoEstimate=dict(no_estimate),
         differing=sum(sum(rows.values()) for rows in mismatch.values()),
         mismatches=[dict(objectId=k, assumed=x, recorded=y, count=n)
                     for k, rows in sorted(mismatch.items()) for (x, y), n in sorted(rows.items())])

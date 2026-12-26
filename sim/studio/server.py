@@ -315,8 +315,12 @@ def map_routes(app, room, lock):
         name = filename(req.query.get("name"))
         rms = name.lower().endswith(".rms")
         allowed = {"name", "players", "size", "seed", "bundle", "teams"} if rms else {"name"}
+        if name.lower().endswith(".aoe2scenario"):
+            allowed.add("baseTerrain")
         if set(req.query) - allowed:
             raise ValueError("不支持的地图参数")
+        if "baseTerrain" in req.query and req.query.getall("baseTerrain") != ["1"]:
+            raise ValueError("基础地形选项无效")
         limit = 3 * 1024**2 if rms else MAX_BINARY
         data = bytearray()
         async for part in req.content.iter_chunked(65536):
@@ -324,6 +328,8 @@ def map_routes(app, room, lock):
             if len(data) > limit:
                 raise ValueError("地图文件超出上限")
         opts = {}
+        if "baseTerrain" in req.query:
+            opts["base_terrain"] = True
         if rms:
             opts = {k: int(req.query[k]) for k in ("players", "size", "seed") if k in req.query}
             if "teams" in req.query:
