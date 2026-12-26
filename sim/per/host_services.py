@@ -5,6 +5,7 @@ from math import dist, floor, hypot, isclose
 
 from ..arrival import Arrival
 from ..map import Grid
+from ..shore import bank_point, water_target
 from .host_catalog import LABOR
 from .host_path import KnownRoutes
 from .host_scenario import civ_name
@@ -50,6 +51,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         # Books with gather_access, and auto_gather="shares" on any book, direct workers by receipts.
         # Legacy books with auto_gather=True/False keep their old bookkeeping.
         self.receipts = controller.labor_receipts
+        self.script_water_move = controller.support.book.get("script_water_move", False)
         systems = controller.support.book.get("systems")
         self.arrival = (Arrival({} if systems["arrival"] is None else systems["arrival"])
                         if isinstance(systems, dict) and "arrival" in systems else None)
@@ -221,6 +223,27 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                 wide = no_trees
             self._arrival_grids_cache = (wide, no_trees, narrow)
         return self._arrival_grids_cache
+
+    def _water_goal(self, u, point):
+        return water_target(self.grid, u.pos, self._canonical_dest(point))
+
+    def _worker_water_move(self, f, u, point, reason):
+        """Project only a scripted land worker's explicit water move onto a known route."""
+        f.approximate("order:worker-" + reason + "-move")
+        routes = self._arrival_grids()[2]  # includes known trees, buildings and closed gates
+        goal, facing = self._canonical_dest(point), self.seat.facing
+        dest = bank_point(routes, u.pos, goal, facing)
+        if dest is not None and dist(u.pos, dest) > 1e-8:
+            return self.bank.send(u, "move", point=dest)
+
+        # A failed request must not reserve the worker or cancel somebody else's task.
+        # begin() checked the last accepted serial and movement for each watched order.
+        watch = self.mem.get("move_watch", {}).get(u.id) if self.auto_gather else None
+        if (watch and u.order.verb == "move" and u.pos == watch[0]
+                and u.order.point == watch[1] and self.view.tick > watch[2][1]
+                and self._water_goal(u, u.order.point)):
+            return self.bank.send(u, "idle")
+        return False
 
     def _edge_candidates(self, routes, building, u_pos, dest, medium, facing):
         width, height = self.bank.types[building.kind].dimensions

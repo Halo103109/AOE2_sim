@@ -327,10 +327,17 @@ def travel(w, u, dest, stop, moves, *, post=False):
     original = dest
     if arrival:
         dest = arrival.endpoint(w, u, spec, dest, routes, facing)
+        if dest is None:
+            # A bounded shore search can fail. End the point move without
+            # reporting a false arrival or keeping a worker busy indefinitely.
+            arrival.shore_failures += 1
+            w.event("blocked", u.id, pos=u.pos, destination=original)
+            u.assign(Order(u.id, "idle"))
+            return
     distance = hypot(u.x-dest[0], u.y-dest[1])
     if distance <= stop + 1e-8 or (arrival and arrival.reached(w, u, spec, dest, routes, distance)):
         if arrival and original != dest:
-            arrival.perimeter += 1
+            arrival.arrived(u, original, routes)
         if post:
             w.systems.posture.arrived(w, u)
         elif u.order.verb in ("move", "assault", "attack"):
