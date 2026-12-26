@@ -149,6 +149,8 @@ def _restore(template, envelope, expected):
         where = "result"
         # Recompute digests from the rebuilt objects. The recorded log is not executed.
         world = game._world
+        require(harvest.tc_deposit_binding(world) == harvest.tc_deposit_binding(template._game._world),
+                "snapshot tc_deposit differs from template")
         fresh_w = template._game._world.systems.wildlife if template._game._world.systems is not None else None
         restored_w = world.systems.wildlife if world.systems is not None else None
         require((fresh_w is None) == (restored_w is None), "snapshot wildlife presence differs from template")
