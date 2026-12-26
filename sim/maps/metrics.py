@@ -6,7 +6,7 @@ from itertools import combinations, product
 import math
 
 from .projection import key
-from .setup import create
+from .setup import create, opening_error
 
 
 def _woodline(cfg):
@@ -138,10 +138,17 @@ def measure(doc, reference=None, *, profile):
     layout = doc["source"].get("generated", True)
     info = dict(id=key(doc), source=doc["source"], geometry=_geometry(doc) if layout else None,
                 trainingEligible=False, deSeedParity="not_verified", blocked=blocked)
-    if not blocked:
-        info.update(**_resource_metrics(doc), paths=_paths(doc, profile))
-    else:
+    if blocked:
         info["issues"] = doc["issues"]
+    else:
+        try:
+            paths = _paths(doc, profile)
+        except (ArithmeticError, ValueError, KeyError, TypeError) as exc:
+            # Comparisons project raw inputs without writing to a Library.
+            # Give the same placement diagnostic as an ordinary import.
+            info.update(blocked=True, issues=[*doc["issues"], opening_error(exc)])
+        else:
+            info.update(**_resource_metrics(doc), paths=paths)
     if reference is not None and layout and reference["source"].get("generated", True):
         info["comparison"] = _diff(doc, reference)
     return info
@@ -189,7 +196,7 @@ def _difference(sample, reference):
                                - sum(p["reachable"] for p in reference["paths"]))
 
 
-def compare_recordings(profile, name, data, deps, recordings):
+def compare_recordings(profile, name, data, deps, recordings, *, read=None):
     """A read-only comparison, independent of the contents of any user library.
 
     Each input must be paired by the user. An RMS map ID or a numeric seed does
@@ -199,16 +206,22 @@ def compare_recordings(profile, name, data, deps, recordings):
     from .projection import project
     from .rms import generate
     rows = []
-    for label, raw in recordings:
-        ref = project(read_binary(raw, ".aoe2record"), profile)
+    for label, item in recordings:
+        row = dict(file=label, settings=None, reference=None, scriptMatch="not_verified",
+                   deSeedParity="not_verified", repeatIdentical=None, generated=None, delta=None)
+        rows.append(row)
+        try:
+            raw = read(item) if read is not None else item
+            ref = project(read_binary(raw, ".aoe2record"), profile)
+            info = measure(ref, profile=profile)
+        except (OSError, ValueError, RecursionError) as exc:
+            row["error"] = f"录像读取或转换失败 · {str(exc)[:240]}"
+            continue
         source = ref["source"]
-        info = measure(ref, profile=profile)
         width, height = info["geometry"]["width"], info["geometry"]["height"]
         opts = dict(seed=source["seed"], players=info["geometry"]["players"], size=width,
                     teams=[s["team"] for s in ref["scenario"]["slots"]])
-        row = dict(file=label, settings=opts, reference=info, scriptMatch="not_verified",
-                   deSeedParity="not_verified", repeatIdentical=None, generated=None, delta=None)
-        rows.append(row)
+        row.update(settings=opts, reference=info)
         if source["seed"] is None:
             row["error"] = "录像没有可核对的地图种子"
         elif any(i["code"] in ("diplomacy", "asymmetric_teams", "team_conflict", "no_opponent")
@@ -223,4 +236,5 @@ def compare_recordings(profile, name, data, deps, recordings):
                 other = generate(name, data, profile, dependencies=deps, **opts)
                 row["repeatIdentical"] = key(doc) == key(other)
             row["delta"] = _difference(sample, info)
-    return dict(script=name, runs=rows, trainingEligible=False, calibrated=False)
+    return dict(script=name, runs=rows, failedInputs=sum("error" in row for row in rows),
+                trainingEligible=False, calibrated=False)

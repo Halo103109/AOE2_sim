@@ -109,8 +109,9 @@ def dispatch(args):
             if (args.file.suffix.lower() != ".rms" or len(args.recordings) > 32
                     or any(p.suffix.lower() != ".aoe2record" for p in args.recordings)):
                 raise ValueError("请先指定一个 .rms 文件，再指定 1 至 32 个 .aoe2record 文件")
-            refs = ((p.name, read_file(p, MAX_BINARY)) for p in args.recordings)
-            return compare_recordings(profile, args.file.name, data, deps, refs)
+            refs = ((p.name, p) for p in args.recordings)
+            return compare_recordings(profile, args.file.name, data, deps, refs,
+                                      read=lambda path: read_file(path, MAX_BINARY))
         if op == "sweep":
             from .metrics import sweep
             return sweep(maps, args, data, deps)

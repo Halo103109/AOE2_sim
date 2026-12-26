@@ -179,6 +179,45 @@ try{
   assert.ok(meta.scripts['2'])
   await hit('返回配置')
   await wait(()=>msg.type==='ready')
+  let communityId=null
+  const community=process.env.AOE2_MAP_FULL_RMS
+  if(community){
+    await hit('本机地图库')
+    const record=await importFile(community,{seed:771})
+    communityId=record.id
+    assert.equal(record.source.generated,true)
+    assert.equal(record.source.deSeedParity,'not_verified')
+    assert.equal(record.blocked,false)
+    assert.equal(record.counts.units,10)
+    assert.ok(record.counts.trees>1000)
+    assert.equal(record.preview.units.filter(u=>u[1]==='villager').length,6)
+    assert.ok(record.preview.rows.some(r=>r.includes('#')))
+    assert.ok(record.issues.some(i=>i.code==='rms_cliffs'))
+    await p.locator('.mapFoot input').check()
+    await shot('community')
+    await hit('使用这张地图')
+    for(let i=1;i<=2;i++){
+      await label('控制器 '+i).selectOption(i===1?ai:'builtin')
+      await label('文明 '+i).selectOption(i===1?'celts':'ethiopians')
+    }
+    await label('出生位置预览').waitFor()
+    await hit('开始对局')
+    await wait(()=>meta?.config?.mapKey===record.id&&msg.status.tick>=4)
+    assert.equal(meta.trainingEligible,false)
+    assert.ok(meta.scripts['1'])
+    const fromRms=meta.initial
+    await hit('返回配置')
+    await wait(()=>msg.type==='ready')
+    await hit('交换 AI')
+    assert.equal(await label('控制器 2').inputValue(),ai)
+    await label('出生位置预览').waitFor()
+    await hit('开始对局')
+    await wait(()=>meta?.config?.mapKey===record.id&&msg?.status?.running&&msg.status.tick>=4)
+    assert.equal(meta.initial,fromRms)
+    assert.ok(meta.scripts['2'])
+    await hit('返回配置')
+    await wait(()=>msg.type==='ready')
+  }
   const template=process.env.AOE2_MAP_TEMPLATE
   if(template){
     await hit('本机地图库')
@@ -204,7 +243,7 @@ try{
     await wait(()=>msg.type==='ready')
   }
   assert.deepEqual(errors,[])
-  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,name,tick,swapped:true,branch:true,errors}))
+  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,name,tick,swapped:true,branch:true,communityId,errors}))
 }catch(e){
   await shot('failure')
   console.error('errors',errors,'page',(await p.locator('body').innerText()).slice(-850))

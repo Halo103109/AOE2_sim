@@ -11,6 +11,11 @@ from ..settlement import Governor
 from . import fog
 
 
+def opening_error(exc):
+    return dict(level="block", code="opening", count=1, examples=[],
+                message=f"开局校验失败，未调整位置或替换单位 · {str(exc)[:240]}")
+
+
 def check(doc, cfg, preview=False):
     if any(i["level"] == "block" for i in doc["issues"]):
         raise ValueError("该地图只能预览，请检查未支持项")

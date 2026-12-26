@@ -88,12 +88,21 @@ $first.players | ConvertTo-Json -Depth 8
 - **和原版比较**。`compare` 只读配对 1 至 32 份 DE 录像，用录像的地图种子、尺寸、人数和队伍设置生成。不会写入地图库。缺种子、无法映射外交或生成失败时明确提示。若要比较两张已导入的图，使用 `metrics 当前ID --reference 参考ID`。工具无法由录像自动证明脚本和依赖版本相同，所以 `deSeedParity` 保持 `not_verified`。即使两次模拟器生成相同，也需另核原版。
 - **指标含义**。`slopeFraction` 是水平与垂直相邻格中高程不同的比例。`woodlineEdges` 统计有树格与图内无树陆地或浅滩的共边，`stands` 和 `largestStand` 使用四邻连通。距离按城镇中心到资源点的直线距离，`nearestSpread` 是最远席与最近席的差。`supplySpreadWithin15` 比较 15 格内供给极差。通路利用真实 Grid 阻挡，从首方基地最近的空闲陆地查询到另一方基地 3 格内的路线。它不代表所有兵种、登陆路线或多人通行。配对 `delta` 为生成值减实录值，只有双方都能启动时才计算。请结合多局、换边和交付率评估公平性，单一差值不决定胜负。
 
+### 社区脚本与生成限制
+
+在本机有权使用的 [arabia_extra_gold.rms 社区示例](https://github.com/kroffske/aoe2-rms-with-llm/blob/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps/arabia_extra_gold.rms) 上，可用地图种子 771、两人、120 格复查脚本。它并非官方阿拉伯。地图种子、分区算法和依赖决定布局，导入后不会因更换控制器再次生成。
+
+- `sim.rms.subset.v2` 解析 `ai_info_map_type`、高程均衡、悬崖和分组间距等参数。方形距离、最近点、森林避让、分组缩放、资源储量和悬崖阻挡均需以同版游戏核对。仅当脚本要求给每名玩家放置村民、未指定人数时按每席 3 人估算，特殊文明例外未标定。未要求生成村民的地图会提示 `no_workers`。不会给任意脚本补村民或补城镇中心。
+- `patch_shortfall` 表示可涂绘的基础地形或连通面积不足，报告目标与实际数量。没有满足硬性距离限制的对象位置时，整次生成失败并标出指令位置。不要把稳定失败当成重复性已通过。
+- `compare` 逐份处理录像。缺失、损坏、没有种子或不兼容的输入会给出 `error`，并计入 `failedInputs`。检查每行的 `reference.blocked`、`generated.blocked` 和 `delta`。无法开局的布局不做资源距离和路径差值。即使读取阶段没有错误，布局也可能因覆盖范围而被拦截。
+- 参考 [RMS 参数](https://docs.racket-lang.org/aoe2-rms/attributes.html) 和 [起始村民说明](https://twharris.dev/2021/04/11/aoe2-random-map-scripting-part-1-the-basics/)。条件、分组与缩放均以本机测试覆盖为限。没有可核验的同脚本实录时不得认定原版一致。
+
 ## 支持边界
 
 | 输入 | 当前能做 | 限制 |
 | --- | --- | --- |
 | `.aoe2record` | 从 DE 录像头提取地形格、高程、对象、真实资源量、库存、外交和可读取的种子 | [mgz 1.8.51](https://pypi.org/project/mgz/1.8.51/)，只尝试 37 至 66.x 和已识别的 67.2、68.0、68.9 格式。新版本先拒绝读取。拒绝续存开局，不播放原版操作流，不运行录制时的模组 |
-| `.aoe2scenario` | 读取固定场景的地形、单位、原始位置、阵营和开局设置 | [AoE2ScenarioParser 0.9.9](https://pypi.org/project/AoE2ScenarioParser/0.9.9/)，只尝试 1.36、1.37、1.40–1.49、1.51、1.53–1.59。场景缺储量时逐项列出假定值。触发器、开局驻军、自定义禁用项、不对称外交等只允许检查 |
+| `.aoe2scenario` | 读取固定场景的地形、单位、原始位置、阵营和开局设置 | [AoE2ScenarioParser 0.9.9](https://pypi.org/project/AoE2ScenarioParser/0.9.9/)，只尝试 1.36、1.37、1.40–1.49、1.51、1.53–1.59。1.54 另要求触发器数据版本至少为 4.1。建筑占地未对齐时报告对象编号和原始位置，不吸附到附近格。场景缺储量时逐项列出假定值。触发器、开局驻军、自定义禁用项、不对称外交等只允许检查 |
 | `.rms` | 条件、随机分支、数值常量、显式依赖、玩家分区、地形、高程、连接、分组投放等子集 | 使用独立生成算法。未实现完整 DE 随机数流、所有参数或所有官方和工坊脚本。未自动读取 DRS。超出能力的脚本不会回退到预设图 |
 | ZIP、RMS2、战役容器、旧版地图、整包模组 | 采集工具可登记部分候选文件 | 不自动解包、下载或执行。请选择可读的单个地图文件和明确的依赖 |
 
@@ -125,8 +134,10 @@ $env:AOE2_MAP_SAMPLES = 'D:\Private\map-fixtures'
 & $py -B -m unittest sim.tests.test_maps_local
 $env:AOE2_MAP_RECENT = 'D:\Private\recent-recordings'
 & $py -B -m unittest sim.tests.test_maps_modern
+$env:AOE2_MAP_RMS_CASES = 'D:\Private\community-rms'
+& $py -B -m unittest sim.tests.test_maps_rms
 ```
 
 公开合约测试使用替身。真实输入测试要求自行放置 [aoc-mgz 公开测试集](https://github.com/happyleavesaoc/aoc-mgz/tree/2592a1b0c548ef94abb9ce91be61ed093e5b8994/tests/recs) 的 `de-62.0.aoe2record` 并验证摘要。另可放置 [chapter_1.aoe2scenario](https://github.com/ptazithos/aoe2-probe/tree/7a960162d4c468b662fb01eb1fd765aa29adffdc/resources) 和 [simple_arabia.rms](https://github.com/kroffske/aoe2-rms-with-llm/tree/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps)。跨进程 AI 测试读取 `AOE2_STUDIO_AI` 和可选的 `AOE2_MAP_AI` 注册键，默认 `immortal`。缺材料时用例跳过，不能据此判定通过。 新版测试单独读取 `AOE2_MAP_RECENT`。只提供主样本即可跑 188329 固定图。对照 6 份公开实录时，将 [test_bench](https://github.com/chris-h-sg/aoe2-squire/tree/9c7bc1a88da2be0de9919e366f78631a4bf75094/test_bench) 和 [mgz PR 147](https://github.com/happyleavesaoc/aoc-mgz/pull/147) 中的目标文件按 [测试清单](../sim/tests/test_maps_modern.py) 命名，并逐一核对 SHA-256。
 
-网页改动在 `studio` 中运行 `npm ci`、`npm test`、`npm run build`。对一个**空的隔离数据目录**启动 Studio，在另一终端设置 `STUDIO_TEST_URL` 为打印出来的回环地址、`AOE2_MAP_SAMPLE` 为上述实录文件路径、`AOE2_MAP_AI` 为控制器键，再运行 `npm run test:maps`。可附加 `AOE2_MAP_SOURCES` 目录、`AOE2_MAP_BLOCKED` 剧情场景、`AOE2_MAP_RMS` 简化脚本、`AOE2_MAP_UNSUPPORTED` 未支持的 RMS、指向 `examples/maps` 的 `AOE2_MAP_TEMPLATE`（四席选文明、分队、依赖导入与开局）及 `AOE2_MAP_SHOTS` 截图输出目录。测试会真实导入地图、运行两边 AI、保存和恢复，请不要指向正在使用的 Studio。
+网页改动在 `studio` 中运行 `npm ci`、`npm test`、`npm run build`。对一个**空的隔离数据目录**启动 Studio，在另一终端设置 `STUDIO_TEST_URL` 为打印出来的回环地址、`AOE2_MAP_SAMPLE` 为上述实录文件路径、`AOE2_MAP_AI` 为控制器键，再运行 `npm run test:maps`。可附加 `AOE2_MAP_SOURCES` 目录、`AOE2_MAP_BLOCKED` 剧情场景、`AOE2_MAP_RMS` 简化脚本、`AOE2_MAP_FULL_RMS` 上述社区示例路径（实测预览与换边）、`AOE2_MAP_UNSUPPORTED` 未支持的 RMS、指向 `examples/maps` 的 `AOE2_MAP_TEMPLATE`（四席选文明、分队、依赖导入与开局）及 `AOE2_MAP_SHOTS` 截图输出目录。测试会真实导入地图、运行两边 AI、保存和恢复，请不要指向正在使用的 Studio。

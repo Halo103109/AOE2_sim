@@ -18,7 +18,7 @@ from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, SOURCE_IDS, S
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v1"
+VERSION = "sim.rms.subset.v2"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
 CARDINAL = ((0, -1), (-1, 0), (1, 0), (0, 1))
@@ -73,6 +73,9 @@ class Builder:
         self.zones = {}
         self.masks = {}
         self.occupied = set()
+        self.cliff_paths = []
+        self.exclusions = set()
+        self.forest = set()
         self.objects = []
         self.catalog = converted.script_catalog(profile)[0]
         self.budget = 14_000_000
@@ -109,14 +112,16 @@ class Builder:
                     heapq.heappush(queue, (depth+1+self.rng.random()*noise, depth+1, cell))
         return surface
 
-    def quota(self, a, default, divisor=1):
+    def quota(self, a, default, divisor=1, *, hills=False):
         n = self.size**2
         if "land_percent" in a and "number_of_tiles" in a:
             raise ValueError("不能同时指定 land_percent 与 number_of_tiles")
         if "land_percent" in a:
             return n * limited(a["land_percent"], 0, 100, "land_percent") // (100*divisor)
         tiles = limited(a.get("number_of_tiles", default), 0, 1_000_000, "number_of_tiles")
-        return min(n, tiles*n//10000 if a.get("set_scale_by_size") or a.get("set_scale_by_groups") else tiles)
+        # For elevations, group scaling affects the number of clumps only.
+        scale = a.get("set_scale_by_size") or (not hills and a.get("set_scale_by_groups"))
+        return min(n, tiles*n//10000 if scale else tiles)
 
     def bounds(self, a):
         n = self.size
@@ -141,8 +146,12 @@ class Builder:
         gap = limited(a.get("other_zone_avoidance_distance", 0), 0, size, "other_zone_avoidance_distance")
         count = self.count if player_lands else 1
         start = self.rng.random()*math.tau
+        order = list(range(1, count+1))
+        if player_lands and self.program.placement == "grouped_by_team":
+            order.sort(key=lambda pid: self.teams[pid-1] or -pid)
+            self.issues.add("review", "grouped_by_team", "同队席位在出生环上相邻，组序未经实机校准", self.at)
         for index in range(count):
-            owner = index+1 if player_lands else a.get("assign_to_player")
+            owner = order[index] if player_lands else a.get("assign_to_player")
             if player_lands:
                 angle = start + index*math.tau/count
                 radius_x, radius_y = (right-left)*.31, (bottom-top)*.31
@@ -201,6 +210,94 @@ class Builder:
                 self.tiles[j][i] = ground
                 self.zones[i, j] = zone
 
+    def balanced_order(self, choices, count):
+        """Prefer one hill centre per square before revisiting any square."""
+        side = math.ceil(math.sqrt(count))
+        cells = defaultdict(list)
+        for x, y in choices:
+            cells[x*side//self.size, y*side//self.size].append((x, y))
+        order, groups = [], list(cells.values())
+        self.charge(len(choices)*2)
+        while groups:
+            self.rng.shuffle(groups)
+            order.extend(group.pop() for group in groups)
+            groups = [g for g in groups if g]
+        self.issues.add("review", "balanced_hills",
+                        "按分区轮流选择山丘中心，未核对原版高程均衡算法", self.at)
+        return order
+
+    def exclude(self, seeds, distance):
+        """Union of squares around seeds. Bound work by newly visited cells."""
+        result = set(seeds)
+        frontier = result
+        self.charge(len(result))
+        for _ in range(distance):
+            if not frontier:
+                break
+            self.charge(9*len(frontier))
+            ring = {(a, b) for x, y in frontier for a in range(max(0, x-1), min(self.size, x+2))
+                    for b in range(max(0, y-1), min(self.size, y+2))} - result
+            result.update(ring)
+            frontier = ring
+        return result
+
+    def cliffs(self):
+        """Approximate segment lengths on the tile grid, before terrain paints."""
+        a, n = self.program.cliffs, self.size
+        self.at = self.program.cliff_origin
+        start = limited(a.get("min_number_of_cliffs", 3), 0, 256, "min_number_of_cliffs")
+        stop = limited(a.get("max_number_of_cliffs", 8), start, 256, "max_number_of_cliffs")
+        low = limited(a.get("min_length_of_cliff", 5), 3, 160, "min_length_of_cliff")
+        high = limited(a.get("max_length_of_cliff", 9), low, 160, "max_length_of_cliff")
+        turn = limited(a.get("cliff_curliness", 36), 0, 100, "cliff_curliness")
+        gap = limited(a.get("min_distance_cliffs", 2), 0, n, "min_distance_cliffs") * 3
+        coast = limited(a.get("min_terrain_distance", 2), 0, n, "min_terrain_distance") * 3
+        count = self.rng.randrange(start, stop) if start != stop else start
+        if not count:
+            return
+        self.charge(n*n*2)
+        wet = {(x, y) for y, row in enumerate(self.tiles) for x, k in enumerate(row)
+               if terrain_symbol(k) != "." or k in FORESTS}
+        forbidden = self.exclude(wet, coast)
+        forbidden.update(self.exclude(self.homes.values(), 11))
+        choices = [(x, y) for y in range(n) for x in range(n) if (x, y) not in forbidden]
+        self.rng.shuffle(choices)
+        for _ in range(count):
+            length = self.rng.randint(low, high)
+            while choices:
+                self.charge(1)
+                x, y = choices.pop()
+                if (x, y) in forbidden:
+                    continue
+                z = self.levels[y][x]
+                cells = [(x, y)]
+                occupied = {(x, y)}
+                direction = self.rng.randrange(4)
+                for step in range(length+1):
+                    self.charge(4)
+                    if step and self.rng.randrange(100) < turn:
+                        direction = (direction+self.rng.choice((-1, 1))) % 4
+                    dx, dy = CARDINAL[direction]
+                    for _ in range(3 if step else 2):
+                        x, y = x+dx, y+dy
+                        if (not (0 <= x < n and 0 <= y < n) or (x, y) in forbidden
+                                or (x, y) in occupied or self.levels[y][x] != z):
+                            break
+                        occupied.add((x, y))
+                        cells.append((x, y))
+                    else:
+                        continue
+                    break
+                if len(cells) == (length+1)*3:
+                    self.cliff_paths.append(cells)
+                    self.occupied.update(cells)
+                    forbidden.update(self.exclude(cells, gap))
+                    break
+            else:
+                raise ValueError(f"悬崖空间不足，只能放置 {len(self.cliff_paths)} / {count} 条")
+        self.issues.add("review", "rms_cliffs",
+                        "悬崖用等高连续阻挡格近似，不模拟原版斜线段和美术朝向", self.at)
+
     def patches(self, block, hills=False):
         a, target, n = block.attributes, block.number, self.size
         if hills:
@@ -212,7 +309,7 @@ class Builder:
         count = limited(a.get("number_of_clumps", 1), 1, 4096, "number_of_clumps")
         if a.get("set_scale_by_groups"):
             count = min(4096, max(1, round(count*n*n/10000)))
-        quota = self.quota(a, count*30)
+        quota = self.quota(a, n, hills=hills)
         low, high = a.get("height_limits", (0, 255))
         if not 0 <= low <= high <= 255:
             raise ValueError("无效的 height_limits")
@@ -225,6 +322,8 @@ class Builder:
         for y in range(n):
             for x in range(n):
                 cell = self.tiles[y][x]
+                if (x, y) in self.occupied:
+                    continue
                 if "base_terrain" in a and cell != a["base_terrain"]:
                     continue
                 if hills and terrain_symbol(cell) != "." or not low <= self.levels[y][x] <= high:
@@ -238,6 +337,8 @@ class Builder:
             return
         eligible = set(choices)
         self.rng.shuffle(choices)
+        if hills and self.program.balanced:
+            choices = self.balanced_order(choices, count)
         centres = []
         for p in choices:
             if len(centres) >= count:
@@ -309,11 +410,15 @@ class Builder:
                 if distance != cost[cell]:
                     continue
                 for other in self.neighbours(*cell):
+                    if other in self.occupied:
+                        continue
                     x, y = other
                     step = distance + costs.get(self.tiles[y][x], default)
                     if step < cost.get(other, math.inf):
                         cost[other], prev[other] = step, cell
                         heapq.heappush(queue, (step, other))
+            if goal not in prev:
+                raise ValueError("连接被悬崖隔断")
             cells, p = set(), goal
             while p is not None:
                 x, y = p
@@ -323,12 +428,15 @@ class Builder:
                 cells.update(around(x, y, r, self.size))
                 p = prev[p]
             for x, y in cells:
-                self.tiles[y][x] = paint.get(self.tiles[y][x], self.tiles[y][x])
+                if (x, y) not in self.occupied:
+                    self.tiles[y][x] = paint.get(self.tiles[y][x], self.tiles[y][x])
 
     def place(self, oid, owner, pos, cells):
         if len(self.objects) >= MAX_ENTITIES:
             raise ValueError(f"对象总量超过 {MAX_ENTITIES}，未截断")
         self.occupied.update(cells)
+        if SOURCE_IDS.get(oid) == "forest":
+            self.forest.update(cells)
         self.objects.append(dict(id=oid, owner=owner, pos=list(pos), ref=len(self.objects)+1))
 
     def populate_forest(self):
@@ -366,25 +474,46 @@ class Builder:
             raise ValueError(f"对象 {oid} 未指定所属玩家")
         if oid in HERDS and origins[0][0] and not a.get("set_gaia_object_only"):
             self.issues.add("review", "herd_owner", "家畜按原玩家放置，运行时按附近单位重新认领", block.where)
-        number = limited(a.get("number_of_objects", 1), 0, MAX_ENTITIES, "number_of_objects")
+        default = 1
+        if oid == 83 and a.get("set_place_for_every_player") and "number_of_objects" not in a:
+            # Only an explicit villager instruction may use this special start count.
+            # Civilization selection occurs later and may NOT mutate a stored map.
+            default = 3
+            self.issues.add("review", "villager_default",
+                            "脚本请求初始村民且未给数量，按常规每席 3 人生成。特殊文明额外人数尚未校准", block.where)
+        number = limited(a.get("number_of_objects", default), 0, MAX_ENTITIES, "number_of_objects")
+        grouped = bool(a.keys() & {"number_of_groups", "group_placement_radius",
+                                   "set_loose_grouping", "set_tight_grouping"})
         groups = limited(a.get("number_of_groups", 1), 0, MAX_ENTITIES, "number_of_groups")
+        # Without grouping every individual is constrained and scattered separately.
+        if not grouped:
+            groups, number = number, 1
+        if a.get("set_scaling_to_map_size") and a.get("set_scaling_to_player_number"):
+            raise ValueError("对象不能同时按地图面积和人数缩放")
         if a.get("set_scaling_to_map_size"):
-            groups = round(groups*n*n/120**2)
+            groups = groups*n*n//10000
         if a.get("set_scaling_to_player_number"):
-            groups = round(groups*self.count/2)
+            groups *= self.count
         if not number or not groups:
             return
         if number*groups*len(origins)+len(self.objects) > MAX_ENTITIES:
             raise ValueError(f"对象总量超过 {MAX_ENTITIES}，未截断")
-        if a.get("set_loose_grouping") and a.get("set_tight_grouping"):
+        loose = a.get("set_loose_grouping", False)
+        if loose and a.get("set_tight_grouping"):
             raise ValueError("对象分组模式相互冲突")
+        if a.get("find_closest") and not origins[0][1]:
+            raise ValueError("find_closest 需要玩家出生点或指定分区")
         radius = limited(a.get("group_placement_radius", max(3, math.ceil(math.sqrt(number)))), 0, n,
                          "group_placement_radius")
         margin = limited(a.get("min_distance_to_map_edge", 0), 0, n//2, "min_distance_to_map_edge")
         low = limited(a.get("min_distance_to_players", 0), 0, 2*n, "min_distance_to_players")
-        high = limited(a.get("max_distance_to_players", 0 if oid == 109 else 2*n), low, 2*n,
-                       "max_distance_to_players")
+        high = limited(a.get("max_distance_to_players", 0 if oid == 109 and not a.get("find_closest") else 2*n),
+                       low, 2*n, "max_distance_to_players")
         gap = limited(a.get("min_distance_group_placement", 0), 0, 2*n, "min_distance_group_placement")
+        temporary = limited(a.get("temp_min_distance_group_placement", 0), 0, 2*n,
+                            "temp_min_distance_group_placement")
+        avoid = limited(a.get("avoid_forest_zone", 0), 0, n, "avoid_forest_zone")
+        forest_zone = self.exclude(self.forest, avoid) if avoid else set()
         medium = (SOURCES[SOURCE_IDS[oid]][1] if oid in SOURCE_IDS else
                   spec.medium if spec is not None else "land")
         passable = (".", "=") if medium == "land" else ("~", "=")
@@ -397,13 +526,14 @@ class Builder:
             tile = self.tiles[y][x]
             if "terrain_to_place_on" in a and tile != a["terrain_to_place_on"]:
                 return False
-            return (x, y) not in self.occupied and terrain_symbol(tile) in passable
+            return ((x, y) not in self.occupied and (x, y) not in forest_zone
+                    and terrain_symbol(tile) in passable)
 
-        def footprint(p):
+        def footprint(p, reserved):
             x, y = p
             pos = (x+(dims[0]%2)*.5, y+(dims[1]%2)*.5)
             cells = Grid.footprint(pos, dims)
-            if not all(valid(i, j) for i, j in cells):
+            if not all((i, j) not in reserved and valid(i, j) for i, j in cells):
                 return None
             if dims != (1, 1) and any(terrain_symbol(self.tiles[j][i]) == "=" for i, j in cells):
                 return None
@@ -412,40 +542,59 @@ class Builder:
         anchors = []
         for owner, origin in origins:
             destinations = [origin] if origin else self.homes.values()
-            choices = [(x, y) for y in range(n) for x in range(n) if valid(x, y)
-                       and low <= min(math.dist((x, y), p) for p in destinations) <= high]
+
+            def in_band(x, y):
+                distance = min(max(abs(x-i), abs(y-j)) for i, j in destinations)
+                return low <= distance <= high
+
+            choices = [(x, y) for y in range(n) for x in range(n)
+                       if valid(x, y) and (x, y) not in self.exclusions and in_band(x, y)]
             self.rng.shuffle(choices)
+            if a.get("find_closest"):
+                # Ties retain seeded order. The ordinary distance bands are square.
+                self.charge(len(choices)*max(1, len(choices).bit_length()))
+                choices.sort(key=lambda p: math.dist(p, origin), reverse=True)
             for _ in range(groups):
                 while choices:
-                    self.charge(1+(len(anchors) if gap else 0))
+                    self.charge(1+(len(anchors) if temporary else 0))
                     candidate = choices.pop()
-                    if gap and any(math.dist(candidate, p) < gap for p in anchors):
+                    if candidate in self.exclusions or not valid(*candidate):
                         continue
-                    if footprint(candidate):
+                    if temporary and any(max(abs(candidate[0]-x), abs(candidate[1]-y)) < temporary
+                                         for x, y in anchors):
+                        continue
+                    if not footprint(candidate, set()):
+                        continue
+                    # Reserve a complete group first. A failed attempt must never
+                    # leave a partial group behind or top it up somewhere else.
+                    reserved, planned = set(), []
+                    nearby = [candidate]
+                    if number > 1:
+                        self.charge((radius*2+1)**2)
+                        rest = [p for p in around(*candidate, radius, n) if p != candidate]
+                        self.rng.shuffle(rest)
+                        if not loose:
+                            rest.sort(key=lambda p: math.dist(p, candidate))
+                        nearby.extend(rest)
+                    for p in nearby:
+                        if loose and (not in_band(*p) or p in self.exclusions):
+                            continue
+                        placed = footprint(p, reserved)
+                        if placed:
+                            planned.append(placed)
+                            reserved.update(placed[1])
+                        if len(planned) == number:
+                            break
+                    if len(planned) == number:
                         break
                 else:
                     raise ValueError(f"找不到对象 {oid} 的合法位置，未向其他位置补放")
                 anchors.append(candidate)
-                self.charge((radius*2+1)**2)
-                nearby = list(around(*candidate, radius, n))
-                self.rng.shuffle(nearby)
-                if not a.get("set_loose_grouping"):
-                    nearby.sort(key=lambda p: math.dist(p, candidate))
-                else:
-                    nearby.remove(candidate)
-                    nearby.insert(0, candidate)
-                left = number
-                for p in nearby:
-                    placed = footprint(p)
-                    if not placed:
-                        continue
-                    player = owner if not neutral or oid in HERDS and not a.get("set_gaia_object_only") else 0
+                if gap:
+                    self.exclusions.update(self.exclude([candidate], gap-1))
+                player = owner if not neutral or oid in HERDS and not a.get("set_gaia_object_only") else 0
+                for placed in planned:
                     self.place(oid, player, *placed)
-                    left -= 1
-                    if not left:
-                        break
-                if left:
-                    raise ValueError(f"对象 {oid} 的组内空间不足，仍有 {left} 个未能投放")
 
     def build(self, source):
         phases = defaultdict(list)
@@ -458,6 +607,8 @@ class Builder:
         if len(self.homes) != self.count:
             raise ValueError("缺少玩家分区，未自动生成出生点")
         for key in ("create_elevation", "create_terrain"):
+            if key == "create_terrain" and self.program.cliffs:
+                self.cliffs()
             for b in phases[key]:
                 self.at = b.where
                 self.patches(b, key == "create_elevation")
@@ -476,6 +627,16 @@ class Builder:
         tiles = [(terrain, z) for row, heights in zip(self.tiles, self.levels) for terrain, z in zip(row, heights)]
         doc = project(dict(source=source, width=self.size, height=self.size, tiles=tiles,
                            players=players, objects=self.objects), self.profile)
+        if self.cliff_paths:
+            # These are simulator-generated obstacles. They have no DE object
+            # instance IDs, so keep the segments separately from source objects.
+            doc["cliffPaths"] = [[list(p) for p in path] for path in self.cliff_paths]
+            layout = doc["scenario"]["map"]
+            rows = [list(r) for r in layout["rows"]]
+            for path in self.cliff_paths:
+                for x, y in path:
+                    rows[y][x] = "#"
+            layout["rows"] = ["".join(r) for r in rows]
         if self.masks:
             doc["terrainMasks"] = [[x, y, *m] for (x, y), m in sorted(self.masks.items())]
         for i in self.homes:
@@ -503,6 +664,8 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
         program = reader.program
     source.update(sections=program.sections, statements=program.statements, blocks=len(program.blocks),
                   dependencies=program.dependencies, branches=program.branches)
+    if program.map_id is not None:
+        source["mapId"] = program.map_id
     for unused in sorted(reader.sources.keys()-program.dependencies.keys()-{reader.name}):
         issues.add("info", "unused", "本次未用到该依赖", unused)
     source["parsed"] = not any(i["level"] == "block" for i in issues.output())

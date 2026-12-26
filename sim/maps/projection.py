@@ -11,6 +11,7 @@ import json
 import math
 
 from .. import converted
+from ..map import Grid
 from ..per.host_map import TYPE_TAGS
 from ..per.host_scenario import civ_name
 from .binary import dimensions, MAX_OBJECTS
@@ -33,7 +34,7 @@ HERDS = {594: "sheep", 1060: "goat", 705: "cow", 1596: "cow", 1598: "cow", 1600:
 GAME = {48: "boar", 65: "deer", 1026: "ostrich", 1019: "zebra", 1239: "ibex", 1796: "gazelle",
         1301: "elephant", 1139: "rhino", 2100: "hare", 2737: "elk",
         2084: "wild_chicken", 2086: "wild_chicken", 2088: "wild_chicken"}
-WILD = {126: "wolf", 89: "wolf", 486: "bear", 1031: "crocodile", 1029: "lion", 1137: "tiger",
+WILD = {96: "hawk", 126: "wolf", 89: "wolf", 486: "bear", 1031: "crocodile", 1029: "lion", 1137: "tiger",
         2089: "bear", 2090: "bear", 2091: "wolf", 1965: "arctic_wolf", 1958: "arctic_fox",
         884: "wild_camel", 1135: "komodo_dragon", 1056: "falcon", 835: "wild_horse",
         1241: "snow_leopard", 2026: "crane", 2490: "owl", 2593: "condor",
@@ -57,7 +58,7 @@ SOURCE_IDS = {66: "gold_vein", 102: "stone_vein", 59: "berry", 1059: "berry", 69
 # Composite town centers in recorded games also have these child objects.
 TC_PARTS = {618, 619, 620, 890, 1649}
 PLACEHOLDERS = {1543, 1544, 1545, 1546, 1547, 1900, 1902, 1905, 1912, 1921}
-DECORATION = {96, 649, 709, 711, 809, 859, 917, 1028, 1091,
+DECORATION = {649, 709, 711, 809, 859, 917, 1028, 1091,
               1305, 1330, 1358, 1359, 1360, 1362, 1364, 1365, 1366, 1909}
 
 
@@ -232,6 +233,13 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
                                       pos=pos, medium=medium, blocks=source == "forest"))
         return
     if owner and unit in catalog.rules.types:
+        spec = catalog.rules.types[unit]
+        if spec.footprint:
+            try:
+                Grid.footprint(pos, spec.dimensions)
+            except ValueError:
+                issues.add("block", f"footprint_{oid}",
+                           f"建筑 {oid}（{unit}）与占地网格未对齐，保留原坐标，未吸附或移动", where)
         scenario["units"].append(dict(label=tag, owner=owner, kind=unit, pos=pos))
         return
     if oid in PLACEHOLDERS and not owner:
@@ -271,7 +279,8 @@ def _courtyard(raw, bases, issues):
     the roof. Part 618 is consistently at (+1,-1) from the centre. Its
     position is observed, whereas its 2x2 collision area is an estimate.
     """
-    if raw["source"]["format"] != "aoe2record" or not bases:
+    if (raw["source"]["format"] != "aoe2record" or not bases
+            or sum(map(len, bases.values())) > MAX_ENTITIES):
         return False
     parts = {(o["owner"], *o["pos"]) for o in raw["objects"] if o["id"] == 618}
     centers = [(k, x, y) for k, points in bases.items() for x, y in points]
@@ -352,10 +361,14 @@ def project(raw, profile):
 
     scenario = dict(schema="sim.scenario.v1", map=dict(rows=[], heights=heights), slots=slots, units=[], nodes=[])
     annotations = dict(animals=[], relics=[])
-    bases = defaultdict(list)
+    bases = defaultdict(set)
     for obj in raw["objects"]:
         if obj["id"] == 109:
-            bases[obj["owner"]].append(obj["pos"])
+            x, y = obj["pos"]
+            # A 4x4 base must have an integral centre. Invalid bases still
+            # pass through _project_object for individual diagnostics.
+            if 0 <= x < w and 0 <= y < h and x == int(x) and y == int(y):
+                bases[obj["owner"]].add((x, y))
     courtyard = _courtyard(raw, bases, issues)
     refs = set()
     for obj in raw["objects"]:
@@ -372,9 +385,15 @@ def project(raw, profile):
         except ValueError:
             issues.add("block", "position", f"对象 {oid} 的坐标越界", obj["ref"])
             continue
-        if owner and oid in TC_PARTS and any(math.dist(p, pos) <= 2.5 for p in bases[obj["owner"]]):
-            issues.add("info", "tc_parts", "城镇中心附属部件已归入主建筑", obj["ref"])
-            continue
+        if owner and oid in TC_PARTS:
+            # A mod may repeat thousands of parts. Check only nearby
+            # integer positions, independent of the total number of bases.
+            x, y = pos
+            if any((i, j) in bases[obj["owner"]] and math.hypot(x-i, y-j) <= 2.5
+                   for i in range(math.ceil(x-2.5), math.floor(x+2.5)+1)
+                   for j in range(math.ceil(y-2.5), math.floor(y+2.5)+1)):
+                issues.add("info", "tc_parts", "城镇中心附属部件已归入主建筑", obj["ref"])
+                continue
         if _project_object(obj, pos, owner, catalog, scenario, issues, annotations) == "#":
             cells[int(pos[1])][int(pos[0])] = "#"
     scenario["map"]["rows"] = ["".join(r) for r in cells]

@@ -14,7 +14,7 @@ from threading import RLock
 from ..output import base_directory
 from .binary import MAX_BINARY, PACKAGES, read_binary
 from .projection import SCHEMA, PROJECTION, canonical, key, project
-from .setup import create, tag_map
+from .setup import create, opening_error, tag_map
 
 EXTENSIONS = (*PACKAGES, ".rms")
 MAX_DOC = 48 * 1024**2
@@ -171,8 +171,7 @@ class Library:
             try:
                 create(doc, self.profile, seed=0, duration=1)
             except (ArithmeticError, ValueError, KeyError, TypeError) as exc:
-                doc["issues"].append(dict(level="block", code="opening", count=1, examples=[],
-                                          message=f"开局校验失败，未调整位置或替换单位 · {str(exc)[:240]}"))
+                doc["issues"].append(opening_error(exc))
         identity = key(doc)
         path = self._path(identity)
         data = canonical(dict(document=doc, name=name))

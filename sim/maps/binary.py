@@ -314,6 +314,7 @@ def _record(data):
 
 
 def _scenario(data):
+    from AoE2ScenarioParser.exceptions.asp_exceptions import UnsupportedVersionError
     from AoE2ScenarioParser.scenarios import aoe2_scenario
     from AoE2ScenarioParser.scenarios.aoe2_de_scenario import AoE2DEScenario
     if not (data[:2] == b"1." and len(data) >= 4 and data[2:4].isdigit() and int(data[2:4]) in DE_SCENARIOS):
@@ -322,7 +323,12 @@ def _scenario(data):
     aoe2_scenario._decompress_bytes = _inflate
     path = Path("selected.aoe2scenario")
     path.write_bytes(data)
-    scene = AoE2DEScenario.from_file(str(path))
+    try:
+        scene = AoE2DEScenario.from_file(str(path))
+    except UnsupportedVersionError:
+        # A 1.54 header alone cannot identify the trigger data layout.
+        suffix = "（读取器要求触发器数据版本至少 4.1）" if data[:4] == b"1.54" else ""
+        raise ValueError(f"场景 {data[:4].decode()} 的内部版本未获支持{suffix}") from None
     grid = scene.map_manager
     w, h = grid.map_width, grid.map_height
     dimensions(w, h)

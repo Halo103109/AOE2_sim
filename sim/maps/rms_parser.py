@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 import random
 import re
 
-from ..per.host_map import SIZES
+from ..per.host_map import SIZES, TYPES
 
 MAX_BYTES = 2 * 1024**2
 MAX_TOKENS = 120_000
@@ -28,10 +28,15 @@ NAMES = {
     "sheep": 594, "deer": 65, "boar": 48, "wild_boar": 48, "wolf": 126,
     "oak_tree": 349, "tree": 349, "turkey": 833, "cow": 705,
     "fish": 53, "shore_fish": 69, "deep_fish": 457, "transport_ship": 545,
+    "oaktree": 349, "hawk": 96, "pinetree": 350, "snow_pine_tree": 413,
+    "dlc_baobabtree": 1052, "dlc_snowleopard": 1241, "bear": 486, "dlc_goose": 1243,
+    "tuna": 457, "marlin": 450,
 }
 # Each attribute has a fixed arity. Unknown instructions never become input to a shell.
-SECTIONS = {"player_setup", "land_generation", "elevation_generation", "terrain_generation",
+SECTIONS = {"player_setup", "land_generation", "elevation_generation", "cliff_generation", "terrain_generation",
             "connection_generation", "objects_generation"}
+CLIFFS = {"min_number_of_cliffs", "max_number_of_cliffs", "min_length_of_cliff",
+          "max_length_of_cliff", "cliff_curliness", "min_distance_cliffs", "min_terrain_distance"}
 BLOCKS = {
     "create_player_lands": ("land_generation", 0), "create_land": ("land_generation", 0),
     "create_elevation": ("elevation_generation", 1), "create_terrain": ("terrain_generation", 1),
@@ -57,12 +62,13 @@ ATTRS = {
         "number_of_objects", "number_of_groups", "group_placement_radius", "set_loose_grouping",
         "set_tight_grouping", "set_place_for_every_player", "min_distance_to_players",
         "max_distance_to_players", "min_distance_group_placement", "min_distance_to_map_edge",
-        "terrain_to_place_on", "set_gaia_object_only", "place_on_specific_land_id",
+        "terrain_to_place_on", "set_gaia_object_only", "place_on_specific_land_id", "find_closest",
+        "temp_min_distance_group_placement", "avoid_forest_zone",
         "set_scaling_to_map_size", "set_scaling_to_player_number",
     },
 }
 FLAGS = {k for group in ATTRS.values() for k in group if k.startswith("set_")}
-ARITY = {**dict.fromkeys(FLAGS, 0), "land_position": 2, "height_limits": 2,
+ARITY = {**dict.fromkeys(FLAGS, 0), "find_closest": 0, "land_position": 2, "height_limits": 2,
          "replace_terrain": 2, "terrain_cost": 2, "terrain_size": 3, "default_terrain_size": 2}
 RND = re.compile(r"rnd\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)", re.I)
 TOKEN = re.compile(r'/\*|\*/|//|[{}]|"[^"\r\n]*"|<[^<>\r\n]+>|(?:rnd)?\([^()\r\n]*\)|[^\s{}()"/<>]+|\S', re.I)
@@ -93,6 +99,10 @@ class Program:
     blocks: list = field(default_factory=list)
     base: int = 0
     placement: str = "random_placement"
+    map_id: int | None = None
+    balanced: bool = False
+    cliffs: dict = field(default_factory=dict)
+    cliff_origin: str = ""
     dependencies: dict = field(default_factory=dict)
     branches: list = field(default_factory=list)
     sections: list = field(default_factory=list)
@@ -324,7 +334,11 @@ class Reader:
                 for name in ("set_scale_by_size", "set_scale_by_groups"):
                     block.attributes.pop(name, None)
             self.program.statements += 1
-            values = tuple(self.number(self.take(token)) for _ in range(ARITY.get(op, 1)))
+            if (op == "avoid_forest_zone" and self.stream
+                    and self.stream[0].value in ATTRS[section] | {"}"}):
+                values = (1,)
+            else:
+                values = tuple(self.number(self.take(token)) for _ in range(ARITY.get(op, 1)))
             if op in ("replace_terrain", "terrain_cost", "terrain_size"):
                 block.repeat.append((op, values))
                 continue
@@ -332,6 +346,26 @@ class Reader:
                 self.block(token, f"同一代码块重复指定 {op}")
             block.attributes[op] = values if len(values) > 1 else values[0] if values else True
         raise ValueError(f"{block.where} · 缺少代码块结束符")
+
+    def map_info(self, token):
+        """Read the public AI map type without pretending that it identifies a script."""
+        name = self.take(token)
+        kind = TYPES.get(name.value, TYPES.get(name.value.replace("_", "-")))
+        if kind is None:
+            kind = self.number(name)
+        if kind not in TYPES.values() or kind < 0:
+            self.block(name, f"未支持的 AI 地图编号 {kind}")
+        if self.program.map_id is not None:
+            self.block(token, "重复的 ai_info_map_type")
+        self.program.map_id = kind
+        if self.stream and re.fullmatch(r"[-+]?\d+", self.stream[0].value):
+            nomad, michi, show = (self.number(self.take(token)) for _ in range(3))
+            if nomad or michi:
+                self.block(token, "尚未支持游牧或密林 AI 模式标记")
+            if show not in (0, 1):
+                self.block(token, "ai_info_map_type 的显示参数必须是 0 或 1")
+            elif show:
+                self.issues.add("review", "ai_objectives", "显示 AI 地图类型，未模拟原版目标窗口", token.where)
 
     def parse(self):
         self.stream = deque(self.expand(self.name))
@@ -357,7 +391,16 @@ class Reader:
                 if len(self.program.blocks) >= MAX_BLOCKS:
                     raise ValueError("RMS 代码块数量超过上限")
                 self.program.blocks.append(block)
-            elif section == "player_setup" and op in ("random_placement", "direct_placement"):
+            elif section == "player_setup" and op == "ai_info_map_type":
+                self.map_info(token)
+            elif section == "elevation_generation" and op == "enable_balanced_elevation":
+                self.program.balanced = True
+            elif section == "cliff_generation" and op in CLIFFS:
+                if op in self.program.cliffs:
+                    self.block(token, f"重复的悬崖参数 {op}")
+                self.program.cliff_origin = token.where
+                self.program.cliffs[op] = self.number(self.take(token))
+            elif section == "player_setup" and op in ("random_placement", "direct_placement", "grouped_by_team"):
                 self.program.placement = op
             elif section == "land_generation" and op == "base_terrain":
                 self.program.base = self.number(self.take(token))

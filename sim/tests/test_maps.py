@@ -13,7 +13,7 @@ from sim import converted
 from sim.maps import fog
 from sim.maps.binary import _local_only, dimensions, read_binary
 from sim.maps.library import Library, filename, preview, scan
-from sim.maps.metrics import _difference, measure
+from sim.maps.metrics import _difference, compare_recordings, measure
 from sim.maps.projection import Issues, _diplomacy, terrain_symbol
 from sim.maps.rms import generate
 from sim.maps.rms_parser import Reader
@@ -34,6 +34,12 @@ def parse(data, deps=None, seed=1):
 
 
 class ReaderTest(unittest.TestCase):
+    def test_explicit_custom_type(self):
+        program, rows = parse(b"<PLAYER_SETUP> ai_info_map_type CUSTOM_MAP 0 0 0 "
+                              b"<LAND_GENERATION> create_player_lands { base_size 6 }")
+        self.assertEqual(program.map_id, 59)
+        self.assertFalse(rows)
+
     def test_definitions_includes_and_nested_selection(self):
         program, issues = parse(b"""
           /* hidden #include "missing" */ #include "shared/size.inc"
@@ -163,6 +169,34 @@ class OpeningTest(unittest.TestCase):
                 break
         with self.assertRaises(ValueError):
             create(doc, self.profile, seed=1, duration=120)
+        check = measure(doc, profile=self.profile)
+        self.assertTrue(check["blocked"])
+        self.assertEqual(check["issues"][-1]["code"], "opening")
+        self.assertNotIn("paths", check)
+
+    def test_broken_reference_does_not_skip_next(self):
+        def load(item):
+            if not item:
+                raise FileNotFoundError("missing")
+            return item
+
+        ref = self.opening()
+        ref["source"]["format"] = "aoe2record"
+        with patch("sim.maps.binary.read_binary", side_effect=[ValueError("truncated"), {}]), \
+                patch("sim.maps.projection.project", return_value=ref):
+            result = compare_recordings(self.profile, "groves.rms", SAMPLE, DEPENDENCY,
+                                        [("gone", None), ("broken", b"x"), ("ok", b"ok")], read=load)
+        self.assertEqual(result["failedInputs"], 2)
+        self.assertFalse(result["calibrated"])
+        first, second, third = result["runs"]
+        self.assertIn("missing", first["error"])
+        self.assertIn("truncated", second["error"])
+        for row in (first, second):
+            for name in ("reference", "generated", "repeatIdentical", "delta"):
+                self.assertIsNone(row[name])
+        self.assertTrue(third["repeatIdentical"])
+        self.assertEqual(third["deSeedParity"], "not_verified")
+        self.assertFalse(third["reference"]["blocked"])
 
     def test_fixed_controllers_only_see_public_grid(self):
         doc = self.opening()
@@ -271,3 +305,20 @@ class OpeningTest(unittest.TestCase):
         reasons = {i["code"] for i in result["issues"] if i["level"] == "block"}
         self.assertTrue({"external_xs", "object_60001"} <= reasons)
         self.assertEqual(result["scenario"]["nodes"], [])
+
+    def test_individual_footprint_diagnostics_keep_the_file_positions(self):
+        from sim.maps.projection import project
+        doc = self.opening()
+        base = self.profile.rules.types[self.opts["base"]]
+        dims = base.dimensions
+        width, height = dims if isinstance(dims, tuple) else (dims, dims)
+        objects = [dict(id=109, owner=i, ref=i, pos=[i*14+width/2+.5, i*17+height/2])
+                   for i in (1, 2)]
+        raw = dict(source=dict(format="aoe2scenario"), width=80, height=80,
+                   players=doc["original"]["players"], tiles=[[0, 0]]*6400, objects=objects)
+        result = project(raw, self.profile)
+        issue = next(i for i in result["issues"] if i["code"] == "footprint_109")
+        self.assertEqual(issue["count"], 2)
+        self.assertEqual(issue["level"], "block")
+        self.assertEqual(issue["examples"], [[o["ref"], *o["pos"]] for o in objects])
+        self.assertEqual(list(result["starts"].values()), [o["pos"] for o in objects])
