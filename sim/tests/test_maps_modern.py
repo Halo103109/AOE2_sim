@@ -18,7 +18,7 @@ from sim import converted
 from sim.economy import audit
 from sim.maps.binary import _de_options, _recent_lobby_seed, read_binary
 from sim.maps.library import Library, preview
-from sim.maps.projection import project
+from sim.maps.projection import HERDS, project
 from sim.maps.setup import create, lobby
 from sim.studio.archive import Store
 from sim.studio.branch import freeze
@@ -132,6 +132,49 @@ class RecentRecordings(unittest.TestCase):
                 self.assertEqual(notes["health_70"], 2)
                 raw = [o["hp"] for o in doc["original"]["objects"] if o["owner"] == 2 and o["id"] == 109]
                 self.assertEqual(raw, [2640])
+
+    def test_owned_goose_beyond_sight_and_neutral_herds(self):
+        # Simulator house order at (95, 28) overlaps this goose. It was
+        # owned from the start and must be known to P2 even before scouting.
+        if PRIMARY not in self.raw or "game2-fast-pauses.aoe2record" not in self.raw:
+            self.skipTest("select both public 188329 quick starts")
+        raw = self.raw["game2-fast-pauses.aoe2record"]
+        obj = next(o for o in raw["objects"] if o["ref"] == 4040)
+        self.assertEqual((obj["id"], obj["owner"], obj["pos"], obj["amount"]),
+                         (1243, 2, [95.5, 27.5], 100))
+        doc = project(raw, self.profile)
+        for flip in (False, True):
+            w = create(doc, self.profile, seed=771, duration=900, reverse=flip)
+            p = (24.5 if flip else 95.5, 27.5)
+            ids = [uid for uid in w.livestock.animals if w.nodes[uid].pos == p]
+            self.assertEqual(len(ids), 1)
+            uid = ids[0]
+            self.assertEqual(w.livestock.animals[uid].keeper, 2)
+            self.assertEqual([r[3] for r in w.observe(2).resources if r[2] == p], [100])
+            self.assertFalse(any(r[2] == p for r in w.observe(1).resources))
+            self.assertEqual(len(w.nodes), 1869)
+            self.assertEqual(sum(n.amount for n in w.nodes.values() if n.kind == "food"), 6180)
+            audit(w)
+        for name in (PRIMARY, "game2-fast-pauses.aoe2record"):
+            source = self.raw[name]
+            expected = Counter((o["owner"], *o["pos"], o["amount"]) for o in source["objects"]
+                               if o["id"] in HERDS and o.get("amount"))
+            w = create(project(source, self.profile), self.profile, seed=271, duration=100)
+            self.assertEqual(Counter((a.keeper, *w.nodes[uid].pos, w.nodes[uid].amount)
+                                     for uid, a in w.livestock.animals.items()), expected)
+
+    def test_invalid_herd_label_cannot_credit_a_different_seat(self):
+        name = "game2-fast-pauses.aoe2record"
+        if name not in self.raw:
+            self.skipTest("select the public 188329 fast-pauses recording")
+        doc = project(self.raw[name], self.profile)
+        rows = doc["markers"]["herdOwners"]
+        rows["o4040"] = 99
+        with self.assertRaisesRegex(ValueError, "家畜"):
+            create(doc, self.profile, seed=771, duration=900)
+        rows["unknown"] = rows.pop("o4040")
+        with self.assertRaisesRegex(ValueError, "家畜"):
+            create(doc, self.profile, seed=771, duration=900)
 
     def test_hidden_relief_on_view_sync_and_return_to_referee(self):
         if PRIMARY not in self.raw:

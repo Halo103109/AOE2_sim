@@ -73,6 +73,35 @@ def _mirror(start, width, reverse):
     return (width-x if reverse else x, y)
 
 
+def _opening_herds(w, rows, owners):
+    """Bind the existing food sites, without an extra inventory or a sight source."""
+    if owners is None:
+        # Generated RMS and older library entries have no recorded keepers.
+        if w.livestock:
+            w.livestock.capture(w)
+        return
+    if not w.livestock:
+        if any(owners.values()):
+            raise ValueError("当前转换档无法表示开局家畜归属")
+        return
+    # scenario.reset registers resources in document order. Check the binding
+    # rather than inferring an ID from the raw object index or a coordinate.
+    # Initial sight sees the exact ownership. Capture starts on the first step.
+    pending = dict(owners)
+    for row, (uid, node) in zip(rows, w.nodes.items(), strict=True):
+        animal = w.livestock.animals.get(uid)
+        if animal is None:
+            continue
+        keeper = pending.pop(row["label"], None)
+        if (type(keeper) is not int or keeper != 0 and keeper not in w.players
+                or row.get("source") != "herd" or tuple(row["pos"]) != node.pos
+                or row["amount"] != node.amount):
+            raise ValueError("家畜标签、资源或开局席位不符")
+        animal.keeper = keeper
+    if pending:
+        raise ValueError("开局家畜缺少对应食物源")
+
+
 def create(doc, profile, *, seed, duration, reverse=False, civs=()):
     cfg = deepcopy(doc["scenario"])
     layout = cfg["map"]
@@ -103,8 +132,7 @@ def create(doc, profile, *, seed, duration, reverse=False, civs=()):
                        town_center_core=core)
     if len(w.units) != len(cfg["units"]) or len(w.nodes) != len(cfg["nodes"]):
         raise ValueError("创建的对象数与地图不一致")
-    if w.livestock:
-        w.livestock.capture(w)
+    _opening_herds(w, cfg["nodes"], doc["markers"].get("herdOwners"))
     return w
 
 

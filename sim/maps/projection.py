@@ -215,8 +215,6 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
             issues.add("review", f"beast_{oid}", f"{ANIMALS[oid]} 仅保留出生点，不模拟攻击", where)
             return
         issues.add("review", "animal_food", "动物按原位置的食物源处理，未启用实机行为", where)
-        if owner:
-            issues.add("review", "ownership", "动物原归属已记录，运行中按附近单位重新认领", where)
     source = SOURCE_IDS.get(oid)
     if oid in (302, 1053, 1054):
         issues.add("review", f"bush_{oid}", f"灌木 {oid} 的木材按树木阻挡处理，碰撞待核验", where)
@@ -240,6 +238,12 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
             return
         scenario["nodes"].append(dict(label=tag, kind=resource, source=source, amount=int(amount),
                                       pos=pos, medium=medium, blocks=source == "forest"))
+        if source == "herd":
+            # Bind the recorded seat by entity label, including Gaia. Two
+            # animals may legitimately occupy the same initial coordinates.
+            annotations.setdefault("herdOwners", {})[tag] = owner
+            if owner:
+                issues.add("review", "ownership", "家畜开局归属按原席位，后续认领和移动按模拟器规则", where)
         return
     if owner and unit in catalog.rules.types:
         spec = catalog.rules.types[unit]
