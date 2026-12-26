@@ -31,6 +31,7 @@ DEFAULT_CONFIG = {
     "repair_water_units": True,
     "rally_verb": "move",
     "independent_rally": False,
+    "passenger_exits": False,
 }
 
 
@@ -162,6 +163,9 @@ class Construction:
         if type(merged["independent_rally"]) is not bool:
             raise ValueError("independent_rally must be a boolean")
         self.independent_rally = merged["independent_rally"]
+        if type(merged["passenger_exits"]) is not bool:
+            raise ValueError("passenger_exits must be a boolean")
+        self.passenger_exits = merged["passenger_exits"]
 
         self._sites: dict[int, _Site] = {}
         self._progress: dict[int, _BuildProgress] = {}
@@ -620,6 +624,7 @@ class Construction:
                 "repair_water_units": self._repair_water_units,
                 "rally_verb": self._rally_verb,
                 **({"independent_rally": True} if self.independent_rally else {}),
+                **({"passenger_exits": True} if self.passenger_exits else {}),
             },
             "sites": {
                 str(uid): {

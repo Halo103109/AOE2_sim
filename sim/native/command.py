@@ -435,6 +435,10 @@ class CommandAPI:
 
     def _plan(self, w, batch, pending):
         """Resolve handles, conflicts and order in Rust. Returns ``(sequence, receipts)``."""
+        if w._separate_exits(pending):
+            # ABI v1 has one primary channel per building. Keep the whole batch
+            # in the reference executor so serials and occupied exits stay ordered.
+            raise _Unsupported("passenger-exits")
         index = {owner: i for i, owner in enumerate(batch)}
         rank = (None if w.order_origins is None
                 else contention.ranks(w.order_origins, w.seed, w.tick))
