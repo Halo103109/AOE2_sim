@@ -372,17 +372,32 @@ class Rules:
         kernel = research_kernel()
         if kernel is not None and (native := kernel.profile(self, civ, researched)) is not None:
             return native
+        return self.resolve(civ, researched)
+
+    def resolve(self, civ="", researched=(), watch=None):
+        """``profile`` in plain Python, never native. Only ``sim.provenance`` passes ``watch``."""
         if self.extended or civ:
             from .civilizations import derive
-            return derive(self, civ, researched)
+            return derive(self, civ, researched, watch)
         types = dict(self.types)
         lines = {}
         for key in researched:
             tech = self.techs[key]
-            types = self.apply(types, tech)
+            if watch is not None:
+                watch(("techs", key), tech, key, None, None)
+            before, types = types, self.apply(types, tech)
+            if watch is not None:
+                for n, spec in types.items():
+                    if spec is not before[n]:
+                        watch(("techs", key, "changes"), tech.changes, n, before[n], spec)
             for a, b in tech.upgrades:
+                before = lines
                 lines = {n: b if target == a else target for n, target in lines.items()}
                 lines[a] = b
+                if watch is not None:
+                    for n, target in lines.items():
+                        if n == a or before[n] != target:
+                            watch(("techs", key, "upgrades"), (a, b), n, before.get(n), target)
         return types, dict(self.techs), dict(self.rates), dict(self.supplies), lines, frozenset()
 
     def apply(self, types, tech):

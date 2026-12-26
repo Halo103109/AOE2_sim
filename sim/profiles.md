@@ -16,4 +16,6 @@ py -3.11 -E -S -B -m sim arena --left knight:4 --left-tech bloodlines --left-civ
 - `effects` 可按具体名称或 `group:组名` 选择对象。先乘 `multiply`、再加 `add`，费用各项按 `cost` 倍率独立取整。`rates` 修改采集速度。`supplies` 只增加后建和续种农田的资源量。`convert` 或 `conversions` 同步更新已有部队和生产队列，保留剩余工时及实际支付。现有生命按比例换算。
 - 只有 `extends: "reference"` 允许增量继承。场景不能指定其他本地文件作为父规则。导出和存档保存展开后的规则。自定义参数需确保生产路径可达，当前解释器不保证任意配置都有完整开局策略。
 
+要查看某个数值由哪些文明和科技逐步改成，用[属性溯源](provenance.md)。
+
 [组合与隔离测试](tests/test_civilizations.py)包含不同席位同时研究、多生产地点、同档升级、排队中转型、成本和资源守恒。[本地目录生成](../docs/sim-catalog.md)另有可选的实机版本参数适配，覆盖范围与这里的演示配置分别记录。
