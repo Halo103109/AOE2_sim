@@ -1112,7 +1112,7 @@ class Decisions:
             spec = self.types[u.kind]
             if spec.footprint:
                 if u.kind not in self.gov.rules.supplies:
-                    for tile in grid.footprint(u.pos, spec.dimensions):
+                    for tile in self.gov.grid.path_tiles(u.pos, u.kind, spec.dimensions):
                         grid.solid[tile] = 1
             elif not getattr(u, "inside", 0) and spec.medium == "land":
                 taken[cell(u.pos)] += 1

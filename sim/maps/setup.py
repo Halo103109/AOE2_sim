@@ -87,8 +87,15 @@ def create(doc, profile, *, seed, duration, reverse=False, civs=()):
     systems = profile.options.get("systems")
     if systems and "wildlife" in systems:
         raise ValueError("地图导入不允许叠加野生动物开局")
+    core = None
+    if doc.get("townCenterCore") == 618:
+        # Preserve exact positions. Reserve the complete lot before placing
+        # any mobiles, regardless of the order of a player's object table.
+        core = profile.options["base"], -1 if reverse else 1
+        cfg["units"].sort(key=lambda u: u["kind"] != core[0])
     w = scenario.reset(dict(cfg, systems=systems, hz=2, victory="conquest",
-                            limit_s=duration), seed=seed, rules=profile.rules, trace=False)
+                            limit_s=duration), seed=seed, rules=profile.rules, trace=False,
+                       town_center_core=core)
     if len(w.units) != len(cfg["units"]) or len(w.nodes) != len(cfg["nodes"]):
         raise ValueError("创建的对象数与地图不一致")
     if w.livestock:

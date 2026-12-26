@@ -25,16 +25,19 @@ ROCK = {47}
 # Mod-defined terrain cannot be inferred safely from the id alone.
 LAND = set(range(134)) - WATER - FORD - BEACH - ROCK - {68, *range(84, 88), *range(93, 100)}
 CLIFFS = set(range(264, 274))
-TREES = {284, 348, 349, 350, 351, *range(399, 412), 413, 414, 768, 1051, 1052, 1053, 1054, 1063, 1144,
+TREES = {284, 302, 348, 349, 350, 351, *range(399, 412), 413, 414, 768, 1051, 1052, 1053, 1054, 1063, 1144,
          1146, 1248, 1249, 1250, 1347, 1348, 1349, 1350, 1717, 1984, 2016, 2017, 2025,
          2027, 2028, 2567, 2570, 2580, 2583, 2599, 2731, 2732}
 HERDS = {594: "sheep", 1060: "goat", 705: "cow", 1596: "cow", 1598: "cow", 1600: "cow",
          305: "llama", 1963: "llama", 833: "turkey", 1142: "buffalo", 1243: "goose", 1245: "pig"}
 GAME = {48: "boar", 65: "deer", 1026: "ostrich", 1019: "zebra", 1239: "ibex", 1796: "gazelle",
-        1301: "elephant", 1139: "rhino", 2100: "hare"}
+        1301: "elephant", 1139: "rhino", 2100: "hare", 2737: "elk",
+        2084: "wild_chicken", 2086: "wild_chicken", 2088: "wild_chicken"}
 WILD = {126: "wolf", 89: "wolf", 486: "bear", 1031: "crocodile", 1029: "lion", 1137: "tiger",
         2089: "bear", 2090: "bear", 2091: "wolf", 1965: "arctic_wolf", 1958: "arctic_fox",
-        884: "wild_camel", 1135: "komodo_dragon", 1056: "falcon", 835: "wild_horse"}
+        884: "wild_camel", 1135: "komodo_dragon", 1056: "falcon", 835: "wild_horse",
+        1241: "snow_leopard", 2026: "crane", 2490: "owl", 2593: "condor",
+        2092: "wild_horse", 2093: "wild_horse", 2094: "wild_horse", 2095: "wild_horse"}
 ANIMALS = HERDS | GAME | WILD
 # Defaults apply only to resource objects without an amount, such as editor
 # placements. Never override quantities measured in a recorded opening.
@@ -44,14 +47,18 @@ SOURCES = {
     "deep_fish": ("food", "water", 225), "shore_fish": ("food", "water", 200),
     "herd": ("food", "land", 100), "hunt": ("food", "land", 140),
 }
-SCENARIO_AMOUNTS = {48: 340, 705: 150, 1596: 150, 1598: 150, 1600: 150, 1301: 400, 1139: 400}
+# Elk and wild chicken quantities measured in DE 188329, still estimates
+# when an editor file does not include a quantity or specify a build.
+SCENARIO_AMOUNTS = {48: 340, 705: 150, 1596: 150, 1598: 150, 1600: 150, 1301: 400, 1139: 400,
+                    2737: 380, 2084: 75, 2086: 75, 2088: 75}
 SOURCE_IDS = {66: "gold_vein", 102: "stone_vein", 59: "berry", 1059: "berry", 69: "shore_fish",
               **dict.fromkeys({53, 450, 455, 456, 457, 458}, "deep_fish"),
               **dict.fromkeys(TREES, "forest"), **dict.fromkeys(HERDS, "herd"), **dict.fromkeys(GAME, "hunt")}
 # Composite town centers in recorded games also have these child objects.
 TC_PARTS = {618, 619, 620, 890, 1649}
-DECORATION = {96, 332, 649, 709, 711, 809, 917, 1028, 1091, 1305, 1358, 1359,
-              1360, 1362, 1364, 1365, 1366, 1909}
+PLACEHOLDERS = {1543, 1544, 1545, 1546, 1547, 1900, 1902, 1905, 1912, 1921}
+DECORATION = {96, 649, 709, 711, 809, 859, 917, 1028, 1091,
+              1305, 1330, 1358, 1359, 1360, 1362, 1364, 1365, 1366, 1909}
 
 
 def canonical(data):
@@ -176,8 +183,10 @@ def _slots(raw, cat, profile, issues):
 def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
     oid, where = obj["id"], [obj["ref"], *pos]
     unit = catalog.objects.get(oid)
-    if oid == 293:
-        unit = "villager"  # Female villager and male villager share a simulator type.
+    if oid in (293, 1875, 1876):
+        unit = "villager"
+    if oid in (1875, 1876):
+        issues.add("review", f"villager_{oid}", f"村民 {oid} 按普通村民开局，派工由本局 AI 决定", where)
     tag = "o" + str(obj["ref"])
     if obj.get("garrison", -1) != -1:
         issues.add("block", "garrison", "开局驻军尚未还原", where)
@@ -199,7 +208,7 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
         if owner:
             issues.add("review", "ownership", "动物原归属已记录，运行中按附近单位重新认领", where)
     source = SOURCE_IDS.get(oid)
-    if oid in (1053, 1054):
+    if oid in (302, 1053, 1054):
         issues.add("review", f"bush_{oid}", f"灌木 {oid} 的木材按树木阻挡处理，碰撞待核验", where)
     if source and (not owner or oid in HERDS):
         resource, medium, fallback = SOURCES[source]
@@ -225,10 +234,62 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
     if owner and unit in catalog.rules.types:
         scenario["units"].append(dict(label=tag, owner=owner, kind=unit, pos=pos))
         return
+    if oid in PLACEHOLDERS and not owner:
+        if obj.get("amount"):
+            issues.add("block", f"placeholder_{oid}", f"占位对象 {oid} 意外带有资源", where)
+            return
+        issues.add("info", f"placeholder_{oid}", f"地图生成占位对象 {oid} 只保留来源", where)
+        return
+    if oid in (332, 1872, 1873, 1874):
+        # LARGE_TEMP_MAP_REVEAL (332) carries a non-economic counter
+        # (type 12, value 1 in DE 188329). Do not turn it into food or LOS.
+        if obj.get("amount") and obj.get("resource") != 12:
+            issues.add("block", f"revealer_stock_{oid}", f"视野对象 {oid} 携带未知储量", where)
+            return
+        issues.add("review", f"revealer_{oid}", f"临时视野对象 {oid} 未启用，使用实际单位视野", where)
+        return
+    if oid == 2625:
+        annotations["animals"].append(["whale", pos, owner, oid, obj.get("amount")])
+        issues.add("block", "whale_2625", "鲸鱼 2625 的海上黄金采集尚未实现，已保留实例与原始储量", where)
+        return
+    if oid in (389, 396, 623):
+        issues.add("review", f"rock_{oid}", f"岩石装饰 {oid} 不额外阻挡通路，碰撞待标定", where)
+        return
     if oid in DECORATION:
+        if obj.get("amount"):
+            issues.add("block", f"decoration_{oid}", f"辅助对象 {oid} 意外带有资源，禁止省略", where)
+            return
         issues.add("info", f"decoration_{oid}", f"辅助或装饰对象 {oid} 只保留来源", where)
         return
     issues.add("block", f"object_{oid}", f"无法映射对象 {oid}，未替换", where)
+
+
+def _courtyard(raw, bases, issues):
+    """Activate the approximation only when a recorded opening needs it.
+
+    In quick starts, villagers and a herd animal can already stand under
+    the roof. Part 618 is consistently at (+1,-1) from the centre. Its
+    position is observed, whereas its 2x2 collision area is an estimate.
+    """
+    if raw["source"]["format"] != "aoe2record" or not bases:
+        return False
+    parts = {(o["owner"], *o["pos"]) for o in raw["objects"] if o["id"] == 618}
+    centers = [(k, x, y) for k, points in bases.items() for x, y in points]
+    if not all((k, x+1, y-1) in parts for k, x, y in centers):
+        return False
+    # Bounded lookup even for a file with many overlapping bases.
+    lots = {(x+dx, y+dy) for _, x, y in centers for dx in range(-2, 2) for dy in range(-2, 2)}
+    needed = False
+    for obj in raw["objects"]:
+        if obj["id"] not in (83, 293, 1875, 1876) and obj["id"] not in HERDS:
+            continue
+        tile = tuple(map(math.floor, obj["pos"]))
+        if tile in lots:
+            issues.add("review", "tc_courtyard",
+                       "原位保留城镇中心下的单位和家畜。建筑占地 4×4，通行阻挡暂按 618 部件附近 2×2，未实机标定",
+                       [obj["ref"], *obj["pos"]])
+            needed = True
+    return needed
 
 
 def project(raw, profile):
@@ -295,6 +356,7 @@ def project(raw, profile):
     for obj in raw["objects"]:
         if obj["id"] == 109:
             bases[obj["owner"]].append(obj["pos"])
+    courtyard = _courtyard(raw, bases, issues)
     refs = set()
     for obj in raw["objects"]:
         oid = obj["id"]
@@ -317,6 +379,7 @@ def project(raw, profile):
             cells[int(pos[1])][int(pos[0])] = "#"
     scenario["map"]["rows"] = ["".join(r) for r in cells]
     return assemble(profile, src, scenario, issues, terrainIds=ids, markers=annotations,
+                    **({"townCenterCore": 618} if courtyard else {}),
                     original=dict(players=raw["players"], objects=raw["objects"]))
 
 

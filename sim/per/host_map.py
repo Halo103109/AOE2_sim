@@ -18,7 +18,7 @@ TYPES = {
     "custom_map": 59, "acropolis": 67, "hideout": 72, "hillfort": 73, "megarandom": 77,
     "mountain-pass": 84, "socotra": 87, "pacific-islands": 114, "four-lakes": 140,
     "amazon-tunnel": 147, "michi": 154, "marketplace": 162, "kawasan": 171,
-    "graupel": 199, "stranded": 200,
+    "qs-arabia": 190, "graupel": 199, "stranded": 200,
 }
 SIZES = {
     "miniature-map": 80, "tiny-map": 120, "small-map": 144, "medium-map": 168,

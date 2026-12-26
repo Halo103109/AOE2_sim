@@ -14,6 +14,8 @@ class KnownRoutes:
 
     def __init__(self, view, rules, terrain):
         self.grid = Grid(terrain.rows, terrain.heights)
+        if getattr(terrain, "town_center_core", None):
+            self.grid.town_center_core = terrain.town_center_core
         # A contact handle can equal an own unit id. Keep the owner in the key.
         # Later owners win a shared cell, as in the world's ordering.
         rows = {((view.owner, u.id), u.kind, u.pos) for u in view.own}
@@ -21,7 +23,7 @@ class KnownRoutes:
         for key, kind, pos in sorted(rows):
             spec = rules.types[kind]
             if spec.footprint and kind not in rules.supplies:
-                for cell in self.grid.footprint(pos, spec.dimensions):
+                for cell in self.grid.path_tiles(pos, kind, spec.dimensions):
                     self.grid.solid[cell] = key
         # Only finished own gates are listed. Another seat's permission is private.
         relations = getattr(view, "relations", None)

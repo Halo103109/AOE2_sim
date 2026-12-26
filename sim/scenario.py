@@ -37,7 +37,7 @@ def _target(w, ids, owner, verb, ref):
     return handle
 
 
-def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
+def reset(scenario, seed=None, slots=None, *, rules=None, trace=True, town_center_core=None):
     """Reset from a dict or JSON path. Return a fresh world with no caller-owned state."""
     if isinstance(scenario, (str, Path)):
         scenario = json.loads(Path(scenario).read_text(encoding="utf8"))
@@ -56,6 +56,11 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
         grid = Grid(**layout)
     else:
         grid = Grid(layout) if isinstance(layout, list) else Grid.plain(**layout)
+    if town_center_core is not None:
+        kind, dx = town_center_core
+        if not isinstance(kind, str) or type(dx) is not int or dx not in (-1, 1):
+            raise ValueError("invalid town center collision rule")
+        grid.town_center_core = kind, dx
     slot_list = [Slot(**s) for s in scenario["slots"]] if slots is None else list(slots)
     raw_sys = scenario.get("systems")
     if isinstance(raw_sys, dict) and isinstance(raw_sys.get("wildlife"), dict):

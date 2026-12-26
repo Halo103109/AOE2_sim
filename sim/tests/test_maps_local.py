@@ -32,6 +32,47 @@ FIXTURE = "de-62.0.aoe2record"
 CHECKSUM = "3fdf12d98c8a27c7cf552b1b63b50f5621476249613217a93345befa4a91bfbb"
 
 
+def assert_ai_pair(self, root, card):
+    """Check two fresh processes and a policy swap with the real script and map."""
+    def cli(*args):
+        argv = [sys.executable, "-B", "-X", "utf8", "-m", "sim.maps", "--profiles", PROFILES,
+                "--data-dir", str(root), "--ai-config", SCRIPTS, *args, "--ack-diagnostic"]
+        proc = subprocess.run(argv, capture_output=True, timeout=240, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf8", errors="replace")[-1200:])
+        return json.loads(proc.stdout)
+
+    pair = [os.getenv("AOE2_MAP_AI", "immortal"), "builtin"]
+    start = ["play", card["id"], "--ai", ",".join(pair), "--ticks", "240"]
+    run = cli(*start, "--checkpoint", "120", "--save")
+    resume = cli("resume", run["replay"], "--from-tick", "120", "--ticks", "120")
+    self.assertEqual(run["tick"], 240)
+    self.assertIn(120, run["points"])
+    self.assertEqual(resume["fromTick"], 120)
+    self.assertGreater(run["eventsChecked"], 0)
+    for key in ("state", "checksum", "events", "eventsAfterTick", "eventsChecked", "orderedEvents"):
+        self.assertEqual(run[key], resume[key], key)
+    swapped = cli(*start, "--swap")
+    self.assertEqual(swapped["initial"], run["initial"])
+    for k in ("1", "2"):
+        for key in ("totals", "stock", "orders", "decisions", "explored", "knownTrees"):
+            self.assertEqual(run["players"][k][key], resume["players"][k][key])
+        for key in ("civ", "team", "initialView"):
+            self.assertEqual(run["players"][k][key], swapped["players"][k][key])
+    for result, keys in ((run, pair), (swapped, pair[::-1])):
+        self.assertFalse(result["trainingEligible"])
+        self.assertEqual(result["mapKey"], card["id"])
+        for i, key in enumerate(keys, 1):
+            seat = result["players"][str(i)]
+            self.assertEqual(seat["ai"], key)
+            self.assertEqual(seat["initialView"]["enemies"], 0)
+            self.assertLess(seat["initialView"]["trees"], card["counts"]["trees"])
+            self.assertLess(seat["initialView"]["explored"], card["width"]*card["height"])
+            self.assertGreaterEqual(seat["explored"], seat["initialView"]["explored"])
+            self.assertGreater(seat["orders"] - seat["rejected"], 0)
+            self.assertGreater(seat["moved"], 0)
+            self.assertGreater(sum(seat["totals"]["delivered"]), 0)
+
+
 @unittest.skipUnless(SAMPLES and PROFILES, "needs a real recording and a verified live-v1 folder")
 class RealOpening(unittest.TestCase):
     @classmethod
@@ -125,43 +166,7 @@ class RealOpening(unittest.TestCase):
 
     @unittest.skipUnless(SCRIPTS, "set AOE2_STUDIO_AI to a registry containing Immortal")
     def test_cross_process_events_ledger_and_ai_swap(self):
-        def cli(*args):
-            argv = [sys.executable, "-B", "-X", "utf8", "-m", "sim.maps", "--profiles", PROFILES,
-                    "--data-dir", str(self.root), "--ai-config", SCRIPTS, *args, "--ack-diagnostic"]
-            proc = subprocess.run(argv, capture_output=True, timeout=240, check=False)
-            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf8", errors="replace")[-1200:])
-            return json.loads(proc.stdout)
-
-        pair = [os.getenv("AOE2_MAP_AI", "immortal"), "builtin"]
-        start = ["play", self.identity, "--ai", ",".join(pair), "--ticks", "240"]
-        run = cli(*start, "--checkpoint", "120", "--save")
-        resume = cli("resume", run["replay"], "--from-tick", "120", "--ticks", "120")
-        self.assertEqual(run["tick"], 240)
-        self.assertIn(120, run["points"])
-        self.assertEqual(resume["fromTick"], 120)
-        self.assertGreater(run["eventsChecked"], 0)
-        for key in ("state", "checksum", "events", "eventsAfterTick", "eventsChecked", "orderedEvents"):
-            self.assertEqual(run[key], resume[key], key)
-        swapped = cli(*start, "--swap")
-        self.assertEqual(swapped["initial"], run["initial"])
-        for k in ("1", "2"):
-            for key in ("totals", "stock", "orders", "decisions", "explored", "knownTrees"):
-                self.assertEqual(run["players"][k][key], resume["players"][k][key])
-            for key in ("civ", "team", "initialView"):
-                self.assertEqual(run["players"][k][key], swapped["players"][k][key])
-        for result, keys in ((run, pair), (swapped, pair[::-1])):
-            self.assertFalse(result["trainingEligible"])
-            self.assertEqual(result["mapKey"], self.identity)
-            for i, key in enumerate(keys, 1):
-                seat = result["players"][str(i)]
-                self.assertEqual(seat["ai"], key)
-                self.assertEqual(seat["initialView"]["enemies"], 0)
-                self.assertLess(seat["initialView"]["trees"], 1711)
-                self.assertLess(seat["initialView"]["explored"], 14400)
-                self.assertGreaterEqual(seat["explored"], seat["initialView"]["explored"])
-                self.assertGreater(seat["orders"] - seat["rejected"], 0)
-                self.assertGreater(seat["moved"], 0)
-                self.assertGreater(sum(seat["totals"]["delivered"]), 0)
+        assert_ai_pair(self, self.root, self.card)
 
     def test_real_community_inputs_when_available(self):
         scenario = self.folder / "chapter_1.aoe2scenario"

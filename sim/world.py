@@ -176,7 +176,7 @@ class World:
                     for v in self.units.values()) or
                     any(n.amount and (floor(n.pos[0]),floor(n.pos[1])) in tiles for n in self.nodes.values())):
                 raise ValueError("structure footprint occupied")
-            self.grid.place(pos, spec, uid)
+            self.grid.place(pos, spec, uid, kind=kind)
             if kind in self.rules.supplies:
                 self.grid.walkable.add(uid)
         elif _producer is None and not self.grid.allows(pos, spec.medium):
@@ -367,7 +367,7 @@ class World:
                 layer = self.routes[owner]
                 layer.solid = {cell: uid for uid, kind, pos in sorted(mapped)
                                if kind not in self.rules.supplies
-                               for cell in layer.footprint(pos, self.rules.types[kind].dimensions)}
+                               for cell in self.grid.path_tiles(pos, kind, self.rules.types[kind].dimensions)}
                 layer.revision += 1
                 self._mapped[owner] = frozenset(mapped)
             for n in self.nodes.values():

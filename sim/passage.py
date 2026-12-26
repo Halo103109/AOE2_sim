@@ -102,6 +102,8 @@ class Passage:
 
     def state(self, w):
         extra = {}
+        if w.grid.town_center_core:
+            extra["town_center_core"] = w.grid.town_center_core
         if self.elevated:
             extra["elevation"] = w.grid.heights
         if self.static or self.trees or w.grid.forest:

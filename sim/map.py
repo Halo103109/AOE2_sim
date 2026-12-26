@@ -41,6 +41,11 @@ _PASSABLE = {name: bytes(int(chr(i) in (symbol, "=")) for i in range(256))
 
 
 class Grid:
+    # Opt-in fixed-map collision rule, shared without disclosing any positions.
+    # Ordinary worlds keep their square footprints and their existing state.
+    town_center_core = None
+    _courtyards = frozenset()
+
     def __init__(self, rows, heights=None):
         self.rows = tuple(rows)
         if not self.rows or not self.rows[0] or any(
@@ -135,7 +140,8 @@ class Grid:
         return (0 <= x < self.width and 0 <= y < self.height
                 and self.rows[y][x] in (SYMBOL[medium], "=")
                 and (x, y) not in self.forest
-                and ((x, y) not in self.solid or self.solid[x, y] in self.walkable))
+                and ((x, y) not in self.solid or self.solid[x, y] in self.walkable
+                     or (x, y) in self._courtyards))
 
     def buildable(self, x, y, medium):
         return (self.open(x, y, medium)
@@ -147,7 +153,8 @@ class Grid:
         width = self.width
         mask = bytearray("".join(self.rows), "ascii").translate(_PASSABLE[medium])
         for (x, y), uid in self.solid.items():
-            if uid not in self.walkable and 0 <= x < width and 0 <= y < self.height:
+            if (uid not in self.walkable and (x, y) not in self._courtyards
+                    and 0 <= x < width and 0 <= y < self.height):
                 mask[y * width + x] = 0
         for x, y in self.forest:
             mask[y * width + x] = 0
@@ -166,16 +173,30 @@ class Grid:
         return tuple((x, y) for y in range(int(top), int(top) + height)
                      for x in range(int(left), int(left) + width))
 
-    def place(self, point, spec, uid):
+    def path_tiles(self, point, kind, dimensions):
+        """Movement obstruction may be smaller than the reserved building lot."""
+        if self.town_center_core and kind == self.town_center_core[0]:
+            if dimensions not in (4, (4, 4)):
+                raise ValueError("expected a four-tile town center")
+            return self.footprint((point[0] + self.town_center_core[1], point[1] - 1), 2)
+        return self.footprint(point, dimensions)
+
+    def place(self, point, spec, uid, *, kind=None):
         tiles = self.footprint(point, spec.dimensions)
         if not all(self.buildable(x, y, spec.medium) for x, y in tiles):
             raise ValueError("illegal footprint")
+        if self.town_center_core and kind == self.town_center_core[0]:
+            core = self.path_tiles(point, kind, spec.dimensions)
+            self._courtyards = self._courtyards.union(set(tiles).difference(core))
         for tile in tiles:
             self.solid[tile] = uid
         self.revision += 1
 
     def remove(self, point, spec):
-        for tile in self.footprint(point, spec.dimensions):
+        tiles = self.footprint(point, spec.dimensions)
+        if self._courtyards:
+            self._courtyards = self._courtyards.difference(tiles)
+        for tile in tiles:
             self.walkable.discard(self.solid.pop(tile))
         self.revision += 1
 

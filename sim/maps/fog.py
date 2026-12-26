@@ -14,6 +14,8 @@ from ..settlement import _detect_shore
 
 def empty(w):
     grid = Grid.plain(w.grid.width, w.grid.height)
+    if w.grid.town_center_core:
+        grid.town_center_core = w.grid.town_center_core
     grid.explored = ("0"*grid.width,) * grid.height
     return grid
 
@@ -68,6 +70,8 @@ def refresh(w, controllers):
             grid.set_forest(forest)
         helper = getattr(policy, "support", policy)
         if grid is not helper.grid:
+            if grid.town_center_core:
+                helper.grid.town_center_core = grid.town_center_core
             helper.grid.rows, helper.grid.heights = grid.rows, grid.heights
             helper.grid.explored = grid.explored
             helper.grid.forest, helper.grid.revision = grid.forest, grid.revision

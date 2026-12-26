@@ -129,6 +129,107 @@ def _lobby_seed(stream, parser, count, version, save):
         return None
 
 
+# DE 67.2+ inserted a length-prefixed field per seat and eight bytes
+# between the settings and AI metadata. Read only observed versions.
+# Format notes: https://github.com/happyleavesaoc/aoc-mgz/pull/147
+RECENT_DE = {67.2, 68.0, 68.9}
+
+
+def _de_options(stream, parser, version, save):
+    if save < 67:
+        return parser.parse_de(stream, version, save)
+    if save not in RECENT_DE:
+        raise ValueError(f"尚未核对 DE 录像格式 {save}，不会按旧格式读取")
+    # Present a view of just the DE settings to the pinned mgz reader. The
+    # original stream, map, object table and lobby are never rewritten.
+    src = stream.getbuffer()
+    start = stream.tell()
+    top = min(len(src), start + 8 * 1024**2)
+
+    def uint(pos):
+        if pos + 4 > top:
+            raise ValueError("录像设置不完整")
+        return struct.unpack_from("<I", src, pos)[0]
+
+    def field(pos):
+        if pos+4 > top or src[pos:pos+2] != b"\x60\x0a":
+            raise ValueError("新版录像的席位文本字段未对齐")
+        end = pos + 4 + struct.unpack_from("<H", src, pos+2)[0]
+        if end > top:
+            raise ValueError("新版录像的席位文本字段不完整")
+        return end
+
+    # First 24 bytes include the DLC count. 106 bytes of fixed settings
+    # follow the list. There are 8 records including the vacant seats.
+    n = uint(start+20)
+    if n > 1024:
+        raise ValueError("录像的内容包数量异常")
+    pos = start + 24 + 4*n + 106
+    compact = io.BytesIO()
+    prev = start
+    for _ in range(8):
+        choices = uint(pos+24)
+        if choices > 1024:
+            raise ValueError("录像的文明选择表过大")
+        pos = field(pos + 28 + 4*choices) + 1
+        for _ in range(3):
+            pos = field(pos)
+        pos += 30  # type, ids and flags, ending with the slot's reserved word
+        compact.write(src[prev:pos])
+        prev = pos = field(pos)  # do not decode or retain the extra string
+    seats_end = compact.tell()
+    compact.write(src[prev:top])
+    compact.seek(0)
+    de = parser.parse_de(compact, version, save)
+    end = prev + compact.tell() - seats_end + 8
+    if not prev < end <= top:
+        raise ValueError("录像设置过大或结构不完整")
+    stream.seek(end)
+    return de
+
+
+def _recent_lobby_seed(stream, de, width, save):
+    """Validate the modern lobby tail. Do not accept a zero from a missing marker.
+
+    In 67.2, 68.0 and 68.9 the settings revisions are 4.7, 4.9 and 5.0.
+    Their variable section (much larger in 68.9) precedes a lobby containing
+    the same size, cap, visibility and locked-team flag as the opening.
+    Only the lengths of the chat entries are needed. Never decode their text.
+    """
+    raw = stream.getvalue()
+    floor = max(stream.tell(), len(raw) - 8 * 1024**2)
+    revision = {67.2: 4.7, 68.0: 4.9, 68.9: 5.0}[save]
+    anchor = raw.find(struct.pack("<d", revision), floor)
+    if anchor == -1:
+        return None
+    # 24 trailing bytes in all three tested revisions follow the signed seed.
+    stop = len(raw)-28
+    signature = struct.pack("<II", width, de["population_limit"])
+    begin = anchor + 8 + 60
+    valid = 0
+    for _ in range(64):
+        hit = raw.find(signature, begin, stop)
+        if hit < 0:
+            break
+        begin = hit+1
+        if (hit+24 > stop or struct.unpack_from("<I", raw, hit-8)[0] != de["visibility_id"]
+                or raw[hit+9] != int(de["lock_teams"])):
+            continue
+        entries = struct.unpack_from("<I", raw, hit+20)[0]
+        if entries > 4096:
+            continue
+        pos = hit+24
+        for _ in range(entries):
+            if pos+4 > stop:
+                break
+            pos += 4 + struct.unpack_from("<I", raw, pos)[0]
+        else:
+            valid += pos == stop
+    else:
+        return None  # too many candidate matches
+    return struct.unpack_from("<i", raw, stop)[0] if valid == 1 else None
+
+
 def _record(data):
     from mgz.fast import header as h
     size, = struct.unpack_from("<I", data)
@@ -139,10 +240,10 @@ def _record(data):
     version, _, save, _ = h.parse_version(stream, io.BytesIO(data[size:size+4]))
     if version is not h.Version.DE or not math.isfinite(save) or save < 37:
         raise ValueError("目前仅解析 DE 37 及以上格式的录像头")
-    de = h.parse_de(stream, version, save)
+    de = _de_options(stream, h, version, save)
     _, count = h.parse_metadata(stream, save)
-    if not 3 <= count <= 9:
-        raise ValueError("录像应当包含 2 到 8 个活动席位")
+    if not 2 <= count <= 9:
+        raise ValueError("录像应当包含 1 到 8 个活动席位")
     w, height, zones = struct.unpack_from("<III", raw, stream.tell()+8)
     dimensions(w, height)
     if zones > 256:
@@ -198,8 +299,10 @@ def _record(data):
             z, resource, amount = matches.pop((ident, kind, x, y))
             objects.append(dict(owner=owner, id=kind, ref=ident, pos=[x, y], z=z,
                                 resource=resource, amount=amount, group=row["index"]))
-    return dict(source=dict(format="aoe2record", version=str(save), build=de["build"],
-                            seed=_lobby_seed(stream, h, count, version, save),
+    seed = (_recent_lobby_seed(stream, de, w, save) if save in RECENT_DE
+            else _lobby_seed(stream, h, count, version, save))
+    return dict(source=dict(format="aoe2record", version=str(save), build=de["build"], seed=seed,
+                            **({"headerAdapter": "de-67-68.v1"} if save in RECENT_DE else {}),
                             mapId=de["rms_map_id"], headerOnly=True, visible=terrain["all_visible"],
                             custom=bool(de.get("rms_mod_id")), startingResources=de["starting_resources_id"],
                             reveal=de["visibility_id"], victory=de["victory_type_id"],

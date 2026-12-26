@@ -71,6 +71,17 @@ def bindings(battle):
 
 def _inputs(battle):
     result = {"rules": battle.world.rules}
+    if "mapKey" in battle.s.source:
+        # Research rebuilds a player's or governor's local profile. Unchanged
+        # entries then refer to the very same frozen definitions as World.
+        # A restored copy of those definitions would split a shared reference
+        # after that rebuild and change subsequent controller state digests.
+        for label, table in (("unit", battle.world.rules.types), ("tech", battle.world.rules.techs)):
+            result.update({f"rules/{label}/{key}": item for key, item in table.items()})
+        # A civilization can change the price of a tech without replacing its effects.
+        for key, tech in battle.world.rules.techs.items():
+            for i, effect in enumerate(tech.effects):
+                result[f"rules/effect/{key}/{i}"] = effect
     for seat, ai in _scripts(battle).items():
         result.update(named_inputs(seat, ai))
     return result
