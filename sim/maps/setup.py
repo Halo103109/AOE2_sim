@@ -8,7 +8,7 @@ from ..per.bindings import Seat
 from ..per.host_map import SIZES, TYPE_TAGS
 from ..progression import prepare
 from ..settlement import Governor
-from . import fog
+from . import fog, health
 
 
 def opening_error(exc):
@@ -118,6 +118,7 @@ def create(doc, profile, *, seed, duration, reverse=False, civs=()):
             slot["civ"] = civs[k-1]
         x, _ = _mirror(doc["starts"][str(k)], width, reverse)
         slot["facing"] = 1 if x < width/2 or x == width/2 and not reverse else -1
+    rules = health.resolve(doc, cfg["slots"], profile.rules)
     systems = profile.options.get("systems")
     if systems and "wildlife" in systems:
         raise ValueError("地图导入不允许叠加野生动物开局")
@@ -128,7 +129,7 @@ def create(doc, profile, *, seed, duration, reverse=False, civs=()):
         core = profile.options["base"], -1 if reverse else 1
         cfg["units"].sort(key=lambda u: u["kind"] != core[0])
     w = scenario.reset(dict(cfg, systems=systems, hz=2, victory="conquest",
-                            limit_s=duration), seed=seed, rules=profile.rules, trace=False,
+                            limit_s=duration), seed=seed, rules=rules, trace=False,
                        town_center_core=core)
     if len(w.units) != len(cfg["units"]) or len(w.nodes) != len(cfg["nodes"]):
         raise ValueError("创建的对象数与地图不一致")

@@ -15,7 +15,7 @@ from ..map import Grid, SYMBOL
 from ..per.host_map import TYPE_TAGS
 from ..per.host_scenario import civ_name
 from .binary import dimensions, MAX_OBJECTS
-from . import cliffs
+from . import cliffs, health
 
 SCHEMA = "sim.fixed-map.v1"
 PROJECTION = 1
@@ -188,7 +188,7 @@ def _slots(raw, cat, profile, issues):
     return mapping, out
 
 
-def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
+def _project_object(obj, pos, owner, catalog, scenario, issues, annotations, caps):
     oid, where = obj["id"], [obj["ref"], *pos]
     unit = catalog.objects.get(oid)
     if oid in (293, 1875, 1876):
@@ -268,6 +268,14 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
             hp = obj["hp"]
             if not 0 < hp <= 10**7:
                 issues.add("block", f"health_{oid}", f"对象 {oid} 的原始生命值无法表示", where)
+            elif unit in caps:
+                limit = caps[unit]
+                if hp > limit:
+                    issues.add("block", f"health_{oid}", f"对象 {oid} 的录像生命 {hp:g} 超过修正上限 {limit:g}", where)
+                else:
+                    actor["hp"] = hp
+                    issues.add("review", f"health_{oid}",
+                               f"对象 {oid} 保留录像生命 {hp:g}，转换档基础值 {spec.hp:g}，本席上限 {limit:g}", where)
             elif hp < spec.hp:
                 actor["hp"] = hp
                 issues.add("review", f"health_{oid}", f"对象 {oid} 生命低于基础值，按原局当前生命开局", where)
@@ -435,6 +443,7 @@ def project(raw, profile, *, base_terrain=False):
     else:
         issues.add("review", "resource_label", "开局库存逐席保留，PER 资源等级标签按低资源近似")
     mapping, slots = _slots(raw, catalog, profile, issues)
+    correction, caps = health.projection(src, slots, profile.rules, issues)
     ids, heights, cells = [], [], []
     for y in range(h):
         terrain, elevation, row = [], [], []
@@ -510,7 +519,7 @@ def project(raw, profile, *, base_terrain=False):
                    for j in range(math.ceil(y-2.5), math.floor(y+2.5)+1)):
                 issues.add("info", "tc_parts", "城镇中心附属部件已归入主建筑", obj["ref"])
                 continue
-        if _project_object(obj, pos, owner, catalog, scenario, issues, annotations) == "#":
+        if _project_object(obj, pos, owner, catalog, scenario, issues, annotations, caps.get(owner, {})) == "#":
             cells[int(pos[1])][int(pos[0])] = "#"
             if src["format"] == "aoe2record":
                 cliff_parts.append(obj)
@@ -521,7 +530,7 @@ def project(raw, profile, *, base_terrain=False):
     scenario["map"]["rows"] = ["".join(r) for r in cells]
     return assemble(profile, src, scenario, issues, terrainIds=ids, markers=annotations,
                     **({"townCenterCore": 618} if courtyard else {}),
-                    original=dict(players=raw["players"], objects=raw["objects"]))
+                    original=dict(players=raw["players"], objects=raw["objects"]), **correction)
 
 
 def capacity_error(total, trees):

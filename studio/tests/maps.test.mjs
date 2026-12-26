@@ -10,6 +10,23 @@ const card={id:'9'.repeat(64),rules:'mock',blocked:false,slots:[slot(1,'celts'),
 const catalog={rules:'mock',civs:card.slots.map(({civ})=>({kind:civ})),levels:[{kind:'moderate'}],
   strategies:[{kind:'balanced'}],scripts:[{kind:'test',label:'Test',playable:['celts']}],units:[],techs:[]}
 
+test('only the active diagnostic map gets its recorded civilization modifiers',()=>{
+  const other={effects:[],research:{}}
+  const base={...catalog,combat:{modifiers:{techs:{},civs:{other}}}}
+  const changed={effects:[{kinds:['house'],add:{hp:55},multiply:{}}],research:{}}
+  const meta={config:{mapKey:card.id},trainingEligible:false,rules:base.rules,effectiveRules:'derived',
+    mapCivModifiers:{byzantines:changed},provenance:'map'}
+  const live=m.panelCatalog(base,meta)
+  assert.equal(live.combat.modifiers.civs.byzantines,changed)
+  assert.equal(live.combat.modifiers.civs.other,other)
+  assert.equal(live.provenance,'map')
+  assert.deepEqual(base.combat.modifiers.civs,{other})
+  assert.equal(m.panelCatalog(base),base)
+  for(const delta of [{config:{}},{rules:'unknown'},{effectiveRules:base.rules},{trainingEligible:true},{mapCivModifiers:undefined}]){
+    assert.equal(m.panelCatalog(base,{...meta,...delta}),base)
+  }
+})
+
 test('directory dependencies keep subfolders without selecting adjacent maps or reading bytes',()=>{
   const file=webkitRelativePath=>({webkitRelativePath,arrayBuffer(){throw Error('unexpected read')}})
   const items=['r/one/includes/shared.inc','r/one/data/shared.inc','r/one/extra.DEF',

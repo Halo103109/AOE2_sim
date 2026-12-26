@@ -61,6 +61,7 @@ class Scenario:
     periods: dict
     scripts: dict
     configuration: object
+    catalog_rules: str = ""
 
 
 def _seats(config, rules, book, scripts):
@@ -394,14 +395,18 @@ def build(config, profile: Converted, *, scripts=None, preview=False, maps=None)
             periods[k] = int(DIFFICULTIES[seat["difficulty"]][1] * world.hz)
         else:
             layout = {}
+            package = scripts[seat["ai"]]
             if fixed is not None:
+                from ..maps.health import bind_catalog
+                package = bind_catalog(package, rules, world.rules)
                 layout = dict(public=public[k], map_tags=setup.tag_map(fixed),
                               resource_tag=setup.resource_tag(fixed))
-            loaded = scripts[seat["ai"]].bind(settings, k, seat["difficulty"], rules,
-                                               seed=seed, reverse=reverse, book=book, **layout)
+            loaded = package.bind(settings, k, seat["difficulty"], world.rules,
+                                  seed=seed, reverse=reverse, book=book, **layout)
             controllers[k], periods[k], identities[k] = loaded
     if fixed is not None:
         from ..maps import fog
         fog.refresh(world, controllers)
     return Scenario(cfg, mode, seats, seed, reverse, world, controllers,
-                    periods, identities, settings)
+                    periods, identities, settings,
+                    catalog_rules=rules.fingerprint if fixed is not None and rules is not world.rules else "")

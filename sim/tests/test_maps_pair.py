@@ -73,6 +73,8 @@ class MapComparisonTests(TestCase):
         b = deepcopy(a)
         b["players"]["2"]["ai"], b["players"]["3"]["ai"] = "c", "b"
         duel.verify_swap(a, b, "m", "a,b,c", 3, 2, 3)
+        with self.assertRaises(ValueError):
+            duel.verify_swap(a, dict(b, effectiveRules="changed"), "m", "a,b,c", 3, 2, 3)
         for field in ("team", "initialView", "civ", "ai", "woodScout", "strategy"):
             other = deepcopy(b)
             other["players"]["1"][field] = "changed"
@@ -118,7 +120,7 @@ class MapComparisonTests(TestCase):
         b = deepcopy(a)
         b.update(fromTick=64)
         duel.verify_recovery(a, b, "forward")
-        for key in ("fromTick", "orderedEvents", "state", "trainingEligible", "simulationSeed"):
+        for key in ("fromTick", "orderedEvents", "state", "trainingEligible", "simulationSeed", "effectiveRules"):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 duel.verify_recovery(a, {**b, key: "different"}, "forward")
         for key in ("rejected", "orders", "stock", "totals", "woodScout"):

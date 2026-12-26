@@ -94,7 +94,8 @@ def summary(doc, identity, name):
                 players=doc["source"].get("players", len(cfg["slots"])), slots=cfg["slots"],
                 counts=counts, supply=dict(supply),
                 blocked=any(i["level"] == "block" for i in doc["issues"]), issues=doc["issues"],
-                tags=tag_map(doc), trainingEligible=False, rules=doc["rules"])
+                tags=tag_map(doc), trainingEligible=False, rules=doc["rules"],
+                **({"effectiveRules": doc["effectiveRules"]} if "effectiveRules" in doc else {}))
 
 
 class Library:

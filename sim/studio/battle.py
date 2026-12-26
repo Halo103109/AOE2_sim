@@ -38,21 +38,36 @@ class Battle:
         self.impacts = []
         self.tracks = {}
         self._initial = self.world.checksum()
+        self._catalog_rules = getattr(self.s, "catalog_rules", "")
+        if self._catalog_rules:
+            from ..maps.health import panel_modifiers
+            self._map_civs = panel_modifiers(self.world.rules)
 
     @property
     def closed(self):
         return bool(self.world.outcome or self.error)
 
+    def rule_info(self):
+        """Keep the source catalog separate from the effective rule set in map diagnostics."""
+        active = self.world.rules.fingerprint
+        if self._catalog_rules:
+            return dict(rules=self._catalog_rules, effectiveRules=active)
+        return dict(rules=active)
+
     def info(self):
         beasts = self.world.systems.wildlife if self.world.systems else None
+        rules = self.rule_info()
+        provenance = TITLES[rules["rules"]]
         fixed = (dict(heights=self.world.grid.heights, trainingEligible=False)
                  if "mapKey" in self.s.source else {})
+        if "effectiveRules" in rules:
+            provenance += " · 地图建筑生命修正 " + rules["effectiveRules"][:8]
+            fixed["mapCivModifiers"] = self._map_civs
         return dict(**({"wildlife": beasts.card()} if beasts else {}),
                     **fixed,
                     config=self.s.source, rows=list(self.world.grid.rows), hz=self.world.hz,
                     limit=self.world.limit, initial=self._initial, run=self.run, periods=self.s.periods,
-                    scripts=self.s.scripts, rules=self.world.rules.fingerprint,
-                    provenance=TITLES[self.world.rules.fingerprint],
+                    scripts=self.s.scripts, **rules, provenance=provenance,
                     mechanics=BOOK if self.s.mode == "match" else WEAPONS,
                     label=self.world.rules.label)
 

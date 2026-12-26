@@ -120,6 +120,7 @@ def acquire(args, dest, cli):
 def verify_swap(a, b, identity, ai_order, seats, u, v):
     require(a["mapKey"] == b["mapKey"] == identity, "地图指纹不同")
     require(a["trainingEligible"] is False and b["trainingEligible"] is False, "缺少诊断标记")
+    require(a.get("effectiveRules") == b.get("effectiveRules"), "换边后生效规则不同")
     for field in ("initial", "simulationSeed", "reverse", "rules", "resourceOrder"):
         require(a[field] == b[field], "初始条件不一致 " + field)
     require(len(a["players"]) == len(b["players"]) == seats, "席位数不符")
@@ -144,6 +145,7 @@ def verify_swap(a, b, identity, ai_order, seats, u, v):
 
 def verify_recovery(first, again, label):
     require(first["trainingEligible"] is False and again["trainingEligible"] is False, "检测到用途不一致")
+    require(first.get("effectiveRules") == again.get("effectiveRules"), label + " 恢复后生效规则不同")
     require(first["eventsAfterTick"] == again["fromTick"], label + " 恢复起拍不同")
     require(set(first["players"]) == set(again["players"]), label + " 恢复后席位编号不同")
     for key in (
@@ -368,6 +370,7 @@ def run(args):
             seed=args.seed,
             reverse=args.reverse,
             profiles=a["rules"],
+            effectiveRules=a.get("effectiveRules", a["rules"]),
             pair=[u, v],
             seats=seats,
             ticks=args.ticks,

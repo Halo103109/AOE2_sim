@@ -133,6 +133,73 @@ class RecentRecordings(unittest.TestCase):
                 raw = [o["hp"] for o in doc["original"]["objects"] if o["owner"] == 2 and o["id"] == 109]
                 self.assertEqual(raw, [2640])
 
+    def test_recorded_building_health_tracks_the_civilization_after_research(self):
+        if PRIMARY not in self.raw:
+            self.skipTest("select game1-castle-vs-ai")
+        from sim.economy import _complete_tech
+
+        doc = project(self.raw[PRIMARY], self.profile)
+        card = self.maps.store(PRIMARY, doc)
+        self.assertNotEqual(card["effectiveRules"], card["rules"])
+        self.assertIn("byzantine_hp", {i["code"] for i in card["issues"]})
+        w = create(self.maps.get(card["id"]), self.profile, seed=771, duration=360)
+        self.assertEqual(w.rules.fingerprint, card["effectiveRules"])
+        self.assertEqual(self.profile.rules.fingerprint, converted.LIVE)
+        p = w.players[2]
+        for kind, oid in (("house", 70), ("town_center", 109)):
+            expected = {(o["owner"], tuple(o["pos"])): o["hp"]
+                        for o in self.raw[PRIMARY]["objects"] if o["id"] == oid}
+            actors = [u for u in w.units.values() if u.kind == kind]
+            self.assertEqual({(u.owner, u.pos): u.hp for u in actors}, expected)
+            self.assertTrue(all(u.hp == w.spec(u).hp for u in actors))
+        self.assertEqual([w.players[1].types[k].hp for k in ("town_center", "house")], [2400, 550])
+        self.assertEqual(self.profile.rules.profile("byzantines")[0]["house"].hp, 550)
+        tc = next(u for u in w.units.values() if u.owner == 2 and u.kind == "town_center")
+        damaged = next(u for u in w.units.values() if u.owner == 2 and u.kind == "house")
+        damaged.hp /= 2
+        # Exercise the normal completion path. Only the Dark Age values
+        # above are measurements of the original game.
+        for name, base, house in (("feudal", 2880, 900), ("castle_age", 3120, 1170), ("imperial", 3360, 1260)):
+            _complete_tech(w, p, p.definitions[name])
+            self.assertEqual((tc.hp, w.spec(tc).hp), (base, base))
+            self.assertEqual((damaged.hp, w.spec(damaged).hp), (house/2, house))
+            self.assertEqual(p.types["barracks"].hp, self.profile.rules.profile("byzantines", p.techs)[0]["barracks"].hp)
+            self.assertEqual(w.players[1].types["house"].hp, 550)
+        for x in range(2, 118):
+            try:
+                new = w.spawn(2, "house", (x, 80))
+                break
+            except ValueError:
+                continue
+        else:
+            self.fail("no free house position")
+        self.assertEqual(w.units[new].hp, 1260)
+        audit(w)
+
+    def test_injured_recording_and_rejection_of_unknown_caps(self):
+        if PRIMARY not in self.raw:
+            self.skipTest("select game1-castle-vs-ai")
+        raw = self.raw[PRIMARY]
+
+        def injured(hp):
+            # Preserve partial damage even at and above the base cap.
+            updates = {3050: 2490, 3915: 550, 3916: hp}
+            objects = [dict(o, hp=updates[o["ref"]]) if o["ref"] in updates else o for o in raw["objects"]]
+            return project(dict(raw, objects=objects), self.profile)
+
+        doc = injured(580)
+        w = create(doc, self.profile, seed=771, duration=360, reverse=True)
+        self.assertEqual(sorted(u.hp for u in w.units.values() if u.owner == 2 and w.spec(u).footprint),
+                         [550, 580, 2490])
+        self.assertTrue(any(i["level"] == "block" and i["code"] == "health_70" for i in injured(606)["issues"]))
+        for change in (dict(build=1), dict(custom=True), dict(version="68.8"), dict(allTechs=True)):
+            other = project(dict(raw, source=dict(raw["source"], **change)), self.profile)
+            self.assertNotIn("effectiveRules", other)
+        with self.assertRaisesRegex(ValueError, "修正规则"):
+            create(dict(doc, effectiveRules="0"*64), self.profile, seed=771, duration=360)
+        with self.assertRaisesRegex(ValueError, "原席位"):
+            create(doc, self.profile, seed=771, duration=360, civs=("britons", "britons"))
+
     def test_owned_goose_beyond_sight_and_neutral_herds(self):
         # Simulator house order at (95, 28) overlaps this goose. It was
         # owned from the start and must be known to P2 even before scouting.
@@ -226,6 +293,16 @@ class RecentRecordings(unittest.TestCase):
         room.command(dict(id=1, op="load", config=cfg))
         w = room.battle.world
         audit(w)
+        meta = room.battle.info()
+        self.assertEqual(meta["rules"], self.profile.rules.fingerprint)
+        self.assertEqual(meta["effectiveRules"], w.rules.fingerprint)
+        self.assertIn("建筑生命修正", meta["provenance"])
+        self.assertEqual(set(meta["mapCivModifiers"]), {"byzantines"})
+        changes = meta["mapCivModifiers"]["byzantines"]
+        self.assertEqual({e["kinds"][0]: e["add"]["hp"] for e in changes["effects"] if "hp" in e["add"]},
+                         {"house": 55, "town_center": 240})
+        self.assertEqual(set(changes["research"]), {"feudal", "castle_age", "imperial"})
+        self.assertNotIn("1", room.battle.snapshot(2)["defs"])
         self.assertEqual(tuple(p["rows"]), w.grid.rows)
         self.assertEqual(tuple(map(tuple, p["heights"])), w.grid.heights)
         self.assertEqual(set(map(tuple, p["forest"])), w.grid.forest)

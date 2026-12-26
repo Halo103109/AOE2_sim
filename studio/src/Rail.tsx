@@ -4,6 +4,7 @@ import {ages, Catalog, Fighter, Frame, Meta, orders, Piece, Setup, Soldier, Stat
 import {Portrait} from './Board'
 import {Numeric, Pick, options} from './forms'
 import {CombatPanel} from './CombatPanel'
+import {panelCatalog} from './mapModel'
 import {effective, target as bonusName} from './combat'
 import {dated, describe, Seen} from './activity'
 import {behaviors, census, originText, wildlifeDigestText} from './animals'
@@ -52,7 +53,7 @@ export function Rail(p:Props){
         ].map(([icon,label,val])=><div key={String(label)}>{icon}<span>{label}</span><strong>{fmt(Number(val))}</strong></div>)}</div>
         {now!.attack>0&&now!.bonus.length>0&&<p className="counter">克制 {now!.bonus.map(([k,v])=>bonusName(k,types)+' +'+fmt(v)).join(' · ')}</p>}
         {!target||editing?<p className="hint">基础属性。文明和科技效果在开局时计算。</p>:null}
-        <CombatPanel spec={spec} unit={target||undefined} frame={frame} types={types} catalog={p.catalog} seat={player}
+        <CombatPanel spec={spec} unit={target||undefined} frame={frame} types={types} catalog={panelCatalog(p.catalog,p.meta)} seat={player}
           editing={editing} seatView={p.seatView} meta={p.meta}/>
         <details className="reference" open={!!p.brush}>
           <summary>转换档基础值</summary>

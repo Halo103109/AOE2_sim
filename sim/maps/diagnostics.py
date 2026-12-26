@@ -169,7 +169,7 @@ def run(maps, scripts, args):
                        orders=battle.orders[k], rejected=battle.failed[k],
                        approximateCalls=battle.approximations[k], decisions=battle.decisions[k])
     return dict(trainingEligible=False, calibrated=False, mapKey=battle.s.source["mapKey"],
-                rules=w.rules.fingerprint, simulationSeed=battle.s.seed, reverse=battle.s.reverse,
+                **battle.rule_info(), simulationSeed=battle.s.seed, reverse=battle.s.reverse,
                 initial=battle._initial, fromTick=at, tick=w.tick, seconds=w.time,
                 outcome=w.outcome, events=dict(w.counts), eventCountsByTick=interval.hexdigest(),
                 eventsAfterTick=after, eventsChecked=checked, orderedEvents=event_log.hexdigest(),

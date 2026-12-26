@@ -125,6 +125,7 @@ export type Run = {id:string; parent:null|{run:string;replay:string;tick:number;
 export type Meta = {
   run?:Run
   heights?:number[][]; trainingEligible?:false
+  effectiveRules?:string; mapCivModifiers?:CombatInfo['modifiers']['civs']
   config:Setup; rows:string[]; limit:number; hz:number; initial:string; periods:Record<string,number>
   scripts:Record<string,{label:string;digest:string;rules:number;approximate:boolean;gather:boolean}>
   rules:string; label:string; provenance:string; mechanics:string

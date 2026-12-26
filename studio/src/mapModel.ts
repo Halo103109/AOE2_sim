@@ -1,5 +1,5 @@
 import {seat, preset} from './model'
-import type {Catalog,Setup,Point} from './model'
+import type {Catalog,Setup,Point,Meta} from './model'
 
 export type Terrain = {
   rules:string; rows:string[]; forest:Point[]; heights?:number[][]; terrainIds?:number[][]
@@ -33,6 +33,16 @@ export function nearbyIncludes(script:File,candidates:File[]){
     if(name.split('/').some(k=>!k||k.startsWith('.'))||/[\\:]/.test(name))return []
     return [{file,name}]
   }).sort((a,b)=>a.name.localeCompare(b.name))
+}
+
+// Keep the user's catalog immutable. Only the selected diagnostic match
+// and its own replay may describe a different effective civilization table.
+export function panelCatalog(base:Catalog,meta?:Meta):Catalog{
+  if(!meta?.config.mapKey||meta.trainingEligible!==false||meta.rules!==base.rules||
+     !meta.effectiveRules||meta.effectiveRules===base.rules||!meta.mapCivModifiers)return base
+  const {combat}=base,{modifiers}=combat
+  const civs={...modifiers.civs,...meta.mapCivModifiers}
+  return {...base,provenance:meta.provenance,combat:{...combat,modifiers:{...modifiers,civs}}}
 }
 
 export function selectMap(cfg:Setup,card:MapCard):Setup{
