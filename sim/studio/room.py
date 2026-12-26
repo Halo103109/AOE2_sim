@@ -47,8 +47,19 @@ class Room:
                       actions=self.tape.film.news(self.seat, whole=meta or whole))
         result["display"] = self.display
         self.stale = False
-        if meta:
-            result.update(meta=b.info())
+        # A view change requests the whole action history. Replace the page's cached
+        # branch metadata too, in both directions between a seat and the referee.
+        if meta or (whole and b.run["parent"] is not None):
+            info = b.info()
+            parent = b.run["parent"]
+            if self.seat is not None and parent is not None:
+                # These digests depend on unseen orders. Keep the string fields used by
+                # the lineage tooltip, without changing Battle.run or the replay tape.
+                hidden = "席位视角已隐藏"
+                origin = dict(run=parent["run"], replay=parent["replay"], tick=parent["tick"],
+                              state=hidden, checksum=hidden)
+                info["run"] = dict(id=b.run["id"], parent=origin)
+            result["meta"] = info
         return result
 
     def picture(self):

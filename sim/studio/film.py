@@ -39,7 +39,7 @@ from .activity import BEATS, MOMENTS, rows
 from .inspection import details
 
 BUDGET = 12 * 1024**2     # bytes of rows in one replay, beside the pictures
-RECENT = 8000             # rows kept for a page that connects again
+RECENT = 8000             # rows kept per view for a page that connects again
 SLACK = .02               # part of a cycle by which a row may differ from the measured position
 CUT = ("fell", "inside", "gone")
 OWN = ("acts", "loads", "orders")                   # what a seat hears of its own units
@@ -65,10 +65,8 @@ class Film:
         self.last = {}          # uid -> (what is shown, row)
         self.said = {}          # uid -> dict(load, order, aim) as last written
         self.air, self.count = {}, 0
-        self.base = {}          # uid -> last row that has left ``recent``
-        self.tasks = dict(loads={}, orders={}, aims={})     # the same for these streams
-        self.recent, self.held, self.first = deque(), 0, self.tick
-        self.seq = self.sent = self.lost = 0
+        self._referee = _Recent(self.tick, STREAMS)
+        self._seats = {seat: _Recent(self.tick, OWN) for seat in battle.world.players}
         self._add(self._read(battle, False))
 
     # ----- one tick ------------------------------------------------------------------
@@ -187,10 +185,59 @@ class Film:
                 self.end = self.tick
                 for name, raw in data.items():
                     self.kept[name].append(raw)
-        self.seq += 1
+        self._referee.add(self.tick, parts)
+        # Filter before counting rows. Hidden battles must not shorten a seat's
+        # history or force a full update. Share the rows with the referee.
+        seats = {}
+        for name in OWN:
+            for row in parts[name]:
+                owner = row[2]
+                if owner not in seats:
+                    seats[owner] = {key: [] for key in OWN}
+                seats[owner][name].append(row)
+        for owner, own in seats.items():
+            self._seats[owner].add(self.tick, own)
+
+    @property
+    def lost(self):
+        return self._referee.lost
+
+    def news(self, seat=None, *, whole=False):
+        """Rows since this view's last call, or its retained history on reconnect."""
+        view = self._referee if seat is None else self._seats.get(seat)
+        if view is None:
+            view = _Recent(self.start, OWN)
+        out = view.news(self.tick, whole)
+        if out.get("shots"):
+            # Missiles count from the start of the battle, so their ends need no table of open ones.
+            out["shot"] = self.count - sum(row[1] >= 0 for row in out["shots"]) + 1
+        return out
+
+    def write(self, stream):
+        stream.write(b'{"from":%d,"to":%d,"complete":%s' % (self.start, self.end, b"false" if self.full else b"true"))
+        for name, parts in self.kept.items():
+            stream.write(b',"%s":[' % name.encode())
+            for i, part in enumerate(parts):
+                stream.write(b"," * bool(i) + part)
+            stream.write(b"]")
+        stream.write(b"}")
+
+
+class _Recent:
+    """One view's bounded live rows, resume state and delivery cursor."""
+
+    def __init__(self, start, streams):
+        self.streams = streams
+        self.base = {}          # uid -> last row that has left ``recent``
+        self.tasks = {key: {} for key in streams if key in ("loads", "orders", "aims")}
+        self.recent, self.held, self.first = deque(), 0, start
+        self.seq = self.sent = self.lost = 0
+
+    def add(self, tick, parts):
         n = sum(map(len, parts.values()))
         if n:
-            self.recent.append((self.seq, self.tick, parts))
+            self.seq += 1
+            self.recent.append((self.seq, tick, parts))
             self.held += n
         while self.held > RECENT and len(self.recent) > 1:
             self.lost, tick, gone = self.recent.popleft()
@@ -206,44 +253,21 @@ class Film:
             for name, table in self.tasks.items():
                 table.update((row[1], row) for row in gone[name])
 
-    # ----- readers -------------------------------------------------------------------
-    def news(self, seat=None, *, whole=False):
-        """Rows for the page since the last call, or everything recent for a page that starts anew."""
+    def news(self, tick, whole):
         whole = whole or self.sent < self.lost
         batch = [row for row in self.recent if whole or row[0] > self.sent]
         self.sent = self.seq
-        own = (lambda row: True) if seat is None else (lambda row: row[2] == seat)
-        out = dict(to=self.tick)
-        for name in OWN:
-            out[name] = [row for *_, parts in batch for row in parts[name] if own(row)]
-        if seat is None:
-            for name in STREAMS[len(OWN):]:
-                out[name] = [row for *_, parts in batch for row in parts[name]]
+        out = dict(to=tick)
+        for name in self.streams:
+            out[name] = [row for *_, parts in batch for row in parts[name]]
         if whole:
             out["from"] = self.first
-            out["base"] = [_moved(row, self.first) for row in self.base.values() if own(row)]
-            for name in self.tasks.keys() & out.keys():
+            out["base"] = [_moved(row, self.first) for row in self.base.values()]
+            for name, table in self.tasks.items():
                 # An aim keeps the tick it is from: that dates the places in it.
                 out[name] = [row if name == "aims" else [max(row[0], self.first), *row[1:]]
-                             for row in self.tasks[name].values() if own(row)] + out[name]
-        if seat is None:
-            # Missiles count from the start of the battle, so their ends need no table of open ones.
-            if out["shots"]:
-                out["shot"] = self._ordinal(batch)
+                             for row in table.values()] + out[name]
         return out
-
-    def _ordinal(self, batch):
-        """Number of the first missile in this batch."""
-        return self.count - sum(row[1] >= 0 for *_, parts in batch for row in parts["shots"]) + 1
-
-    def write(self, stream):
-        stream.write(b'{"from":%d,"to":%d,"complete":%s' % (self.start, self.end, b"false" if self.full else b"true"))
-        for name, parts in self.kept.items():
-            stream.write(b',"%s":[' % name.encode())
-            for i, part in enumerate(parts):
-                stream.write(b"," * bool(i) + part)
-            stream.write(b"]")
-        stream.write(b"}")
 
 
 def _aim(u, seen):

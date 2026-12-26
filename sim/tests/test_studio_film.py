@@ -244,11 +244,31 @@ class Between(Pinned):
             battle.advance(60, sampled=log.note)
         whole = log.news(whole=True)
         self.assertGreater(whole["from"], 0)
+        # A noisy referee can lose rows before a seat does. Compare each view
+        # with the unabridged recording at its own boundary.
+        every = recording("recall", 60)["replay"]["actions"]
+        starts = []
         for seat in (1, 2):
             own = log.news(seat, whole=True)
-            self.assertFalse({"aims", "shots", "hits"} & own.keys())
+            start = own["from"]
+            starts.append(start)
+            self.assertFalse({"aims", "shots", "hits", "shot"} & own.keys())
             for name in ("acts", "base", "loads", "orders"):
-                self.assertEqual(own[name], [row for row in whole[name] if row[2] == seat])
+                self.assertTrue(all(row[2] == seat for row in own[name]))
+            for name in ("acts", "loads", "orders"):
+                self.assertEqual([r for r in own[name] if not start or r[0] > start],
+                                 [r for r in every[name] if r[2] == seat and (not start or r[0] > start)])
+            for tick in range(start, 61):
+                expected = {k: r for k, r in told(every, tick).items() if r[2] == seat}
+                current = told(own, tick)
+                self.assertEqual({k: (r[3:6], r[8:]) for k, r in current.items()},
+                                 {k: (r[3:6], r[8:]) for k, r in expected.items()})
+                for uid in expected:
+                    self.assertEqual(self.load(own, uid, tick), self.load(every, uid, tick))
+                    self.assertEqual(self.latest(own, "orders", uid, tick)[3],
+                                     self.latest(every, "orders", uid, tick)[3])
+        self.assertGreater(max(starts), 0)
+        self.assertLess(min(starts), whole["from"])
 
     def test_a_short_memory_knows_loads_orders_and_targets_from_the_start(self):
         logs = []
