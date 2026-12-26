@@ -402,5 +402,20 @@ class Rules:
                 out[name] = replace(spec, **changes)
         return out
 
+    def definition_items(self):
+        """Immutable inputs that can also occur in a player's active profile."""
+        for name, spec in self.types.items():
+            yield f"type/{name}", spec
+        for name, tech in self.techs.items():
+            yield f"tech/{name}", tech
+            # A price or duration change may keep the original effects.
+            for i, effect in enumerate(tech.effects):
+                yield f"effect/{name}/{i}", effect
+
     def __deepcopy__(self, memo):
+        # Rebuilding one player's profile after research reuses unchanged
+        # definitions. Preserve those same references on an in-process fork.
+        memo[id(self)] = self
+        for _, item in self.definition_items():
+            memo.setdefault(id(item), item)
         return self

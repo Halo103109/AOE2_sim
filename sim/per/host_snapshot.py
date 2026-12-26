@@ -52,6 +52,17 @@ def engine_digest():
     return startup.ENGINE
 
 
+def rule_inputs(rules):
+    """Bind the rules and their unchanged definitions by identity.
+
+    A profile rebuilt after research reuses the base definitions. Serializing
+    them as new objects would split that sharing on the first such rebuild
+    after a restore. Player dictionaries and modified definitions stay in
+    the state table, even when their values equal the originals.
+    """
+    return {f"rules/{rules.fingerprint}": rules, **dict(rules.definition_items())}
+
+
 def named_inputs(seat, ai):
     """Trusted objects of one HostController that a state table refers to by name."""
     return {f"{seat}/script": ai.script, f"{seat}/symbols": ai.machine.resolved,
@@ -70,7 +81,7 @@ def named_content(ai):
 
 def _inputs(match):
     """Objects that a snapshot refers to by name. They must match on both sides."""
-    result = {"idle": _hold, "rules": match._game._world.rules}
+    result = {"idle": _hold, **rule_inputs(match._game._world.rules)}
     for seat in match._scripts:
         policy = match._policy(seat)
         result.update({f"{seat}/schedule": policy.schedule, **named_inputs(seat, policy.ai)})

@@ -20,7 +20,7 @@ import zlib
 from .. import armies, formations
 from ..per.host_controller import HostController
 from ..per.host_restart import _tree
-from ..per.host_snapshot import CLASSES, DERIVED, engine_digest, named_content, named_inputs
+from ..per.host_snapshot import CLASSES, DERIVED, engine_digest, named_content, named_inputs, rule_inputs
 from ..session import codec, graph
 from ..session.codec import ReplayError, keys, require
 
@@ -65,7 +65,7 @@ def bindings(battle):
 
 
 def _inputs(battle):
-    result = {"rules": battle.world.rules}
+    result = rule_inputs(battle.world.rules)
     for seat, ai in _scripts(battle).items():
         result.update(named_inputs(seat, ai))
     return result
