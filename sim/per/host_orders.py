@@ -124,6 +124,45 @@ class Orders:
             if self.bank.send(u, "drop"):
                 f.event("request-drop", actor=self.handle(u), amount=u.cargo)
 
+    def primary_orders(self):
+        """Keep each building's named departures together before any follow-up work."""
+        if not self.departing:
+            return tuple(o for o in self.bank.sent.values() if o is not None)
+        result = []
+        for order in self.bank.sent.values():
+            if order is not None:
+                result.append(order)
+                if order.verb == "unload":
+                    result.extend(self.departing.get(order.actor, {}).values())
+        return tuple(result)
+
+    def release_selected(self, f, carrier, ids):
+        """Append distinct occupants only to an existing named building release."""
+        sent = self.bank.sent
+        first = sent.get(carrier.id)
+        if carrier.id in sent and not (first and first.verb == "unload" and first.target):
+            self.bank.failures.append((f.op, "14", "carrier_already_reserved"))
+            return
+        extra = self.departing.setdefault(carrier.id, {})
+        added = []
+        for uid in ids:
+            if first is None:
+                if not self.bank.send(carrier, "unload", uid):
+                    self.bank.failures.append((f.op, "14", "carrier_already_reserved"))
+                    return
+                first = sent[carrier.id]
+            elif uid == first.target or uid in extra:
+                self.bank.failures.append((f.op, "14", "carrier_already_reserved"))
+                continue
+            else:
+                if not extra:
+                    f.approximate("order:multiple-passenger-exits")
+                extra[uid] = Order(carrier.id, "unload", uid)
+            added.append(uid)
+        if added:
+            self.after_release(f, carrier, added)
+            f.event("ungarrison", actor=self.handle(carrier), count=len(added))
+
     def after_release(self, f, carrier, ids):
         """Use only the active same-scan setting and the specific departing passengers.
 
@@ -294,6 +333,11 @@ class Orders:
                 ids = tuple(dict.fromkeys(ids))
                 carrier = self.own[actor]
                 passenger = 0 if len(ids) == carrier.capacity_used else ids[0]
+                if self.passenger_exits and (passenger or actor in self.departing):
+                    spec = self.bank.types[carrier.kind]
+                    if spec.footprint and not spec.transport:
+                        self.release_selected(f, carrier, ids)
+                        continue
                 if passenger and len(ids) > 1:
                     f.approximate("order:one-passenger-per-carrier")
                     self.bank.failures.append((op, str(action), "partial_unload_selection"))

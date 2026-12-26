@@ -68,6 +68,9 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.stance_updates = {}
         self.posture = "posture" in getattr(self.view, "modules", ())
         self.independent_rally = controller.independent_rally
+        self.passenger_exits = (isinstance(systems, dict) and
+                                (systems.get("construction") or {}).get("passenger_exits") is True)
+        self.departing = {}
         self.rally_updates = {}
         self.rally_targets = {}
         self._names = {}

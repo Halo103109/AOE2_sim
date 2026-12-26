@@ -73,6 +73,8 @@ class HostController:
             self.constants = GROUP_CONSTANTS | self.constants
         construction = (config.get("systems") or {}).get("construction") or {}
         self.independent_rally = construction.get("independent_rally") is True
+        if type(construction.get("passenger_exits", False)) is not bool:
+            raise ValueError("passenger_exits must be a boolean")
         config.setdefault("economy", {})["siege_reserve"] = False
         # Shared helper supplies worker allocation and legal site searches only.
         self.support = Governor(seat.grid.rows, self.rules, config, config["default"],
@@ -253,7 +255,7 @@ class HostController:
         self.retreat_orders = frozenset(service.retreat_orders)
         self.builder_orders = frozenset(service.builder_orders)
         self.site_orders = frozenset(service.approaches)
-        self.orders = (tuple(o for o in scan.frame.sent.values() if o is not None)
+        self.orders = (service.primary_orders()
                        + tuple(service.transfers) + tuple(service.hold_updates.values())
                        + tuple(service.rally_updates.values()) + tuple(service.stance_updates.values()))
         self._pending = service.journal.bind(self.orders)
