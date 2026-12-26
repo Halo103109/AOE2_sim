@@ -4,7 +4,7 @@
 
 - **只读，按需调用。** 不写文件，不产生日志。对局、会话和命令行入口都不导入它。
 - **不另写算术。** 它运行 `Rules.profile` 的同一段 Python 代码，只在每步之后记录。
-- **每次自检。** `check` 分别核对数值和来源，见[核对范围](#核对范围)。
+- **每次自检。** `check` 分别核对步骤数值、展示值和来源，见[核对范围](#核对范围)。
 - **属于裁判侧。** 接口不判断谁能看到结果。不要把对手的研究列表或溯源结果交给玩家控制器。
 
 规则格式见[文明与科技](profiles.md)。
@@ -26,6 +26,7 @@ python -E -S -B -m sim.provenance --rules sim/standard.json --civ maritime --tec
   56 turn 3  types.war_galley.attack: 7 -> 8  (add=1)  techs.bodkin_arrow.effects.0
 final galley: kind=war_galley speed=1.5444 attack=8
 values against Rules.profile: equal
+shown result against Rules.profile: equal
 sources against a new trace: equal
 ```
 
@@ -40,7 +41,7 @@ sources against a new trace: equal
 | `--changed-only` | 隐藏没有改变数值的步骤，保留被禁用的升级 |
 | `--json` | 输出 `sim.provenance.v1` |
 
-退出码 0 表示数值和来源都一致，1 表示有差异，2 表示输入无效。
+退出码 0 表示三项核对都一致，1 表示有差异，2 表示输入无效。
 
 用 `--field` 点名的字段一定有明确答复：
 
@@ -73,9 +74,10 @@ document = report(found, rules, targets=("knight",), fields=("hp",))
 | `trace(rules, civ, researched)` | 全部步骤 `steps`、逐项研究小结 `turns` 和最终结果 `result` |
 | `Trace.history(name, field)` | 一个名称的完整来历。替换前取旧型号的步骤，替换后取新型号的 |
 | `Trace.final(name)` | 现在的数值，`kind` 为实际型号 |
-| `replay(found, rules, result=None)` | 只核对数值。返回差异列表，空列表表示一致。`result` 默认取 `Rules.profile` |
+| `replay(found, rules, result=None)` | 只核对步骤数值。返回差异列表，空列表表示一致。`result` 默认取 `Rules.profile` |
+| `shown(found, rules, result=None)` | 只核对展示值，即 `found.result` |
 | `origins(found, rules)` | 只核对来源链 |
-| `check(found, rules, result=None)` | 两者都做。每条差异的 `part` 为 `values` 或 `sources` |
+| `check(found, rules, result=None)` | 三者都做。每条差异的 `part` 为 `values`、`shown` 或 `sources` |
 | `report(...)` | JSON 文档，含筛选后的步骤、小结、核对结果和未覆盖项 |
 
 ## 核对范围
@@ -83,9 +85,11 @@ document = report(found, rules, targets=("knight",), fields=("hp",))
 | 核对 | 做法 | 能发现 | 不能发现 |
 |---|---|---|---|
 | `replay` 数值 | 从基础规则起逐步重放，再与 `Rules.profile` 逐字段比较 | 漏掉有效步骤、前后值不衔接、最终值或替换关系有误。`6` 与 `6.0` 算不同 | 来源写错。互相独立的步骤调换后，数值仍然相同 |
-| `origins` 来源 | 用同一规则、文明和研究顺序重新生成轨迹，按位置逐字段比较全部 `steps`、`turns` 和 `result` | 序号不连续、调序、漏步、伪造的无效果步骤，以及错误的 `path`、`turn`、`operation`、`status`、`reason` 或小结 | 记录器或规则代码自身的错误，因为重新生成时用的是同一份代码 |
+| `shown` 展示值 | 把 `found.result` 与 `Rules.profile` 逐字段比较 | 展示的型号、数值、速率、补给或禁用项与实际不符 | 步骤本身有误 |
+| `origins` 来源 | 用同一规则、文明和研究顺序重新生成轨迹，按位置逐字段比较全部 `steps` 和 `turns` | 序号不连续、调序、漏步、伪造的无效果步骤，以及错误的 `path`、`turn`、`operation`、`status`、`reason` 或小结 | 记录器或规则代码自身的错误，因为重新生成时用的是同一份代码 |
 
-- 比较最终结果时，也核对每个单位和科技定义内部的 `name`。
+- `final` 和 `report` 展示的是 `found.result`。`Trace` 虽然不可变，内层字典仍可被调用方改写，所以要单独核对。先看 `check.equal`，再使用展示值。
+- `replay` 和 `shown` 比较最终结果时，也核对每个单位和科技定义内部的 `name`。
 - 步骤数或小结数不符时，只报告总数和第一处错位，后面的行都已移位。
 - 规则指纹不同或输入无效时，直接返回这一条差异。
 - `origins` 不是签名。它能查出记录与规则不符，不能证明记录由谁生成。
@@ -101,17 +105,27 @@ document = report(found, rules, targets=("knight",), fields=("hp",))
 | `operation` | 规则声明的运算。同一效果先乘后加。`round: half_up` 表示随后四舍五入为整数。`follows` 表示类别值随面板值同步 |
 | `before`、`after` | 改前和改后 |
 | `status`、`reason` | 见下表 |
+| `resolved` | 仅用于 `lines`。这一步之后，沿替换关系走到底的型号。为空表示此刻成环 |
 
 | 状态 | 原因 | 含义 |
 |---|---|---|
 | `changed` | | 数值已改变 |
+| | `direct_only` | 只有直接映射改变，实际型号不变 |
 | `unchanged` | `neutral` | 乘 1 且没有加数 |
 | | `zero_base` | 基础值为 0，乘法无效 |
-| | `rounded` | 变化被取整抹掉 |
-| | `cancelled` | 乘与加相互抵消 |
+| | `cancelled` | 按规则所写的十进制数计算，乘与加恰好抵消，如 25 × 2 − 25 |
+| | `rounded` | 有变化，但被取整或浮点精度抹掉 |
 | | `already` | 兵线已经指向该型号 |
 | | `no_class` | 面板变了，但成对攻防中没有对应类别，按类别计算的伤害不变 |
 | `blocked` | `disabled` | 本文明禁用升级后的型号，兵线不变 |
+
+`lines` 的 `before` 和 `after` 只是一个名称的**直接映射**，不是最终型号。例如先研究攻城冲车（`ram` 与 `battering_ram` 都指向 `siege_ram`），再研究 `capped_ram`，最后一行会是：
+
+```text
+lines.ram.line: siege_ram -> battering_ram  (to=battering_ram)  techs.capped_ram.upgrades  [direct link, ram resolves to siege_ram]
+```
+
+这不是降级。`battering_ram` 仍指向 `siege_ram`，所以没有新的 `panel` 步骤，最终型号还是 `siege_ram`。实际型号看 `panel` 的 `kind`、`resolved` 或 `Trace.final(name)["kind"]`。
 
 每项研究的顺序是：`changes`、`effects`、文明的 `on_research`、`rates`、`supplies`、`upgrades`。没有任何步骤的研究仍在 `turns` 中列出。
 
@@ -142,7 +156,7 @@ document = report(found, rules, targets=("knight",), fields=("hp",))
 ## 与原生后端的边界
 
 - `trace` 始终运行 Python，从不调用 Rust。它解释的是 Python 规则依据，无法说明原生内核的内部步骤。
-- `origins` 同样只用 Python。`replay` 和 `check` 默认调用 `Rules.profile`。放在 `use_native` 与 `use_research` 内时，比较的是 Python 步骤与原生最终值。内核回退时比较的仍是 Python，需用 `research.report()` 确认 `completed["profile"]` 已增加。
+- `origins` 同样只用 Python。`replay`、`shown` 和 `check` 默认调用 `Rules.profile`。放在 `use_native` 与 `use_research` 内时，比较的是 Python 步骤与原生最终值。内核回退时比较的仍是 Python，需用 `research.report()` 确认 `completed["profile"]` 已增加。
 - 逐拍对照和随机对照仍用[原有程序](native/research.md)。
 
 ## 未覆盖
@@ -174,4 +188,6 @@ python -E -S -B -m unittest sim.tests.test_provenance
 - **扩展夹具**：原生对照所用的公开夹具与随机规则，含成对攻防、触发效果、两级兵线、禁用、取整和补给。
 - **数值负例**：逐条删除或改写有效步骤，打乱顺序，换用其他规则，`int` 改成 `float`，以及让替身后端返回错误的数值或名称，都必须报告差异。
 - **来源负例**：用两个互相独立的步骤，逐一篡改来源字段和小结、调序、漏步或伪造无效果步骤。数值重放仍然通过，来源核对必须拒绝。
+- **展示值负例**：改写结果中的型号、生命、速率、补给或费用，报告必须标明不一致。
+- **兼容**：只覆写 `apply(self, types, tech)` 的 `Rules` 子类可正常运行。未启用溯源时，内部调用参数与原来相同。
 - **隔离**：读取不改变对局、分叉、事件或规则指纹。正常对局不传观察者，也不导入本模块。

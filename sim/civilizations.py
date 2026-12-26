@@ -203,14 +203,11 @@ def affected(effect, types, techs):
     return sorted(keys)
 
 
-def apply(effects, types, techs, watch=None, path=()):
-    for i, entry in enumerate(effects):
+def apply(effects, types, techs):
+    for entry in effects:
         for key in affected(entry, types, techs):
             source = types if key in types else techs
-            before = source[key]
-            source[key] = entry.changes(before)
-            if watch is not None:
-                watch((*path, i), entry, key, before, source[key])
+            source[key] = entry.changes(source[key])
 
 
 def resolve(lines, name):
@@ -283,6 +280,15 @@ def derive(rules, civ="", researched=(), watch=None):
     lines = dict(faction.replacements) if faction else {}
     triggers = dict(faction.on_research) if faction else {}
 
+    def amend(effects, *path):
+        if watch is None:
+            return apply(effects, types, techs)
+        for i, entry in enumerate(effects):
+            before = {**types, **techs}
+            apply((entry,), types, techs)
+            for k in affected(entry, types, techs):
+                watch((*path, i), entry, k, before[k], (types if k in types else techs)[k])
+
     def adjust(modifiers, *path):
         for k, n in modifiers:
             before = rates[k]
@@ -295,7 +301,7 @@ def derive(rules, civ="", researched=(), watch=None):
         if watch is not None:
             for pair in lines.items():
                 watch((*home, "replacements"), pair, pair[0], None, pair[1])
-        apply(faction.effects, types, techs, watch, (*home, "effects"))
+        amend(faction.effects, *home, "effects")
         adjust(faction.rates, *home)
         for k, amount in faction.starting_supplies:
             before = supplies[k]
@@ -312,10 +318,14 @@ def derive(rules, civ="", researched=(), watch=None):
         tech = techs[key]
         if watch is not None:
             watch(("techs", key), tech, key, None, None)
-        types = rules.apply(types, tech, watch)
-        apply(tech.effects, types, techs, watch, ("techs", key, "effects"))
+        before, types = types, rules.apply(types, tech)
+        if watch is not None:
+            for n, spec in types.items():
+                if spec is not before[n]:
+                    watch(("techs", key, "changes"), tech.changes, n, before[n], spec)
+        amend(tech.effects, "techs", key, "effects")
         if key in triggers:
-            apply(triggers[key], types, techs, watch, (*home, "on_research", key))
+            amend(triggers[key], *home, "on_research", key)
         adjust(tech.rates, "techs", key)
         for k, n in tech.supplies:
             before = supplies[k]

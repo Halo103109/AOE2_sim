@@ -16,7 +16,7 @@ from unittest import mock
 
 from sim import Grid, Order, Rules, Slot, World, provenance
 from sim.native import research_check
-from sim.provenance import BLOCKED, CHANGED, UNCHANGED, check, flat, origins, replay, report, trace
+from sim.provenance import BLOCKED, CHANGED, UNCHANGED, check, flat, origins, replay, report, shown, trace
 
 ROOT = Path(__file__).resolve().parents[2]
 STANDARD = ROOT / "sim" / "standard.json"
@@ -193,6 +193,35 @@ class ExplanationTest(unittest.TestCase):
         self.assertEqual([(s.turn, s.status, s.reason) for s in again],
                          [(0, CHANGED, ""), (1, UNCHANGED, "already")])
 
+    def test_a_direct_link_is_not_mistaken_for_a_downgrade(self):
+        raw = research_check.rules().export()
+        raw["types"]["siege_ram"] = dict(raw["types"]["battering_ram"], hp=300)
+        raw["techs"]["siege_rams"] = dict(
+            producer="workshop", age=4, seconds=2, cost=[500, 0, 0, 0],
+            conversions=[["ram", "siege_ram"], ["battering_ram", "siege_ram"]])
+        rules = Rules.from_dict(raw)
+        found = trace(rules, "", ("siege_rams", "capped_ram"))
+        last = found.history("ram")[-1]
+        self.assertEqual((last.table, last.before, last.after, last.status, last.reason, last.resolved),
+                         ("lines", "siege_ram", "battering_ram", CHANGED, "direct_only", "siege_ram"))
+        self.assertEqual([s.after for s in found.history("ram", "kind")], ["siege_ram"])
+        self.assertEqual(found.final("ram")["kind"], "siege_ram")
+        self.assertIn("[direct link, ram resolves to siege_ram]", provenance.text(report(found, rules, ("ram",))))
+        self.assertEqual(check(found, rules), [])
+        ordered = trace(rules, "", ("capped_ram", "siege_rams")).history("ram", "line")
+        self.assertEqual([(s.after, s.resolved, s.reason) for s in ordered],
+                         [("battering_ram", "battering_ram", ""), ("siege_ram", "siege_ram", "")])
+
+    def test_exact_cancellation_and_rounding_have_different_reasons(self):
+        for name, multiply, add, reason in (("exact", 2, -25, "cancelled"), ("decimal", 1.1, -2.5, "cancelled"),
+                                            ("down", 1.01, 0, "rounded"), ("up", .99, 0, "rounded"),
+                                            ("nearly", 2, -24.9, "rounded")):
+            with self.subTest(name=name):
+                rules = custom(techs={"loom": {"effects": [
+                    {"targets": ["villager"], "multiply": {"hp": multiply}, "add": {"hp": add}}]}})
+                step, = trace(rules, "", ("loom",)).history("villager", "hp")
+                self.assertEqual((step.before, step.after, step.status, step.reason), (25, 25, UNCHANGED, reason))
+
     def test_steps_without_effect_are_listed_with_a_reason(self):
         sight = Rules.load(STANDARD).types["villager"].sight
         rules = custom(
@@ -242,6 +271,8 @@ class ExplanationTest(unittest.TestCase):
         self.assertEqual(check(found, rules), [])
         with self.assertRaisesRegex(ValueError, "cyclic"):
             trace(rules, "", ("one", "two"))
+        self.assertEqual([s.resolved for s in found.steps if s.table == "lines"], ["cavalier", None, "scout"])
+        self.assertIn("resolves to nothing yet: cycle", provenance.text(report(found, rules)))
 
 
 class DifferenceTest(unittest.TestCase):
@@ -276,8 +307,9 @@ class DifferenceTest(unittest.TestCase):
         types = {**types, "knight": replace(types["knight"], hp=types["knight"].hp + 1)}
         kernel = SimpleNamespace(profile=lambda *args: (types, *rest))
         with mock.patch("sim.rules.research_kernel", lambda: kernel):
-            self.assertEqual(check(self.found, self.rules), [
-                dict(part="values", where="types.knight.hp", steps=types["knight"].hp - 1, expected=types["knight"].hp)])
+            row = dict(where="types.knight.hp", steps=types["knight"].hp - 1, expected=types["knight"].hp)
+            self.assertEqual(check(self.found, self.rules),
+                             [dict(part=part, **row) for part in ("values", "shown")])
             # The trace itself never asks the kernel.
             self.assertEqual(trace(self.rules, "triggered", self.found.researched), self.found)
 
@@ -302,7 +334,8 @@ class OriginTest(unittest.TestCase):
         if where is not None:
             self.assertEqual([row["where"] for row in found], where)
         state = report(wrong, self.rules)["check"]
-        self.assertEqual((state["equal"], state["values"], state["sources"]), (False, True, False))
+        self.assertEqual([state[k] for k in ("equal", "values", "shown", "sources")],
+                         [False, True, True, False])
         json.dumps(state, allow_nan=False)
 
     def test_swapped_steps_are_refused_even_when_renumbered(self):
@@ -366,12 +399,91 @@ class OriginTest(unittest.TestCase):
             with self.subTest(where=where):
                 row = dict(where=where, steps=where.split(".")[1], expected=result[0]["knight"].name
                            if where.startswith("types") else "scale")
-                self.assertEqual(replay(self.found, self.rules, result), [dict(part="values", **row)])
-                self.assertEqual(check(self.found, self.rules, result), [dict(part="values", **row)])
-                self.refused([where], result=result)
+                both = [dict(part=part, **row) for part in ("values", "shown")]
+                self.assertEqual(check(self.found, self.rules, result), both)
                 kernel = SimpleNamespace(profile=lambda *args, result=result: result)
                 with mock.patch("sim.rules.research_kernel", lambda: kernel):
-                    self.assertEqual(check(self.found, self.rules), [dict(part="values", **row)])
+                    self.assertEqual(check(self.found, self.rules), both)
+                swapped = dict(part="shown", where=where, steps=row["expected"], expected=row["steps"])
+                self.assertEqual(check(replace(self.found, result=result), self.rules), [swapped])
+
+
+class ShownTest(unittest.TestCase):
+    """The stored result is what gets displayed. Its dictionaries can still be written to."""
+    def test_a_changed_result_is_never_reported_as_equal(self):
+        rules = research_check.rules()
+
+        def alias(result):
+            result[4]["archer"] = "crossbowman"
+
+        def hp(result):
+            result[0]["arbalest"] = replace(result[0]["arbalest"], hp=1)
+
+        def rate(result):
+            result[2]["wood"] *= 2
+
+        def supply(result):
+            result[3]["farm"] = "food", 1
+
+        def price(result):
+            result[1]["loom"] = replace(result[1]["loom"], cost=(0, 0, 1, 0))
+
+        def missing(result):
+            del result[0]["knight"]
+
+        for change, target, field, where in (
+                (alias, "archer", "kind", "aliases"), (hp, "archer", "hp", "types.arbalest.hp"),
+                (rate, "wood", "rate", "rates.wood.rate"), (supply, "farm", "amount", "supplies.farm.amount"),
+                (price, "loom", "cost", "techs.loom.cost.gold"), (missing, "archer", "hp", "definitions")):
+            with self.subTest(change=change.__name__):
+                found = trace(rules, "", ("double_bit_axe", "crossbows", "arbalests"))
+                self.assertEqual(check(found, rules), [])
+                before = found.final(target)
+                change(found.result)
+                self.assertEqual((replay(found, rules), origins(found, rules)), ([], []))
+                self.assertEqual([(row["part"], row["where"]) for row in check(found, rules)],
+                                 [("shown", where)])
+                document = report(found, rules, (target,), (field,))
+                if change is not missing:
+                    self.assertNotEqual(found.final(target), before)
+                self.assertEqual({k: v for k, v in document["check"].items() if k != "differences"},
+                                 dict(equal=False, values=True, shown=False, sources=True))
+                self.assertIn("shown result against Rules.profile: DIFFERENT", provenance.text(document))
+                self.assertEqual(shown(trace(rules, "", found.researched), rules), [])
+
+    def test_disabled_items_are_displayed_and_compared(self):
+        rules = Rules.load(STANDARD)
+        found = trace(rules, "maritime")
+        wrong = replace(found, result=(*found.result[:5], frozenset()))
+        self.assertEqual([(row["part"], row["where"]) for row in check(wrong, rules)], [("shown", "disabled")])
+
+
+class CompatibilityTest(unittest.TestCase):
+    def test_a_subclass_with_the_original_apply_signature_still_works(self):
+        class Plain(Rules):
+            def apply(self, types, tech):
+                calls.append(tech.name)
+                return super().apply(types, tech)
+
+        for source, civ in ((None, ""), (STANDARD, ""), (STANDARD, "cavalry")):
+            with self.subTest(source=source, civ=civ):
+                calls = []
+                rules, normal = Plain.load(source), Rules.load(source)
+                techs = "forging", "scale"
+                self.assertEqual(rules.profile(civ, techs), normal.profile(civ, techs))
+                self.assertEqual(calls[-2:], ["forging", "scale"])
+                found = trace(rules, civ, ("forging", "scale"))
+                self.assertEqual(found, trace(normal, civ, ("forging", "scale")))
+                self.assertEqual(check(found, rules), [])
+
+    def test_calls_without_a_trace_keep_their_original_arguments(self):
+        from sim import civilizations
+        rules = Rules.load(STANDARD)
+        with mock.patch.object(Rules, "apply", autospec=True, side_effect=Rules.apply) as flat_step, \
+                mock.patch.object(civilizations, "apply", side_effect=civilizations.apply) as effects:
+            rules.profile("cavalry", ("forging", "bloodlines"))
+        self.assertEqual([(len(c.args), c.kwargs) for c in flat_step.call_args_list], [(3, {})] * 2)
+        self.assertEqual([(len(c.args), c.kwargs) for c in effects.call_args_list], [(3, {})] * 3)
 
 
 class IsolationTest(unittest.TestCase):
@@ -425,7 +537,7 @@ class CommandTest(unittest.TestCase):
                          [("types", 100, 120), ("panel", 120, 140)])
         self.assertEqual(document["final"], {"knight": {"kind": "cavalier", "hp": 140}})
         self.assertEqual(document["check"],
-                         {"equal": True, "values": True, "sources": True, "differences": []})
+                         {"equal": True, "values": True, "shown": True, "sources": True, "differences": []})
         self.assertIn("sim/auras.py", [row["where"] for row in document["excluded"]])
         for target in ("masonry", "wood", "farm", "bloodlines"):
             code, out, _ = self.call(*base, "--target", target, "--json")

@@ -385,7 +385,11 @@ class Rules:
             tech = self.techs[key]
             if watch is not None:
                 watch(("techs", key), tech, key, None, None)
-            types = self.apply(types, tech, watch)
+            before, types = types, self.apply(types, tech)
+            if watch is not None:
+                for n, spec in types.items():
+                    if spec is not before[n]:
+                        watch(("techs", key, "changes"), tech.changes, n, before[n], spec)
             for a, b in tech.upgrades:
                 before = lines
                 lines = {n: b if target == a else target for n, target in lines.items()}
@@ -396,7 +400,7 @@ class Rules:
                             watch(("techs", key, "upgrades"), (a, b), n, before.get(n), target)
         return types, dict(self.techs), dict(self.rates), dict(self.supplies), lines, frozenset()
 
-    def apply(self, types, tech, watch=None):
+    def apply(self, types, tech):
         """Return side-local definitions. Only flat modifiers are in the reference profile."""
         out = types.copy()
         for name, spec in types.items():
@@ -411,8 +415,6 @@ class Rules:
                     gains = {3: delta.get("shield", 0), 4: delta.get("armor", 0)}
                     changes["armors"] = tuple((k, v + gains.get(k, 0)) for k, v in spec.armors)
                 out[name] = replace(spec, **changes)
-                if watch is not None:
-                    watch(("techs", tech.name, "changes"), tech.changes, name, spec, out[name])
         return out
 
     def __deepcopy__(self, memo):

@@ -6,15 +6,17 @@
 For the referee and for offline work only. ``trace`` runs the same Python code as
 ``Rules.profile`` with an observer attached. This module records and compares, it never
 computes a modifier itself. It writes no files and the simulation never imports it.
-``check`` asks two separate questions: ``replay`` compares the values that the steps lead to
-with ``Rules.profile``, which may be native. ``origins`` compares every recorded source with
-a new trace of the same input.
+``check`` asks three separate questions. ``replay`` compares the values that the steps lead
+to with ``Rules.profile``, which may be native. ``shown`` compares the stored result, which is
+what gets displayed, with the same profile. ``origins`` compares every recorded source with a
+new trace of the same input.
 See ``provenance.md`` for the fields and for what a rule profile leaves out.
 """
 from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass, fields
+from fractions import Fraction
 from functools import cache
 from itertools import zip_longest
 import json
@@ -42,9 +44,11 @@ EXCLUDED = (
 class Step:
     """One field of one definition, before and after one rule.
 
-    ``table`` is types, techs, rates, supplies, lines or panel. A ``lines`` step is the raw
-    replacement or upgrade. ``panel`` steps show what it means for everything that is
-    ordered under the name ``target``: another ``kind``, and the fields that differ.
+    ``table`` is types, techs, rates, supplies, lines or panel. A ``lines`` step is only the
+    direct link of one name, so its ``after`` may be a rank that is itself replaced.
+    ``resolved`` follows the links to their end as they stand after this step. ``panel``
+    steps show what that means for everything that is ordered under the name ``target``:
+    another ``kind``, and the fields that differ.
     """
     order: int
     turn: int           # 0 for the civilization, then the position in the research order
@@ -57,6 +61,7 @@ class Step:
     after: object
     status: str
     reason: str = ""
+    resolved: str | None = None     # lines only. None there means a cycle at this moment
 
     def row(self):
         return {f.name: getattr(self, f.name) for f in fields(self)} | {
@@ -86,7 +91,7 @@ class Trace:
     researched: tuple[str, ...]
     turns: tuple[Turn, ...]
     steps: tuple[Step, ...]
-    result: tuple               # as returned by ``Rules.profile``
+    result: tuple               # as returned by ``Rules.profile``, still made of plain dicts
 
     def history(self, name, field=""):
         """Steps behind the present definition of ``name``, following its unit line.
@@ -169,13 +174,15 @@ def _same(a, b):
 
 
 def _why(before, operation):
-    """Reason for a declared modifier that left the value alone."""
+    """Reason for a declared modifier that left the value alone. Only a label, never a value."""
     rule = dict(operation)
     if rule.get("multiply", 1) == 1 and not rule.get("add"):
         return "neutral"
     if not before and not rule.get("add"):
         return "zero_base"
-    return "rounded" if "round" in rule else "cancelled"
+    # Exact decimals as written in the rules, so 25 * 2 - 25 is not taken for rounding.
+    value, factor, plus = (Fraction(str(n)) for n in (before, rule.get("multiply", 1), rule.get("add", 0)))
+    return "cancelled" if value * factor + plus == value else "rounded"
 
 
 def _follow(rules, civ):
@@ -189,13 +196,14 @@ class _Recorder:
         self.types, self.lines, self.kinds = dict(rules.types), {}, {}
         self.follow = _follow(rules, civ)
 
-    def add(self, path, table, target, field, operation, before, after, status="", reason=""):
+    def add(self, path, table, target, field, operation, before, after, status="", reason="",
+            resolved=None):
         if not status:
             status = UNCHANGED if _same(before, after) else CHANGED
             if status == UNCHANGED:
                 reason = _why(before, operation)
         self.steps.append(Step(len(self.steps) + 1, self.turn, path, table, target, field,
-                               operation, before, after, status, reason))
+                               operation, before, after, status, reason, resolved))
 
     def __call__(self, path, rule, target, before, after):
         section = path[2] if len(path) > 2 else ""
@@ -228,23 +236,29 @@ class _Recorder:
             else:       # the panel moves, but paired damage never reads it
                 self.add(path, table, target, name, operation, None, None, UNCHANGED, "no_class")
 
+    def end(self, name):
+        """Where the links lead now, or None in a cycle that a later step may still open."""
+        try:
+            return self.follow(self.lines, name) if name in self.lines else name
+        except ValueError:
+            return None
+
     def line(self, path, rule, target, before, after):
         _, wanted = rule
         blocked = after != wanted
         same = before == after
+        if not same:
+            self.lines[target] = after
+        end = self.end(target)
+        moved = end != self.kinds.get(target, target)
         self.add(path, "lines", target, "line", (("to", wanted),), before, after,
                  BLOCKED if blocked else UNCHANGED if same else CHANGED,
-                 "disabled" if blocked else "already" if same else "")
+                 "disabled" if blocked else "already" if same else "" if moved else "direct_only", end)
         if same:
             return
-        self.lines[target] = after
         for name in self.lines:
-            old = self.kinds.get(name, name)
-            try:
-                new = self.follow(self.lines, name)
-            except ValueError:      # a cycle that a later step may still open
-                continue
-            if new == old:
+            old, new = self.kinds.get(name, name), self.end(name)
+            if new is None or new == old:
                 continue
             self.kinds[name] = new
             operation = (("from", old), ("to", new))
@@ -382,8 +396,8 @@ def origins(found, rules):
     """Sources only: compare every field of ``found`` with a new trace of the same input.
 
     This refuses another order, a gap, a wrong path, turn, operation, status or reason, and
-    steps or turns that are missing or invented. The new trace comes from the same Python
-    code, so an error in the recorder or in the rules themselves stays invisible here.
+    steps or turns that are missing or invented. ``found.result`` is left to ``shown``. The new
+    trace comes from the same Python code, so an error in the recorder or in the rules themselves stays invisible here.
     """
     out = _Differences("sources")
     out.expect("rules", (found.label, found.fingerprint), (rules.label, rules.fingerprint))
@@ -406,18 +420,32 @@ def origins(found, rules):
                     out.expect(f"{label} #{i} {f.name}", getattr(a, f.name), getattr(b, f.name))
             if len(stated) != len(actual):
                 break       # everything behind a missing or extra row is shifted
-    out.tables(_tables(*found.result[:4]), _tables(*fresh.result[:4]))
-    out.expect("aliases", sorted(found.result[4].items()), sorted(fresh.result[4].items()))
-    out.expect("disabled", sorted(found.result[5]), sorted(fresh.result[5]))
+    return list(out)
+
+
+def shown(found, rules, result=None):
+    """Displayed values only: compare ``found.result`` with ``result``.
+
+    ``final`` and ``report`` read ``found.result``. A ``Trace`` is frozen, but the dictionaries
+    in it are not, so correct steps alone do not vouch for what is displayed.
+    """
+    if result is None:
+        result = rules.profile(found.civ, found.researched)
+    out = _Differences("shown")
+    out.tables(_tables(*found.result[:4]), _tables(*result[:4]))
+    out.expect("aliases", sorted(found.result[4].items()), sorted(result[4].items()))
+    out.expect("disabled", sorted(found.result[5]), sorted(result[5]))
     return list(out)
 
 
 def check(found, rules, result=None):
-    """Both ``origins`` and ``replay``. [] means that sources and values are right."""
+    """``origins``, ``replay`` and ``shown`` together. [] means that all three agree."""
     wrong = origins(found, rules)
     if any(row["where"] in ("rules", "input") for row in wrong):
         return wrong        # there is no profile to compare with
-    return wrong + replay(found, rules, result)
+    if result is None:
+        result = rules.profile(found.civ, found.researched)
+    return wrong + replay(found, rules, result) + shown(found, rules, result)
 
 
 def report(found, rules, targets=(), fields=(), *, changed_only=False):
@@ -448,8 +476,8 @@ def report(found, rules, targets=(), fields=(), *, changed_only=False):
         absent={name: [f for f in fields if not any(_selects(f, k) for k in row)]
                 for name, row in final.items()},
         disabled=sorted(found.result[5]),
-        check=dict(equal=not differences, values="values" not in parts, sources="sources" not in parts,
-                   differences=differences),
+        check=dict(equal=not differences, differences=differences,
+                   **{part: part not in parts for part in ("values", "shown", "sources")}),
         excluded=[dict(where=where, what=what) for where, what in EXCLUDED])
 
 
@@ -464,7 +492,10 @@ def text(document):
             lines.append(f"  turn {turn['turn']} {turn['tech']}: {'; '.join(notes)}")
     for s in document["steps"]:
         rule = " ".join(f"{k}={v}" for k, v in s["operation"].items())
-        state = "" if s["status"] == CHANGED else f"  [{s['status']}: {s['reason']}]"
+        notes = [] if s["status"] == CHANGED else [f"{s['status']}: {s['reason']}"]
+        if s["table"] == "lines":
+            notes.append(f"direct link, {s['target']} resolves to {s['resolved'] or 'nothing yet: cycle'}")
+        state = f"  [{'; '.join(notes)}]" if notes else ""
         lines.append(f"{s['order']:4} turn {s['turn']}  {s['table']}.{s['target']}.{s['field']}: "
                      f"{s['before']} -> {s['after']}  ({rule})  {'.'.join(map(str, s['path']))}{state}")
     for name, values in document["final"].items():
@@ -476,6 +507,8 @@ def text(document):
         note = "" if document["fields"] else " (without zero and empty fields)"
         lines.append(f"final {name}{note}: {' '.join(shown)}")
     lines.append("values against Rules.profile: " + ("equal" if document["check"]["values"] else "DIFFERENT"))
+    lines.append("shown result against Rules.profile: "
+                 + ("equal" if document["check"]["shown"] else "DIFFERENT"))
     lines.append("sources against a new trace: " + ("equal" if document["check"]["sources"] else "DIFFERENT"))
     lines += [f"  {d['part']} {d['where']}: steps {d['steps']!r}, expected {d['expected']!r}"
               for d in document["check"]["differences"]]
