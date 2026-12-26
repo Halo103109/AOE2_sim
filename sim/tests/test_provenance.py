@@ -16,7 +16,7 @@ from unittest import mock
 
 from sim import Grid, Order, Rules, Slot, World, provenance
 from sim.native import research_check
-from sim.provenance import BLOCKED, CHANGED, UNCHANGED, check, flat, report, trace
+from sim.provenance import BLOCKED, CHANGED, UNCHANGED, check, flat, origins, replay, report, trace
 
 ROOT = Path(__file__).resolve().parents[2]
 STANDARD = ROOT / "sim" / "standard.json"
@@ -257,18 +257,19 @@ class DifferenceTest(unittest.TestCase):
             if step.status != CHANGED:
                 continue
             with self.subTest(step=step):
-                self.assertTrue(check(replace(self.found, steps=steps[:i] + steps[i + 1:]), self.rules))
+                self.assertTrue(replay(replace(self.found, steps=steps[:i] + steps[i + 1:]), self.rules))
                 wrong = replace(step, after=step.after + 1 if type(step.after) in (int, float) else "?")
-                self.assertTrue(check(replace(self.found, steps=(*steps[:i], wrong, *steps[i + 1:])),
-                                      self.rules))
+                self.assertTrue(replay(replace(self.found, steps=(*steps[:i], wrong, *steps[i + 1:])),
+                                       self.rules))
 
     def test_wrong_order_rules_or_number_type_are_reported(self):
         steps = self.found.steps
-        self.assertTrue(check(replace(self.found, steps=steps[::-1]), self.rules))
-        self.assertTrue(check(self.found, Rules.load(STANDARD), self.found.result))
+        self.assertTrue(replay(replace(self.found, steps=steps[::-1]), self.rules))
+        for ask in (check, replay, origins):
+            self.assertEqual([row["where"] for row in ask(self.found, Rules.load(STANDARD))], ["rules"])
         i = next(i for i, s in enumerate(steps) if s.field == "hp" and s.status == CHANGED)
         wrong = replace(steps[i], after=float(steps[i].after))
-        self.assertTrue(check(replace(self.found, steps=(*steps[:i], wrong, *steps[i + 1:])), self.rules))
+        self.assertTrue(replay(replace(self.found, steps=(*steps[:i], wrong, *steps[i + 1:])), self.rules))
 
     def test_a_backend_that_disagrees_is_named(self):
         types, *rest = self.found.result
@@ -276,9 +277,101 @@ class DifferenceTest(unittest.TestCase):
         kernel = SimpleNamespace(profile=lambda *args: (types, *rest))
         with mock.patch("sim.rules.research_kernel", lambda: kernel):
             self.assertEqual(check(self.found, self.rules), [
-                dict(where="types.knight.hp", steps=types["knight"].hp - 1, expected=types["knight"].hp)])
+                dict(part="values", where="types.knight.hp", steps=types["knight"].hp - 1, expected=types["knight"].hp)])
             # The trace itself never asks the kernel.
             self.assertEqual(trace(self.rules, "triggered", self.found.researched), self.found)
+
+
+class OriginTest(unittest.TestCase):
+    """Two independent steps: any order gives the same values, so only the sources can tell."""
+    def setUp(self):
+        self.rules = Rules.load(STANDARD)
+        self.found = trace(self.rules, "", ("double_bit_axe", "gold_mining"))
+        self.assertEqual([(s.order, s.turn, s.path, s.target) for s in self.found.steps],
+                         [(1, 1, ("techs", "double_bit_axe", "rates"), "wood"),
+                          (2, 2, ("techs", "gold_mining", "rates"), "gold")])
+        self.assertEqual(check(self.found, self.rules), [])
+
+    def refused(self, where=None, **changes):
+        """The values still replay, and exactly the sources are wrong."""
+        wrong = replace(self.found, **changes)
+        self.assertEqual(replay(wrong, self.rules), [])
+        found = check(wrong, self.rules)
+        self.assertEqual({row["part"] for row in found}, {"sources"})
+        self.assertEqual(found, origins(wrong, self.rules))
+        if where is not None:
+            self.assertEqual([row["where"] for row in found], where)
+        state = report(wrong, self.rules)["check"]
+        self.assertEqual((state["equal"], state["values"], state["sources"]), (False, True, False))
+        json.dumps(state, allow_nan=False)
+
+    def test_swapped_steps_are_refused_even_when_renumbered(self):
+        a, b = self.found.steps
+        self.refused(steps=(b, a))
+        self.refused(steps=(replace(b, order=1), replace(a, order=2)))
+        self.refused(steps=(replace(b, order=1, turn=1), replace(a, order=2, turn=2)))
+
+    def test_every_altered_source_field_is_named(self):
+        a, b = self.found.steps
+        for field, values in dict(
+                order=(0, 1, 3, 2.0), turn=(0, 1, 3), status=(UNCHANGED, BLOCKED), reason=("neutral",),
+                path=(a.path, ("techs", "gold_mining", "effects", 0), ("civilizations", "x", "rates")),
+                operation=((), (("multiply", 9),), (("add", 1.15),))).items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.refused([f"step #2 {field}"], steps=(a, replace(b, **{field: value})))
+
+    def test_missing_altered_and_invented_turns_are_refused(self):
+        a, b = self.found.turns
+        self.refused(["turns", "turn #1 turn", "turn #1 tech"], turns=(b,))
+        self.refused(["turns", "turn #2"], turns=(a,))
+        self.refused(["turns", "turn #3"], turns=(a, b, replace(b, turn=3)))
+        self.refused(turns=(b, a))
+        for field, value in dict(turn=7, tech="loom", repeated=True, changed=0, unmatched=("x",),
+                                 premature=("x",), absent=("x",)).items():
+            self.refused([f"turn #2 {field}"], turns=(a, replace(b, **{field: value})))
+
+    def test_steps_that_change_nothing_cannot_be_invented_or_dropped(self):
+        a, b = self.found.steps
+        idle = replace(b, order=3, before=b.after, operation=(("multiply", 1),), status=UNCHANGED,
+                       reason="neutral")
+        self.refused(["steps", "step #3"], steps=(a, b, idle))
+        rules = custom(techs={"loom": {"effects": [
+            {"targets": ["villager"], "multiply": {"speed": 1}, "add": {"hp": 5}}]}})
+        found = trace(rules, "", ("loom",))
+        kept = tuple(s for s in found.steps if s.status == CHANGED)
+        self.assertLess(len(kept), len(found.steps))
+        for steps in (kept, tuple(replace(s, order=i) for i, s in enumerate(kept, 1))):
+            wrong = replace(found, steps=steps)
+            self.assertEqual(replay(wrong, rules), [])
+            self.assertEqual({row["part"] for row in check(wrong, rules)}, {"sources"})
+
+    def test_a_dropped_effective_step_breaks_both_parts(self):
+        wrong = replace(self.found, steps=self.found.steps[:1])
+        self.assertEqual({row["part"] for row in check(wrong, self.rules)}, {"sources", "values"})
+
+    def test_the_input_and_label_belong_to_the_source(self):
+        self.refused(["rules"], label="another label")
+        self.assertTrue(check(replace(self.found, researched=("gold_mining", "double_bit_axe")), self.rules))
+        for changes in (dict(civ="nobody"), dict(researched=("nothing",)), dict(researched=("loom",) * 2)):
+            self.assertEqual([row["where"] for row in check(replace(self.found, **changes), self.rules)],
+                             ["input"])
+
+    def test_names_inside_definitions_are_compared(self):
+        types, techs, *rest = self.found.result
+        for result, where in (
+                (({**types, "knight": replace(types["knight"], name="archer")}, techs, *rest),
+                 "types.knight.name"),
+                ((types, {**techs, "loom": replace(techs["loom"], name="scale")}, *rest), "techs.loom.name")):
+            with self.subTest(where=where):
+                row = dict(where=where, steps=where.split(".")[1], expected=result[0]["knight"].name
+                           if where.startswith("types") else "scale")
+                self.assertEqual(replay(self.found, self.rules, result), [dict(part="values", **row)])
+                self.assertEqual(check(self.found, self.rules, result), [dict(part="values", **row)])
+                self.refused([where], result=result)
+                kernel = SimpleNamespace(profile=lambda *args, result=result: result)
+                with mock.patch("sim.rules.research_kernel", lambda: kernel):
+                    self.assertEqual(check(self.found, self.rules), [dict(part="values", **row)])
 
 
 class IsolationTest(unittest.TestCase):
@@ -331,7 +424,8 @@ class CommandTest(unittest.TestCase):
         self.assertEqual([(s["table"], s["before"], s["after"]) for s in document["steps"]],
                          [("types", 100, 120), ("panel", 120, 140)])
         self.assertEqual(document["final"], {"knight": {"kind": "cavalier", "hp": 140}})
-        self.assertEqual(document["check"], {"equal": True, "differences": []})
+        self.assertEqual(document["check"],
+                         {"equal": True, "values": True, "sources": True, "differences": []})
         self.assertIn("sim/auras.py", [row["where"] for row in document["excluded"]])
         for target in ("masonry", "wood", "farm", "bloodlines"):
             code, out, _ = self.call(*base, "--target", target, "--json")
@@ -347,10 +441,34 @@ class CommandTest(unittest.TestCase):
             code, out, err = self.call(*args)
             self.assertEqual((code, out), (2, ""))
             self.assertTrue(err)
-        with mock.patch.object(provenance, "check", lambda *a: [dict(where="x", steps=1, expected=2)]):
+        with mock.patch.object(provenance, "check", lambda *a: [
+                dict(part="values", where="x", steps=1, expected=2)]):
             code, out, _ = self.call()
         self.assertEqual(code, 1)
         self.assertIn("DIFFERENT", out)
+
+    def test_a_requested_zero_an_absent_field_and_a_typing_error_all_look_different(self):
+        base = ("--rules", str(STANDARD), "--target", "knight")
+        fields = ("--field", "cost.wood", "--field", "requires", "--field", "attacks.4", "--field", "rate")
+        code, out, _ = self.call(*base, *fields)
+        self.assertEqual(code, 0)
+        self.assertIn("final knight: kind=knight cost.wood=0 requires=() attacks.4=(absent) rate=(absent)\n",
+                      out)
+        document = json.loads(self.call(*base, *fields, "--json")[1])
+        self.assertEqual(document["final"], {"knight": {"kind": "knight", "cost.wood": 0, "requires": []}})
+        self.assertEqual(document["absent"], {"knight": ["attacks.4", "rate"]})
+        self.assertIn("without zero and empty fields", self.call(*base)[1])
+        found = trace(Rules.load(STANDARD))
+        for field in ("cost.wod", "cots", "cost.", "attacks.x", "hp.1", "name", ""):
+            with self.subTest(field=field):
+                for extra in ((), ("--json",)):
+                    code, out, err = self.call(*base, "--field", field, *extra)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("unknown field", err)
+                self.assertEqual(self.call("--field", field)[0], 2)
+                if field:
+                    with self.assertRaisesRegex(ValueError, "unknown field"):
+                        found.history("knight", field)
 
     def test_a_report_can_hide_steps_without_effect(self):
         rules = custom(techs={"loom": {"effects": [{"targets": ["villager"], "add": {"hp": 5},

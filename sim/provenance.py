@@ -6,7 +6,9 @@
 For the referee and for offline work only. ``trace`` runs the same Python code as
 ``Rules.profile`` with an observer attached. This module records and compares, it never
 computes a modifier itself. It writes no files and the simulation never imports it.
-``check`` replays the recorded steps against ``Rules.profile``, which may be native.
+``check`` asks two separate questions: ``replay`` compares the values that the steps lead to
+with ``Rules.profile``, which may be native. ``origins`` compares every recorded source with
+a new trace of the same input.
 See ``provenance.md`` for the fields and for what a rule profile leaves out.
 """
 from __future__ import annotations
@@ -14,11 +16,12 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, fields
 from functools import cache
+from itertools import zip_longest
 import json
 import sys
 
 from .civilizations import INTEGRAL, Effect, resolve
-from .rules import RESOURCES, Rules
+from .rules import RESOURCES, Rules, Spec, Tech
 
 SCHEMA = "sim.provenance.v1"
 CHANGED, UNCHANGED, BLOCKED = "changed", "unchanged", "blocked"
@@ -91,6 +94,8 @@ class Trace:
         For a unit these are its own steps until it is replaced, then those of its
         successor. ``field`` selects one field, or ``cost``, ``attacks``, ``armors`` whole.
         """
+        if field:
+            _known(field)
         types, techs, rates, supplies, _, _ = self.result
         if not any(name in table for table in (types, techs, rates, supplies)):
             raise ValueError(f"unknown target {name!r}")
@@ -100,7 +105,7 @@ class Trace:
                 continue
             if step.table == "panel" and step.field == "kind":
                 kind = step.after
-            if not field or step.field == field or step.field.startswith(field + "."):
+            if not field or _selects(field, step.field):
                 out.append(step)
         return tuple(out)
 
@@ -141,6 +146,22 @@ def flat(item):
         elif name != "name":
             out[name] = value
     return out
+
+
+def _known(field):
+    """Refuse a field name that no unit, technology, resource or supply can have."""
+    head, _, key = field.partition(".")
+    valid = (head in ("kind", "line", "rate", "amount", *_names(Spec), *_names(Tech))
+             and head != "name")
+    if key or field.endswith("."):
+        valid = (key in RESOURCES if head == "cost" else
+                 head in ("attacks", "armors") and key.isascii() and key.isdecimal())
+    if not valid:
+        raise ValueError(f"unknown field {field!r}")
+
+
+def _selects(wanted, field):
+    return field == wanted or field.startswith(wanted + ".")
 
 
 def _same(a, b):
@@ -276,32 +297,46 @@ def trace(rules, civ="", researched=()):
 
 
 def _tables(types, techs, rates, supplies):
-    return ({("types", k): flat(v) for k, v in types.items()}
-            | {("techs", k): flat(v) for k, v in techs.items()}
+    """Every comparable value. Unlike ``flat`` this includes the name inside a definition."""
+    return ({("types", k): {"name": v.name, **flat(v)} for k, v in types.items()}
+            | {("techs", k): {"name": v.name, **flat(v)} for k, v in techs.items()}
             | {("rates", k): {"rate": v} for k, v in rates.items()}
             | {("supplies", k): {"resource": kind, "amount": n} for k, (kind, n) in supplies.items()})
 
 
-def check(found, rules, result=None):
-    """Replay the steps on the base rules and compare with ``result``. [] means equal.
+class _Differences(list):
+    def __init__(self, part):
+        super().__init__()
+        self.part = part
+
+    def expect(self, where, stated, actual):
+        if not _same(stated, actual):
+            self.append(dict(part=self.part, where=where, steps=stated, expected=actual))
+
+    def tables(self, stated, actual):
+        self.expect("definitions", sorted(stated), sorted(actual))
+        for key in sorted(stated.keys() & actual.keys()):
+            for field in {**stated[key], **actual[key]}:
+                self.expect(".".join((*key, field)), stated[key].get(field), actual[key].get(field))
+
+
+def replay(found, rules, result=None):
+    """Values only: apply the steps to the base rules and compare with ``result``.
 
     ``result`` defaults to ``rules.profile``, native if that is switched on. Every step must
-    also start from the value that the steps before it left.
+    also start from the value that the steps before it left. This says nothing about where a
+    step claims to come from, and independent steps may trade places. See ``origins``.
     """
-    if result is None:
-        result = rules.profile(found.civ, found.researched)
-    out = []
-
-    def expect(where, stated, actual):
-        if not _same(stated, actual):
-            out.append(dict(where=where, steps=stated, expected=actual))
-
+    out = _Differences("values")
+    expect = out.expect
     expect("rules", found.fingerprint, rules.fingerprint)
     if out:
-        return out
+        return list(out)
+    if result is None:
+        result = rules.profile(found.civ, found.researched)
     now = _tables(rules.types, rules.techs, rules.rates, rules.supplies)
     lines, kinds = {}, {}
-    switch, unseen = "", set()      # fields that the latest change of kind still has to show
+    switch, old, new, unseen = "", {}, {}, set()    # the latest change of kind, and what it must show
     for step in found.steps:
         where, name, field = f"step {step.order}", step.target, step.field
         if step.table != "panel" or field == "kind":
@@ -315,24 +350,22 @@ def check(found, rules, result=None):
             expect(where, step.before, kinds.get(name, name))
             kinds[name] = step.after
             old, new = (now.get(("types", kind), {}) for kind in (step.before, step.after))
-            switch, unseen = where, {f for f in {**old, **new} if not _same(old.get(f), new.get(f))}
+            switch, unseen = where, {f for f in {**old, **new}
+                                     if f != "name" and not _same(old.get(f), new.get(f))}
         elif step.table == "panel":
             unseen.discard(field)
-            link = dict(step.operation)
-            expect(where, step.before, now.get(("types", link["from"]), {}).get(field))
-            expect(where, step.after, now.get(("types", link["to"]), {}).get(field))
+            expect(where, step.before, old.get(field))
+            expect(where, step.after, new.get(field))
         else:
-            row = now[step.table, name]
+            row = now.get((step.table, name), {})
             expect(where, step.before, row.get(field))
             if field in row:
                 row[field] = step.after
+            else:
+                expect(where, step.after, None)
     expect(switch, [], sorted(unseen))
     types, techs, rates, supplies, aliases, disabled = result
-    actual = _tables(types, techs, rates, supplies)
-    expect("definitions", sorted(now), sorted(actual))
-    for key in now.keys() & actual.keys():
-        for field in {**now[key], **actual[key]}:
-            expect(".".join((*key, field)), now[key].get(field), actual[key].get(field))
+    out.tables(now, _tables(types, techs, rates, supplies))
     follow = _follow(rules, found.civ)
     try:
         ends = {name: follow(lines, name) for name in lines}
@@ -342,28 +375,81 @@ def check(found, rules, result=None):
     expect("aliases", sorted(kinds.items()), sorted(aliases.items()))
     faction = rules.civilizations.get(found.civ)
     expect("disabled", sorted(faction.disabled) if faction else [], sorted(disabled))
-    return out
+    return list(out)
+
+
+def origins(found, rules):
+    """Sources only: compare every field of ``found`` with a new trace of the same input.
+
+    This refuses another order, a gap, a wrong path, turn, operation, status or reason, and
+    steps or turns that are missing or invented. The new trace comes from the same Python
+    code, so an error in the recorder or in the rules themselves stays invisible here.
+    """
+    out = _Differences("sources")
+    out.expect("rules", (found.label, found.fingerprint), (rules.label, rules.fingerprint))
+    if out:
+        return list(out)
+    try:
+        fresh = trace(rules, found.civ, found.researched)
+    except (ValueError, KeyError) as exc:
+        out.expect("input", (found.civ, found.researched), f"{type(exc).__name__}: {exc}")
+        return list(out)
+    for label, stated, actual in (("step", found.steps, fresh.steps), ("turn", found.turns, fresh.turns)):
+        out.expect(f"{label}s", len(stated), len(actual))
+        for i, (a, b) in enumerate(zip_longest(stated, actual), 1):
+            if _same(a, b):
+                continue
+            if a is None or b is None:
+                out.expect(f"{label} #{i}", a and a.row(), b and b.row())
+            else:
+                for f in fields(b):
+                    out.expect(f"{label} #{i} {f.name}", getattr(a, f.name), getattr(b, f.name))
+            if len(stated) != len(actual):
+                break       # everything behind a missing or extra row is shifted
+    out.tables(_tables(*found.result[:4]), _tables(*fresh.result[:4]))
+    out.expect("aliases", sorted(found.result[4].items()), sorted(fresh.result[4].items()))
+    out.expect("disabled", sorted(found.result[5]), sorted(fresh.result[5]))
+    return list(out)
+
+
+def check(found, rules, result=None):
+    """Both ``origins`` and ``replay``. [] means that sources and values are right."""
+    wrong = origins(found, rules)
+    if any(row["where"] in ("rules", "input") for row in wrong):
+        return wrong        # there is no profile to compare with
+    return wrong + replay(found, rules, result)
 
 
 def report(found, rules, targets=(), fields=(), *, changed_only=False):
-    """A JSON document. ``targets`` and ``fields`` select steps, ``check`` covers them all."""
+    """A JSON document. ``targets`` and ``fields`` select steps, ``check`` covers them all.
+
+    A field name that nothing can have is refused. ``absent`` lists requested fields that
+    exist elsewhere but not on this target, so they cannot be mistaken for zero.
+    """
+    for field in fields:
+        _known(field)
     if targets:
         chosen = {s.order: s for name in targets for field in fields or ("",)
                   for s in found.history(name, field)}
         steps = [chosen[k] for k in sorted(chosen)]
     else:
-        steps = [s for s in found.steps
-                 if not fields or any(s.field == f or s.field.startswith(f + ".") for f in fields)]
+        steps = [s for s in found.steps if not fields or any(_selects(f, s.field) for f in fields)]
+    final = {name: found.final(name) for name in targets}
     differences = check(found, rules)
+    parts = {row["part"] for row in differences}
     return dict(
         schema=SCHEMA, rules=dict(label=found.label, fingerprint=found.fingerprint),
-        civ=found.civ, researched=list(found.researched), turns=[t.row() for t in found.turns],
+        civ=found.civ, researched=list(found.researched), fields=list(fields),
+        turns=[t.row() for t in found.turns],
         steps=[s.row() for s in steps if not changed_only or s.status != UNCHANGED],
-        final={name: {k: v for k, v in found.final(name).items()
-                      if not fields or any(k == f or k.startswith(f + ".") for f in ("kind", *fields))}
-               for name in targets},
+        final={name: {k: v for k, v in row.items()
+                      if not fields or any(_selects(f, k) for f in ("kind", *fields))}
+               for name, row in final.items()},
+        absent={name: [f for f in fields if not any(_selects(f, k) for k in row)]
+                for name, row in final.items()},
         disabled=sorted(found.result[5]),
-        check=dict(equal=not differences, differences=differences),
+        check=dict(equal=not differences, values="values" not in parts, sources="sources" not in parts,
+                   differences=differences),
         excluded=[dict(where=where, what=what) for where, what in EXCLUDED])
 
 
@@ -382,10 +468,16 @@ def text(document):
         lines.append(f"{s['order']:4} turn {s['turn']}  {s['table']}.{s['target']}.{s['field']}: "
                      f"{s['before']} -> {s['after']}  ({rule})  {'.'.join(map(str, s['path']))}{state}")
     for name, values in document["final"].items():
-        shown = " ".join(f"{k}={v}" for k, v in values.items() if v not in (0, "", ()))
-        lines.append(f"final {name}: {shown}")
-    lines.append("check against Rules.profile: " + ("equal" if document["check"]["equal"] else "DIFFERENT"))
-    lines += [f"  {d['where']}: steps {d['steps']!r}, expected {d['expected']!r}"
+        if document["fields"]:      # a requested zero or empty value is an answer
+            shown = [f"{k}={v if v != '' else repr(v)}" for k, v in values.items()]
+            shown += [f"{k}=(absent)" for k in document["absent"][name]]
+        else:
+            shown = [f"{k}={v}" for k, v in values.items() if v not in (0, "", ())]
+        note = "" if document["fields"] else " (without zero and empty fields)"
+        lines.append(f"final {name}{note}: {' '.join(shown)}")
+    lines.append("values against Rules.profile: " + ("equal" if document["check"]["values"] else "DIFFERENT"))
+    lines.append("sources against a new trace: " + ("equal" if document["check"]["sources"] else "DIFFERENT"))
+    lines += [f"  {d['part']} {d['where']}: steps {d['steps']!r}, expected {d['expected']!r}"
               for d in document["check"]["differences"]]
     lines.append("not included:")
     lines += [f"  {row['where']}: {row['what']}" for row in document["excluded"]]

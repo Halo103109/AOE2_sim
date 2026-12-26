@@ -4,7 +4,7 @@
 
 - **只读，按需调用。** 不写文件，不产生日志。对局、会话和命令行入口都不导入它。
 - **不另写算术。** 它运行 `Rules.profile` 的同一段 Python 代码，只在每步之后记录。
-- **每次自检。** `check` 从基础规则起逐步重放，再与 `Rules.profile` 逐字段比较，`6` 和 `6.0` 也算不同。
+- **每次自检。** `check` 分别核对数值和来源，见[核对范围](#核对范围)。
 - **属于裁判侧。** 接口不判断谁能看到结果。不要把对手的研究列表或溯源结果交给玩家控制器。
 
 规则格式见[文明与科技](profiles.md)。
@@ -25,7 +25,8 @@ python -E -S -B -m sim.provenance --rules sim/standard.json --civ maritime --tec
   25 turn 2  panel.galley.kind: galley -> war_galley  (from=galley to=war_galley)  techs.naval_drill.upgrades
   56 turn 3  types.war_galley.attack: 7 -> 8  (add=1)  techs.bodkin_arrow.effects.0
 final galley: kind=war_galley speed=1.5444 attack=8
-check against Rules.profile: equal
+values against Rules.profile: equal
+sources against a new trace: equal
 ```
 
 这一例同时有属性叠加和兵线替换。替换前后攻击都是 7，因为 `fletching` 的目标里有 `galley`，没有 `war_galley`。升级后的 7 是新船型的基础值，原来的 +1 没有带过去。
@@ -39,7 +40,17 @@ check against Rules.profile: equal
 | `--changed-only` | 隐藏没有改变数值的步骤，保留被禁用的升级 |
 | `--json` | 输出 `sim.provenance.v1` |
 
-退出码 0 表示与 `Rules.profile` 一致，1 表示有差异，2 表示输入无效。
+退出码 0 表示数值和来源都一致，1 表示有差异，2 表示输入无效。
+
+用 `--field` 点名的字段一定有明确答复：
+
+| 情况 | 文本 | JSON |
+|---|---|---|
+| 数值为 0 或空 | `cost.wood=0`、`requires=()` | `final` 中照常列出 |
+| 字段有效，但该目标没有，如没有成对攻防的单位查 `attacks.4` | `attacks.4=(absent)` | 列入 `absent` |
+| 字段拼错，如 `cost.wod` | 报错，退出码 2 | 同左 |
+
+不加 `--field` 时，文本的 `final` 行会省略零值和空值，并在行首注明。JSON 始终完整。型号用 `kind` 查看，`name` 不是可选字段。
 
 ## Python 接口
 
@@ -62,8 +73,22 @@ document = report(found, rules, targets=("knight",), fields=("hp",))
 | `trace(rules, civ, researched)` | 全部步骤 `steps`、逐项研究小结 `turns` 和最终结果 `result` |
 | `Trace.history(name, field)` | 一个名称的完整来历。替换前取旧型号的步骤，替换后取新型号的 |
 | `Trace.final(name)` | 现在的数值，`kind` 为实际型号 |
-| `check(found, rules, result=None)` | 差异列表，空列表表示一致。`result` 默认取 `Rules.profile` |
+| `replay(found, rules, result=None)` | 只核对数值。返回差异列表，空列表表示一致。`result` 默认取 `Rules.profile` |
+| `origins(found, rules)` | 只核对来源链 |
+| `check(found, rules, result=None)` | 两者都做。每条差异的 `part` 为 `values` 或 `sources` |
 | `report(...)` | JSON 文档，含筛选后的步骤、小结、核对结果和未覆盖项 |
+
+## 核对范围
+
+| 核对 | 做法 | 能发现 | 不能发现 |
+|---|---|---|---|
+| `replay` 数值 | 从基础规则起逐步重放，再与 `Rules.profile` 逐字段比较 | 漏掉有效步骤、前后值不衔接、最终值或替换关系有误。`6` 与 `6.0` 算不同 | 来源写错。互相独立的步骤调换后，数值仍然相同 |
+| `origins` 来源 | 用同一规则、文明和研究顺序重新生成轨迹，按位置逐字段比较全部 `steps`、`turns` 和 `result` | 序号不连续、调序、漏步、伪造的无效果步骤，以及错误的 `path`、`turn`、`operation`、`status`、`reason` 或小结 | 记录器或规则代码自身的错误，因为重新生成时用的是同一份代码 |
+
+- 比较最终结果时，也核对每个单位和科技定义内部的 `name`。
+- 步骤数或小结数不符时，只报告总数和第一处错位，后面的行都已移位。
+- 规则指纹不同或输入无效时，直接返回这一条差异。
+- `origins` 不是签名。它能查出记录与规则不符，不能证明记录由谁生成。
 
 ## 步骤字段
 
@@ -117,7 +142,7 @@ document = report(found, rules, targets=("knight",), fields=("hp",))
 ## 与原生后端的边界
 
 - `trace` 始终运行 Python，从不调用 Rust。它解释的是 Python 规则依据，无法说明原生内核的内部步骤。
-- `check` 默认调用 `Rules.profile`。放在 `use_native` 与 `use_research` 内时，比较的是 Python 步骤与原生最终值。内核回退时比较的仍是 Python，需用 `research.report()` 确认 `completed["profile"]` 已增加。
+- `origins` 同样只用 Python。`replay` 和 `check` 默认调用 `Rules.profile`。放在 `use_native` 与 `use_research` 内时，比较的是 Python 步骤与原生最终值。内核回退时比较的仍是 Python，需用 `research.report()` 确认 `completed["profile"]` 已增加。
 - 逐拍对照和随机对照仍用[原有程序](native/research.md)。
 
 ## 未覆盖
@@ -147,5 +172,6 @@ python -E -S -B -m unittest sim.tests.test_provenance
 
 - **公开规则**：`reference.json` 与 `standard.json` 的每个文明，各取空列表、逐项单独研究、正序、倒序和随机顺序，与 `Rules.profile` 比较。
 - **扩展夹具**：原生对照所用的公开夹具与随机规则，含成对攻防、触发效果、两级兵线、禁用、取整和补给。
-- **负例**：逐条删除或改写有效步骤，打乱顺序，换用其他规则，`int` 改成 `float`，以及让替身后端返回错误值，都必须报告差异。
+- **数值负例**：逐条删除或改写有效步骤，打乱顺序，换用其他规则，`int` 改成 `float`，以及让替身后端返回错误的数值或名称，都必须报告差异。
+- **来源负例**：用两个互相独立的步骤，逐一篡改来源字段和小结、调序、漏步或伪造无效果步骤。数值重放仍然通过，来源核对必须拒绝。
 - **隔离**：读取不改变对局、分叉、事件或规则指纹。正常对局不传观察者，也不导入本模块。
