@@ -595,8 +595,8 @@ class RuleBinding(TestCase):
 
             def cli(*argv):
                 return subprocess.run(
-                    [sys.executable, "-E", "-S", "-B", "-m", "sim", *argv],
-                    capture_output=True, text=True, check=False,
+                    [sys.executable, "-E", "-S", "-B", "-X", "utf8", "-m", "sim", *argv],
+                    capture_output=True, text=True, encoding="utf-8", check=False,
                 )
 
             # Positive cases: matching SHA, explicit illustrative profile, bundled --wildlife.

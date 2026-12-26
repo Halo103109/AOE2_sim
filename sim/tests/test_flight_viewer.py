@@ -58,7 +58,7 @@ def _base_record():
 
 def _run_node(record: dict) -> dict:
     proc = subprocess.run(['node', '-e', NODE_HARNESS, str(VIEWER_JS)], input=json.dumps(record, ensure_ascii=False),
-                          capture_output=True, text=True, check=True, timeout=15)
+                          capture_output=True, text=True, encoding='utf-8', check=True, timeout=15)
     return json.loads(proc.stdout)
 
 
@@ -81,7 +81,7 @@ class FlightViewerTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'node required for offline JS verification')
     def test_js_syntax_and_legacy_no_op(self):
-        proc = subprocess.run(['node', '--check', str(VIEWER_JS)], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(['node', '--check', str(VIEWER_JS)], capture_output=True, text=True, encoding='utf-8', timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         f0 = _run_node(_base_record())['f0']
         self.assertEqual(f0['layers'], ['ground', 'forest', 'squares', 'veil', 'sensors', 'pieces'])
