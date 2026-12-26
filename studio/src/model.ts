@@ -51,6 +51,7 @@ export type Catalog = {
 export type Seat = {
   name: string; color: string; team: number | null; age: number; civ: string
   techs: string[]; tactic: string; formation: string; ai: string; strategy: string; difficulty: string
+  woodScout?:boolean
 }
 export type Mode = 'match' | 'arena'
 /** Where species values come from. illustrative: public demonstration values. */
@@ -268,6 +269,7 @@ export function parseSetup(input:unknown, profiles:Record<Mode,Catalog>,replay=f
       ||typeof a.tactic!=='string'||!Object.keys(tactics).includes(a.tactic)
       ||typeof a.formation!=='string'||!Object.keys(formations).includes(a.formation)
       ||!known(a.difficulty,catalog.levels)||!known(a.strategy,catalog.strategies)||typeof a.ai!=='string')no()
+    if(a.woodScout!==undefined&&(!s.mapKey||a.ai!=='builtin'||typeof a.woodScout!=='boolean'))no()
     if(a.ai!=='builtin'&&(s.mode!=='match'||!replay&&!known(a.ai,catalog.scripts)))throw Error('该场景需要未挂载的本机 AI，请先加载对应脚本')
   }
   const kinds=new Set(catalog.units.map(u=>u.kind))

@@ -19,7 +19,7 @@ from sim.economy import audit
 from sim.maps.binary import _de_options, _recent_lobby_seed, read_binary
 from sim.maps.library import Library, preview
 from sim.maps.projection import project
-from sim.maps.setup import lobby
+from sim.maps.setup import create, lobby
 from sim.studio.archive import Store
 from sim.studio.branch import freeze
 from sim.studio.room import Room
@@ -106,6 +106,53 @@ class RecentRecordings(unittest.TestCase):
                     self.assertIsNotNone(preview(doc))
                 if any(o["id"] == 2625 for o in data["objects"]):
                     self.assertIn("whale_2625", {p["code"] for p in doc["issues"] if p["level"] == "block"})
+
+    def test_both_cliff_styles_and_actual_health(self):
+        other = "game2-fast-pauses.aoe2record"
+        if PRIMARY not in self.raw or other not in self.raw:
+            self.skipTest("select both public 188329 quick starts")
+        for name, links, sites in ((PRIMARY, 19, 1787), (other, 14, 1869)):
+            doc = project(self.raw[name], self.profile)
+            card = self.maps.store(name, doc)
+            self.assertFalse(card["blocked"], [i for i in doc["issues"] if i["level"] == "block"])
+            notes = {i["code"]: i["count"] for i in card["issues"]}
+            self.assertEqual(notes["cliff_link"], links)
+            self.assertNotIn("cliff_end", notes)
+            self.assertFalse(card["trainingEligible"])
+            w = create(doc, self.profile, seed=771, duration=360)
+            self.assertEqual((len(w.units), len(w.nodes)), (26, sites))
+            audit(w)
+            if name == other:
+                self.assertEqual(notes["cliffs"], 19)
+                for x in range(7, 20):
+                    self.assertFalse(w.grid.open(x, 7, "land"), x)
+                self.assertTrue(w.grid.open(10, 6, "land"))
+            else:
+                self.assertEqual(notes["health_109"], 1)
+                self.assertEqual(notes["health_70"], 2)
+                raw = [o["hp"] for o in doc["original"]["objects"] if o["owner"] == 2 and o["id"] == 109]
+                self.assertEqual(raw, [2640])
+
+    def test_hidden_relief_on_view_sync_and_return_to_referee(self):
+        if PRIMARY not in self.raw:
+            self.skipTest("select game1-castle-vs-ai")
+        doc = project(self.raw[PRIMARY], self.profile)
+        card = self.maps.store(PRIMARY, doc)
+        room = Room({"match": self.profile}, Store(self.root), maps=self.maps)
+        result = room.command(dict(id=1, op="load", config=lobby(doc, card["id"], acknowledge=True)))
+        full = result["meta"]
+        for request in [dict(id=2, op="view", seat=1), dict(id=3, op="sync"), dict(id=4, op="view", seat=2)]:
+            msg = room.command(request)
+            visible = msg["meta"]
+            self.assertNotEqual(full["heights"], visible["heights"])
+            self.assertNotEqual(full["rows"], visible["rows"])
+            for y, row in enumerate(msg["frame"]["explored"]):
+                for x, known in enumerate(row):
+                    self.assertEqual(visible["rows"][y][x], full["rows"][y][x] if known == "1" else ".")
+                    self.assertEqual(visible["heights"][y][x], full["heights"][y][x] if known == "1" else 0)
+        again = room.command(dict(id=5, op="view", seat=None))
+        self.assertEqual(again["meta"]["rows"], full["rows"])
+        self.assertEqual(again["meta"]["heights"], full["heights"])
 
     def test_live_quick_start_layout_ledger_and_branch(self):
         if PRIMARY not in self.raw:

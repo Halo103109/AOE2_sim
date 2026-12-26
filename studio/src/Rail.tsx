@@ -122,7 +122,7 @@ export function SeatStats({row,cfg,meta}:{row:Stats;cfg:Setup;meta:Meta}){
   const seat=cfg.seats[+row.owner-1],script=meta.scripts[row.owner]
   return <section className="seatStats">
     <div className="rosterName"><i style={{background:seat.color}}/>{seat.name}<small>{row.defeated?'出局':ages[row.age-1]}</small></div>
-    <div className="armySettings">{script?script.label+' · '+(script.approximate?'近似':'严格')+(script.gather?' · 辅助派工':''):cfg.mode==='arena'?tactics[seat.tactic as keyof typeof tactics]:'内置 AI'} · {meta.periods[row.owner]/meta.hz} 秒决策</div>
+    <div className="armySettings">{script?script.label+' · '+(script.approximate?'近似':'严格')+(script.gather?' · 辅助派工':''):cfg.mode==='arena'?tactics[seat.tactic as keyof typeof tactics]:seat.woodScout?'内置 AI · 寻林实验':'内置 AI'} · {meta.periods[row.owner]/meta.hz} 秒决策</div>
     <div className="quick"><span>战力 <b>{row.forces}</b></span><span>战损 <b>{row.fallen}</b></span><span>村民 <b>{row.workers}</b></span></div>
     {cfg.mode==='match'&&<><Property label="人口" value={row.pop+' / '+row.cap}/>
       <div className="stocks">{row.stock.map((n,i)=><span key={i}><i/>{['食','木','金','石'][i]} <b>{Math.floor(n)}</b></span>)}</div></>}

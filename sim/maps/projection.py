@@ -15,6 +15,7 @@ from ..map import Grid
 from ..per.host_map import TYPE_TAGS
 from ..per.host_scenario import civ_name
 from .binary import dimensions, MAX_OBJECTS
+from . import cliffs
 
 SCHEMA = "sim.fixed-map.v1"
 PROJECTION = 1
@@ -25,7 +26,6 @@ BEACH = {2, 37, 51, 52, 53, 91, 107, 108, 109}
 ROCK = {47}
 # Mod-defined terrain cannot be inferred safely from the id alone.
 LAND = set(range(134)) - WATER - FORD - BEACH - ROCK - {68, *range(84, 88), *range(93, 100)}
-CLIFFS = set(range(264, 274))
 TREES = {284, 302, 348, 349, 350, 351, *range(399, 412), 413, 414, 768, 1051, 1052, 1053, 1054, 1063, 1144,
          1146, 1248, 1249, 1250, 1347, 1348, 1349, 1350, 1717, 1984, 2016, 2017, 2025,
          2027, 2028, 2567, 2570, 2580, 2583, 2599, 2731, 2732}
@@ -191,10 +191,19 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
     tag = "o" + str(obj["ref"])
     if obj.get("garrison", -1) != -1:
         issues.add("block", "garrison", "开局驻军尚未还原", where)
-    if obj.get("status", 2) not in (2,):
-        issues.add("block", "object_state", f"场景对象 {oid} 不是已完成状态", where)
-    if oid in CLIFFS and owner == 0:
-        issues.add("review", "cliffs", "悬崖按占地格阻挡，未校准斜边碰撞", where)
+    if obj.get("status", 2) != 2:
+        # DE records also contain retired, zero-stock decorative objects.
+        # Never apply this exception to a tree, a unit or an unknown ID.
+        if (obj.get("status") == 7 and obj.get("classId") == 10 and owner == 0
+                and oid in DECORATION and not obj.get("amount") and obj.get("resource") == -1):
+            issues.add("info", f"decoration_state_{oid}", f"中立装饰 {oid} 状态 7，储量为零，仅记录来源", where)
+            return
+        issues.add("block", "object_state", f"对象 {oid} 不是已完成状态（{obj.get('status')}）", where)
+    if owner == 0 and cliffs.known(obj):
+        if obj.get("amount") or obj.get("resource") not in (None, -1):
+            issues.add("block", f"cliff_stock_{oid}", f"悬崖对象 {oid} 意外带有资源，禁止省略", where)
+            return
+        issues.add("review", "cliffs", "保留悬崖占地与原始位置，未校准斜边碰撞", where)
         return "#"
     if oid == 285 and not owner:
         annotations["relics"].append(pos)
@@ -240,7 +249,20 @@ def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
             except ValueError:
                 issues.add("block", f"footprint_{oid}",
                            f"建筑 {oid}（{unit}）与占地网格未对齐，保留原坐标，未吸附或移动", where)
-        scenario["units"].append(dict(label=tag, owner=owner, kind=unit, pos=pos))
+        actor = dict(label=tag, owner=owner, kind=unit, pos=pos)
+        if "hp" in obj and oid not in (1875, 1876):
+            hp = obj["hp"]
+            if not 0 < hp <= 10**7:
+                issues.add("block", f"health_{oid}", f"对象 {oid} 的原始生命值无法表示", where)
+            elif hp < spec.hp:
+                actor["hp"] = hp
+                issues.add("review", f"health_{oid}", f"对象 {oid} 生命低于基础值，按原局当前生命开局", where)
+            elif hp > spec.hp:
+                # Do not silently make new civ or tech rules for one unit.
+                issues.add("review", f"health_{oid}",
+                           f"对象 {oid} 的录像生命 {hp:g} 高于转换档基础值 {spec.hp:g}，保留来源，运行上限按本机文明和科技",
+                           where)
+        scenario["units"].append(actor)
         return
     if oid in PLACEHOLDERS and not owner:
         if obj.get("amount"):
@@ -371,6 +393,7 @@ def project(raw, profile):
                 bases[obj["owner"]].add((x, y))
     courtyard = _courtyard(raw, bases, issues)
     refs = set()
+    cliff_parts = []
     for obj in raw["objects"]:
         oid = obj["id"]
         owner = mapping.get(obj["owner"], 0)
@@ -396,6 +419,10 @@ def project(raw, profile):
                 continue
         if _project_object(obj, pos, owner, catalog, scenario, issues, annotations) == "#":
             cells[int(pos[1])][int(pos[0])] = "#"
+            if src["format"] == "aoe2record":
+                cliff_parts.append(obj)
+    if cliff_parts:
+        cliffs.connect(cliff_parts, cells, issues)
     scenario["map"]["rows"] = ["".join(r) for r in cells]
     return assemble(profile, src, scenario, issues, terrainIds=ids, markers=annotations,
                     **({"townCenterCore": 618} if courtyard else {}),

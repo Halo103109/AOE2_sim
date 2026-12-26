@@ -286,18 +286,23 @@ def _record(data):
         matches = {}
         for found in h.REGEXES[owner].finditer(raw, start, stream.tell()):
             p = found.start()
-            kind, ident, x, y, z, resource, amount = struct.unpack_from("<2xH14xIxfff8xhf", raw, p)
+            # The static object prefix also records health, garrison link,
+            # completion status and a facet. A cliff's position alone does
+            # not tell us which adjacent piece the path should connect to.
+            (unit_class, kind, inside, hp, state, ident, facet,
+             x, y, z, resource, amount) = struct.unpack_from("<BxH2xifB3xIBfff8xhf", raw, p)
             key = (ident, kind, x, y)
             if key in matches:
                 raise ValueError("录像对象记录不唯一")
-            matches[key] = (z, resource, amount)
+            matches[key] = (z, resource, amount, unit_class, inside, hp, state, facet)
         for row in player["objects"]:
             if len(objects) >= MAX_OBJECTS:
                 raise ValueError("地图对象过多")
             x, y = row["position"]["x"], row["position"]["y"]
             ident, kind = row["instance_id"], row["object_id"]
-            z, resource, amount = matches.pop((ident, kind, x, y))
+            z, resource, amount, unit_class, inside, hp, state, facet = matches.pop((ident, kind, x, y))
             objects.append(dict(owner=owner, id=kind, ref=ident, pos=[x, y], z=z,
+                                classId=unit_class, garrison=inside, hp=hp, status=state, facet=facet,
                                 resource=resource, amount=amount, group=row["index"]))
     seed = (_recent_lobby_seed(stream, de, w, save) if save in RECENT_DE
             else _lobby_seed(stream, h, count, version, save))

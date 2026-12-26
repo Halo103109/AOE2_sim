@@ -24,6 +24,7 @@ class Room:
         self.store = store
         self.scripts = scripts or {}
         self.battle = self.tape = self.points = self.seat = None
+        self._shown_ground = None
         self.clock = Pacer()
         self.display = "smooth"
         self.waiting = False    # set by the server when a command arrives during a pulse
@@ -48,8 +49,21 @@ class Room:
                       actions=self.tape.film.news(self.seat, whole=meta or whole))
         result["display"] = self.display
         self.stale = False
-        if meta:
-            result.update(meta=b.info())
+        # A reconnect, branch or perspective change must not put the
+        # referee's hidden terrain back in the selected seat's payload.
+        # Re-send the layer only after a visible tile actually changes.
+        fixed = "mapKey" in b.s.source
+        ground = None
+        if fixed and self.seat is not None:
+            from ..maps import fog
+            grid = fog.terrain(b.s.controllers[self.seat])
+            ground = (self.seat, grid.rows, grid.heights)
+        if meta or fixed and (whole or ground != self._shown_ground):
+            info = b.info()
+            if ground is not None:
+                info.update(rows=list(ground[1]), heights=ground[2])
+            result.update(meta=info)
+        self._shown_ground = ground
         return result
 
     def picture(self):

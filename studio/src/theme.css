@@ -266,6 +266,7 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
 .seatCard .icon{margin-left:auto}
 .seatFields{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:12px 0}
 .seatFields label{font-size:12px;color:var(--muted)}
+.seatCard .woodScout{margin-top:8px;font-size:12px;color:var(--jade)}
 .seatFields select,.seatCard input[type=text],.seatCard select{background:#1a2c37;color:#e0e6e6}
 .addSeat{border:1px dashed #4a626e;background:#1c3039;width:100%;padding:10px;color:var(--jade)}
 .previewMap{min-height:99px;display:flex;justify-content:center;align-items:center;overflow:hidden;border-radius:7px;background:#10212c;border:1px solid var(--line)}

@@ -24,8 +24,9 @@ export function selectMap(cfg:Setup,card:MapCard):Setup{
   const same=cfg.mapKey===card.id
   return {...preset('match'),seed:cfg.seed,limit_s:cfg.limit_s,mapKey:card.id,mapReview:true,reverse:same&&cfg.reverse,
     cap:card.slots[0].cap,seats:card.slots.map(({age,civ,team},i)=>{
-      const {name,color,ai,strategy,difficulty}=cfg.seats[i]??seat(i)
-      return {...seat(i),name,color,ai,strategy,difficulty,age,civ:civ||(same?cfg.seats[i]?.civ||'':''),team}
+      const {name,color,ai,strategy,difficulty,woodScout}=cfg.seats[i]??seat(i)
+      return {...seat(i),name,color,ai,strategy,difficulty,age,civ:civ||(same?cfg.seats[i]?.civ||'':''),team,
+        ...(ai==='builtin'&&woodScout?{woodScout:true}:{})}
     })}
 }
 
@@ -33,8 +34,10 @@ export function swapControls(cfg:Setup,a:number,b:number):Setup{
   if(a===b||!cfg.seats[a]||!cfg.seats[b])return cfg
   const seats=cfg.seats.map((s,i)=>{
     if(i!==a&&i!==b)return s
-    const {ai,strategy,difficulty}=cfg.seats[i===a?b:a]
-    return {...s,ai,strategy,difficulty}
+    const {ai,strategy,difficulty,woodScout}=cfg.seats[i===a?b:a]
+    const swapped={...s,ai,strategy,difficulty,woodScout}
+    if(woodScout===undefined)delete swapped.woodScout
+    return swapped
   })
   return {...cfg,seats}
 }
@@ -58,6 +61,7 @@ export function blockedReason(cfg:Setup,card:MapCard|undefined,catalog:Catalog){
     if(!s.civ)return label+'请选择明确文明'
     if(original.civ&&original.civ!==s.civ||s.age!==original.age||s.team!==original.team)return label+'与地图开局不符'
     if(s.ai==='builtin')continue
+    if(s.woodScout!==undefined)return label+'外部 AI 不能使用内置寻林策略'
     const ai=catalog.scripts.find(a=>a.kind===s.ai)
     if(!ai)return label+'未找到本机 AI'
     if(ai.playable.length&&!ai.playable.includes(s.civ))return label+ai.label+' 不支持此文明，请换用其他控制器'

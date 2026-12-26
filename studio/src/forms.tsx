@@ -163,7 +163,8 @@ export function Lobby({cfg,catalog,change,start,ready,manage,gate}:{cfg:Setup;ca
           const needsCiv=per?.playable.length&&!per.playable.includes(s.civ)
           function pickController(ai:string){
             const list=catalog.scripts.find(a=>a.kind===ai)?.playable
-            edit(!fixed&&list?.length&&!s.civ?{ai,civ:list.includes('britons')?'britons':list[0]}:{ai})
+            edit(!fixed&&list?.length&&!s.civ?{ai,civ:list.includes('britons')?'britons':list[0]}:
+              fixed?{ai,woodScout:undefined}:{ai})
           }
           return <section className="seatCard" key={i} style={{borderLeftColor:s.color}}>
             <div><Faction s={s} onChange={edit}/>
@@ -181,6 +182,12 @@ export function Lobby({cfg,catalog,change,start,ready,manage,gate}:{cfg:Setup;ca
             </div>
             <small>{needsCiv?(fixed?'该 AI 未核验此文明，请更换控制器':'当前文明的特色科技编号未核实，请另选文明'):missing?'本机未挂载此脚本，请选择可用控制器':per?'PER + XS · '+(per.approximate?'实验近似':'严格运行')+(per.gather?' · 辅助派工':'')+' · 难度传入脚本':'内置决策间隔 '+catalog.levels.find(l=>l.kind===s.difficulty)?.seconds+' 秒'}</small>
             {fixed&&source&&<small className="mapStock">人口上限 {source.cap}　{fields.map((k,i)=>k+' '+source.stock[i]).join('　')}</small>}
+            {fixed&&s.ai==='builtin'&&<label className="check woodScout"
+              title="木材不足 60、已知林木耗尽且有空闲村民时，派一名待命的侦察骑兵探索。只用本席视野。">
+              <input type="checkbox" aria-label={'缺木时侦察 '+(i+1)} checked={!!s.woodScout}
+                onChange={e=>edit({woodScout:e.target.checked||undefined})}/>
+              缺木时派侦察骑兵找树林 · 实验
+            </label>}
           </section>
         })}
         {!fixed&&<button className="addSeat" disabled={cfg.seats.length>=32} onClick={add}><Plus/>添加席位</button>}

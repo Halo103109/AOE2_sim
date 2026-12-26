@@ -100,6 +100,9 @@ class Battle:
             policy = self.s.controllers[k]
             try:
                 batch = tuple(policy(view))
+                if "mapKey" in self.s.source and self.s.seats[k-1].get("woodScout"):
+                    from ..maps.explore import explore
+                    batch = explore(policy, view, batch)
             except Exception as error:
                 raise ValueError(f"席位 {k} · 第 {w.tick} 拍 · {error}") from error
             batches[k] = batch

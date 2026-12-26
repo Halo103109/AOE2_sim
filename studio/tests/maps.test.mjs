@@ -30,6 +30,23 @@ test('swap keeps owners, civilizations, resources and orientation with the map',
   assert.throws(()=>m.selectMap(old,{...card,blocked:true}),/只能预览/)
 })
 
+test('wood scouting is opt-in and follows the built-in controller across seats',()=>{
+  const old=m.preset('match')
+  old.seats[0].ai='test'
+  const start=m.selectMap(old,card)
+  assert.equal(start.seats[1].woodScout,undefined)
+  start.seats[1].woodScout=true
+  const swapped=m.swapControls(start,0,1)
+  assert.equal(swapped.seats[0].woodScout,true)
+  assert.equal(swapped.seats[1].woodScout,undefined)
+  assert.deepEqual(m.swapControls(swapped,0,1),start)
+  const cfg=m.requestConfig(start)
+  assert.equal(m.parseSetup(cfg,{match:catalog},true).seats[1].woodScout,true)
+  cfg.seats[0].woodScout=true
+  assert.throws(()=>m.parseSetup(cfg,{match:catalog},true))
+  assert.match(m.blockedReason(start,card,catalog),/外部 AI/)
+})
+
 test('map content and unreviewed imports never override the server opening',()=>{
   const old=m.preset('match')
   old.wildlife='illustrative'

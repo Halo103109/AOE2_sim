@@ -132,6 +132,20 @@ try{
   const totalTrees=msg.frame.forest.length
   await label('观察视角').selectOption('1')
   await wait(()=>msg.seat===1)
+  let hiddenRelief=0
+  for(const [y,row] of msg.frame.explored.entries()){
+    for(let x=0;x<row.length;x++){
+      if(row[x]==='1'){
+        assert.equal(meta.rows[y][x],doc.preview.rows[y][x])
+        assert.equal(meta.heights[y][x],doc.preview.heights[y][x])
+      }else{
+        if(doc.preview.heights[y][x]||doc.preview.rows[y][x]!=='.')hiddenRelief++
+        assert.equal(meta.rows[y][x],'.')
+        assert.equal(meta.heights[y][x],0)
+      }
+    }
+  }
+  assert.ok(hiddenRelief>0)
   assert.ok(msg.frame.nodes.length<all)
   assert.ok(totalTrees>0&&msg.frame.forest.length<totalTrees)
   const seenTrees=msg.frame.forest.length
@@ -146,6 +160,8 @@ try{
   await shot('fog')
   await label('观察视角').selectOption('all')
   await wait(()=>msg.seat===null)
+  assert.deepEqual(meta.rows,doc.preview.rows)
+  assert.deepEqual(meta.heights,doc.preview.heights)
   await hit('暂停并保存')
   await wait(()=>!!msg.saved)
   const name=msg.saved,tick=msg.status.tick
@@ -201,20 +217,29 @@ try{
       await label('文明 '+i).selectOption(i===1?'celts':'ethiopians')
     }
     await label('出生位置预览').waitFor()
+    assert.equal(await label('缺木时侦察 1').count(),0)
+    assert.equal(await label('缺木时侦察 2').isChecked(),false)
+    await label('缺木时侦察 2').check()
     await hit('开始对局')
     await wait(()=>meta?.config?.mapKey===record.id&&msg.status.tick>=4)
     assert.equal(meta.trainingEligible,false)
     assert.ok(meta.scripts['1'])
+    assert.equal(meta.config.seats[1].woodScout,true)
     const fromRms=meta.initial
     await hit('返回配置')
     await wait(()=>msg.type==='ready')
     await hit('交换 AI')
     assert.equal(await label('控制器 2').inputValue(),ai)
+    assert.equal(await label('缺木时侦察 1').isChecked(),true)
+    assert.equal(await label('缺木时侦察 2').count(),0)
     await label('出生位置预览').waitFor()
+    await shot('scouting')
     await hit('开始对局')
     await wait(()=>meta?.config?.mapKey===record.id&&msg?.status?.running&&msg.status.tick>=4)
     assert.equal(meta.initial,fromRms)
     assert.ok(meta.scripts['2'])
+    assert.equal(meta.config.seats[0].woodScout,true)
+    assert.equal(meta.config.seats[1].woodScout,undefined)
     await hit('返回配置')
     await wait(()=>msg.type==='ready')
   }
@@ -243,7 +268,7 @@ try{
     await wait(()=>msg.type==='ready')
   }
   assert.deepEqual(errors,[])
-  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,name,tick,swapped:true,branch:true,communityId,errors}))
+  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,hiddenRelief,name,tick,swapped:true,branch:true,communityId,errors}))
 }catch(e){
   await shot('failure')
   console.error('errors',errors,'page',(await p.locator('body').innerText()).slice(-850))

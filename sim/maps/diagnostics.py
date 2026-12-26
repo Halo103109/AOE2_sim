@@ -27,13 +27,22 @@ def controls(doc, args):
         for s, v in zip(seats, values):
             if v:
                 s[field] = v
+    if args.wood_scout is not None:
+        try:
+            selected = [int(k) for k in args.wood_scout.split(",")]
+        except ValueError:
+            raise ValueError("请用逗号分隔需要寻林的内置 AI 席位编号") from None
+        if len(set(selected)) != len(selected) or any(not 1 <= k <= len(seats) for k in selected):
+            raise ValueError("寻林席位重复或超出地图范围")
+        for k in selected:
+            seats[k-1]["woodScout"] = True
     if args.swap:
         pair = tuple(int(k)-1 for k in args.swap.split(","))
         if len(pair) != 2 or len(set(pair)) != 2 or not all(0 <= i < len(seats) for i in pair):
             raise ValueError("换边应指定两个不同的席位")
         left, right = pair
         a, b = seats[left], seats[right]
-        for k in ("ai", "strategy", "difficulty"):
+        for k in ("ai", "strategy", "difficulty", "woodScout"):
             x, y = a.pop(k, None), b.pop(k, None)
             if x is not None:
                 b[k] = x
@@ -117,7 +126,7 @@ def run(maps, scripts, args):
         seat = battle.s.seats[k-1]
         rows[k] = dict(ai=seat["ai"], strategy=seat["strategy"], civ=seat["civ"], team=seat["team"],
                        age=p.age, units=dict(Counter(u.kind for u in w.units.values() if u.owner == k)),
-                       script=battle.s.scripts.get(k),
+                       script=battle.s.scripts.get(k), woodScout=seat.get("woodScout", False),
                        initialView=contact[k], moved=sum(1 for owner, _ in moved if owner == k),
                        distance=round(distance[k], 3), stock=p.stock, totals=p.totals,
                        explored=explored(k), knownTrees=len(terrain(battle.s.controllers[k]).forest),

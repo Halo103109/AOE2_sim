@@ -63,6 +63,9 @@ def bindings(battle):
     if "mapKey" in battle.s.source:
         require(_studio("sim.maps") == MAPS, "地图模块在运行期间已更新，请重新启动 Studio")
         fixed = dict(mapKey=battle.s.source["mapKey"], mapsVersion=MAPS)
+        scouts = [k for k, seat in enumerate(battle.s.seats, 1) if seat.get("woodScout")]
+        if scouts:
+            fixed["woodScouts"] = scouts
     return dict(initial=battle._initial, rules=battle.world.rules.fingerprint, **fixed,
                 periods={str(k): v for k, v in battle.s.periods.items()},
                 scripts={str(k): codec.digest(_tree(named_content(ai)))

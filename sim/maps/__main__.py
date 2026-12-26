@@ -54,6 +54,7 @@ def parser():
             item.add_argument("identity")
             item.add_argument("--ai", help="one registered key per seat, comma separated")
             item.add_argument("--strategy", help="one built-in strategy per seat, comma separated")
+            item.add_argument("--wood-scout", help="opt-in built-in seats before swap, e.g. 2 or 1,3")
             item.add_argument("--civs", help="specify any unresolved civilizations, comma separated")
             item.add_argument("--swap", nargs="?", const="1,2", help="exchange controls only, default 1,2")
             item.add_argument("--reverse", action="store_true", help="mirror the physical map")
