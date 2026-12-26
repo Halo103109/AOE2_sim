@@ -1,0 +1,1 @@
+synthetic replay sample: knight_path_01 time=00:01:30 detour=none
