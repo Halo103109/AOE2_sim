@@ -211,13 +211,14 @@ SCENES = {
     "economy_tech": (_scene_economy_tech, 100, 2, "经济开发与科技推进（含采集、建造、账目、研究）"),
 }
 
-# Modules that each public scene actually exercises during normal runs.
-# Scenes like 'battle' (no economy/governor AI) and 'economy_tech' (peaceful, no combat)
-# intentionally omit inapplicable modules so docs and reports never confuse N/A with failure.
+# Modules that each public scene actually exercises during normal default-length runs.
+# Note: audit(w) runs economy.balanced on every scene (including 'battle' even at ticks=1),
+# whereas 'battle' uses armies controllers (never entering native 'ai') and 'economy_tech'
+# is a peaceful economic opening (no attacks/shots, never entering native 'combat').
 SCENE_APPLICABLE_MODULES = {
     "per_xs": MODULES,
     "skirmish": MODULES,
-    "battle": ("core", "command", "combat", "research"),
+    "battle": ("core", "command", "combat", "research", "economy"),
     "economy_tech": ("core", "command", "research", "economy", "ai"),
 }
 
@@ -563,11 +564,40 @@ def _measure_heap(build_fn, scope: NativeScope, ticks: int, mode: str) -> int:
 _REQUIRED_FINAL_KEYS = ("world", "events", "orders", "receipts", "events_total", "orders_total", "receipts_total")
 _REQUIRED_ROW_KEYS = ("world", "events", "orders", "receipts")
 _ALL_PARITY_FIELDS = ("ticks", "outcome", "world", "events", "orders", "receipts")
+_NATURAL_TERMINAL = frozenset(("win", "draw"))
+_ALL_TERMINAL = frozenset(("win", "draw", "timeout"))
 _MIN_VALID_SECONDS = 1e-6
 
 
 def _valid_seconds(value: float | None) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value >= _MIN_VALID_SECONDS
+
+
+def _outcome_status(outcome) -> str | None:
+    if outcome is None:
+        return None
+    if isinstance(outcome, dict) and isinstance(outcome.get("status"), str):
+        return outcome["status"]
+    return "__invalid__"
+
+
+def _classify_termination(ticks: int, outcome, requested_ticks: int | None) -> str:
+    status = _outcome_status(outcome)
+    if requested_ticks is None:
+        if status in _NATURAL_TERMINAL:
+            return "natural_finish"
+        if status == "timeout":
+            return "timeout_at_limit"
+        return "unbounded"
+    if ticks == requested_ticks:
+        if status in _NATURAL_TERMINAL:
+            return "natural_finish"
+        if status == "timeout":
+            return "timeout_at_limit"
+        return "reached_requested_ticks"
+    if 1 <= ticks < requested_ticks and status in _NATURAL_TERMINAL:
+        return "natural_early_finish"
+    return "invalid"
 
 
 def first_mismatch(expected_rows, actual_rows):
@@ -580,8 +610,13 @@ def first_mismatch(expected_rows, actual_rows):
     return None
 
 
-def _validate_record(record: dict | None, *, require_per_tick: bool) -> str | None:
-    """Return an error description if a verification record is missing, truncated, non-contiguous, or inconsistent."""
+def _validate_record(
+    record: dict | None,
+    *,
+    require_per_tick: bool,
+    requested_ticks: int | None = None,
+) -> str | None:
+    """Return an error description if a verification record is missing, truncated, non-contiguous, or illegally terminated."""
     if not isinstance(record, dict):
         return "missing verification record"
     ticks = record.get("ticks")
@@ -590,8 +625,32 @@ def _validate_record(record: dict | None, *, require_per_tick: bool) -> str | No
     if "outcome" not in record:
         return "missing outcome"
     outcome = record["outcome"]
+    status = _outcome_status(outcome)
+    if outcome is not None and status not in _ALL_TERMINAL:
+        return f"invalid outcome payload {outcome!r}"
     if ticks == 0 and outcome is None:
         return "zero ticks executed without terminal outcome"
+    if requested_ticks is not None:
+        if type(requested_ticks) is not int or requested_ticks < 1:
+            return f"invalid requested_ticks {requested_ticks!r}"
+        if ticks > requested_ticks:
+            return f"tick overshoot: requested {requested_ticks} ticks but executed {ticks} ticks"
+        if ticks < requested_ticks:
+            if outcome is None:
+                return (
+                    f"truncated without terminal outcome: requested {requested_ticks} ticks "
+                    f"but stopped at tick {ticks} with outcome=None"
+                )
+            if status == "timeout":
+                return (
+                    f"premature timeout: requested {requested_ticks} ticks "
+                    f"but timed out early at tick {ticks}"
+                )
+            if status not in _NATURAL_TERMINAL or ticks == 0:
+                return (
+                    f"invalid early termination: requested {requested_ticks} ticks "
+                    f"but stopped at tick {ticks} with status={status!r}"
+                )
     cs = record.get("checksums")
     if not isinstance(cs, dict):
         return "missing checksums"
@@ -726,6 +785,7 @@ def _unverified_parity(
     *,
     verify_ticks: bool,
     reason: str,
+    requested_ticks: int | None = None,
     timed_note: str = "",
 ) -> dict:
     return dict(
@@ -739,6 +799,8 @@ def _unverified_parity(
         per_tick_match=False if verify_ticks else None,
         first_mismatch=None,
         ticks_verified=0,
+        requested_ticks=requested_ticks,
+        termination="invalid",
         reference_ticks=reference.get("ticks") if isinstance(reference, dict) else None,
         candidate_ticks=candidate.get("ticks") if isinstance(candidate, dict) else None,
         verification_pass_checked=[],
@@ -757,14 +819,16 @@ def compare_parity(
     samples: list[dict] | tuple[dict, ...] = (),
     *,
     verify_ticks: bool = True,
+    requested_ticks: int | None = None,
 ) -> dict:
     """Compare a candidate run against an independent Python reference.
 
     Never returns ``exact_match=True`` when no Python reference is available, when a trace
-    is truncated/non-contiguous/inconsistent, or when comparison was not executed. Clearly
-    distinguishes ``per_tick_match``, ``final_state_match``, ``unverified``, and ``mismatch``,
-    and explicitly discloses which fields were checked on the untimed verification pass vs
-    the timed repeats.
+    is truncated/non-contiguous/inconsistent, when a run terminates illegally relative to
+    ``requested_ticks`` (premature timeout, overshoot, or unterminated truncation), or when
+    comparison was not executed. Clearly distinguishes ``per_tick_match``,
+    ``final_state_match``, ``unverified``, and ``mismatch``, and explicitly discloses which
+    fields were checked on the untimed verification pass vs the timed repeats.
     """
     if reference is None or candidate is None:
         return _unverified_parity(
@@ -772,24 +836,27 @@ def compare_parity(
             candidate,
             samples,
             verify_ticks=verify_ticks,
+            requested_ticks=requested_ticks,
             reason="missing independent Python reference or candidate verification output",
         )
-    ref_err = _validate_record(reference, require_per_tick=verify_ticks)
+    ref_err = _validate_record(reference, require_per_tick=verify_ticks, requested_ticks=requested_ticks)
     if ref_err is not None:
         return _unverified_parity(
             reference,
             candidate,
             samples,
             verify_ticks=verify_ticks,
+            requested_ticks=requested_ticks,
             reason=f"invalid Python reference verification record: {ref_err}",
         )
-    cand_err = _validate_record(candidate, require_per_tick=verify_ticks)
+    cand_err = _validate_record(candidate, require_per_tick=verify_ticks, requested_ticks=requested_ticks)
     if cand_err is not None:
         return _unverified_parity(
             reference,
             candidate,
             samples,
             verify_ticks=verify_ticks,
+            requested_ticks=requested_ticks,
             reason=f"invalid candidate verification record: {cand_err}",
         )
 
@@ -800,6 +867,7 @@ def compare_parity(
             candidate,
             samples,
             verify_ticks=verify_ticks,
+            requested_ticks=requested_ticks,
             reason=timed_info["incomplete_reason"],
             timed_note=timed_info["note"],
         )
@@ -829,7 +897,10 @@ def compare_parity(
     tick_mismatch = first_mismatch(reference["rows"], candidate["rows"]) if verify_ticks else None
     mismatch = tick_mismatch or final_mismatch or timed_mismatch
     ticks_verified = len(candidate["rows"]) if verify_ticks else 0
+    termination = _classify_termination(candidate["ticks"], candidate["outcome"], requested_ticks)
     common_timed = dict(
+        requested_ticks=requested_ticks,
+        termination=termination,
         verification_pass_checked=list(_ALL_PARITY_FIELDS),
         timed_repeats_count=len(samples),
         timed_repeats_checked_fields=timed_info["checked"],
@@ -1103,7 +1174,13 @@ def benchmark(
                     ref_timing = timing
 
                 execution = verify_out["execution"] if verify_out is not None else last_scope.report(started=True)
-                parity = compare_parity(ref_verify, verify_out, samples, verify_ticks=verify_ticks)
+                parity = compare_parity(
+                    ref_verify,
+                    verify_out,
+                    samples,
+                    verify_ticks=verify_ticks,
+                    requested_ticks=n_ticks,
+                )
                 unused = [m for m in preset.modules if not execution["modules"][m]["called"]]
                 inapplicable = [m for m in preset.modules if m not in applicable]
                 if require_executed and unused:

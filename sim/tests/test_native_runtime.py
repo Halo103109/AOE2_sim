@@ -58,6 +58,24 @@ from sim.tests.test_studio_branch import ARENA, BLASTS, MATCH, SCRIPTED, script 
 LIBRARY = os.environ.get("SIM_NATIVE_LIBRARY") or os.environ.get("SIM_NATIVE_TEST_LIBRARY")
 needs_library = unittest.skipUnless(LIBRARY, "set SIM_NATIVE_LIBRARY to a library built from sim/native")
 
+_HOST_ENV_KEYS = (
+    "AOE2_PROFILE_DIR",
+    "AOE2_WILDLIFE_DIR",
+    "AOE2_DATA_DIR",
+    "AOE2_STUDIO_AI",
+    "AOE2_STUDIO_NATIVE_LIBRARY",
+    "AOE2_STUDIO_NATIVE_MODULES",
+    "AOE2_STUDIO_NATIVE_PRESETS",
+)
+
+
+@contextmanager
+def _isolated_public_env(workdir: Path):
+    """Isolate public tests from host AOE2_* env vars, .env files, and local data/profiles."""
+    clean_env = {k: v for k, v in os.environ.items() if k not in _HOST_ENV_KEYS}
+    with patch.dict(os.environ, clean_env, clear=True), patch("pathlib.Path.cwd", return_value=workdir):
+        yield
+
 
 class _FakeCore:
     def __init__(self, path):
@@ -224,6 +242,10 @@ def _mock_trusted_library(file_path: Path, *, source_id: str | None = None, prob
 
 class ValidationAndSecurityTests(unittest.TestCase):
     """Real validation & refusal checks (no mocks bypassing path/source/module gates)."""
+
+    def setUp(self):
+        self._isolated_dir = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(_isolated_public_env(self._isolated_dir))
 
     def test_parse_modules_accepts_single_combos_all_and_rejects_invalid(self):
         for name in MODULES:
@@ -448,6 +470,9 @@ class MockedWiringTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(self.enterContext(TemporaryDirectory()))
+        self._isolated_cwd = self.tmp / "isolated_cwd"
+        self._isolated_cwd.mkdir()
+        self.enterContext(_isolated_public_env(self._isolated_cwd))
         self.lib = self.tmp / "libaoes_mock.so"
         self.lib.write_bytes(b"mock-library-bytes-v1")
         # Keep engine kernel dispatch in Python during mock wiring tests (like test_batch_native.py),
@@ -1532,12 +1557,18 @@ class MockedWiringTests(unittest.TestCase):
         # 3) Scene applicability metadata distinguishes full-coverage vs partial-coverage scenes.
         self.assertEqual(set(bench.SCENE_APPLICABLE_MODULES["per_xs"]), set(MODULES))
         self.assertEqual(set(bench.SCENE_APPLICABLE_MODULES["skirmish"]), set(MODULES))
-        self.assertEqual(set(bench.SCENE_APPLICABLE_MODULES["battle"]), {"core", "command", "combat", "research"})
-        self.assertEqual(set(bench.SCENE_APPLICABLE_MODULES["economy_tech"]), {"core", "command", "research", "economy", "ai"})
+        self.assertEqual(
+            set(bench.SCENE_APPLICABLE_MODULES["battle"]),
+            {"core", "command", "combat", "research", "economy"},
+        )
+        self.assertEqual(
+            set(bench.SCENE_APPLICABLE_MODULES["economy_tech"]),
+            {"core", "command", "research", "economy", "ai"},
+        )
         with _mock_trusted_library(self.lib):
             partial = bench.benchmark(
                 native_library=self.lib,
-                configs=bench.parse_configs("python,economy,combat", has_library=True),
+                configs=bench.parse_configs("python,economy,ai,combat", has_library=True),
                 scenes=("battle", "economy_tech"),
                 modes=("headless",),
                 ticks=4,
@@ -1547,16 +1578,150 @@ class MockedWiringTests(unittest.TestCase):
                 measure_heap=False,
                 require_executed=True,
             )
+        # Strict --require-executed: uncalled enabled modules ALWAYS fail executed_ok even when applicable.
         self.assertFalse(partial["executed_ok"])
         by_sc = {(r["scene"], r["config"]): r for r in partial["runs"]}
-        self.assertEqual(by_sc[("battle", "economy")]["inapplicable_enabled_modules"], ["economy"])
+        self.assertEqual(by_sc[("battle", "economy")]["inapplicable_enabled_modules"], [])
+        self.assertEqual(by_sc[("battle", "economy")]["unused_enabled_modules"], ["economy"])
+        self.assertEqual(by_sc[("battle", "ai")]["inapplicable_enabled_modules"], ["ai"])
         self.assertEqual(by_sc[("economy_tech", "combat")]["inapplicable_enabled_modules"], ["combat"])
         self.assertEqual(by_sc[("battle", "combat")]["inapplicable_enabled_modules"], [])
+
+    def test_bench_requested_ticks_and_legal_termination_fault_injection(self):
+        def _rec(ticks, outcome, *, per_tick=True):
+            rows = (
+                [
+                    (t, dict(world=f"w{t}", events=f"e{t}", orders=f"o{t}", receipts=f"r{t}"))
+                    for t in range(1, ticks + 1)
+                ]
+                if per_tick
+                else []
+            )
+            w_end = f"w{ticks}" if ticks > 0 else "w0"
+            return dict(
+                ticks=ticks,
+                outcome=outcome,
+                per_tick=per_tick,
+                rows=rows,
+                checksums=dict(
+                    world=w_end,
+                    events=f"ev{ticks}",
+                    orders=f"or{ticks}",
+                    receipts=f"rc{ticks}",
+                    ticks=ticks,
+                    outcome=outcome,
+                    events_total=ticks,
+                    orders_total=ticks,
+                    receipts_total=ticks,
+                ),
+            )
+
+        # 1) Positive legal terminations against requested_ticks:
+        #    natural early win (202/300), natural early draw, exact timeout at limit, exact reach without outcome.
+        for label, ticks, req, outcome, per_tick, exp_term in (
+            ("early_win_202_per_tick", 202, 300, dict(status="win", winners=[1]), True, "natural_early_finish"),
+            ("early_win_202_final_only", 202, 300, dict(status="win", winners=[1]), False, "natural_early_finish"),
+            ("early_draw", 12, 40, dict(status="draw", winners=[]), True, "natural_early_finish"),
+            ("timeout_at_limit", 4, 4, dict(status="timeout", winners=[]), True, "timeout_at_limit"),
+            ("timeout_at_limit_final_only", 4, 4, dict(status="timeout", winners=[]), False, "timeout_at_limit"),
+            ("reached_ticks_no_outcome", 4, 4, None, True, "reached_requested_ticks"),
+        ):
+            with self.subTest(legal=label):
+                r = _rec(ticks, outcome, per_tick=per_tick)
+                s = [dict(ticks=ticks, outcome=outcome, world=f"w{ticks}", events=f"ev{ticks}")]
+                p = bench.compare_parity(r, r, s, verify_ticks=per_tick, requested_ticks=req)
+                self.assertEqual(p["status"], "per_tick_match" if per_tick else "final_state_match")
+                self.assertTrue(p["exact_match"])
+                self.assertEqual(p["requested_ticks"], req)
+                self.assertEqual(p["termination"], exp_term)
+
+        # 2) Negative illegal terminations (both per-tick and --no-verify-ticks):
+        #    premature timeout, overshoot, untruncated stop without outcome, zero-tick early win.
+        for label, ticks, req, outcome, per_tick, needle in (
+            ("premature_timeout_per_tick", 3, 4, dict(status="timeout", winners=[]), True, "premature timeout"),
+            ("premature_timeout_final_only", 3, 4, dict(status="timeout", winners=[]), False, "premature timeout"),
+            ("overshoot_per_tick", 5, 4, dict(status="timeout", winners=[]), True, "overshoot"),
+            ("overshoot_final_only", 5, 4, None, False, "overshoot"),
+            ("truncated_no_outcome_per_tick", 3, 4, None, True, "truncated without terminal outcome"),
+            ("truncated_no_outcome_final_only", 3, 4, None, False, "truncated without terminal outcome"),
+            ("zero_tick_fake_win", 0, 4, dict(status="win", winners=[1]), True, "invalid early termination"),
+        ):
+            with self.subTest(illegal=label):
+                r = _rec(ticks, outcome, per_tick=per_tick)
+                s = [dict(ticks=ticks, outcome=outcome, world=f"w{ticks}", events=f"ev{ticks}")]
+                p = bench.compare_parity(r, r, s, verify_ticks=per_tick, requested_ticks=req)
+                self.assertEqual(p["status"], "unverified")
+                self.assertFalse(p["exact_match"])
+                self.assertEqual(p["termination"], "invalid")
+                self.assertIn(needle, p["reason"])
+
+        # 3) End-to-end fault injection: BOTH Python reference & candidate prematurely time out at ticks-1
+        #    via patched SCENES['battle'] factory (3 complete rows for 4 requested ticks -> MUST NOT PASS!).
+        orig_builder, default_ticks, hz, desc = bench.SCENES["battle"]
+        short_factory = lambda seed, ticks: orig_builder(seed, ticks - 1)
+        for verify_ticks in (True, False):
+            with self.subTest(fault_injection_verify_ticks=verify_ticks):
+                with patch.dict(bench.SCENES, {"battle": (short_factory, default_ticks, hz, desc)}):
+                    rep = bench.benchmark(
+                        scenes=("battle",),
+                        modes=("headless",),
+                        ticks=4,
+                        warmup=0,
+                        repeats=1,
+                        verify_ticks=verify_ticks,
+                        measure_heap=False,
+                    )
+                self.assertFalse(rep["ok"])
+                self.assertFalse(rep["parity_ok"])
+                self.assertEqual(rep["parity_status"], "unverified")
+                row = rep["runs"][0]
+                self.assertEqual(row["checksums"]["ticks"], 3)
+                self.assertEqual(row["checksums"]["outcome"]["status"], "timeout")
+                self.assertEqual(row["parity"]["status"], "unverified")
+                self.assertFalse(row["parity"]["exact_match"])
+                self.assertEqual(row["parity"]["termination"], "invalid")
+                self.assertIn("premature timeout", row["parity"]["reason"])
+
+        # 4) Real natural 202-tick early victory on 'battle' (requested 210 ticks, --no-verify-ticks) still passes!
+        early_rep = bench.benchmark(
+            scenes=("battle",),
+            modes=("headless",),
+            ticks=210,
+            warmup=0,
+            repeats=1,
+            verify_ticks=False,
+            measure_heap=False,
+        )
+        self.assertTrue(early_rep["ok"])
+        self.assertTrue(early_rep["parity_ok"])
+        self.assertEqual(early_rep["parity_status"], "final_state_match")
+        early_row = early_rep["runs"][0]
+        self.assertEqual(early_row["checksums"]["ticks"], 202)
+        self.assertEqual(early_row["checksums"]["outcome"]["status"], "win")
+        self.assertEqual(early_row["parity"]["termination"], "natural_early_finish")
 
     def test_merged_wildlife_and_native_runtime_work_together(self):
         with _mock_trusted_library(self.lib):
             # 1) sim match CLI with BOTH --wildlife demo AND --native-library/--native-modules
+            #    Runs cleanly even if a host sets AOE2_PROFILE_DIR (isolated by _isolated_public_env),
+            #    while production converted.configured STILL strictly rejects mismatched custom openings!
             combined = Path(__file__).resolve().parents[1] / "combined.json"
+            profile_parent = self.tmp / "host_profile_parent"
+            standin.write(profile_parent)
+            with standin.pinned():
+                # Verify production fingerprint enforcement is NOT weakened when AOE2_PROFILE_DIR is explicitly active.
+                wrong_book = self.tmp / "wrong_opening.json"
+                wrong_book.write_text(json.dumps({"schema": "sim.openings.v1", "base": "tc"}), encoding="utf-8")
+                with patch.dict(os.environ, {"AOE2_PROFILE_DIR": str(profile_parent)}, clear=False):
+                    with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                        with self.assertRaises(SystemExit) as exited:
+                            sim_cli.main([
+                                "match", "--seconds", "4", "--seed", "7",
+                                "--openings", str(wrong_book), "--wildlife", "demo",
+                                "--stdout-only",
+                            ])
+                    self.assertEqual(exited.exception.code, 2)
+
             out_match = self.tmp / "wild_native_match.json"
             with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 sim_cli.main([

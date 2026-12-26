@@ -79,11 +79,11 @@ python -B -m sim.native.bench --scenes per_xs,skirmish,battle,economy_tech --mod
 
 # 具备本机编译库时的 Python vs Rust 单组与组合同场对照测速
 # 全六模块覆盖场景（per_xs, skirmish）可加 --require-executed（预期退出码 0）；
-# 专项场景 battle 不适用 economy/ai、economy_tech 不适用 combat，全四场景混跑时勿加 --require-executed（若强加则预期退出码 3）。
+# 专项场景 battle 不适用 ai（audit(w) 会调用 economy.balanced）、economy_tech 不适用 combat，全四场景混跑时勿加 --require-executed（若强加则预期退出码 3）。
 python -B -m sim.native.bench --native-library /abs/libaoes_native.so \
   --configs python,core,command,combat,research,economy,ai,core+combat,all \
   --scenes per_xs,skirmish --modes headless,studio,studio-fast \
   --repeats 3 --require-executed --output data/native-bench-full6.json
 ```
 
-`sim.native.bench` 在同一引擎、种子、AI、时限与步数下对每个场景/模式先建立独立纯 Python 参考（不受 `--configs core,python` 顺序影响），分别执行一致性校验与干净计时（墙钟、CPU、进程 RSS 峰值与独立 Python 堆峰值、单拍耗时与整局吞吐），并将 Studio 的画面帧数与模拟拍速分开报告。完整逐拍校验要求非空且连续的 `1..ticks` 轨迹并与终局世界校验和一致；关闭逐拍验证（`--no-verify-ticks`）时仍跨后端比较最终 `world` / `events` / `orders` / `receipts` 校验和、终止时刻与结果；缺少 Python 参考、轨迹截断/断档或未实际执行比较时绝不标 `exact_match` / `parity_ok`，报告明确区分 `per_tick_match`、`final_state_match`、`unverified` 与 `mismatch`，并如实标明独立验证轮与各计时轮各自核验的字段（计时轮不挂接 `World.issue` 以避免干扰计时，故核验 `ticks`/`outcome`/`world`/`events` 而非 `orders`/`receipts`）。当短测进程 CPU 时间中位数为 `0s`（低于系统时钟分辨率）时，派生的 CPU 吞吐与 `cpu_speedup` 返回 `null` 并注明分辨率不足（零分子与零分母均不外推）。不作未经测量的速度承诺；`economy` 等细粒度模块在短场景下可能慢于 Python。
+`sim.native.bench` 在同一引擎、种子、AI、时限与步数下对每个场景/模式先建立独立纯 Python 参考（不受 `--configs core,python` 顺序影响），分别执行一致性校验与干净计时（墙钟、CPU、进程 RSS 峰值与独立 Python 堆峰值、单拍耗时与整局吞吐），并将 Studio 的画面帧数与模拟拍速分开报告。完整逐拍校验要求非空且连续的 `1..ticks` 轨迹并与终局世界校验和一致，且对已知 `requested_ticks` 的入口核验合法终局（区分自然早胜/平、恰到时限、超时短跑/越界与无终局截断）；关闭逐拍验证（`--no-verify-ticks`）时仍跨后端比较最终 `world` / `events` / `orders` / `receipts` 校验和、终止时刻与结果；缺少 Python 参考、轨迹截断/断档、非法提前超时/越界或未实际执行比较时绝不标 `exact_match` / `parity_ok`，报告明确区分 `per_tick_match`、`final_state_match`、`unverified` 与 `mismatch`，并如实标明独立验证轮与各计时轮各自核验的字段（计时轮不挂接 `World.issue` 以避免干扰计时，故核验 `ticks`/`outcome`/`world`/`events` 而非 `orders`/`receipts`）。当短测进程 CPU 时间中位数为 `0s`（低于系统时钟分辨率）时，派生的 CPU 吞吐与 `cpu_speedup` 返回 `null` 并注明分辨率不足（零分子与零分母均不外推）。不作未经测量的速度承诺；`economy` 等细粒度模块在短场景下可能慢于 Python。

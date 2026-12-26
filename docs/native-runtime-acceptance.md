@@ -9,7 +9,7 @@
 2. **同场测速独立 Python 参考与最终状态一致性校验（[`sim/native/bench.py`](../sim/native/bench.py)）**：
    - 每个 `(scene, mode)` 先在 `NativeScope.python(...)` 中建立独立纯 Python 参考，不再受 `--configs core,python` 等配置顺序影响，也不依赖 `"python"` 是否排在候选之前；所有配置完成后统一计算 `vs_python` 加速比。
    - 关闭逐拍验证（`--no-verify-ticks`）时仍跨后端比较最终 `world`、`events`、`orders`、`receipts` 校验和、终止拍数（`ticks`）、结果（`outcome`）以及所有计时重复样本，而不仅仅比较同配置内部重复运行。
-   - 新增 `compare_parity(...)` 与 `_overall_parity_status(...)`：缺少 Python 参考、逐拍轨迹截断/非连续/终局不一致或未实际执行比较时绝不标 `exact_match=True` / `parity_ok=True`；明确披露独立验证轮与各计时轮各自核验的字段（计时轮核验 `ticks`/`outcome`/`world`/`events`，不挂接 `World.issue` 因而如实标示 `orders`/`receipts` 未在计时轮挂接）；报告与摘要明确区分 `per_tick_match`（`[PER-TICK OK]`）、`final_state_match`（`[FINAL-STATE OK]`）、`unverified`（`[UNVERIFIED]`）与 `mismatch`（`[MISMATCH]`）。
+   - 新增 `compare_parity(...)` 与 `_overall_parity_status(...)`：缺少 Python 参考、逐拍轨迹截断/非连续/终局不一致、已知 `requested_ticks` 下发生超时短跑/越界/无终局截断，或未实际执行比较时绝不标 `exact_match=True` / `parity_ok=True`（保留自然早胜/早平如 202 拍早胜、恰到时限与 `--no-verify-ticks` 仅终态校验）；明确披露独立验证轮与各计时轮各自核验的字段（计时轮核验 `ticks`/`outcome`/`world`/`events`，不挂接 `World.issue` 因而如实标示 `orders`/`receipts` 未在计时轮挂接）；报告与摘要明确区分 `per_tick_match`（`[PER-TICK OK]`）、`final_state_match`（`[FINAL-STATE OK]`）、`unverified`（`[UNVERIFIED]`）与 `mismatch`（`[MISMATCH]`）。
    - 对短测进程 CPU 时间中位数为 `0s`（低于系统时钟分辨率，如 Windows ~15.6ms `process_time()` 粒度）或零分子/零分母情形，派生 CPU 吞吐指标与 `cpu_speedup` 返回 `null` 并注明分辨率不足（`cpu_timing_valid`、`cpu_insufficient_runs` 及摘要 `n/a`），不再用 `1e-9` 下限外推。
    - 新增确定性负例测试：可控后端差异（`world` / `receipts` / `events` / `outcome`+`ticks`）、`repeats=1`、逆序 `--configs core,python`、关闭 `--no-verify-ticks`、共同截断/断档轨迹、计时轮缺失或回执差异、零分母/零分子 CPU 时间及场景模块适用边界均稳定检出。
 3. **CLI 参数缩写禁用与本地库路径完整脱敏（[`sim/armies.py`](../sim/armies.py) 及相关 CLI/Runtime）**：
@@ -29,8 +29,8 @@
 
 | 检查项 | 命令 | 结果 |
 |---|---|---|
-| 六模块接线/合并/bench 负例/零 CPU 处理/轨迹完整性/路径脱敏/迷雾坐席隔离 | `python3 -B -m unittest -v sim.tests.test_native_runtime` | **22 项运行：18 通过，4 跳过**（4 项 `SIM_NATIVE_LIBRARY` 真库用例因无 Rust 工具链跳过），0 失败 |
-| 打包/批处理/既有原生统一核对（本轮复测） | `python3 -B -m unittest tests.test_sim_bundle sim.tests.test_batch sim.tests.test_batch_native sim.tests.test_native_unified` | **41 项运行：34 通过，7 跳过**（真库条件跳过），0 失败 |
+| 六模块接线/合并/bench 负例/零 CPU 处理/轨迹与终局核验/环境隔离/路径脱敏/迷雾坐席隔离 | `AOE2_PROFILE_DIR=/tmp/simulated-host-profile-124 AOE2_WILDLIFE_DIR=/tmp/simulated-host-wildlife-124 python3 -B -m unittest -v sim.tests.test_native_runtime` | **23 项运行：19 通过，4 跳过**（4 项 `SIM_NATIVE_LIBRARY` 真库用例因无 Rust 工具链跳过），0 失败 |
+| 打包/主线新合入单测/批处理/既有原生统一核对（本轮复测） | `python3 -B -m unittest tests.test_sim_bundle sim.tests.test_gather_moves sim.tests.test_batch_native sim.tests.test_native_unified` | **62 项运行：54 通过，8 跳过**（真库条件跳过），0 失败 |
 | 既有原生模块与独立打包校验 | `python3 -B -m unittest tests.test_sim_bundle sim.tests.test_native_binding sim.tests.test_native_evidence sim.tests.test_native_join sim.tests.test_native_profiles sim.tests.test_native_ai sim.tests.test_native_combat sim.tests.test_native_command sim.tests.test_native_economy sim.tests.test_native_research sim.tests.test_native_unified` | **167 项运行：113 通过，54 跳过**（真库条件跳过），0 失败 |
 | 军队/批处理/会话/Studio/野生动物核心回归 | `python3 -B -m unittest sim.tests.test_armies sim.tests.test_batch sim.tests.test_batch_modes sim.tests.test_batch_native sim.tests.test_session sim.tests.test_session_replay sim.tests.test_studio_branch sim.tests.test_studio_diagnose sim.tests.test_studio_live sim.tests.test_wildlife sim.tests.test_wildlife_studio tests.test_session_compatibility tests.test_sim_portable` | **162 项运行：147 通过，15 跳过**（因无 `aiohttp`/真库/Build 188329 跳过），0 失败 |
 | Studio 前端 TypeScript 检查、重构与单测 | `cd studio && npm run build && npm test` | **81 / 81 通过**（含更新后的 `tests/backend.test.mjs` 与 `tests/animals.test.mjs`） |
@@ -73,8 +73,8 @@ python -B -m sim.batch --workers 2 --repeats 1 --verify --native-library "$LIB" 
 # 场景模块适用边界：
 # - 全六模块覆盖场景：per_xs、skirmish（均触发 core / command / combat / research / economy / ai）
 # - 专项场景（部分模块不适用）：
-#   - battle：仅适用 core / command / combat / research（无采集/建筑经济，armies 控制器不进入原生 ai）
-#   - economy_tech：仅适用 core / command / research / economy / ai（和平开局无交火，不适用 combat）
+#   - battle：适用 core / command / combat / research / economy（audit(w) 会在每场结束调用 economy.balanced；armies 控制器不进入原生 ai）
+#   - economy_tech：适用 core / command / research / economy / ai（和平开局无交火，不适用 combat）
 
 # 4a. 全六模块覆盖场景 + --require-executed（正常可过，预期退出码 0）
 python -B -m sim.native.bench \
@@ -88,7 +88,7 @@ python -B -m sim.native.bench \
 # 4b. 专项场景按各自适用模块 + --require-executed（正常可过，预期退出码 0）
 python -B -m sim.native.bench \
   --native-library "$LIB" \
-  --configs python,core,command,combat,research,core+combat \
+  --configs python,core,command,combat,research,economy,core+combat \
   --scenes battle \
   --modes headless,studio,studio-fast \
   --warmup 1 --repeats 3 --require-executed \
@@ -113,11 +113,11 @@ python -B -m sim.native.bench \
   --output data/native-bench-all.json
 
 # 4d. 预期负例：在不适用场景上强制 --require-executed（预期退出码 3：parity_ok=True, executed_ok=False）
-#   - battle 上启用 economy/ai/all 且带 --require-executed -> 退出码 3
+#   - battle 上启用 ai/all 且带 --require-executed -> 退出码 3
 #   - economy_tech 上启用 combat/all 且带 --require-executed -> 退出码 3
 python -B -m sim.native.bench \
   --native-library "$LIB" \
-  --configs python,economy,ai,all \
+  --configs python,ai,all \
   --scenes battle \
   --modes headless \
   --warmup 0 --repeats 1 --require-executed
