@@ -189,6 +189,47 @@ class State(Case):
 
 
 class Rooms(Case):
+    def test_seat_branch_metadata_is_independent_of_hidden_enemy_orders(self):
+        def branch_from_match(quiet):
+            room = self.new_room()
+            self.send("load", room, config=MATCH)
+            self.assertNotIn("meta", self.send("view", room, seat=1))
+            original = room.battle
+            self.assertEqual(original.world.observe(1).visible, ())
+            # Keep the opening identical. Only the unseen opponent's orders change.
+            with patch.dict(original.s.controllers, {2: lambda view: ()} if quiet else {}):
+                original.advance(6, sampled=room.sample)
+            self.assertFalse(original.error)
+            self.assertEqual(original.orders[2] == 0, quiet)
+            self.assertEqual(original.world.observe(1).visible, ())
+            state = self.send("branch", room, tick=6)
+            seat_run = state["meta"]["run"]
+            self.assertEqual(seat_run, self.send("sync", room)["meta"]["run"])
+            self.assertEqual(seat_run, room.message(meta=True)["meta"]["run"])  # reconnect
+            full = self.send("view", room, seat=None)["meta"]["run"]
+            self.assertEqual(full, room.battle.run)
+            self.assertEqual(full["parent"]["checksum"], original.world.checksum())
+            self.assertEqual(full["parent"]["state"], freeze(original).state)
+            self.assertEqual(seat_run, self.send("view", room, seat=1)["meta"]["run"])
+            self.assertEqual(seat_run, self.send("view", room, seat=2)["meta"]["run"])
+            self.assertEqual(full, self.send("view", room, seat=None)["meta"]["run"])
+            # Compare the entire seat response, except for independent request and run identities.
+            wire = json.loads(json.dumps(state))
+            del wire["ack"], wire["meta"]["run"]["id"]
+            parent = wire["meta"]["run"]["parent"]
+            self.assertEqual(parent.pop("run"), original.run["id"])
+            self.assertEqual(parent.pop("replay"), full["parent"]["replay"])
+            for key in ("state", "checksum"):
+                self.assertEqual(parent[key], "席位视角已隐藏")
+                self.assertNotIn(full["parent"][key], json.dumps(state))
+            return wire, full["parent"]
+
+        quiet, first = branch_from_match(True)
+        busy, second = branch_from_match(False)
+        self.assertNotEqual(first["state"], second["state"])
+        self.assertNotEqual(first["checksum"], second["checksum"])
+        self.assertEqual(quiet, busy)
+
     def test_branch_from_the_past_keeps_the_original_run_and_its_files(self):
         original = self.load(ARENA, 40)
         self.send("view", seat=2)
@@ -197,7 +238,10 @@ class Rooms(Case):
         reference = restore(self.room.points.at(32), self.fresh(ARENA))
         at_front = signature(original)
         state = self.send("branch", tick=32)
-        run = state["meta"]["run"]
+        seat_run = state["meta"]["run"]
+        run = self.send("view", seat=None)["meta"]["run"]
+        self.assertEqual((seat_run["id"], seat_run["parent"]["tick"]), (run["id"], 32))
+        self.assertEqual(seat_run, self.send("view", seat=2)["meta"]["run"])
         self.assertEqual((state["status"]["tick"], state["seat"], state["status"]["speed"],
                           state["status"]["running"]), (32, 2, 4, False))
         self.assertNotEqual(run["id"], original.run["id"])
@@ -513,6 +557,14 @@ class Service(unittest.IsolatedAsyncioTestCase):
                     branch = await send(ws, "branch", tick=12)
                     parent = branch["meta"]["run"]["parent"]
                     self.assertEqual((parent["run"], branch["frame"]), (again["meta"]["run"]["id"], front["frame"]))
+                    seat = await send(ws, "view", seat=1)
+                    redacted = dict(parent, state="席位视角已隐藏", checksum="席位视角已隐藏")
+                    self.assertEqual(seat["meta"]["run"]["parent"], redacted)
+                async with http.ws_connect(url + "/control", origin=url) as ws:
+                    reconnect = await ws.receive_json()
+                    self.assertEqual((reconnect["seat"], reconnect["meta"]["run"]["parent"]), (1, redacted))
+                    referee = await send(ws, "view", seat=None)
+                    self.assertEqual(referee["meta"]["run"], branch["meta"]["run"])
                     kept = await get("/api/replays/" + parent["replay"])
                     for _ in range(6):
                         later = await send(ws, "tick")
