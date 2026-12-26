@@ -18,7 +18,7 @@ from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, SOURCE_IDS, S
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v2"
+VERSION = "sim.rms.subset.v3"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
 CARDINAL = ((0, -1), (-1, 0), (1, 0), (0, 1))
@@ -455,6 +455,41 @@ class Builder:
                         self.issues.add("review", f"tree_{kind}", f"森林地形 {kind} 按通用阻挡树近似", [x, y])
                     self.place(349, 0, (x+.5, y+.5), [(x, y)])
 
+    def group_tiles(self, centre, radius, reserved, *, tight, square):
+        """Yield a centre, then candidate cells. Only successful tight members grow the group."""
+        yield centre
+        # A singleton stops after the first yield and consumes no extra randomness.
+        self.charge((radius*2+1)**2)
+        cx, cy = centre
+        if square:
+            rest = [(x, y) for y in range(max(0, cy-radius), min(self.size, cy+radius+1))
+                    for x in range(max(0, cx-radius), min(self.size, cx+radius+1))
+                    if (x, y) != centre]
+        else:
+            # Preserve the bounded search used for an unspecified tight radius.
+            rest = [p for p in around(cx, cy, radius, self.size) if p != centre]
+        self.rng.shuffle(rest)
+        if not tight:
+            yield from rest
+            return
+        # Use seeded ranks for ties. Never jump an intervening tree or water tile.
+        ranks = {p: i for i, p in enumerate(rest)}
+        queue = []
+
+        def expand(x, y):
+            for j in range(y-1, y+2):
+                for i in range(x-1, x+2):
+                    rank = ranks.pop((i, j), None)
+                    if rank is not None:
+                        heapq.heappush(queue, ((i-cx)**2+(j-cy)**2, rank, (i, j)))
+
+        expand(cx, cy)
+        while queue:
+            _, _, point = heapq.heappop(queue)
+            yield point
+            if point in reserved:
+                expand(*point)
+
     def actors(self, block):
         oid, a, n = block.number, block.attributes, self.size
         name = "villager" if oid == 293 else self.catalog.objects.get(oid)
@@ -504,9 +539,10 @@ class Builder:
         if not number or not groups:
             return
         self.check_capacity(oid, number*groups*len(origins))
-        loose = a.get("set_loose_grouping", False)
-        if loose and a.get("set_tight_grouping"):
+        tight = a.get("set_tight_grouping", False)
+        if tight and a.get("set_loose_grouping"):
             raise ValueError("对象分组模式相互冲突")
+        loose = grouped and not tight
         if a.get("find_closest") and not origins[0][1]:
             raise ValueError("find_closest 需要玩家出生点或指定分区")
         radius = limited(a.get("group_placement_radius", max(3, math.ceil(math.sqrt(number)))), 0, n,
@@ -524,22 +560,28 @@ class Builder:
                   spec.medium if spec is not None else "land")
         passable = (".", "=") if medium == "land" else ("~", "=")
         dims = spec.dimensions if spec and spec.footprint and not neutral else (1, 1)
+        if tight and dims != (1, 1):
+            raise ValueError(f"紧密组不支持多格对象 {oid}")
         self.charge(n*n*len(origins))
 
-        def valid(x, y):
-            if not (margin <= x < n-margin and margin <= y < n-margin):
+        def valid(x, y, *, member=False):
+            # Only the anchor of a tight group has map edge and forest clearance.
+            # Every tile still has to be free, in bounds and on the right terrain.
+            edge = 0 if member else margin
+            if not (edge <= x < n-edge and edge <= y < n-edge):
                 return False
             tile = self.tiles[y][x]
             if "terrain_to_place_on" in a and tile != a["terrain_to_place_on"]:
                 return False
-            return ((x, y) not in self.occupied and (x, y) not in forest_zone
+            return ((x, y) not in self.occupied and (member or (x, y) not in forest_zone)
                     and terrain_symbol(tile) in passable)
 
         def footprint(p, reserved):
             x, y = p
             pos = (x+(dims[0]%2)*.5, y+(dims[1]%2)*.5)
             cells = Grid.footprint(pos, dims)
-            if not all((i, j) not in reserved and valid(i, j) for i, j in cells):
+            member = tight and bool(reserved)
+            if not all((i, j) not in reserved and valid(i, j, member=member) for i, j in cells):
                 return None
             if dims != (1, 1) and any(terrain_symbol(self.tiles[j][i]) == "=" for i, j in cells):
                 return None
@@ -560,7 +602,8 @@ class Builder:
                 # Ties retain seeded order. The ordinary distance bands are square.
                 self.charge(len(choices)*max(1, len(choices).bit_length()))
                 choices.sort(key=lambda p: math.dist(p, origin), reverse=True)
-            for _ in range(groups):
+            for group_index in range(groups):
+                tried = best = 0
                 while choices:
                     self.charge(1+(len(anchors) if temporary else 0))
                     candidate = choices.pop()
@@ -573,15 +616,10 @@ class Builder:
                         continue
                     # Reserve a complete group first. A failed attempt must never
                     # leave a partial group behind or top it up somewhere else.
+                    tried += 1
                     reserved, planned = set(), []
-                    nearby = [candidate]
-                    if number > 1:
-                        self.charge((radius*2+1)**2)
-                        rest = [p for p in around(*candidate, radius, n) if p != candidate]
-                        self.rng.shuffle(rest)
-                        if not loose:
-                            rest.sort(key=lambda p: math.dist(p, candidate))
-                        nearby.extend(rest)
+                    nearby = self.group_tiles(candidate, radius, reserved, tight=tight,
+                                              square=loose or "group_placement_radius" in a)
                     for p in nearby:
                         if loose and (not in_band(*p) or p in self.exclusions):
                             continue
@@ -593,8 +631,12 @@ class Builder:
                             break
                     if len(planned) == number:
                         break
+                    best = max(best, len(planned))
                 else:
-                    raise ValueError(f"找不到对象 {oid} 的合法位置，未向其他位置补放")
+                    raise ValueError(
+                        f"找不到对象 {oid} 的合法位置。第 {group_index+1}/{groups} 组，"
+                        f"可试中心 {tried} 个，最多放下 {best}/{number} 个。"
+                        f"距玩家至少 {low} 格，临时组距 {temporary} 格。未向其他位置补放")
                 anchors.append(candidate)
                 if gap:
                     self.exclusions.update(self.exclude([candidate], gap-1))

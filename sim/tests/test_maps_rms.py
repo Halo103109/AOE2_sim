@@ -15,8 +15,8 @@ from unittest.mock import patch
 from sim import converted
 from sim.economy import audit
 from sim.maps.library import Library
-from sim.maps.projection import key
-from sim.maps.rms import generate
+from sim.maps.projection import Issues, key
+from sim.maps.rms import Builder, generate
 from sim.maps.setup import create, tag_map
 from sim.tests import studio_standin
 
@@ -46,6 +46,69 @@ class Scatter(unittest.TestCase):
         self.assertFalse(doc["trainingEligible"])
         self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
         return doc
+
+    def grouped_builder(self, cells, home=(4, 4), trees=()):
+        # Force a small set of possible member positions without choosing a random seed
+        # that happens to put the first object next to a particular obstacle.
+        builder = Builder(SimpleNamespace(base=0), 9, 2, 771, self.profile, Issues(), None)
+        builder.homes = {1: home}
+        builder.occupied = {(x, y) for y in range(9) for x in range(9)} - set(cells)
+        builder.forest = set(trees)
+        return builder
+
+    @staticmethod
+    def stone_group(**options):
+        attrs = dict(set_place_for_every_player=True, number_of_objects=2,
+                     group_placement_radius=2, find_closest=True)
+        return SimpleNamespace(number=102, attributes={**attrs, **options})
+
+    def test_tight_group_forest_clearance_is_checked_at_the_anchor(self):
+        cells = [(4, 4), (5, 4)]
+        b = self.grouped_builder(cells, trees=[(6, 4)])
+        b.actors(self.stone_group(set_tight_grouping=True, avoid_forest_zone=1))
+        self.assertEqual([o["pos"] for o in b.objects], [[4.5, 4.5], [5.5, 4.5]])
+        for flags in ({}, dict(set_loose_grouping=True)):
+            other = self.grouped_builder(cells, trees=[(6, 4)])
+            with self.assertRaisesRegex(ValueError, "102"):
+                other.actors(self.stone_group(**flags, avoid_forest_zone=1))
+            self.assertFalse(other.objects)
+
+    def test_tight_edge_rule_does_not_waive_bounds_or_terrain(self):
+        cells = [(1, 4), (0, 4)]
+        group = self.stone_group(set_tight_grouping=True, min_distance_to_map_edge=1)
+        b = self.grouped_builder(cells, home=(0, 4))
+        b.actors(group)
+        self.assertEqual([o["pos"] for o in b.objects], [[1.5, 4.5], [.5, 4.5]])
+        for blocked in ("water", "occupied"):
+            b = self.grouped_builder(cells, home=(0, 4))
+            if blocked == "water":
+                b.tiles[4][0] = 1
+            else:
+                b.occupied.add((0, 4))
+            with self.assertRaisesRegex(ValueError, "102"):
+                b.actors(group)
+            self.assertFalse(b.objects)
+
+    def test_tight_groups_cannot_jump_a_hole_and_loose_groups_can(self):
+        cells = [(4, 4), (6, 4)]
+        b = self.grouped_builder(cells)
+        with self.assertRaisesRegex(ValueError, "102"):
+            b.actors(self.stone_group(set_tight_grouping=True))
+        self.assertFalse(b.objects)
+        for flags in ({}, dict(set_loose_grouping=True)):
+            other = self.grouped_builder(cells)
+            other.actors(self.stone_group(**flags))
+            self.assertEqual(len(other.objects), 2)
+
+    def test_explicit_radius_supports_a_square_and_keeps_groups_atomic(self):
+        for flags in ({}, dict(set_loose_grouping=True), dict(set_tight_grouping=True)):
+            b = self.grouped_builder([(4, 4), (5, 5)])
+            b.actors(self.stone_group(**flags, group_placement_radius=1))
+            self.assertEqual(len(b.objects), 2)
+            small = self.grouped_builder([(4, 4), (5, 5)])
+            with self.assertRaisesRegex(ValueError, "102"):
+                small.actors(self.stone_group(**flags, group_placement_radius=0))
+            self.assertFalse(small.objects)
 
     def test_implicit_villagers_require_an_explicit_request(self):
         for request, count in ((None, 0), (b"", 3), (b"number_of_objects 1", 1)):
@@ -131,6 +194,43 @@ class Scatter(unittest.TestCase):
 @unittest.skipUnless(os.getenv("AOE2_MAP_RMS_CASES") and os.getenv("AOE2_TEST_PROFILES"),
                      "needs a local public RMS sample and the live-v1 conversion")
 class Community(unittest.TestCase):
+    def test_community_stone_groups_on_crowded_maps(self):
+        # These are complete externally authored input files, never embedded in tests.
+        path = Path(os.environ["AOE2_MAP_RMS_CASES"]) / "arabia_extra_gold.rms"
+        raw = path.read_bytes()
+        self.assertEqual(sha256(raw).hexdigest(),
+                         "5d95fae8f53ca8d0ccda5f1580f436b945581f98c96cb11a55b1acd718f100f9")
+        profile = converted.load("match", Path(os.environ["AOE2_TEST_PROFILES"]))
+        for players, size, total, extra in ((6, 120, 62, 8), (8, 144, 88, 16)):
+            with self.subTest(players=players, size=size):
+                doc = generate(path.name, raw, profile, players=players, size=size, seed=1)
+                self.assertTrue(doc["source"]["generated"], doc["issues"][-1:])
+                self.assertFalse(doc["trainingEligible"])
+                self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
+                world = create(doc, profile, seed=771, duration=300,
+                               civs=("celts", "ethiopians") * (players//2))
+                audit(world)
+                stone = [tuple(map(floor, n.pos)) for n in world.nodes.values() if n.kind == "stone"]
+                self.assertEqual(len(stone), total)
+                self.assertEqual(len(set(stone)), total)
+                self.assertTrue(world.grid.forest.isdisjoint(stone))
+                for start in range(total-extra, total, 4):
+                    group = stone[start:start+4]
+                    x, y = group[0]
+                    self.assertTrue(all(max(abs(i-x), abs(j-y)) > 3 for i, j in world.grid.forest))
+                    for idx, (x, y) in enumerate(group[1:], 1):
+                        self.assertTrue(any(max(abs(x-i), abs(y-j)) == 1 for i, j in group[:idx]))
+        for seed, players, number in ((1, 4, 126), (771, 6, 102)):
+            with self.subTest(seed=seed, players=players):
+                doc = generate(path.name, raw, profile, players=players, size=120, seed=seed)
+                self.assertTrue(doc["source"]["parsed"])
+                self.assertFalse(doc["source"]["generated"])
+                self.assertFalse(doc["scenario"]["nodes"])
+                problem = next(i for i in doc["issues"] if i["code"] == "rms_generation")
+                self.assertIn(str(number), problem["message"])
+                self.assertIn("可试中心 0 个", problem["message"])
+                self.assertTrue(problem["examples"])
+
     def test_visible_teammates_are_not_enemies(self):
         from sim.maps.__main__ import parser
         from sim.maps.diagnostics import run
