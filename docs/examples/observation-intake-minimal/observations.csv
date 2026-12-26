@@ -1,0 +1,5 @@
+case_id,run_id,game_time_s,actor,action,inputs,observed,source,evidence_path,evidence_time,notes
+gather_wood_01,sample-run-1,120,村民1,伐木交付,木材点=橡树;距离=3格,携带10木并成功入库,原版界面,shots/ui_sample.txt,00:02:00,合成示例：界面实测
+knight_path_01,sample-run-1,90,骑士1,移动寻路,"目标=(20,20);远处新增房屋",未绕行且路径不变,录像,replays/replay_sample.txt,00:01:30,合成示例：录像实测
+per_search_01,sample-run-1,15,脚本席1,资源搜索,unknown,返回最近木材坐标,PER 日志,logs/per_sample.txt,L12,合成示例：部分观测（inputs=unknown作缺失）
+per_search_01,sample-run-1,unknown,脚本席1,搜索中心规则,源码假设,推断默认以城镇中心为中心,推断,unknown,unknown,合成示例：推断单独分类，不计入实测
