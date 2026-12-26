@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import pickle
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -52,7 +53,7 @@ from sim.studio.room import Room
 from sim.studio.scenes import build
 from sim.tests import studio_standin as standin
 from sim.tests.test_batch_native import _IsolatedWorkerPool, _UnpickleableFakeLib, _arena_job, _match_job
-from sim.tests.test_studio_branch import ARENA, MATCH, SCRIPTED, script as branch_script
+from sim.tests.test_studio_branch import ARENA, BLASTS, MATCH, SCRIPTED, script as branch_script
 
 LIBRARY = os.environ.get("SIM_NATIVE_LIBRARY") or os.environ.get("SIM_NATIVE_TEST_LIBRARY")
 needs_library = unittest.skipUnless(LIBRARY, "set SIM_NATIVE_LIBRARY to a library built from sim/native")
@@ -340,6 +341,79 @@ class ValidationAndSecurityTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as exited:
                         bench.main(argv)
                     self.assertEqual(exited.exception.code, 2)
+
+
+_SYNC_DIR: str | None = None
+_SYNC_TARGET: int = 0
+_SYNC_DONE_FIRST: bool = False
+
+
+def _wait_barrier(sync_dir: str, prefix: str, target: int, timeout: float = 60.0) -> None:
+    """Pure filesystem rendezvous across real spawn child processes (Windows & Linux safe)."""
+    root = Path(sync_dir)
+    pid = os.getpid()
+    marker = root / f"{prefix}-{pid}"
+    marker.write_text(str(pid), encoding="utf-8")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if any(root.glob("abort-*")):
+            raise RuntimeError("sibling worker aborted during synchronized multi-worker test")
+        if len(list(root.glob(f"{prefix}-*"))) >= target:
+            return
+        time.sleep(0.01)
+    raise TimeoutError(f"timed out waiting for {target} workers at barrier {prefix!r}")
+
+
+def _real_sync_init_worker(sync_dir: str, target: int, orig_initializer, *initargs) -> None:
+    global _SYNC_DIR, _SYNC_TARGET, _SYNC_DONE_FIRST
+    _SYNC_DIR = sync_dir
+    _SYNC_TARGET = target
+    _SYNC_DONE_FIRST = False
+    try:
+        if orig_initializer is not None:
+            orig_initializer(*initargs)
+        _wait_barrier(sync_dir, "init", target)
+    except BaseException:
+        (Path(sync_dir) / f"abort-{os.getpid()}").write_text("init", encoding="utf-8")
+        raise
+
+
+def _real_sync_worker(job):
+    global _SYNC_DONE_FIRST
+    try:
+        res = batch._worker(job)
+        if _SYNC_DIR is not None and not _SYNC_DONE_FIRST:
+            _SYNC_DONE_FIRST = True
+            _wait_barrier(_SYNC_DIR, "firstjob", _SYNC_TARGET)
+        return res
+    except BaseException:
+        if _SYNC_DIR is not None:
+            (Path(_SYNC_DIR) / f"abort-{os.getpid()}").write_text("worker", encoding="utf-8")
+        raise
+
+
+class _SynchronizedSpawnPool(ProcessPoolExecutor):
+    """Real spawn ProcessPoolExecutor with a deterministic worker-init + first-job rendezvous.
+
+    Guarantees at least ``max_workers`` distinct real OS child processes each initialize and
+    execute at least one job without timing guesswork, while running the real ``batch._init_worker``
+    and ``batch._worker`` code paths unchanged.
+    """
+
+    def __init__(self, *args, sync_dir: str, **kwargs):
+        self._sync_dir = sync_dir
+        self._sync_target = kwargs.get("max_workers") or (args[0] if args else 1)
+        orig_init = kwargs.get("initializer")
+        orig_initargs = kwargs.get("initargs", ())
+        if self._sync_target >= 2:
+            kwargs["initializer"] = _real_sync_init_worker
+            kwargs["initargs"] = (sync_dir, self._sync_target, orig_init, *orig_initargs)
+        super().__init__(*args, **kwargs)
+
+    def map(self, fn, *iterables, timeout=None, chunksize=1):
+        if self._sync_target >= 2 and fn is batch._worker:
+            fn = _real_sync_worker
+        return super().map(fn, *iterables, timeout=timeout, chunksize=chunksize)
 
 
 class _MultiPidWorkerPool(_IsolatedWorkerPool):
@@ -774,23 +848,32 @@ class MockedWiringTests(unittest.TestCase):
                 self.assertEqual(branched["frame"]["tick"], saved["frame"]["tick"])
 
     def test_real_spawn_workers_never_inherit_parent_scope_and_detect_incomplete_coverage(self):
-        # 1) Real spawn ProcessPoolExecutor: parent's active 6-module scope never leaks into Python workers.
-        jobs = [_arena_job("a1"), _match_job("m1")]
+        # 1) Real spawn ProcessPoolExecutor: parent's active 6-module scope never leaks into Python workers,
+        #    and the synchronized real spawn pool deterministically exercises 2 distinct real OS PIDs.
+        jobs = [_arena_job("a1"), _match_job("m1"), _arena_job("a2", seed=74), _match_job("m2", seed=76)]
+        sync_dir = self.tmp / "py_sync"
+        sync_dir.mkdir()
         with _mock_trusted_library(self.lib):
             outer = NativeScope.open(self.lib, MODULES)
             with outer.activate():
                 self.assertEqual(active_modules(), MODULES)
-                parallel = batch.run_batch(jobs, workers=2)
+                with patch(
+                    "sim.batch.ProcessPoolExecutor",
+                    side_effect=lambda *a, **kw: _SynchronizedSpawnPool(*a, sync_dir=str(sync_dir), **kw),
+                ):
+                    parallel = batch.run_batch(jobs, workers=2)
                 self.assertEqual(active_modules(), MODULES)
         self.assertNotIn("native_modules", parallel["summary"])
         self.assertNotIn("native_calls", parallel["summary"])
-        self.assertEqual(parallel["summary"]["counts"], {"ok": 2})
+        self.assertEqual(parallel["summary"]["counts"], {"ok": 4})
+        self.assertEqual(len(list(sync_dir.glob("firstjob-*"))), 2)
 
         # 2) Worker library mismatch & uncalled module mark native_modules incomplete (exit 3 with --verify).
+        jobs_small = [_arena_job("a1"), _match_job("m1")]
         with _mock_trusted_library(self.lib):
             suite = self.tmp / "suite_inc.json"
             out_inc = self.tmp / "out_inc.json"
-            suite.write_text(json.dumps(dict(schema="sim.batch.v1", jobs=jobs)), encoding="utf-8")
+            suite.write_text(json.dumps(dict(schema="sim.batch.v1", jobs=jobs_small)), encoding="utf-8")
             with (
                 patch("sim.batch.ProcessPoolExecutor", side_effect=_MultiPidWorkerPool),
                 redirect_stdout(StringIO()),
@@ -806,6 +889,28 @@ class MockedWiringTests(unittest.TestCase):
             doc = json.loads(out_inc.read_text(encoding="utf-8"))
             self.assertEqual(doc["summary"]["native_modules"]["status"], "incomplete")
             self.assertTrue(any("never entered Rust" in p for p in doc["summary"]["native_modules"]["problems"]))
+
+            # 3) Preserves 'incomplete' verdict when workers=2 is requested but only 1 worker receives jobs.
+            def bump_run(world, controllers=None, **kwargs):
+                for m in active_modules():
+                    _bump(runtime._VARS[m].get(), m, call=1)
+                from sim.run import run as real_run
+                return real_run(world, controllers, **kwargs)
+
+            with (
+                patch("sim.batch.ProcessPoolExecutor", side_effect=_IsolatedWorkerPool),
+                patch("sim.batch.run", side_effect=bump_run),
+            ):
+                single_worker_res = batch.run_batch(
+                    jobs_small,
+                    workers=2,
+                    native_library=str(self.lib),
+                    native_modules="core",
+                )
+            nm = single_worker_res["summary"]["native_modules"]
+            self.assertEqual(nm["status"], "incomplete")
+            self.assertEqual(len(nm["workers"]), 1)
+            self.assertTrue(any("only 1 of 2 workers received a job" in p for p in nm["problems"]))
 
     def test_armies_and_diagnose_cli_native_options_and_path_redaction(self):
         secret_dir = self.tmp / "secret-native-dir-99124"
@@ -915,22 +1020,121 @@ class MockedWiringTests(unittest.TestCase):
         self.assertEqual(code, 2)
 
     def test_bench_independent_python_ref_no_verify_ticks_reversed_configs_and_negative_cases(self):
-        # 1) Direct compare_parity unit guarantees: missing Python ref or unexecuted comparison NEVER marks PASS.
-        sample_ok = [dict(ticks=4, outcome=None, world="w1", events="e1")]
-        complete_ref = dict(
-            ticks=4,
-            outcome=None,
-            per_tick=True,
-            rows=[(1, dict(world="w1", events="e1", orders="o1", receipts="r1"))],
-            checksums=dict(world="w1", events="e1", orders="o1", receipts="r1",
-                           events_total=1, orders_total=1, receipts_total=1),
+        # 1) Direct compare_parity unit guarantees: missing Python ref, truncated/non-contiguous traces,
+        #    or unexecuted comparisons NEVER mark PASS.
+        def _trace_record(ticks=4, outcome=None, *, per_tick=True, rows=None, world_final=None):
+            built_rows = (
+                [
+                    (t, dict(world=f"w{t}", events=f"e{t}", orders=f"o{t}", receipts=f"r{t}"))
+                    for t in range(1, ticks + 1)
+                ]
+                if rows is None
+                else rows
+            )
+            w_end = world_final if world_final is not None else (f"w{ticks}" if ticks > 0 else "w0")
+            return dict(
+                ticks=ticks,
+                outcome=outcome,
+                per_tick=per_tick,
+                rows=built_rows,
+                checksums=dict(
+                    world=w_end,
+                    events=f"ev{ticks}",
+                    orders=f"or{ticks}",
+                    receipts=f"rc{ticks}",
+                    ticks=ticks,
+                    outcome=outcome,
+                    events_total=ticks,
+                    orders_total=ticks,
+                    receipts_total=ticks,
+                ),
+            )
+
+        complete_ref = _trace_record(4, None)
+        sample_ok = [dict(ticks=4, outcome=None, world="w4", events="ev4", events_total=4)]
+
+        # Valid complete 4-tick per-tick trace passes AND honestly discloses timed-repeat scope.
+        ok_p = bench.compare_parity(complete_ref, complete_ref, sample_ok, verify_ticks=True)
+        self.assertEqual(ok_p["status"], "per_tick_match")
+        self.assertTrue(ok_p["exact_match"])
+        self.assertEqual(ok_p["ticks_verified"], 4)
+        self.assertEqual(ok_p["timed_repeats_checked_fields"], ["ticks", "outcome", "world", "events"])
+        self.assertEqual(ok_p["timed_repeats_unchecked_fields"], ["orders", "receipts"])
+        self.assertFalse(ok_p["timed_repeats_full_parity"])
+        self.assertIn("orders, receipts", ok_p["timed_repeats_note"])
+
+        # Legitimate early victory (3 ticks with terminal win outcome) & time-limit timeout both pass.
+        early_win = _trace_record(3, dict(status="win", winners=[1]))
+        early_sample = [dict(ticks=3, outcome=dict(status="win", winners=[1]), world="w3", events="ev3")]
+        p_win = bench.compare_parity(early_win, early_win, early_sample, verify_ticks=True)
+        self.assertEqual(p_win["status"], "per_tick_match")
+        self.assertTrue(p_win["exact_match"])
+
+        timeout_rec = _trace_record(4, dict(status="timeout", winners=[]))
+        timeout_sample = [dict(ticks=4, outcome=dict(status="timeout", winners=[]), world="w4", events="ev4")]
+        p_timeout = bench.compare_parity(timeout_rec, timeout_rec, timeout_sample, verify_ticks=True)
+        self.assertEqual(p_timeout["status"], "per_tick_match")
+        self.assertTrue(p_timeout["exact_match"])
+
+        # Legitimate final-state-only verification (verify_ticks=False, rows=[]) passes as final_state_match.
+        final_only = _trace_record(4, None, per_tick=False, rows=[])
+        p_final = bench.compare_parity(final_only, final_only, sample_ok, verify_ticks=False)
+        self.assertEqual(p_final["status"], "final_state_match")
+        self.assertTrue(p_final["exact_match"])
+        self.assertFalse(p_final["verified_per_tick"])
+        self.assertTrue(p_final["verified_final_state"])
+
+        # Negative unverified cases: missing ref/cand, BOTH-sides truncated trace (declared 4 ticks, 1 row),
+        # non-contiguous gap, duplicate tick, missing row digest, final-world mismatch, zero-tick no-outcome,
+        # and timed repeat missing world/ticks/outcome.
+        shared_truncated = _trace_record(
+            4, None, rows=[(1, dict(world="w4", events="e1", orders="o1", receipts="r1"))]
         )
+        non_contiguous = _trace_record(
+            4,
+            None,
+            rows=[
+                (1, dict(world="w1", events="e1", orders="o1", receipts="r1")),
+                (2, dict(world="w2", events="e2", orders="o2", receipts="r2")),
+                (4, dict(world="w3", events="e3", orders="o3", receipts="r3")),
+                (5, dict(world="w4", events="e4", orders="o4", receipts="r4")),
+            ],
+        )
+        duplicate_tick = _trace_record(
+            4,
+            None,
+            rows=[
+                (1, dict(world="w1", events="e1", orders="o1", receipts="r1")),
+                (1, dict(world="w2", events="e2", orders="o2", receipts="r2")),
+                (3, dict(world="w3", events="e3", orders="o3", receipts="r3")),
+                (4, dict(world="w4", events="e4", orders="o4", receipts="r4")),
+            ],
+        )
+        missing_row_field = _trace_record(
+            2,
+            None,
+            rows=[
+                (1, dict(world="w1", events="e1", orders="o1", receipts="r1")),
+                (2, dict(world="w2", events="e2", orders="o2")),
+            ],
+        )
+        final_row_disagrees = _trace_record(4, None, world_final="w_different")
+        zero_ticks_no_outcome = _trace_record(0, None, rows=[])
+        bad_timed_sample = [dict(ticks=4, outcome=None)]  # missing world checksum
+
         for label, args in (
             ("missing_ref_per_tick", (None, complete_ref, sample_ok, True)),
             ("missing_ref_final", (None, complete_ref, sample_ok, False)),
             ("missing_cand", (complete_ref, None, sample_ok, False)),
-            ("missing_rows_when_per_tick", (dict(complete_ref, rows=[]), dict(complete_ref, rows=[]), sample_ok, True)),
-            ("incomplete_checksums", (dict(complete_ref, checksums={"world": "w1"}), complete_ref, sample_ok, False)),
+            ("missing_rows_when_per_tick", (_trace_record(4, None, rows=[]), _trace_record(4, None, rows=[]), sample_ok, True)),
+            ("both_sides_truncated_4_ticks_1_row", (shared_truncated, shared_truncated, sample_ok, True)),
+            ("both_sides_non_contiguous_ticks", (non_contiguous, non_contiguous, sample_ok, True)),
+            ("both_sides_duplicate_tick", (duplicate_tick, duplicate_tick, sample_ok, True)),
+            ("missing_per_tick_receipts_key", (missing_row_field, missing_row_field, [dict(ticks=2, outcome=None, world="w2", events="ev2")], True)),
+            ("final_row_world_disagrees_with_checksum", (final_row_disagrees, final_row_disagrees, [dict(ticks=4, outcome=None, world="w_different", events="ev4")], True)),
+            ("zero_ticks_without_outcome", (zero_ticks_no_outcome, zero_ticks_no_outcome, [], True)),
+            ("incomplete_checksums", (dict(complete_ref, checksums={"world": "w4"}), complete_ref, sample_ok, False)),
+            ("timed_sample_missing_world", (complete_ref, complete_ref, bad_timed_sample, True)),
         ):
             with self.subTest(unverified=label):
                 p = bench.compare_parity(args[0], args[1], args[2], verify_ticks=args[3])
@@ -940,6 +1144,17 @@ class MockedWiringTests(unittest.TestCase):
                 self.assertFalse(p["verified_per_tick"])
                 self.assertFalse(p["verified_final_state"])
         self.assertEqual(bench._overall_parity_status([]), ("unverified", False))
+
+        # Timed repeat carrying orders/receipts is verified when present and caught on divergence.
+        full_timed = [dict(ticks=4, outcome=None, world="w4", events="ev4", orders="or4", receipts="rc4")]
+        p_full = bench.compare_parity(complete_ref, complete_ref, full_timed, verify_ticks=True)
+        self.assertTrue(p_full["timed_repeats_full_parity"])
+        self.assertEqual(p_full["timed_repeats_unchecked_fields"], [])
+        bad_timed_receipt = [dict(ticks=4, outcome=None, world="w4", events="ev4", orders="or4", receipts="DIFF")]
+        p_bad_rc = bench.compare_parity(complete_ref, complete_ref, bad_timed_receipt, verify_ticks=True)
+        self.assertEqual(p_bad_rc["status"], "mismatch")
+        self.assertFalse(p_bad_rc["exact_match"])
+        self.assertIn("timed_receipts", p_bad_rc["first_mismatch"]["parts"])
 
         # 2) Clean --no-verify-ticks with reversed order (--configs core,python) and repeats=1:
         #    clearly reports final_state_match (NOT per_tick_match) and populates vs_python for core.
@@ -1236,6 +1451,108 @@ class MockedWiringTests(unittest.TestCase):
                 self.assertEqual(bra["backend"]["called"], [])
                 self.assertEqual(set(brb["backend"]["called"]), {"command", "economy", "ai", "research"})
 
+    def test_bench_zero_and_subresolution_cpu_time_and_scene_applicability(self):
+        # 1) Zero process CPU time (common on Windows short runs with ~15.6ms process_time quantum)
+        #    MUST yield null derived CPU metrics and null cpu_speedup, NEVER 48e9 ticks/s or 1e7x speedup!
+        zero_cpu_sample = [dict(ticks=48, hz=4, wall_s=0.012, cpu_s=0.0, peak_rss_bytes=1024,
+                                rendered_pictures=3, max_frame_bytes=512)]
+        valid_sample = [dict(ticks=48, hz=4, wall_s=0.024, cpu_s=0.016, peak_rss_bytes=1024,
+                             rendered_pictures=3, max_frame_bytes=512)]
+        zero_wall_sample = [dict(ticks=48, hz=4, wall_s=0.0, cpu_s=0.0, peak_rss_bytes=1024,
+                                 rendered_pictures=3, max_frame_bytes=512)]
+
+        m_zero_cpu = bench._metrics(zero_cpu_sample, None)
+        self.assertTrue(m_zero_cpu["wall_valid"])
+        self.assertFalse(m_zero_cpu["cpu_valid"])
+        self.assertTrue(m_zero_cpu["cpu_insufficient_reason"])
+        self.assertIsNone(m_zero_cpu["ms_per_tick_cpu"])
+        self.assertIsNone(m_zero_cpu["ticks_per_s_cpu"])
+        self.assertIsNone(m_zero_cpu["sim_x_realtime_cpu"])
+        self.assertIsNone(m_zero_cpu["matches_per_s_cpu"])
+        self.assertIsNotNone(m_zero_cpu["ticks_per_s_wall"])
+
+        m_valid = bench._metrics(valid_sample, None)
+        self.assertTrue(m_valid["cpu_valid"])
+        self.assertEqual(m_valid["cpu_insufficient_reason"], "")
+
+        m_zero_wall = bench._metrics(zero_wall_sample, None)
+        self.assertFalse(m_zero_wall["wall_valid"])
+        self.assertIsNone(m_zero_wall["ticks_per_s_wall"])
+        self.assertIsNone(m_zero_wall["ui"]["pictures_per_s_wall"])
+
+        # Zero denominator (candidate cpu == 0.0) -> cpu_speedup is None (not 1.6e7x!).
+        vs_zero_denom = bench.compute_vs_python(m_valid, m_zero_cpu)
+        self.assertEqual(vs_zero_denom["wall_speedup"], 2.0)
+        self.assertIsNone(vs_zero_denom["cpu_speedup"])
+        self.assertFalse(vs_zero_denom["cpu_valid"])
+        self.assertIn("candidate", vs_zero_denom["cpu_insufficient_reason"])
+
+        # Zero numerator (Python reference cpu == 0.0, candidate cpu > 0) -> cpu_speedup is None (not 0.0x!).
+        vs_zero_numer = bench.compute_vs_python(m_zero_cpu, m_valid)
+        self.assertEqual(vs_zero_numer["wall_speedup"], 0.5)
+        self.assertIsNone(vs_zero_numer["cpu_speedup"])
+        self.assertFalse(vs_zero_numer["cpu_valid"])
+        self.assertIn("Python reference", vs_zero_numer["cpu_insufficient_reason"])
+
+        # Both zero -> cpu_speedup is None.
+        vs_both_zero = bench.compute_vs_python(m_zero_cpu, m_zero_cpu)
+        self.assertIsNone(vs_both_zero["cpu_speedup"])
+        self.assertFalse(vs_both_zero["cpu_valid"])
+        self.assertIn("both", vs_both_zero["cpu_insufficient_reason"])
+
+        # 2) End-to-end bench.benchmark + _format_summary with process_time() returning 0.0:
+        #    produces valid JSON nulls, marks cpu_timing_valid=False, prints n/a + note (never Nonex).
+        with _mock_trusted_library(self.lib), patch.object(bench, "process_time", return_value=0.0):
+            report = bench.benchmark(
+                native_library=self.lib,
+                configs=bench.parse_configs("python,core", has_library=True),
+                scenes=("battle",),
+                modes=("headless",),
+                ticks=6,
+                warmup=0,
+                repeats=1,
+                verify_ticks=True,
+                measure_heap=False,
+            )
+        self.assertTrue(report["parity_ok"])
+        self.assertFalse(report["cpu_timing_valid"])
+        self.assertEqual(len(report["cpu_insufficient_runs"]), 2)
+        core_run = next(r for r in report["runs"] if r["config"] == "core")
+        self.assertIsNone(core_run["timing"]["ticks_per_s_cpu"])
+        self.assertIsNone(core_run["vs_python"]["cpu_speedup"])
+        # JSON serialization stays strict (no NaN/Inf).
+        encoded = json.dumps(report, allow_nan=False)
+        self.assertIn('"cpu_speedup": null', encoded)
+        summary = bench._format_summary(report)
+        self.assertIn("insufficient_cpu_res", summary)
+        self.assertIn("cpu=n/a", summary)
+        self.assertIn("Note: CPU timer resolution insufficient", summary)
+        self.assertNotIn("Nonex", summary)
+
+        # 3) Scene applicability metadata distinguishes full-coverage vs partial-coverage scenes.
+        self.assertEqual(set(bench.SCENE_APPLICABLE_MODULES["per_xs"]), set(MODULES))
+        self.assertEqual(set(bench.SCENE_APPLICABLE_MODULES["skirmish"]), set(MODULES))
+        self.assertEqual(set(bench.SCENE_APPLICABLE_MODULES["battle"]), {"core", "command", "combat", "research"})
+        self.assertEqual(set(bench.SCENE_APPLICABLE_MODULES["economy_tech"]), {"core", "command", "research", "economy", "ai"})
+        with _mock_trusted_library(self.lib):
+            partial = bench.benchmark(
+                native_library=self.lib,
+                configs=bench.parse_configs("python,economy,combat", has_library=True),
+                scenes=("battle", "economy_tech"),
+                modes=("headless",),
+                ticks=4,
+                warmup=0,
+                repeats=1,
+                verify_ticks=False,
+                measure_heap=False,
+                require_executed=True,
+            )
+        self.assertFalse(partial["executed_ok"])
+        by_sc = {(r["scene"], r["config"]): r for r in partial["runs"]}
+        self.assertEqual(by_sc[("battle", "economy")]["inapplicable_enabled_modules"], ["economy"])
+        self.assertEqual(by_sc[("economy_tech", "combat")]["inapplicable_enabled_modules"], ["combat"])
+        self.assertEqual(by_sc[("battle", "combat")]["inapplicable_enabled_modules"], [])
+
     def test_merged_wildlife_and_native_runtime_work_together(self):
         with _mock_trusted_library(self.lib):
             # 1) sim match CLI with BOTH --wildlife demo AND --native-library/--native-modules
@@ -1322,30 +1639,50 @@ class RealLibraryRuntimeTests(unittest.TestCase):
         self.assertEqual(executed, set(MODULES))
 
     def test_real_multiworker_batch_all_six_modules(self):
-        jobs = [_arena_job(f"a{i}", seed=71 + i) for i in range(2)] + [_match_job(f"m{i}", seed=75 + i) for i in range(2)]
-        res = batch.run_batch(jobs, workers=2, native_library=LIBRARY, native_modules="all")
+        # Interleave arena & match jobs and synchronize two real spawned child processes via a
+        # filesystem rendezvous so BOTH distinct OS worker processes reliably initialize the real
+        # DLL and execute jobs on Windows and Linux without timing guesswork.
+        jobs = [
+            _arena_job("a0", seed=71),
+            _match_job("m0", seed=75),
+            _arena_job("a1", seed=72),
+            _match_job("m1", seed=76),
+        ]
+        with TemporaryDirectory() as tmp:
+            sync_dir = Path(tmp) / "sync"
+            sync_dir.mkdir()
+            with patch(
+                "sim.batch.ProcessPoolExecutor",
+                side_effect=lambda *a, **kw: _SynchronizedSpawnPool(*a, sync_dir=str(sync_dir), **kw),
+            ):
+                res = batch.run_batch(jobs, workers=2, native_library=LIBRARY, native_modules="all")
         ref = Context().run(batch.run_batch, jobs, workers=1)
         self.assertTrue(batch.compare(ref, res)["all_match"])
         nm = res["summary"]["native_modules"]
         self.assertEqual(nm["library"]["sourceStatus"], "matched")
+        self.assertEqual(nm["status"], "pass", nm["problems"])
         self.assertEqual(len(nm["workers"]), 2)
-        self.assertIn("core", nm["called"])
-        self.assertIn("command", nm["called"])
-        self.assertIn("economy", nm["called"])
+        self.assertTrue(all(len(w["jobs"]) >= 1 for w in nm["workers"]))
+        self.assertEqual(sum(len(w["jobs"]) for w in nm["workers"]), len(jobs))
+        self.assertEqual(set(nm["called"]), set(MODULES))
 
     def test_real_studio_room_short_clip_branch_and_python_parity(self):
         with standin.pinned(), TemporaryDirectory() as tmp:
             profiles, scripts = standin.profiles(), {"p": branch_script()}
             host = NativeHost.configure(LIBRARY, modules="all", presets=["core", "core+combat", "all"])
-            rooms = {
-                "python": Room(profiles, Store(Path(tmp) / "py"), scripts),
-                "rust": Room(profiles, Store(Path(tmp) / "rs"), scripts, backend=host),
-            }
-            checksums = {}
-            for key, room in rooms.items():
+            called_union: set[str] = set()
+
+            # 1) Scripted Studio match clip (PER+XS + built-in governor): covers ai/core/command/research/economy,
+            #    fog-of-war seat isolation, pause/resume, save, offline replay, live branch, and Python parity.
+            scripted_checksums = {}
+            for key in ("python", "rust"):
+                room = Room(profiles, Store(Path(tmp) / f"scripted_{key}"), scripts,
+                            backend=host if key == "rust" else None)
                 room.command(dict(id=1, op="load", config=SCRIPTED))
                 for i in range(2, 34):
                     room.command(dict(id=i, op="tick"))
+                room.command(dict(id=35, op="play"))
+                room.command(dict(id=36, op="pause"))
                 room.command(dict(id=40, op="view", seat=1))
                 seat_step = room.command(dict(id=41, op="tick"))
                 self.assertEqual(seat_step["backend"]["scope"], "seat")
@@ -1354,15 +1691,60 @@ class RealLibraryRuntimeTests(unittest.TestCase):
                 self.assertNotIn("modules", seat_step["backend"])
                 room.command(dict(id=42, op="view", seat=None))
                 saved = room.command(dict(id=43, op="save"))
-                checksums[key] = saved["frame"]["tick"], room.battle.world.checksum()
+                replay_doc = json.loads(room.store.read(saved["saved"]).decode("utf-8"))
+                scripted_checksums[key] = saved["frame"]["tick"], room.battle.world.checksum()
                 if key == "rust":
-                    self.assertEqual(set(saved["backend"]["called"]), set(MODULES))
-                branched = room.command(dict(id=44, op="branch", tick=saved["frame"]["tick"]))
+                    called = set(saved["backend"]["called"])
+                    self.assertTrue({"core", "command", "research", "economy", "ai"}.issubset(called), called)
+                    self.assertEqual(set(replay_doc["summary"]["backend"]["called"]), called)
+                    called_union.update(called)
+                room.command(dict(id=44, op="branch", tick=saved["frame"]["tick"]))
                 for i in range(45, 55):
                     room.command(dict(id=i, op="tick"))
-                checksums[key + "_branch"] = room.battle.world.checksum()
-            self.assertEqual(checksums["rust"], checksums["python"])
-            self.assertEqual(checksums["rust_branch"], checksums["python_branch"])
+                scripted_checksums[key + "_branch"] = room.battle.world.checksum()
+            self.assertEqual(scripted_checksums["rust"], scripted_checksums["python"])
+            self.assertEqual(scripted_checksums["rust_branch"], scripted_checksums["python_branch"])
+
+            # 2) Combat Studio clip (BLASTS: skirmishers vs knights with verified shots/splash/damage):
+            #    explicitly proves real attacks/damage occur and Rust 'combat' executes & completes work,
+            #    alongside pause/resume, seat isolation, save, replay, live branch, and Python parity.
+            combat_checksums = {}
+            for key in ("python", "rust"):
+                room = Room(profiles, Store(Path(tmp) / f"combat_{key}"), scripts,
+                            backend=host if key == "rust" else None)
+                room.command(dict(id=1, op="load", config=BLASTS))
+                for i in range(2, 26):
+                    room.command(dict(id=i, op="tick"))
+                room.command(dict(id=30, op="play"))
+                room.command(dict(id=31, op="pause"))
+                self.assertGreater(room.battle.world.counts.get("fire", 0), 0)
+                self.assertGreater(room.battle.world.counts.get("damage", 0), 0)
+                room.command(dict(id=40, op="view", seat=1))
+                seat_step = room.command(dict(id=41, op="tick"))
+                self.assertEqual(seat_step["backend"]["scope"], "seat")
+                self.assertTrue(seat_step["backend"]["statsRedacted"])
+                self.assertNotIn("called", seat_step["backend"])
+                self.assertNotIn("modules", seat_step["backend"])
+                room.command(dict(id=42, op="view", seat=None))
+                saved = room.command(dict(id=43, op="save"))
+                replay_doc = json.loads(room.store.read(saved["saved"]).decode("utf-8"))
+                combat_checksums[key] = saved["frame"]["tick"], room.battle.world.checksum()
+                if key == "rust":
+                    called = set(saved["backend"]["called"])
+                    self.assertIn("combat", called)
+                    self.assertGreater(saved["backend"]["modules"]["combat"]["callsTotal"], 0)
+                    self.assertGreater(saved["backend"]["modules"]["combat"]["completedTotal"], 0)
+                    self.assertIn("combat", replay_doc["summary"]["backend"]["called"])
+                    called_union.update(called)
+                room.command(dict(id=44, op="branch", tick=saved["frame"]["tick"]))
+                for i in range(45, 55):
+                    room.command(dict(id=i, op="tick"))
+                combat_checksums[key + "_branch"] = room.battle.world.checksum()
+            self.assertEqual(combat_checksums["rust"], combat_checksums["python"])
+            self.assertEqual(combat_checksums["rust_branch"], combat_checksums["python_branch"])
+
+            # Combined Studio Room clips genuinely exercise all six Rust modules end-to-end.
+            self.assertEqual(called_union, set(MODULES))
 
     def test_real_library_reversed_configs_and_no_verify_ticks_final_state_parity(self):
         configs = bench.parse_configs("core,all,python", has_library=True)

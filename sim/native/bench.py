@@ -24,6 +24,7 @@ from dataclasses import asdict
 import gc
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 from platform import machine, python_version, system
 from statistics import median
@@ -59,6 +60,8 @@ HONEST_NOTES = (
     "Short public scenes measure same-config parity and relative cost; they are not full-match speed promises.",
     "Modules with fine-grained call boundaries (such as economy) may run slower than Python.",
     "In Studio modes, rendered_pictures and pictures_per_s_wall track UI frames only and are never treated as simulation throughput.",
+    "Full orders/receipts verification runs in the dedicated untimed verification pass; timed repeats check final ticks/outcome/world/events without hooking World.issue during timing.",
+    "When median process CPU time is 0s (below OS timer resolution), derived CPU throughput and cpu_speedup are reported as null rather than extrapolated from a tiny floor.",
     "No physics, pathing, combat, economy, or AI decision rules are altered between Python and Rust runs.",
 )
 
@@ -206,6 +209,16 @@ SCENES = {
     "skirmish": (_scene_skirmish, 80, 2, "内置 AI 常规对战（含寻路、战斗、资源、施工、科技）"),
     "battle": (_scene_battle, 80, 4, "狭口混编对战（含寻路、战斗、弹道范围伤害、科技）"),
     "economy_tech": (_scene_economy_tech, 100, 2, "经济开发与科技推进（含采集、建造、账目、研究）"),
+}
+
+# Modules that each public scene actually exercises during normal runs.
+# Scenes like 'battle' (no economy/governor AI) and 'economy_tech' (peaceful, no combat)
+# intentionally omit inapplicable modules so docs and reports never confuse N/A with failure.
+SCENE_APPLICABLE_MODULES = {
+    "per_xs": MODULES,
+    "skirmish": MODULES,
+    "battle": ("core", "command", "combat", "research"),
+    "economy_tech": ("core", "command", "research", "economy", "ai"),
 }
 
 
@@ -465,6 +478,7 @@ def _time_headless_once(build_fn, scope: NativeScope, ticks: int) -> dict:
         cpu = process_time() - cpu0
         final_world = w.checksum()
         final_events = digest(w.events)
+        events_total = len(w.events)
         ran = w.tick
         hz = w.hz
         outcome = w.outcome
@@ -476,6 +490,7 @@ def _time_headless_once(build_fn, scope: NativeScope, ticks: int) -> dict:
         cpu_s=cpu,
         world=final_world,
         events=final_events,
+        events_total=events_total,
         peak_rss_bytes=_peak(),
     )
 
@@ -506,6 +521,7 @@ def _time_studio_once(build_fn, scope: NativeScope, ticks: int, display: str) ->
             cpu = process_time() - cpu0
             final_world = battle.world.checksum()
             final_events = digest(battle.world.events)
+            events_total = len(battle.world.events)
             ran = battle.world.tick
             hz = battle.world.hz
             outcome = battle.world.outcome
@@ -517,6 +533,7 @@ def _time_studio_once(build_fn, scope: NativeScope, ticks: int, display: str) ->
         cpu_s=cpu,
         world=final_world,
         events=final_events,
+        events_total=events_total,
         peak_rss_bytes=_peak(),
         rendered_pictures=pictures,
         max_frame_bytes=max_frame_bytes,
@@ -544,6 +561,13 @@ def _measure_heap(build_fn, scope: NativeScope, ticks: int, mode: str) -> int:
 
 
 _REQUIRED_FINAL_KEYS = ("world", "events", "orders", "receipts", "events_total", "orders_total", "receipts_total")
+_REQUIRED_ROW_KEYS = ("world", "events", "orders", "receipts")
+_ALL_PARITY_FIELDS = ("ticks", "outcome", "world", "events", "orders", "receipts")
+_MIN_VALID_SECONDS = 1e-6
+
+
+def _valid_seconds(value: float | None) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value >= _MIN_VALID_SECONDS
 
 
 def first_mismatch(expected_rows, actual_rows):
@@ -556,6 +580,177 @@ def first_mismatch(expected_rows, actual_rows):
     return None
 
 
+def _validate_record(record: dict | None, *, require_per_tick: bool) -> str | None:
+    """Return an error description if a verification record is missing, truncated, non-contiguous, or inconsistent."""
+    if not isinstance(record, dict):
+        return "missing verification record"
+    ticks = record.get("ticks")
+    if type(ticks) is not int or ticks < 0:
+        return "invalid tick count"
+    if "outcome" not in record:
+        return "missing outcome"
+    outcome = record["outcome"]
+    if ticks == 0 and outcome is None:
+        return "zero ticks executed without terminal outcome"
+    cs = record.get("checksums")
+    if not isinstance(cs, dict):
+        return "missing checksums"
+    for key in ("world", "events", "orders", "receipts"):
+        if not isinstance(cs.get(key), str) or not cs[key]:
+            return f"missing or invalid checksums.{key}"
+    for key in ("events_total", "orders_total", "receipts_total"):
+        val = cs.get(key)
+        if type(val) is not int or val < 0:
+            return f"missing or invalid checksums.{key}"
+    if "ticks" in cs and cs["ticks"] != ticks:
+        return "checksums.ticks disagrees with ticks"
+    if "outcome" in cs and cs["outcome"] != outcome:
+        return "checksums.outcome disagrees with outcome"
+    if not require_per_tick:
+        return None
+    if not record.get("per_tick"):
+        return "per-tick verification requested but per_tick flag is false"
+    rows = record.get("rows")
+    if not isinstance(rows, list):
+        return "missing per-tick trace rows"
+    if len(rows) != ticks:
+        return f"incomplete per-tick trace: declared {ticks} ticks but got {len(rows)} rows"
+    for expected_tick, item in enumerate(rows, 1):
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            return f"malformed per-tick row at index {expected_tick}"
+        tick_no, payload = item
+        if tick_no != expected_tick:
+            return f"non-contiguous per-tick trace: expected tick {expected_tick}, got {tick_no!r}"
+        if not isinstance(payload, dict):
+            return f"malformed per-tick payload at tick {expected_tick}"
+        for key in _REQUIRED_ROW_KEYS:
+            if not isinstance(payload.get(key), str) or not payload[key]:
+                return f"missing per-tick {key} digest at tick {expected_tick}"
+    if ticks > 0 and rows[-1][1]["world"] != cs["world"]:
+        return "final per-tick world checksum disagrees with checksums.world"
+    return None
+
+
+def _inspect_timed_samples(samples: list[dict] | tuple[dict, ...], reference: dict) -> dict:
+    """Verify timed repeats against the Python reference and disclose exactly which fields were checked."""
+    if not samples:
+        return dict(
+            incomplete_reason=None,
+            mismatch=None,
+            checked=[],
+            unchecked=list(_ALL_PARITY_FIELDS),
+            note="no timed repeats provided; parity reflects the dedicated untimed verification pass only",
+        )
+    ref_cs = reference["checksums"]
+    for idx, sample in enumerate(samples):
+        if (
+            not isinstance(sample, dict)
+            or type(sample.get("ticks")) is not int
+            or sample["ticks"] < 0
+            or "outcome" not in sample
+            or not isinstance(sample.get("world"), str)
+            or not sample["world"]
+        ):
+            return dict(
+                incomplete_reason=f"timed repeat sample {idx} is missing required ticks, outcome, or world checksum",
+                mismatch=None,
+                checked=[],
+                unchecked=list(_ALL_PARITY_FIELDS),
+                note="timed repeat sample lacked required final-state fields",
+            )
+
+    checked = ["ticks", "outcome", "world"]
+    unchecked = []
+    timed_parts = []
+
+    if any(s["ticks"] != reference["ticks"] for s in samples):
+        timed_parts.append("timed_ticks")
+    if any(s["outcome"] != reference["outcome"] for s in samples):
+        timed_parts.append("timed_outcome")
+    if any(s["world"] != ref_cs["world"] for s in samples):
+        timed_parts.append("timed_world")
+    if any(s["ticks"] != samples[0]["ticks"] for s in samples):
+        timed_parts.append("repeat_ticks_drift")
+    if any(s["outcome"] != samples[0]["outcome"] for s in samples):
+        timed_parts.append("repeat_outcome_drift")
+    if any(s["world"] != samples[0]["world"] for s in samples):
+        timed_parts.append("repeat_world_drift")
+
+    for field in ("events", "orders", "receipts"):
+        present = [field in s and isinstance(s[field], str) and bool(s[field]) for s in samples]
+        if all(present):
+            checked.append(field)
+            if any(s[field] != ref_cs[field] for s in samples):
+                timed_parts.append(f"timed_{field}")
+            if any(s[field] != samples[0][field] for s in samples):
+                timed_parts.append(f"repeat_{field}_drift")
+        else:
+            unchecked.append(field)
+            if any(field in s and s[field] != ref_cs[field] for s in samples):
+                timed_parts.append(f"timed_{field}")
+        total_key = f"{field}_total"
+        if any(total_key in s and s[total_key] != ref_cs[total_key] for s in samples):
+            if f"timed_{field}" not in timed_parts:
+                timed_parts.append(f"timed_{field}")
+
+    if unchecked:
+        note = (
+            f"dedicated untimed verification pass checked all fields ({', '.join(_ALL_PARITY_FIELDS)}); "
+            f"{len(samples)} timed repeat(s) checked {', '.join(checked)} only "
+            f"({', '.join(unchecked)} not hooked during timed repeats)"
+        )
+    else:
+        note = (
+            f"dedicated untimed verification pass and all {len(samples)} timed repeat(s) "
+            f"checked {', '.join(checked)}"
+        )
+
+    mismatch = (
+        dict(tick=min(s["ticks"] for s in samples), parts=timed_parts)
+        if timed_parts
+        else None
+    )
+    return dict(
+        incomplete_reason=None,
+        mismatch=mismatch,
+        checked=checked,
+        unchecked=unchecked,
+        note=note,
+    )
+
+
+def _unverified_parity(
+    reference: dict | None,
+    candidate: dict | None,
+    samples: list[dict] | tuple[dict, ...],
+    *,
+    verify_ticks: bool,
+    reason: str,
+    timed_note: str = "",
+) -> dict:
+    return dict(
+        status="unverified",
+        scope="unverified",
+        compared_against_python=False,
+        verified_per_tick=False,
+        verified_final_state=False,
+        exact_match=False,
+        final_state_match=False,
+        per_tick_match=False if verify_ticks else None,
+        first_mismatch=None,
+        ticks_verified=0,
+        reference_ticks=reference.get("ticks") if isinstance(reference, dict) else None,
+        candidate_ticks=candidate.get("ticks") if isinstance(candidate, dict) else None,
+        verification_pass_checked=[],
+        timed_repeats_count=len(samples),
+        timed_repeats_checked_fields=[],
+        timed_repeats_unchecked_fields=list(_ALL_PARITY_FIELDS),
+        timed_repeats_full_parity=False,
+        timed_repeats_note=timed_note or "comparison did not complete cleanly",
+        reason=reason,
+    )
+
+
 def compare_parity(
     reference: dict | None,
     candidate: dict | None,
@@ -565,74 +760,52 @@ def compare_parity(
 ) -> dict:
     """Compare a candidate run against an independent Python reference.
 
-    Never returns ``exact_match=True`` when no Python reference is available or no
-    comparison was actually executed. Clearly distinguishes four statuses:
-    ``per_tick_match``, ``final_state_match``, ``unverified``, and ``mismatch``.
+    Never returns ``exact_match=True`` when no Python reference is available, when a trace
+    is truncated/non-contiguous/inconsistent, or when comparison was not executed. Clearly
+    distinguishes ``per_tick_match``, ``final_state_match``, ``unverified``, and ``mismatch``,
+    and explicitly discloses which fields were checked on the untimed verification pass vs
+    the timed repeats.
     """
     if reference is None or candidate is None:
-        return dict(
-            status="unverified",
-            scope="unverified",
-            compared_against_python=False,
-            verified_per_tick=False,
-            verified_final_state=False,
-            exact_match=False,
-            final_state_match=False,
-            per_tick_match=False if verify_ticks else None,
-            first_mismatch=None,
-            ticks_verified=0,
-            reference_ticks=reference.get("ticks") if isinstance(reference, dict) else None,
-            candidate_ticks=candidate.get("ticks") if isinstance(candidate, dict) else None,
+        return _unverified_parity(
+            reference,
+            candidate,
+            samples,
+            verify_ticks=verify_ticks,
             reason="missing independent Python reference or candidate verification output",
         )
-    ref_cs = reference.get("checksums")
-    cand_cs = candidate.get("checksums")
-    if (
-        not isinstance(ref_cs, dict)
-        or not isinstance(cand_cs, dict)
-        or any(k not in ref_cs or k not in cand_cs for k in _REQUIRED_FINAL_KEYS)
-        or "ticks" not in reference
-        or "ticks" not in candidate
-        or "outcome" not in reference
-        or "outcome" not in candidate
-    ):
-        return dict(
-            status="unverified",
-            scope="unverified",
-            compared_against_python=False,
-            verified_per_tick=False,
-            verified_final_state=False,
-            exact_match=False,
-            final_state_match=False,
-            per_tick_match=False if verify_ticks else None,
-            first_mismatch=None,
-            ticks_verified=0,
-            reference_ticks=reference.get("ticks"),
-            candidate_ticks=candidate.get("ticks"),
-            reason="incomplete reference or candidate checksums; comparison not executed",
+    ref_err = _validate_record(reference, require_per_tick=verify_ticks)
+    if ref_err is not None:
+        return _unverified_parity(
+            reference,
+            candidate,
+            samples,
+            verify_ticks=verify_ticks,
+            reason=f"invalid Python reference verification record: {ref_err}",
         )
-    if verify_ticks and (
-        not reference.get("per_tick")
-        or not candidate.get("per_tick")
-        or (reference["ticks"] > 0 and not reference.get("rows"))
-        or (candidate["ticks"] > 0 and not candidate.get("rows"))
-    ):
-        return dict(
-            status="unverified",
-            scope="unverified",
-            compared_against_python=False,
-            verified_per_tick=False,
-            verified_final_state=False,
-            exact_match=False,
-            final_state_match=False,
-            per_tick_match=False,
-            first_mismatch=None,
-            ticks_verified=0,
-            reference_ticks=reference["ticks"],
-            candidate_ticks=candidate["ticks"],
-            reason="per-tick verification requested but per-tick traces were not produced",
+    cand_err = _validate_record(candidate, require_per_tick=verify_ticks)
+    if cand_err is not None:
+        return _unverified_parity(
+            reference,
+            candidate,
+            samples,
+            verify_ticks=verify_ticks,
+            reason=f"invalid candidate verification record: {cand_err}",
         )
 
+    timed_info = _inspect_timed_samples(samples, reference)
+    if timed_info["incomplete_reason"] is not None:
+        return _unverified_parity(
+            reference,
+            candidate,
+            samples,
+            verify_ticks=verify_ticks,
+            reason=timed_info["incomplete_reason"],
+            timed_note=timed_info["note"],
+        )
+
+    ref_cs = reference["checksums"]
+    cand_cs = candidate["checksums"]
     final_parts = []
     if reference["ticks"] != candidate["ticks"]:
         final_parts.append("ticks")
@@ -652,29 +825,18 @@ def compare_parity(
         else None
     )
 
-    timed_parts = []
-    if samples:
-        if any(s.get("ticks") != reference["ticks"] for s in samples):
-            timed_parts.append("timed_ticks")
-        if any(s.get("outcome") != reference["outcome"] for s in samples):
-            timed_parts.append("timed_outcome")
-        if any(s.get("world") != ref_cs["world"] for s in samples):
-            timed_parts.append("timed_world")
-        if any("events" in s and s["events"] != ref_cs["events"] for s in samples):
-            timed_parts.append("timed_events")
-        if any(s.get("world") != samples[0].get("world") for s in samples):
-            timed_parts.append("repeat_world_drift")
-        if any(s.get("ticks") != samples[0].get("ticks") for s in samples):
-            timed_parts.append("repeat_ticks_drift")
-    timed_mismatch = (
-        dict(tick=min(s.get("ticks", 0) for s in samples), parts=timed_parts)
-        if timed_parts
-        else None
-    )
-
+    timed_mismatch = timed_info["mismatch"]
     tick_mismatch = first_mismatch(reference["rows"], candidate["rows"]) if verify_ticks else None
     mismatch = tick_mismatch or final_mismatch or timed_mismatch
     ticks_verified = len(candidate["rows"]) if verify_ticks else 0
+    common_timed = dict(
+        verification_pass_checked=list(_ALL_PARITY_FIELDS),
+        timed_repeats_count=len(samples),
+        timed_repeats_checked_fields=timed_info["checked"],
+        timed_repeats_unchecked_fields=timed_info["unchecked"],
+        timed_repeats_full_parity=bool(samples) and not timed_info["unchecked"],
+        timed_repeats_note=timed_info["note"],
+    )
 
     if mismatch is not None:
         return dict(
@@ -690,6 +852,7 @@ def compare_parity(
             ticks_verified=ticks_verified,
             reference_ticks=reference["ticks"],
             candidate_ticks=candidate["ticks"],
+            **common_timed,
             reason=f"diverged from Python reference at tick {mismatch['tick']}: {', '.join(mismatch['parts'])}",
         )
 
@@ -707,6 +870,7 @@ def compare_parity(
             ticks_verified=ticks_verified,
             reference_ticks=reference["ticks"],
             candidate_ticks=candidate["ticks"],
+            **common_timed,
             reason="",
         )
 
@@ -723,7 +887,11 @@ def compare_parity(
         ticks_verified=0,
         reference_ticks=reference["ticks"],
         candidate_ticks=candidate["ticks"],
-        reason="per-tick verification disabled; cross-backend final world/event/order/receipt checksums, tick, and outcome matched Python reference",
+        **common_timed,
+        reason=(
+            "per-tick verification disabled; dedicated untimed verification pass matched cross-backend "
+            f"final world/event/order/receipt checksums, tick, and outcome against Python reference ({timed_info['note']})"
+        ),
     )
 
 
@@ -750,6 +918,18 @@ def _metrics(samples: list[dict], heap_peak: int | None) -> dict:
     sim_s = ticks / hz
     med_wall = median(walls)
     med_cpu = median(cpus)
+    wall_valid = _valid_seconds(med_wall)
+    cpu_valid = _valid_seconds(med_cpu)
+    wall_reason = (
+        ""
+        if wall_valid
+        else "median wall time was below valid timer resolution (<=0s); derived wall throughput metrics are null"
+    )
+    cpu_reason = (
+        ""
+        if cpu_valid
+        else "median process CPU time was 0s (below OS timer resolution); derived CPU throughput metrics are null"
+    )
     out = dict(
         repeats=len(samples),
         ticks=ticks,
@@ -759,14 +939,18 @@ def _metrics(samples: list[dict], heap_peak: int | None) -> dict:
                     samples=[round(v, 6) for v in walls]),
         cpu_s=dict(median=round(med_cpu, 6), min=round(min(cpus), 6), max=round(max(cpus), 6),
                    samples=[round(v, 6) for v in cpus]),
-        ms_per_tick_wall=round(med_wall * 1e3 / max(1, ticks), 4),
-        ms_per_tick_cpu=round(med_cpu * 1e3 / max(1, ticks), 4),
-        ticks_per_s_wall=round(ticks / max(med_wall, 1e-9), 2),
-        ticks_per_s_cpu=round(ticks / max(med_cpu, 1e-9), 2),
-        sim_x_realtime_wall=round(sim_s / max(med_wall, 1e-9), 3),
-        sim_x_realtime_cpu=round(sim_s / max(med_cpu, 1e-9), 3),
-        matches_per_s_wall=round(1.0 / max(med_wall, 1e-9), 4),
-        matches_per_s_cpu=round(1.0 / max(med_cpu, 1e-9), 4),
+        wall_valid=wall_valid,
+        wall_insufficient_reason=wall_reason,
+        cpu_valid=cpu_valid,
+        cpu_insufficient_reason=cpu_reason,
+        ms_per_tick_wall=round(med_wall * 1e3 / max(1, ticks), 4) if wall_valid else None,
+        ms_per_tick_cpu=round(med_cpu * 1e3 / max(1, ticks), 4) if cpu_valid else None,
+        ticks_per_s_wall=round(ticks / med_wall, 2) if wall_valid else None,
+        ticks_per_s_cpu=round(ticks / med_cpu, 2) if cpu_valid else None,
+        sim_x_realtime_wall=round(sim_s / med_wall, 3) if wall_valid else None,
+        sim_x_realtime_cpu=round(sim_s / med_cpu, 3) if cpu_valid else None,
+        matches_per_s_wall=round(1.0 / med_wall, 4) if wall_valid else None,
+        matches_per_s_cpu=round(1.0 / med_cpu, 4) if cpu_valid else None,
         peak_rss_bytes=max((s["peak_rss_bytes"] for s in samples if s["peak_rss_bytes"] is not None), default=None),
         python_heap_peak_bytes=heap_peak,
     )
@@ -775,11 +959,58 @@ def _metrics(samples: list[dict], heap_peak: int | None) -> dict:
         med_pics = median(pics)
         out["ui"] = dict(
             rendered_pictures_median=round(med_pics, 2),
-            pictures_per_s_wall=round(med_pics / max(med_wall, 1e-9), 2),
+            pictures_per_s_wall=round(med_pics / med_wall, 2) if wall_valid else None,
             max_frame_bytes=max(s["max_frame_bytes"] for s in samples),
             note="UI picture count only; not simulation throughput.",
         )
     return out
+
+
+def compute_vs_python(ref_timing: dict, cand_timing: dict) -> dict:
+    """Compute wall and CPU speedup ratios, returning null whenever numerator or denominator lacks valid resolution."""
+    ref_wall = ref_timing["wall_s"]["median"]
+    cand_wall = cand_timing["wall_s"]["median"]
+    ref_cpu = ref_timing["cpu_s"]["median"]
+    cand_cpu = cand_timing["cpu_s"]["median"]
+
+    ref_wall_ok = _valid_seconds(ref_wall)
+    cand_wall_ok = _valid_seconds(cand_wall)
+    if ref_wall_ok and cand_wall_ok:
+        wall_speedup = round(ref_wall / cand_wall, 4)
+        wall_reason = ""
+    elif not ref_wall_ok and not cand_wall_ok:
+        wall_speedup = None
+        wall_reason = "both Python reference and candidate median wall time were below valid resolution (<=0s)"
+    elif not ref_wall_ok:
+        wall_speedup = None
+        wall_reason = "Python reference median wall time was below valid resolution (<=0s)"
+    else:
+        wall_speedup = None
+        wall_reason = "candidate median wall time was below valid resolution (<=0s)"
+
+    ref_cpu_ok = _valid_seconds(ref_cpu)
+    cand_cpu_ok = _valid_seconds(cand_cpu)
+    if ref_cpu_ok and cand_cpu_ok:
+        cpu_speedup = round(ref_cpu / cand_cpu, 4)
+        cpu_reason = ""
+    elif not ref_cpu_ok and not cand_cpu_ok:
+        cpu_speedup = None
+        cpu_reason = "both Python reference and candidate median process CPU time were 0s (below OS timer resolution)"
+    elif not ref_cpu_ok:
+        cpu_speedup = None
+        cpu_reason = "Python reference median process CPU time was 0s (below OS timer resolution)"
+    else:
+        cpu_speedup = None
+        cpu_reason = "candidate median process CPU time was 0s (below OS timer resolution)"
+
+    return dict(
+        wall_speedup=wall_speedup,
+        cpu_speedup=cpu_speedup,
+        wall_valid=wall_speedup is not None,
+        cpu_valid=cpu_speedup is not None,
+        wall_insufficient_reason=wall_reason,
+        cpu_insufficient_reason=cpu_reason,
+    )
 
 
 def benchmark(
@@ -815,6 +1046,7 @@ def benchmark(
     all_executed_ok = True
     for scene_name in scenes:
         builder, _, hz, desc = SCENES[scene_name]
+        applicable = SCENE_APPLICABLE_MODULES[scene_name]
         n_ticks = scene_ticks(scene_name, ticks=ticks, seconds=seconds)
 
         def make(fn=builder, s=seed, t=n_ticks):
@@ -873,12 +1105,14 @@ def benchmark(
                 execution = verify_out["execution"] if verify_out is not None else last_scope.report(started=True)
                 parity = compare_parity(ref_verify, verify_out, samples, verify_ticks=verify_ticks)
                 unused = [m for m in preset.modules if not execution["modules"][m]["called"]]
+                inapplicable = [m for m in preset.modules if m not in applicable]
                 if require_executed and unused:
                     all_executed_ok = False
 
                 run_row = dict(
                     scene=scene_name,
                     scene_description=desc,
+                    scene_applicable_modules=list(applicable),
                     mode=mode,
                     config=preset.id,
                     label=preset.label,
@@ -892,6 +1126,7 @@ def benchmark(
                     vs_python=None,
                     execution=execution,
                     unused_enabled_modules=unused,
+                    inapplicable_enabled_modules=inapplicable,
                 )
                 mode_runs.append(run_row)
 
@@ -900,20 +1135,23 @@ def benchmark(
             if ref_timing is not None:
                 for run_row in mode_runs:
                     if run_row["config"] != "python":
-                        timing = run_row["timing"]
-                        run_row["vs_python"] = dict(
-                            wall_speedup=round(ref_timing["wall_s"]["median"] / max(timing["wall_s"]["median"], 1e-9), 4),
-                            cpu_speedup=round(ref_timing["cpu_s"]["median"] / max(timing["cpu_s"]["median"], 1e-9), 4),
-                        )
+                        run_row["vs_python"] = compute_vs_python(ref_timing, run_row["timing"])
             results.extend(mode_runs)
 
     parity_status, all_parity_ok = _overall_parity_status(results)
+    cpu_insufficient_runs = [
+        f"{r['scene']}/{r['mode']}/{r['config']}"
+        for r in results
+        if not r["timing"]["cpu_valid"] or (r["vs_python"] is not None and not r["vs_python"]["cpu_valid"])
+    ]
     return dict(
         schema=SCHEMA,
         ok=all_parity_ok and all_executed_ok,
         parity_ok=all_parity_ok,
         parity_status=parity_status,
         executed_ok=all_executed_ok,
+        cpu_timing_valid=not cpu_insufficient_runs,
+        cpu_insufficient_runs=cpu_insufficient_runs,
         platform=f"{system()} {machine()}",
         python=python_version(),
         versions=dict(VERSIONS),
@@ -933,24 +1171,42 @@ _STATUS_TAGS = {
 
 
 def _format_summary(report: dict) -> str:
+    cpu_valid = report.get("cpu_timing_valid", True)
     lines = [
         f"Schema: {report['schema']} | parity_status={report.get('parity_status', 'unknown')} "
-        f"| parity_ok={report['parity_ok']} | native_configured={report['native_configured']}"
+        f"| parity_ok={report['parity_ok']} | cpu_timing_valid={cpu_valid} "
+        f"| native_configured={report['native_configured']}"
     ]
     for run in report["runs"]:
         t = run["timing"]
+        if t.get("wall_valid", True) and t.get("ms_per_tick_wall") is not None and t.get("ticks_per_s_wall") is not None:
+            wall_part = f"wall={t['wall_s']['median']}s ({t['ms_per_tick_wall']}ms/t, {t['ticks_per_s_wall']}t/s)"
+        else:
+            wall_part = f"wall={t['wall_s']['median']}s (insufficient_wall_res)"
+        if t.get("cpu_valid", True) and t.get("ticks_per_s_cpu") is not None:
+            cpu_part = f"cpu={t['cpu_s']['median']}s"
+        else:
+            cpu_part = f"cpu={t['cpu_s']['median']}s (insufficient_cpu_res)"
         vs = ""
         if run["vs_python"]:
-            vs = f" | wall={run['vs_python']['wall_speedup']}x cpu={run['vs_python']['cpu_speedup']}x"
+            w_sp = f"{run['vs_python']['wall_speedup']}x" if run["vs_python"]["wall_speedup"] is not None else "n/a"
+            c_sp = f"{run['vs_python']['cpu_speedup']}x" if run["vs_python"]["cpu_speedup"] is not None else "n/a"
+            vs = f" | wall={w_sp} cpu={c_sp}"
         ui = ""
         if "ui" in t:
-            ui = f" | ui_pics={t['ui']['rendered_pictures_median']} ({t['ui']['pictures_per_s_wall']}/s)"
+            pps = f"{t['ui']['pictures_per_s_wall']}/s" if t["ui"]["pictures_per_s_wall"] is not None else "n/a"
+            ui = f" | ui_pics={t['ui']['rendered_pictures_median']} ({pps})"
         called = ",".join(run["execution"]["called"]) or "python"
         status = _STATUS_TAGS.get(run["parity"].get("status"), "UNVERIFIED")
         lines.append(
             f"  [{status}] {run['scene']}/{run['mode']}/{run['config']}: "
-            f"{t['ticks']}t wall={t['wall_s']['median']}s ({t['ms_per_tick_wall']}ms/t, {t['ticks_per_s_wall']}t/s) "
-            f"cpu={t['cpu_s']['median']}s{vs}{ui} | called={called}"
+            f"{t['ticks']}t {wall_part} {cpu_part}{vs}{ui} | called={called}"
+        )
+    insufficient = report.get("cpu_insufficient_runs") or []
+    if insufficient:
+        lines.append(
+            f"Note: CPU timer resolution insufficient (0s median process CPU time) on {len(insufficient)} run(s): "
+            f"{', '.join(insufficient)}; derived CPU throughput and cpu_speedup are null/n/a."
         )
     return "\n".join(lines)
 
