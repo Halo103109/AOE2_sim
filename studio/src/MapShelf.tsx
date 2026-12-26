@@ -20,6 +20,64 @@ export function Swap({cfg,change}:{cfg:Setup;change:(v:Setup)=>void}){
   </div>
 }
 
+const resources={forest:'木材',berry:'浆果',gold_vein:'黄金',stone_vein:'石料'}
+type Resource=keyof typeof resources
+type Stock=Record<Resource,number>
+type Access={
+  id:string
+  trainingEligible:false
+  seats:Record<string,{workers:number;nearest:Record<Resource,number|null>|null
+    supplyWithin15:Stock|null;blockedWithin15:Stock|null}>
+}
+
+function AccessTable({card}:{card:MapDetail}){
+  const [source,select]=useState<Resource>('forest')
+  const [data,setData]=useState<Access>()
+  const [error,report]=useState('')
+  const [busy,loading]=useState(false)
+  const fetchAccess=async()=>{
+    if(data||busy)return
+    report('');loading(true)
+    try{
+      const result=await queryMaps<Access>('/'+card.id+'/access')
+      if(result.id!==card.id||result.trainingEligible!==false)throw Error('所选地图与返回结果不一致')
+      setData(result)
+    }catch(e){
+      report(e instanceof Error?e.message:'无法计算资源可达性')
+    }finally{loading(false)}
+  }
+  const pretty=(n:number)=>n.toLocaleString('zh-CN')
+  return <details className="mapAccess" onToggle={e=>{if(e.currentTarget.open)void fetchAccess()}}>
+    <summary>比较各席可达资源</summary>
+    {busy&&<p role="status">正在检查开局通路…</p>}
+    {error&&<p role="alert">{error} <button className="outline" onClick={fetchAccess}>重试</button></p>}
+    {data&&<>
+      <div className="accessChoice" role="group" aria-label="比较资源">
+        {(Object.keys(resources) as Resource[]).map(k=>
+          <button key={k} className="outline" aria-pressed={source===k} onClick={()=>select(k)}>{resources[k]}</button>)}
+      </div>
+      <p>统计出生点半径 15 格内的{resources[source]}。至少一名开局村民能走到采集范围就算可达。</p>
+      <div className="accessScroll">
+        <table aria-label="开局资源对比"><thead><tr>
+          <th>席位</th><th>村民</th><th>附近总量</th><th>可达</th><th>受阻</th><th>最近可达点</th>
+        </tr></thead><tbody>{card.slots.map(({id})=>{
+          const row=data.seats[id]
+          const count=row.supplyWithin15?.[source],blocked=row.blockedWithin15?.[source]
+          const nearest=row.nearest?.[source]
+          return <tr key={id}><th scope="row">P{id}</th><td>{row.workers}</td>
+            {count==null||blocked==null?<td colSpan={4}>无在场村民，无法测量</td>:<>
+              <td>{pretty(count+blocked)}</td><td className="accessFree">{pretty(count)}</td>
+              <td className={blocked?'accessBlocked':''}>{pretty(blocked)}</td>
+              <td>{nearest==null?'全图无可达点':nearest.toFixed(2)+' 格'}</td>
+            </>}
+          </tr>
+        })}</tbody></table>
+      </div>
+      <p>最近可达点按全图直线距离计算。已计入建筑、林线和浅滩。未计入探索、拥堵、砍出新路或送回仓库。</p>
+    </>}
+  </details>
+}
+
 function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
   const [index,locate]=useState(-1)
   const {counts:n,supply:s,source}=card
@@ -27,7 +85,7 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
   const estimates=card.issues.some(i=>i.code.startsWith('assume_'))
   if(!card.preview)return <div className="mapMissing"><h3>{card.name}</h3>
     <p>RMS · {source.parsed?'已解析，生成受阻':'未完全解析'} · {source.blocks} 个代码块 · 种子 {source.seed}</p>
-    <p>未生成地图。请核对下列指令和依赖，补齐后重新导入。</p></div>
+    <p>未生成地图。{source.placementFailure?'当前布局无法完成对象投放。请查看下方原因。':'请核对下列指令和依赖，补齐后重新导入。'}</p></div>
   const names=card.slots.map(p=>'P'+p.id+' '+(catalog.civs.find(c=>c.kind===p.civ)?.label||p.civ||'待选')).join('　')
   return <div className="mapFocus">
     <div className="mapFigure">
@@ -87,6 +145,7 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
         <p>地图 SHA-256<br/>{card.id}</p>
       </details>
     </div>
+    {!card.blocked&&<AccessTable card={card}/>}
   </div>
 }
 

@@ -153,6 +153,26 @@ try{
     await p.getByRole('heading',{name:basename(sample),exact:true}).waitFor()
     await label('本机地图预览').waitFor()
   }
+  await p.getByText('比较各席可达资源',{exact:true}).click()
+  const access=label('开局资源对比')
+  await access.waitFor()
+  assert.equal(await access.locator('tbody tr').count(),doc.players)
+  for(const resource of ['浆果','黄金','石料','木材']){
+    await hit(resource)
+    assert.equal(await button(resource).getAttribute('aria-pressed'),'true')
+    for(const row of await access.locator('tbody tr').all()){
+      const cells=await row.locator('td').allTextContents()
+      if(cells[0]==='0'){
+        assert.match(cells[1],/无法测量/)
+      }else{
+        const [sum,free,blocked]=cells.slice(1,4).map(s=>Number(s.replaceAll(',','')))
+        assert.equal(free+blocked,sum)
+      }
+    }
+  }
+  await access.scrollIntoViewIfNeeded()
+  await shot('access')
+  await p.getByText('比较各席可达资源',{exact:true}).click()
   const resize=await label('本机地图预览').boundingBox()
   assert.ok(Math.abs(resize.width/resize.height-doc.width/doc.height)<.005)
   assert.ok(await button('使用这张地图').isDisabled())
@@ -209,6 +229,7 @@ try{
   const seen=msg.frame.nodes.length
   const hidden=await p.request.get(url+'api/maps/'+doc.id)
   assert.equal(hidden.status(),400)
+  assert.equal((await p.request.get(url+'api/maps/'+doc.id+'/access')).status(),400)
   await shot('fog')
   await label('观察视角').selectOption('all')
   await wait(()=>msg.seat===null)

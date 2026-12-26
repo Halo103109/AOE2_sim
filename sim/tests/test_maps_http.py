@@ -61,6 +61,9 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(body["blocked"])
         async with self.client.get(self.url+"/api/maps/"+body["id"]) as r:
             self.assertIsNone((await r.json())["preview"])
+        async with self.client.get(self.url+"/api/maps/"+body["id"]+"/access") as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("阻塞", (await r.json())["message"])
 
     async def test_editor_terrain_flag_is_explicit_and_scoped(self):
         for name, mode in (("test.rms", "1"), ("test.aoe2record", "1"),
@@ -101,6 +104,19 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(str(self.root), str(listing))
         async with self.client.get(self.url+"/api/maps/"+result["id"]) as r:
             doc = (await r.json())["preview"]
+        endpoint = self.url+"/api/maps/"+result["id"]+"/access"
+        async with self.client.get(endpoint, headers={"Origin": "https://example.org"}) as r:
+            self.assertEqual(r.status, 403)
+        async with self.client.get(endpoint) as r:
+            self.assertEqual(r.status, 200)
+            stats = await r.json()
+            self.assertEqual(stats["id"], result["id"])
+            self.assertFalse(stats["trainingEligible"])
+            self.assertEqual(set(stats["seats"]), {"1", "2"})
+            self.assertNotIn("preview", stats)
+            for row in stats["seats"].values():
+                self.assertGreater(row["workers"], 0)
+                self.assertIn("forest", row["supplyWithin15"])
         cfg = dict(mode="match", seats=[{"team": 1}, {"team": 2}], mapReview=False, mapKey=result["id"])
         async with self.client.post(self.url+"/api/preview", json=cfg, headers=self.headers) as r:
             candidate = await r.json()

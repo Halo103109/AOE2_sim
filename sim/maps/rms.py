@@ -60,6 +60,38 @@ def roster(teams, count):
     return result
 
 
+def _placement_limit(oid, owner, origin, homes, size, group, groups, number, centres, candidates,
+                     low, high, temporary, gap, tried, best, where):
+    """Geometric upper bounds for this layout, not a verdict on the original game."""
+    # Earlier commands and player lands stay fixed. For each seat, centres and
+    # span are taken BEFORE consuming any random candidate for its groups.
+    locations = [origin] if origin else list(homes)
+    upper = max(min(max(abs(x-i), abs(y-j)) for i, j in locations)
+                for x in range(size) for y in range(size))
+    span = None
+    if candidates:
+        # The largest coordinate extent equals the greatest pairwise
+        # Chebyshev distance. No quadratic search is necessary.
+        span = max(max(p[k] for p in candidates)-min(p[k] for p in candidates) for k in (0, 1))
+    scope = "player" if owner else "land" if origin else "nearest"
+    data = dict(objectId=oid, seat=owner or None, scope=scope, line=where, metric="chebyshev",
+                group=group, groups=groups, perGroup=number, initialCenters=centres,
+                mapDistanceUpper=upper, minimumDistance=low, maximumDistance=high,
+                centerSpan=span, minimumSpacing=max(temporary, gap), tried=tried, mostPlaced=best)
+    target = f"席位 {owner} 的分区中心" if owner else "指定分区中心" if origin else "最近玩家分区中心"
+    if upper < low:
+        data["limit"] = "distance"
+        note = f"当前布局即使忽略地形，全图离{target}最远也只有 {upper} 格，达不到 {low} 格"
+    elif span is not None and groups > 1 and span < max(temporary, gap):
+        data["limit"] = "spacing"
+        note = (f"此批投放前有 {centres} 个候选中心，最远相距 {span} 格，"
+                f"达不到组距 {max(temporary, gap)} 格")
+    else:
+        data["limit"] = "search"
+        note = f"此批投放前有 {centres} 个候选中心，未找到完整摆放。未证明无解"
+    return data, note
+
+
 class Builder:
     def __init__(self, program, size, count, seed, profile, issues, teams):
         self.program, self.size, self.count = program, size, count
@@ -81,6 +113,7 @@ class Builder:
         self.catalog = converted.script_catalog(profile)[0]
         self.budget = 14_000_000
         self.at = "RMS"
+        self.failure = None
 
     def charge(self, n):
         self.budget -= n
@@ -597,6 +630,8 @@ class Builder:
 
             choices = [(x, y) for y in range(n) for x in range(n)
                        if valid(x, y) and (x, y) not in self.exclusions and in_band(x, y)]
+            centres = len(choices)
+            candidates = choices.copy() if groups > 1 and (temporary or gap) else ()
             self.rng.shuffle(choices)
             if a.get("find_closest"):
                 # Ties retain seeded order. The ordinary distance bands are square.
@@ -633,10 +668,13 @@ class Builder:
                         break
                     best = max(best, len(planned))
                 else:
+                    self.failure, note = _placement_limit(
+                        oid, owner, origin, self.homes.values(), n, group_index+1, groups, number,
+                        centres, candidates, low, high, temporary, gap, tried, best, self.at)
                     raise ValueError(
                         f"找不到对象 {oid} 的合法位置。第 {group_index+1}/{groups} 组，"
                         f"可试中心 {tried} 个，最多放下 {best}/{number} 个。"
-                        f"距玩家至少 {low} 格，临时组距 {temporary} 格。未向其他位置补放")
+                        f"距分区至少 {low} 格，临时组距 {temporary} 格。{note}。未向其他位置补放")
                 anchors.append(candidate)
                 if gap:
                     self.exclusions.update(self.exclude([candidate], gap-1))
@@ -714,16 +752,29 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
                   dependencies=program.dependencies, branches=program.branches)
     if program.map_id is not None:
         source["mapId"] = program.map_id
+    if program.color_correction is not None:
+        source["colorCorrection"] = program.color_correction.upper()
+    if program.waves is not None:
+        source["waves"] = bool(program.waves)
     for unused in sorted(reader.sources.keys()-program.dependencies.keys()-{reader.name}):
         issues.add("info", "unused", "本次未用到该依赖", unused)
     source["parsed"] = not any(i["level"] == "block" for i in issues.output())
     # Check known object IDs even when another directive blocked the script.
     catalog, _ = converted.script_catalog(profile)
+    inventory = None
     for b in program.blocks:
         if (b.name == "create_object" and b.number not in {285, 293}
                 and b.number not in SOURCE_IDS and b.number not in ANIMALS and b.number not in DECORATION
                 and catalog.objects.get(b.number) not in profile.rules.types):
-            issues.add("block", f"object_{b.number}", f"无法映射 RMS 对象 {b.number}", b.where)
+            # Aliases come from the script, never from the validated catalog.
+            # A name that sounds like an animal cannot override the numeric ID.
+            if inventory is None:
+                inventory = converted.load_index(profile)["units"] if getattr(catalog, "digest", None) else {}
+            row = inventory.get(str(b.number), {})
+            title = row.get("name_zh") or row.get("name")
+            detail = f"（脚本名称 {b.symbol.upper()}）" if b.symbol else ""
+            detail += f"。转换档登记为「{title}」，当前规则不支持" if title else "。本机无可用映射"
+            issues.add("block", f"object_{b.number}", f"无法映射 RMS 对象 {b.number}{detail}", b.where)
     issues.add("review", "rms_algorithm", "使用模拟器的分区、聚类、连通和投放算法，尚未验证原版同种子一致性")
     issues.add("review", "rms_settings", "按所选队伍、黑暗时代、200 人口及转换档初始库存开局，须手动指定文明")
     if not any(i["level"] == "block" for i in issues.output()):
@@ -737,6 +788,8 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
             doc["issues"] = issues.output()+doc["issues"]
             return doc
         except ValueError as exc:
+            if builder and builder.failure:
+                source["placementFailure"] = builder.failure
             issues.add("block", "rms_generation", str(exc), builder.at if builder else None)
     # A diagnostic envelope can be selected to inspect errors. Never display
     # or launch a fabricated alternative when the actual layout was not built.

@@ -20,6 +20,7 @@ NAMES = {
     "grass": 0, "water": 1, "beach": 2, "shallows": 4, "forest": 10,
     "dirt": 6, "dirt2": 11, "dirt3": 3, "grass2": 12, "grass3": 9,
     "desert": 14, "deep_water": 22, "medium_water": 23, "snow": 32,
+    "dirt_snow": 33, "grass_snow": 34,
     "ice": 35, "pine_forest": 19, "palm_desert": 13, "jungle": 17,
     "town_center": 109, "villager": 83, "scout": 448, "scout_cavalry": 448,
     "house": 70, "barracks": 12, "archer": 4, "militia": 74, "dock": 45,
@@ -82,6 +83,7 @@ class Token:
     file: str
     line: int
     value: str
+    symbol: str | None = None
 
     @property
     def where(self):
@@ -95,6 +97,7 @@ class Block:
     where: str
     attributes: dict = field(default_factory=dict)
     repeat: list = field(default_factory=list)
+    symbol: str | None = None
 
 
 @dataclass
@@ -104,6 +107,8 @@ class Program:
     placement: str = "random_placement"
     map_id: int | None = None
     balanced: bool = False
+    color_correction: str | None = None
+    waves: int | None = None
     cliffs: dict = field(default_factory=dict)
     cliff_origin: str = ""
     dependencies: dict = field(default_factory=dict)
@@ -305,7 +310,7 @@ class Reader:
                         self.symbols.discard(key)
             elif self.active:
                 v = str(self.constants[op]) if op in self.constants else op
-                out.append(Token(name, token.line, v))
+                out.append(Token(name, token.line, v, op if v != op else None))
             else:
                 self.program.inactive += 1
         if len(self.stack) != nesting:
@@ -386,8 +391,9 @@ class Reader:
                 expected, n = BLOCKS[op]
                 if section != expected:
                     self.block(token, f"{op} 必须位于 {expected} 段")
-                number = self.number(self.take(token)) if n else None
-                block = Block(op, number, token.where)
+                operand = self.take(token) if n else None
+                number = self.number(operand) if operand else None
+                block = Block(op, number, token.where, symbol=operand.symbol if operand else None)
                 if self.stream and self.stream[0].value == "{":
                     self.stream.popleft()
                     self.attributes(block, expected)
@@ -405,6 +411,21 @@ class Reader:
                 self.program.cliffs[op] = self.number(self.take(token))
             elif section == "player_setup" and op in ("random_placement", "direct_placement", "grouped_by_team"):
                 self.program.placement = op
+            elif section == "terrain_generation" and op == "color_correction":
+                key = self.take(token).value
+                if self.program.color_correction is not None or key not in {
+                        "cc_desert", "cc_jungle", "cc_autumn", "cc_winter"}:
+                    self.block(token, f"重复或不支持的 color_correction · {key}")
+                else:
+                    self.program.color_correction = key
+                    self.issues.add("review", "rms_color", f"已保留 {key.upper()} 色调，预览未模拟调色", token.where)
+            elif section == "land_generation" and op == "enable_waves":
+                flag = self.number(self.take(token))
+                if self.program.waves is not None or flag not in (0, 1):
+                    self.block(token, "enable_waves 只能指定一次，取 0 或 1")
+                else:
+                    self.program.waves = flag
+                    self.issues.add("review", "rms_waves", f"已保留海浪开关 {flag}，预览未模拟海浪", token.where)
             elif section == "land_generation" and op == "base_terrain":
                 self.program.base = self.number(self.take(token))
             else:

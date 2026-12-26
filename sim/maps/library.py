@@ -135,6 +135,16 @@ class Library:
     def get(self, identity):
         return self._read(identity)[0]
 
+    def worker_access(self, identity):
+        """Optional referee comparison. Neither the cards nor the AI contain it."""
+        from .access import opening_access
+        doc = self.get(identity)
+        if any(i["level"] == "block" for i in doc["issues"]):
+            raise ValueError("地图含阻塞项，无法计算开局村民通路")
+        world = create(doc, self.profile, seed=0, duration=1)
+        result = opening_access(world, doc["starts"], doc["scenario"]["nodes"], self.profile.options["worker"])
+        return dict(id=identity, trainingEligible=False, **result)
+
     def describe(self, identity, *, detail=False):
         doc, name = self._read(identity)
         result = summary(doc, identity, name)

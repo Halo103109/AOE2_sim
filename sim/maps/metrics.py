@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from itertools import combinations, product
 import math
 
+from .access import opening_access
 from .projection import key, layer_difference
 from .setup import create, opening_error
 
@@ -80,10 +81,9 @@ def _resource_metrics(doc):
     return dict(seats=seats, supply=dict(totals), nearestSpread=gap, supplySpreadWithin15=supply_gap)
 
 
-def _paths(doc, profile):
+def _paths(doc, world):
     # One reproducible path query from each base's nearest free land cell
     # to within 3 tiles of another base. Includes buildings and live trees.
-    world = create(doc, profile, seed=0, duration=1)
     grid = world.grid
     result = []
     for (i, a), (j, b) in combinations(sorted(doc["starts"].items()), 2):
@@ -93,6 +93,29 @@ def _paths(doc, profile):
         result.append(dict(seats=[int(i), int(j)], straight=round(math.dist(a, b), 3),
                            reachable=bool(route), path=round(length, 3) if route else None))
     return result
+
+
+def _slot_delta(first, second):
+    """Report exact setup differences separately from equivalent team labels."""
+    left = {s["id"]: s for s in first}
+    right = {s["id"]: s for s in second}
+    shared = sorted(left.keys() & right.keys())
+    changes = []
+    for seat in shared:
+        for field in ("team", "civ", "age", "stock", "cap"):
+            a, b = left[seat][field], right[seat][field]
+            if a != b:
+                changes.append(dict(seat=seat, field=field, value=a, reference=b))
+
+    def allied(rows, a, b):
+        team = rows[a]["team"]
+        return bool(team and team == rows[b]["team"])
+
+    same = None
+    if len(shared) >= 2 and left.keys() == right.keys():
+        same = all(allied(left, a, b) == allied(right, a, b) for a, b in combinations(shared, 2))
+    return dict(slotDifferences=changes, teamRelationsEqual=same,
+                missingSeats=sorted(right.keys()-left.keys()), extraSeats=sorted(left.keys()-right.keys()))
 
 
 def _diff(doc, ref):
@@ -131,6 +154,7 @@ def _diff(doc, ref):
                                                        ref["markers"].get("terrainLayers")) if equal else None),
                 resources=errors(resources), resourcesWithAmounts=errors(amounts), units=errors(actors),
                 startsEqual=doc["starts"] == ref["starts"], slotsEqual=first["slots"] == second["slots"],
+                **_slot_delta(first["slots"], second["slots"]),
                 animalPlacementsEqual=animals(doc) == animals(ref),
                 relicsEqual=sorted(doc["markers"]["relics"]) == sorted(ref["markers"]["relics"]))
 
@@ -144,13 +168,16 @@ def measure(doc, reference=None, *, profile):
         info["issues"] = doc["issues"]
     else:
         try:
-            paths = _paths(doc, profile)
+            world = create(doc, profile, seed=0, duration=1)
+            paths = _paths(doc, world)
         except (ArithmeticError, ValueError, KeyError, TypeError) as exc:
             # Comparisons project raw inputs without writing to a Library.
             # Give the same placement diagnostic as an ordinary import.
             info.update(blocked=True, issues=[*doc["issues"], opening_error(exc)])
         else:
             info.update(**_resource_metrics(doc), paths=paths)
+            info["workerAccess"] = opening_access(world, doc["starts"], doc["scenario"]["nodes"],
+                                                   profile.options["worker"])
     if reference is not None and layout and reference["source"].get("generated", True):
         info["comparison"] = _diff(doc, reference)
     return info
@@ -188,10 +215,13 @@ def _difference(sample, reference):
     def delta(row, other):
         return {k: round(row[k]-other[k], 6) for k in sorted(row.keys() & other.keys())}
 
+    left = sample["workerAccess"]["supplySpreadWithin15"]
+    right = reference["workerAccess"]["supplySpreadWithin15"]
     factors = ("slopeFraction", "forestTiles", "woodlineEdges", "stands", "largestStand")
     return dict(geometry={k: round(a[k]-b[k], 6) for k in factors},
                 nearestSpread=delta(sample["nearestSpread"], reference["nearestSpread"]),
                 supplySpreadWithin15=delta(sample["supplySpreadWithin15"], reference["supplySpreadWithin15"]),
+                reachableSpreadWithin15=delta(left, right) if left is not None and right is not None else None,
                 nearestBySeat={k: delta(seat["nearest"], reference["seats"][k]["nearest"])
                                for k, seat in sample["seats"].items() if k in reference["seats"]},
                 reachablePairs=sum(p["reachable"] for p in sample["paths"])

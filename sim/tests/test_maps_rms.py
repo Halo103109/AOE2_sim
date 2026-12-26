@@ -62,6 +62,31 @@ class Scatter(unittest.TestCase):
                      group_placement_radius=2, find_closest=True)
         return SimpleNamespace(number=102, attributes={**attrs, **options})
 
+    def test_failed_placement_distinguishes_geometry_from_greedy_failure(self):
+        builder = self.grouped_builder([(1, 1), (1, 2), (2, 1), (2, 2)])
+        with self.assertRaisesRegex(ValueError, "达不到组距"):
+            builder.actors(self.stone_group(number_of_groups=2, temp_min_distance_group_placement=3))
+        info = builder.failure
+        self.assertEqual((info["scope"], info["seat"]), ("player", 1))
+        self.assertEqual((info["initialCenters"], info["centerSpan"], info["minimumSpacing"]), (4, 1, 3))
+        self.assertEqual(info["limit"], "spacing")
+        # A group that cannot grow from any of its legal anchors does not
+        # prove that its minimum separation is impossible.
+        builder = self.grouped_builder([(2, 2), (7, 7)])
+        with self.assertRaisesRegex(ValueError, "未证明无解"):
+            builder.actors(self.stone_group(set_tight_grouping=True))
+        self.assertEqual(builder.failure["limit"], "search")
+        self.assertEqual(builder.failure["mostPlaced"], 1)
+        self.assertFalse(builder.objects)
+        script = b"create_object STONE { number_of_objects 1 min_distance_to_players 101 }"
+        doc = self.run_map(script, ok=False)
+        failed = doc["source"]["placementFailure"]
+        self.assertEqual((failed["limit"], failed["scope"]), ("distance", "nearest"))
+        self.assertLess(failed["mapDistanceUpper"], 101)
+        self.assertEqual(doc["source"]["generated"], False)
+        self.assertFalse(doc["scenario"]["nodes"])
+        self.assertNotIn("placementFailure", self.run_map(b"create_object GOLD {}")["source"])
+
     def test_tight_group_forest_clearance_is_checked_at_the_anchor(self):
         cells = [(4, 4), (5, 4)]
         b = self.grouped_builder(cells, trees=[(6, 4)])
@@ -147,6 +172,24 @@ class Scatter(unittest.TestCase):
         self.run_map(b"create_object GOLD"+tile+b"min_distance_group_placement 20 } "
                      b"create_object STONE"+tile+b"}", ok=False)
 
+    def test_known_visual_directives_are_metadata_not_mods(self):
+        for code in (b"CC_WINTER", b"CC_DESERT", b"CC_JUNGLE", b"CC_AUTUMN"):
+            middle = b"enable_waves 0\n<TERRAIN_GENERATION> color_correction "+code
+            doc = self.run_map(b"", middle)
+            self.assertEqual(doc["source"]["colorCorrection"], code.decode())
+            self.assertIs(doc["source"]["waves"], False)
+            self.assertEqual(doc["scenario"], self.run_map(b"")["scenario"])
+            self.assertTrue({"rms_color", "rms_waves"} <= {i["code"] for i in doc["issues"]})
+        for code in (b"enable_waves 2", b"enable_waves 1 enable_waves 0", b"color_correction CC_DESERT",
+                     b"<TERRAIN_GENERATION> color_correction UNKNOWN",
+                     b"<TERRAIN_GENERATION> color_correction CC_AUTUMN color_correction CC_WINTER",
+                     b"<TERRAIN_GENERATION> enable_waves 0"):
+            self.assertFalse(self.run_map(b"", code, ok=False)["source"]["parsed"])
+        for symbol, number in [(b"DIRT_SNOW", b"33"), (b"GRASS_SNOW", b"34")]:
+            self.assertEqual(self.run_map(b"", b"base_terrain "+symbol)["scenario"],
+                             self.run_map(b"", b"base_terrain "+number)["scenario"])
+            self.assertIn(int(number), self.run_map(b"", b"base_terrain "+symbol)["terrainIds"][0])
+
     def test_cliffs_hills_and_forests(self):
         middle = b"""
           <ELEVATION_GENERATION> enable_balanced_elevation
@@ -220,7 +263,7 @@ class Community(unittest.TestCase):
                     self.assertTrue(all(max(abs(i-x), abs(j-y)) > 3 for i, j in world.grid.forest))
                     for idx, (x, y) in enumerate(group[1:], 1):
                         self.assertTrue(any(max(abs(x-i), abs(y-j)) == 1 for i, j in group[:idx]))
-        for seed, players, number in ((1, 4, 126), (771, 6, 102)):
+        for seed, players, number in ((1, 4, 126), (1, 8, 126), (771, 6, 102)):
             with self.subTest(seed=seed, players=players):
                 doc = generate(path.name, raw, profile, players=players, size=120, seed=seed)
                 self.assertTrue(doc["source"]["parsed"])
@@ -230,6 +273,42 @@ class Community(unittest.TestCase):
                 self.assertIn(str(number), problem["message"])
                 self.assertIn("可试中心 0 个", problem["message"])
                 self.assertTrue(problem["examples"])
+                data = doc["source"]["placementFailure"]
+                self.assertEqual(data["line"], problem["examples"][0])
+                self.assertEqual(data["objectId"], number)
+                self.assertEqual(data["minimumDistance"], 40)
+                if number == 126:
+                    self.assertEqual(data["limit"], "distance")
+                    self.assertEqual((data["mapDistanceUpper"], data["initialCenters"]), (38, 0))
+                else:
+                    self.assertEqual(data["limit"], "spacing")
+                    self.assertEqual(data["initialCenters"], 98)
+                    self.assertEqual((data["centerSpan"], data["minimumSpacing"]), (13, 24))
+                self.assertFalse(doc["trainingEligible"])
+
+    def test_community_winter_aliases_do_not_change_object_ids(self):
+        path = Path(os.environ["AOE2_MAP_RMS_CASES"]) / "wheel_of_fortune.rms"
+        if not path.exists():
+            self.skipTest("winter script not selected")
+        raw = path.read_bytes()
+        self.assertEqual(sha256(raw).hexdigest(),
+                         "3d4674e5dd3a1c4d9c37aca717663b9e9d209284a9bb110973c5ab260342bec4")
+        profile = converted.load("match", Path(os.environ["AOE2_TEST_PROFILES"]))
+        doc = generate(path.name, raw, profile, players=2, size=120, seed=771)
+        source = doc["source"]
+        self.assertTrue(source["parsed"])
+        self.assertEqual(source["colorCorrection"], "CC_WINTER")
+        self.assertEqual(source["blocks"], 302)
+        self.assertFalse(source["generated"] or doc["trainingEligible"] or doc["scenario"]["nodes"])
+        errors = {r["code"]: r for r in doc["issues"] if r["level"] == "block"}
+        self.assertEqual(set(errors), {"object_639", "object_1970", "object_1966", "object_1968"})
+        for number, alias, name in ((1966, "ARCTIC_HARE", "刘备"), (1968, "ARCTIC_FOX", "火焰弓箭手"),
+                                    (1970, "POLAR_BEAR", "精锐火焰弓箭手")):
+            line = errors[f"object_{number}"]
+            self.assertIn(alias, line["message"])
+            self.assertIn(name, line["message"])
+            self.assertTrue(line["examples"])
+        self.assertIn("DLC_PENGUIN", errors["object_639"]["message"])
 
     def test_visible_teammates_are_not_enemies(self):
         from sim.maps.__main__ import parser

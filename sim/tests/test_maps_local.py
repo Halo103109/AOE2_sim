@@ -162,6 +162,28 @@ class RealOpening(unittest.TestCase):
         cls.identity = cls.card["id"]
         cls.doc = cls.library.get(cls.identity)
 
+    def test_static_worker_access_on_recording_matches_routes(self):
+        from math import dist
+        from sim.maps.access import SOURCES
+        from sim.maps.setup import create
+
+        world = create(self.doc, self.profile, seed=771, duration=10)
+        check = measure(self.doc, profile=self.profile)
+        for k, home in self.doc["starts"].items():
+            workers = [u.pos for u in world.units.values()
+                       if u.owner == int(k) and u.kind == self.profile.options["worker"]]
+            self.assertEqual(len(workers), 3)
+            nearby = check["seats"][k]["supplyWithin15"]
+            placed = check["workerAccess"]["seats"][k]
+            self.assertEqual(placed["workers"], 3)
+            for s in SOURCES:
+                sites = [n for n in self.doc["scenario"]["nodes"] if n["source"] == s and dist(home, n["pos"]) <= 15]
+                actual = sum(n["amount"] for n in sites
+                             if any(world.grid.route(start, n["pos"], "land", 1) for start in workers))
+                self.assertEqual(actual, placed["supplyWithin15"][s])
+                self.assertEqual(actual+placed["blockedWithin15"][s], nearby.get(s, 0))
+        self.assertFalse(check["trainingEligible"])
+
     def test_real_header_matches_preview_and_runtime(self):
         from mgz.fast import header
         # Also use the full reader on the pinned public fixture independently
@@ -230,6 +252,10 @@ class RealOpening(unittest.TestCase):
         self.assertEqual(paired["original"], self.library.get(plain["id"])["original"])
         comparison = measure(paired, self.doc, profile=self.profile)["comparison"]
         self.assertEqual(comparison["resourcesWithAmounts"], dict(extra=0, missing=0))
+        self.assertTrue(comparison["teamRelationsEqual"])
+        self.assertFalse(comparison["slotsEqual"])
+        self.assertEqual(comparison["slotDifferences"], [
+            dict(seat=i, field="team", value=None, reference=i) for i in (1, 2)])
         w = create(paired, self.profile, seed=771, duration=240)
         audit(w)
         self.assertEqual(Counter((n.kind, *n.pos, n.amount) for n in w.nodes.values()),

@@ -310,6 +310,9 @@ def map_routes(app, room, lock):
     async def detail(req):
         return await asyncio.to_thread(room.maps.describe, req.match_info["identity"], detail=True)
 
+    async def access(req):
+        return await asyncio.to_thread(room.maps.worker_access, req.match_info["identity"])
+
     async def selected(req):
         from ..maps.library import filename
         name = filename(req.query.get("name"))
@@ -350,6 +353,7 @@ def map_routes(app, room, lock):
 
     app.router.add_get("/api/maps", guard(listing))
     app.router.add_get("/api/maps/{identity}", guard(detail))
+    app.router.add_get("/api/maps/{identity}/access", guard(access))
     app.router.add_post("/api/maps/import", guard(selected))
 
 

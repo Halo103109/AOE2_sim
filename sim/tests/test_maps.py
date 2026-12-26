@@ -13,7 +13,7 @@ from sim import converted
 from sim.maps import fog
 from sim.maps.binary import _local_only, dimensions, read_binary
 from sim.maps.library import Library, filename, preview, scan
-from sim.maps.metrics import _difference, compare_recordings, measure
+from sim.maps.metrics import _difference, _slot_delta, compare_recordings, measure
 from sim.maps.projection import Issues, _diplomacy, terrain_symbol
 from sim.maps.rms import generate
 from sim.maps.rms_parser import Reader
@@ -249,6 +249,64 @@ class OpeningTest(unittest.TestCase):
         self.assertEqual(_difference(metrics, metrics)["geometry"]["slopeFraction"], 0)
         self.assertIsNone(_difference(dict(metrics, blocked=True), metrics))
 
+    def test_static_access_uses_work_radius_fords_and_real_obstacles(self):
+        from sim.map import Grid
+        from sim.maps.access import opening_access
+
+        def actor(i, point, carrier=0):
+            return SimpleNamespace(owner=i, kind="worker", pos=point, inside=carrier, builders_needed=0)
+        grid = Grid(["...~...", "...~...", "...~...", "...~...", "...~..."])
+        grid.set_forest({(1, 1)})
+        w = SimpleNamespace(grid=grid, units={1: actor(1, (1.5, 2.5)), 2: actor(2, (5.5, 2.5)),
+                                               3: actor(1, (5.5, 2.5), carrier=4)})
+        homes = {"1": (1, 2), "2": (5, 2)}
+        sites = [dict(source="forest", medium="land", pos=(1.5, 1.5), amount=101),
+                 dict(source="gold_vein", medium="land", pos=(4.5, 2.5), amount=800),
+                 dict(source="hunt", medium="land", pos=(1.5, 1.5), amount=200),
+                 dict(source="fish", medium="water", pos=(3.5, 2.5), amount=100)]
+        def read():
+            return opening_access(w, homes, sites, "worker")
+        data = read()
+        a, b = data["seats"].values()
+        self.assertEqual(a["workers"], 1)
+        self.assertEqual(a["supplyWithin15"]["forest"], 101)
+        self.assertEqual(a["blockedWithin15"]["gold_vein"], 800)
+        self.assertIsNone(a["nearest"]["gold_vein"])
+        self.assertNotIn("hunt", a["nearest"])
+        self.assertNotIn("fish", a["nearest"])
+        self.assertEqual(b["blockedWithin15"]["forest"], 101)
+        self.assertEqual(data["supplySpreadWithin15"]["gold_vein"], 800)
+        # A ford changes access without moving the gold or changing its amount.
+        w.grid = Grid(["...~...", "...~...", "...=...", "...~...", "...~..."])
+        w.grid.set_forest({(1, 1)})
+        self.assertEqual(read()["supplySpreadWithin15"]["gold_vein"], 0)
+        w.grid.solid[(3, 2)] = 42
+        self.assertEqual(read(), data)
+        w.units[3].inside = 0
+        self.assertEqual(read()["seats"]["1"]["supplyWithin15"]["gold_vein"], 800)
+        w.units[2].inside = 5
+        self.assertIsNone(read()["seats"]["2"]["blockedWithin15"])
+        self.assertIsNone(read()["supplySpreadWithin15"])
+
+    def test_static_access_agrees_with_grid_route_at_corners(self):
+        from sim.map import Grid
+        from sim.maps.access import _regions, _targets
+
+        grid = Grid(["..#...", ".#....", "#..~..", "..~...", ".#~.#."])
+        grid.set_forest({(1, 0), (2, 1), (2, 2), (3, 3)})
+        sources = [(0, 0), (0, 3), (3, 1)]
+        labels = _regions(grid, sources)
+        for a, b in sources:
+            start = a+.5, b+.5
+            region = labels[b*grid.width+a]
+            self.assertTrue(region)
+            for i in range(grid.width):
+                for j in range(grid.height):
+                    for u, v in ((.5, .5), (0, 0), (0, .99999), (.999999, .5)):
+                        end = (i+u, j+v)
+                        direct = bool(grid.route(start, end, "land", 1))
+                        self.assertEqual(direct, region in _targets(grid, labels, end), (start, end))
+
     def test_hidden_height_and_shore_reveal_only_after_scouting(self):
         from sim.map import Grid
         actual = Grid(["....", "..~.", "#==."], heights=[[0]*4, [3]*4, [2]*4])
@@ -261,6 +319,22 @@ class OpeningTest(unittest.TestCase):
         self.assertEqual(blank.rows, ("....", "..~.", "...."))
         self.assertEqual(blank.elevation((2.5, 1.5)), 3)
         self.assertEqual(blank.explored, ("1000", "0010", "0000"))
+
+    def test_slot_differences_preserve_independent_players_and_alliances(self):
+        seats = [dict(id=i, team=team, stock=[100, 120, 50, 0], civ=3, age=1, cap=200)
+                 for i, team in enumerate((2, 2, None, None), start=1)]
+        renamed = [dict(s, team=t) for s, t in zip(seats, (1, 1, 2, 3))]
+        delta = _slot_delta(seats, list(reversed(renamed)))
+        self.assertTrue(delta["teamRelationsEqual"])
+        self.assertEqual([d["seat"] for d in delta["slotDifferences"]], [1, 2, 3, 4])
+        renamed[-1].update(team=2, age=2)
+        delta = _slot_delta(seats, renamed)
+        self.assertFalse(delta["teamRelationsEqual"])
+        self.assertIn(dict(seat=4, field="age", value=1, reference=2), delta["slotDifferences"])
+        partial = _slot_delta(seats[1:], renamed[:-1])
+        self.assertIsNone(partial["teamRelationsEqual"])
+        self.assertEqual((partial["extraSeats"], partial["missingSeats"]), ([4], [1]))
+        self.assertIsNone(_slot_delta([], [])["teamRelationsEqual"])
 
     def test_team_lands_and_grouped_connections(self):
         data = SAMPLE.replace(b"land_percent 24", b"land_percent 24 set_zone_by_team")
