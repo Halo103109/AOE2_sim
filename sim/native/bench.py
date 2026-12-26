@@ -581,6 +581,29 @@ def _outcome_status(outcome) -> str | None:
     return "__invalid__"
 
 
+def _validate_outcome(outcome) -> str | None:
+    """Validate that outcome matches World/Endgame's real completion structure."""
+    if outcome is None:
+        return None
+    if not isinstance(outcome, dict):
+        return f"invalid outcome payload {outcome!r}: expected None or dict"
+    status = outcome.get("status")
+    if status not in _ALL_TERMINAL:
+        return f"invalid outcome status {status!r}; expected one of {sorted(_ALL_TERMINAL)}"
+    if "winners" not in outcome or not isinstance(outcome["winners"], list):
+        return f"invalid {status} outcome: winners must be a list"
+    winners = outcome["winners"]
+    if status == "win":
+        if not winners:
+            return "invalid win outcome: winners must be non-empty"
+        if any(type(k) is not int or k < 1 for k in winners) or len(set(winners)) != len(winners):
+            return f"invalid win outcome: winners must be unique positive seat IDs, got {winners!r}"
+    else:
+        if winners:
+            return f"invalid {status} outcome: winners must be empty, got {winners!r}"
+    return None
+
+
 def _classify_termination(ticks: int, outcome, requested_ticks: int | None) -> str:
     status = _outcome_status(outcome)
     if requested_ticks is None:
@@ -625,9 +648,10 @@ def _validate_record(
     if "outcome" not in record:
         return "missing outcome"
     outcome = record["outcome"]
+    outcome_err = _validate_outcome(outcome)
+    if outcome_err is not None:
+        return outcome_err
     status = _outcome_status(outcome)
-    if outcome is not None and status not in _ALL_TERMINAL:
-        return f"invalid outcome payload {outcome!r}"
     if ticks == 0 and outcome is None:
         return "zero ticks executed without terminal outcome"
     if requested_ticks is not None:
@@ -1038,14 +1062,14 @@ def _metrics(samples: list[dict], heap_peak: int | None) -> dict:
 
 
 def compute_vs_python(ref_timing: dict, cand_timing: dict) -> dict:
-    """Compute wall and CPU speedup ratios, returning null whenever numerator or denominator lacks valid resolution."""
+    """Compute wall and CPU speedup ratios, respecting raw validity flags and returning null if either side is invalid."""
     ref_wall = ref_timing["wall_s"]["median"]
     cand_wall = cand_timing["wall_s"]["median"]
     ref_cpu = ref_timing["cpu_s"]["median"]
     cand_cpu = cand_timing["cpu_s"]["median"]
 
-    ref_wall_ok = _valid_seconds(ref_wall)
-    cand_wall_ok = _valid_seconds(cand_wall)
+    ref_wall_ok = bool(ref_timing.get("wall_valid", True)) and _valid_seconds(ref_wall)
+    cand_wall_ok = bool(cand_timing.get("wall_valid", True)) and _valid_seconds(cand_wall)
     if ref_wall_ok and cand_wall_ok:
         wall_speedup = round(ref_wall / cand_wall, 4)
         wall_reason = ""
@@ -1059,20 +1083,20 @@ def compute_vs_python(ref_timing: dict, cand_timing: dict) -> dict:
         wall_speedup = None
         wall_reason = "candidate median wall time was below valid resolution (<=0s)"
 
-    ref_cpu_ok = _valid_seconds(ref_cpu)
-    cand_cpu_ok = _valid_seconds(cand_cpu)
+    ref_cpu_ok = bool(ref_timing.get("cpu_valid", True)) and _valid_seconds(ref_cpu)
+    cand_cpu_ok = bool(cand_timing.get("cpu_valid", True)) and _valid_seconds(cand_cpu)
     if ref_cpu_ok and cand_cpu_ok:
         cpu_speedup = round(ref_cpu / cand_cpu, 4)
         cpu_reason = ""
     elif not ref_cpu_ok and not cand_cpu_ok:
         cpu_speedup = None
-        cpu_reason = "both Python reference and candidate median process CPU time were 0s (below OS timer resolution)"
+        cpu_reason = "both Python reference and candidate median process CPU time were below valid resolution"
     elif not ref_cpu_ok:
         cpu_speedup = None
-        cpu_reason = "Python reference median process CPU time was 0s (below OS timer resolution)"
+        cpu_reason = "Python reference median process CPU time was below valid resolution"
     else:
         cpu_speedup = None
-        cpu_reason = "candidate median process CPU time was 0s (below OS timer resolution)"
+        cpu_reason = "candidate median process CPU time was below valid resolution"
 
     return dict(
         wall_speedup=wall_speedup,

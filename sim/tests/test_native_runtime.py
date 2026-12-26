@@ -1525,6 +1525,40 @@ class MockedWiringTests(unittest.TestCase):
         self.assertFalse(vs_both_zero["cpu_valid"])
         self.assertIn("both", vs_both_zero["cpu_insufficient_reason"])
 
+        # Sub-microsecond sample (0.00000075s rounds to 1e-6 in median display, but raw wall_valid/cpu_valid
+        # are False): compute_vs_python MUST honor wall_valid/cpu_valid and return None (NOT 15625x!).
+        sub_us_sample = [dict(ticks=48, hz=4, wall_s=0.00000075, cpu_s=0.00000075, peak_rss_bytes=1024)]
+        win_quantum_sample = [dict(ticks=48, hz=4, wall_s=0.015625, cpu_s=0.015625, peak_rss_bytes=1024)]
+        m_sub_us = bench._metrics(sub_us_sample, None)
+        m_win_q = bench._metrics(win_quantum_sample, None)
+        self.assertEqual(m_sub_us["wall_s"]["median"], 1e-6)
+        self.assertEqual(m_sub_us["cpu_s"]["median"], 1e-6)
+        self.assertFalse(m_sub_us["wall_valid"])
+        self.assertFalse(m_sub_us["cpu_valid"])
+        self.assertIsNone(m_sub_us["ticks_per_s_wall"])
+        self.assertIsNone(m_sub_us["ticks_per_s_cpu"])
+
+        vs_cand_sub_us = bench.compute_vs_python(m_win_q, m_sub_us)
+        self.assertIsNone(vs_cand_sub_us["wall_speedup"])
+        self.assertIsNone(vs_cand_sub_us["cpu_speedup"])
+        self.assertFalse(vs_cand_sub_us["wall_valid"])
+        self.assertFalse(vs_cand_sub_us["cpu_valid"])
+
+        vs_ref_sub_us = bench.compute_vs_python(m_sub_us, m_win_q)
+        self.assertIsNone(vs_ref_sub_us["wall_speedup"])
+        self.assertIsNone(vs_ref_sub_us["cpu_speedup"])
+        self.assertFalse(vs_ref_sub_us["wall_valid"])
+        self.assertFalse(vs_ref_sub_us["cpu_valid"])
+
+        # Backward compatibility: legacy minimal dicts without wall_valid/cpu_valid keys still compute ratios.
+        legacy_ref = dict(wall_s=dict(median=0.04), cpu_s=dict(median=0.02))
+        legacy_cand = dict(wall_s=dict(median=0.01), cpu_s=dict(median=0.01))
+        vs_legacy = bench.compute_vs_python(legacy_ref, legacy_cand)
+        self.assertEqual(vs_legacy["wall_speedup"], 4.0)
+        self.assertEqual(vs_legacy["cpu_speedup"], 2.0)
+        self.assertTrue(vs_legacy["wall_valid"])
+        self.assertTrue(vs_legacy["cpu_valid"])
+
         # 2) End-to-end bench.benchmark + _format_summary with process_time() returning 0.0:
         #    produces valid JSON nulls, marks cpu_timing_valid=False, prints n/a + note (never Nonex).
         with _mock_trusted_library(self.lib), patch.object(bench, "process_time", return_value=0.0):
@@ -1617,10 +1651,12 @@ class MockedWiringTests(unittest.TestCase):
             )
 
         # 1) Positive legal terminations against requested_ticks:
-        #    natural early win (202/300), natural early draw, exact timeout at limit, exact reach without outcome.
+        #    natural early win (202/300), multi-seat team victory, natural early draw, exact timeout at limit,
+        #    exact reach without outcome.
         for label, ticks, req, outcome, per_tick, exp_term in (
             ("early_win_202_per_tick", 202, 300, dict(status="win", winners=[1]), True, "natural_early_finish"),
             ("early_win_202_final_only", 202, 300, dict(status="win", winners=[1]), False, "natural_early_finish"),
+            ("team_early_win", 40, 80, dict(status="win", winners=[1, 3]), True, "natural_early_finish"),
             ("early_draw", 12, 40, dict(status="draw", winners=[]), True, "natural_early_finish"),
             ("timeout_at_limit", 4, 4, dict(status="timeout", winners=[]), True, "timeout_at_limit"),
             ("timeout_at_limit_final_only", 4, 4, dict(status="timeout", winners=[]), False, "timeout_at_limit"),
@@ -1635,8 +1671,9 @@ class MockedWiringTests(unittest.TestCase):
                 self.assertEqual(p["requested_ticks"], req)
                 self.assertEqual(p["termination"], exp_term)
 
-        # 2) Negative illegal terminations (both per-tick and --no-verify-ticks):
-        #    premature timeout, overshoot, untruncated stop without outcome, zero-tick early win.
+        # 2) Negative illegal terminations & forged outcome schemas (both per-tick and --no-verify-ticks):
+        #    premature timeout, overshoot, untruncated stop without outcome, zero-tick early win,
+        #    forged win without winners / invalid winners, forged draw or timeout with winners.
         for label, ticks, req, outcome, per_tick, needle in (
             ("premature_timeout_per_tick", 3, 4, dict(status="timeout", winners=[]), True, "premature timeout"),
             ("premature_timeout_final_only", 3, 4, dict(status="timeout", winners=[]), False, "premature timeout"),
@@ -1645,6 +1682,17 @@ class MockedWiringTests(unittest.TestCase):
             ("truncated_no_outcome_per_tick", 3, 4, None, True, "truncated without terminal outcome"),
             ("truncated_no_outcome_final_only", 3, 4, None, False, "truncated without terminal outcome"),
             ("zero_tick_fake_win", 0, 4, dict(status="win", winners=[1]), True, "invalid early termination"),
+            ("forged_win_empty_winners_per_tick", 4, 4, dict(status="win", winners=[]), True, "winners must be non-empty"),
+            ("forged_win_empty_winners_final_only", 4, 4, dict(status="win", winners=[]), False, "winners must be non-empty"),
+            ("forged_win_missing_winners", 4, 4, dict(status="win"), True, "winners must be a list"),
+            ("forged_win_duplicate_winners", 4, 4, dict(status="win", winners=[1, 1]), True, "unique positive seat IDs"),
+            ("forged_win_nonpositive_winner", 4, 4, dict(status="win", winners=[0]), True, "unique positive seat IDs"),
+            ("forged_win_bool_winner", 4, 4, dict(status="win", winners=[True]), True, "unique positive seat IDs"),
+            ("forged_draw_with_winners_per_tick", 4, 4, dict(status="draw", winners=[1]), True, "winners must be empty"),
+            ("forged_draw_with_winners_final_only", 4, 4, dict(status="draw", winners=[1]), False, "winners must be empty"),
+            ("forged_timeout_with_winners_per_tick", 4, 4, dict(status="timeout", winners=[1]), True, "winners must be empty"),
+            ("forged_timeout_with_winners_final_only", 4, 4, dict(status="timeout", winners=[1]), False, "winners must be empty"),
+            ("forged_timeout_missing_winners", 4, 4, dict(status="timeout"), True, "winners must be a list"),
         ):
             with self.subTest(illegal=label):
                 r = _rec(ticks, outcome, per_tick=per_tick)
