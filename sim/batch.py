@@ -17,6 +17,13 @@ from time import perf_counter
 from . import output as cli_output
 from . import native
 from .native import evidence
+from .native.runtime import (
+    NativeScope,
+    diff_reports,
+    inspect_library,
+    merge_reports,
+    parse_modules,
+)
 from .arena import Arena, Army, setup as arena_setup
 from .rules import RESOURCES, Rules, digest, integer, number
 from .run import run
@@ -27,6 +34,7 @@ _worker_profiles = None
 _worker_native_cm = None
 _worker_native = None
 _worker_library = None
+_worker_scope = None
 
 
 def _peak():
@@ -218,6 +226,25 @@ def _one(job, profiles, api=None, library=None):
     return row, os.getpid(), _peak(), used
 
 
+def _one_scoped(job, profiles, scope):
+    before_modules = scope.raw_report()
+    core_api = scope.kit.handles.get("core")
+    before_core = evidence.measure(core_api) if core_api is not None else None
+    try:
+        with scope.activate():
+            row = copy_context().run(_run_job, job, profiles)
+    finally:
+        modules_delta = diff_reports(before_modules, scope.raw_report(), started=True)
+        core_stats = evidence.since(core_api, before_core) if core_api is not None else None
+        used = dict(
+            modules=modules_delta,
+            enabled=list(scope.modules),
+            library=dict(scope.library),
+            stats=core_stats,
+        )
+    return row, os.getpid(), _peak(), used
+
+
 def _preflight_native(path):
     with native.use_native(path) as api:
         if api is None:
@@ -226,10 +253,10 @@ def _preflight_native(path):
 
 
 def _close_worker_native():
-    global _worker_native_cm, _worker_native, _worker_library
+    global _worker_native_cm, _worker_native, _worker_library, _worker_scope
     cm = _worker_native_cm
     _worker_native_cm = None
-    _worker_native = _worker_library = None
+    _worker_native = _worker_library = _worker_scope = None
     if cm is not None:
         cm.__exit__(None, None, None)
 
@@ -237,11 +264,19 @@ def _close_worker_native():
 atexit.register(_close_worker_native)
 
 
-def _init_worker(sources, native_path=None):
-    global _worker_profiles, _worker_native_cm, _worker_native, _worker_library
+def _init_worker(sources, native_path=None, native_modules=None, expected_sha256=None, expected_source=None):
+    global _worker_profiles, _worker_native_cm, _worker_native, _worker_library, _worker_scope
     _close_worker_native()
     _worker_profiles = _unpack(sources)
-    if native_path is not None:
+    if native_path is not None and native_modules is not None:
+        _worker_scope = NativeScope.open(
+            native_path,
+            native_modules,
+            require_source_match=True,
+            expected_sha256=expected_sha256,
+            expected_source=expected_source,
+        )
+    elif native_path is not None:
         cm = native.use_native(native_path)
         api = cm.__enter__()
         if api is None:
@@ -253,6 +288,8 @@ def _init_worker(sources, native_path=None):
 
 
 def _worker(job):
+    if _worker_scope is not None:
+        return _one_scoped(job, _worker_profiles, _worker_scope)
     return _one(job, _worker_profiles, _worker_native, _worker_library)
 
 
@@ -285,6 +322,71 @@ def _native_summary(jobs, workers, used):
                 library=seen[0], workers=rows, jobs=by_job)
 
 
+def _native_modules_summary(jobs, workers, requested, used):
+    """Per-worker and per-job coverage for the unified six-module native runtime."""
+    by_worker, by_job, problems = {}, [], []
+    requested_list = list(requested)
+    for job, status, pid, part in used:
+        entry = by_worker.setdefault(pid, dict(worker=len(by_worker) + 1, jobs=[], parts=[]))
+        entry["jobs"].append(job)
+        entry["parts"].append(part["modules"])
+        enabled = part["enabled"]
+        called = [m for m in requested_list if part["modules"][m]["called"]]
+        by_job.append(
+            dict(
+                id=job,
+                worker=entry["worker"],
+                status=status,
+                enabled=enabled,
+                called=called,
+                modules=part["modules"],
+            )
+        )
+        if enabled != requested_list:
+            problems.append(f"job {job}: enabled modules {enabled} differ from requested {requested_list}")
+        if status != "ok":
+            problems.append(f"job {job}: {status}")
+    worker_rows = []
+    for entry in by_worker.values():
+        merged = merge_reports(entry["parts"], started=True)
+        called = [m for m in requested_list if merged[m]["called"]]
+        unused = [m for m in requested_list if not merged[m]["called"]]
+        worker_rows.append(
+            dict(
+                worker=entry["worker"],
+                jobs=entry["jobs"],
+                enabled=requested_list,
+                called=called,
+                unused=unused,
+                modules=merged,
+            )
+        )
+    expected = min(workers, len(jobs))
+    if len(worker_rows) < expected:
+        problems.append(f"only {len(worker_rows)} of {expected} workers received a job")
+    total_modules = merge_reports([row["modules"] for row in worker_rows], started=True)
+    called_all = [m for m in requested_list if total_modules[m]["called"]]
+    for name in requested_list:
+        if not total_modules[name]["called"]:
+            problems.append(f"module {name}: never entered Rust in batch")
+    seen = [part["library"] for *_, part in used]
+    problems += [f"library: {text}" for text in dict.fromkeys(t for i in seen for t in i["problems"])]
+    if any(info != seen[0] for info in seen):
+        problems.append("library: workers loaded different builds")
+    return dict(
+        status="incomplete" if problems else "pass",
+        problems=problems,
+        requested=requested_list,
+        enabled=requested_list,
+        called=called_all,
+        activeBackend="rust" if called_all else "python",
+        library=seen[0],
+        modules=total_modules,
+        workers=worker_rows,
+        jobs=by_job,
+    )
+
+
 def _index(rows):
     by_id = {}
     for row in rows:
@@ -297,9 +399,12 @@ def _index(rows):
     return by_id
 
 
-def run_batch(jobs, *, workers=1, rules=None, profiles=None, native_library=None):
+def run_batch(jobs, *, workers=1, rules=None, profiles=None, native_library=None, native_modules=None):
     """Evaluate a sequence of JSON jobs in order. Each world has its own seed and slots."""
     integer(workers, 1)
+    if native_modules is not None and native_library is None:
+        raise ValueError("native_modules requires native_library")
+    chosen_modules = parse_modules(native_modules) if native_modules is not None else None
     start = perf_counter()
     jobs = list(_index(jobs).values())
     if any(j.get("mode") == "match" and "book" not in j for j in jobs):
@@ -308,20 +413,51 @@ def run_batch(jobs, *, workers=1, rules=None, profiles=None, native_library=None
                 for j in jobs]
     sources = _profiles(rules, profiles or {})
     rows, peaks = [], {}
-    native_calls = {k: 0 for k in _NATIVE_CALL_KEYS} if native_library is not None else None
+    track_core = native_library is not None and (chosen_modules is None or "core" in chosen_modules)
+    native_calls = {k: 0 for k in _NATIVE_CALL_KEYS} if track_core else None
     native_used = []
+    scoped_used = []
 
     def collect(results):
         for row, pid, peak, used in results:
             rows.append(row)
             if peak is not None:
                 peaks[pid] = max(peaks.get(pid, 0), peak)
-            if native_calls is not None and used:
+            if chosen_modules is not None and used:
+                scoped_used.append((row["id"], row["status"], pid, used))
+                if native_calls is not None and used.get("stats"):
+                    native_used.append((row["id"], row["status"], pid, used))
+                    for key, count in used["stats"]["calls"].items():
+                        native_calls[key] += count
+            elif native_calls is not None and used:
                 native_used.append((row["id"], row["status"], pid, used))
                 for key, count in used["stats"]["calls"].items():
                     native_calls[key] += count
 
-    if workers == 1:
+    if chosen_modules is not None:
+        lib_info = inspect_library(native_library, chosen_modules, require_source_match=True)
+        native_path = os.fspath(native_library)
+        expected_sha = lib_info["sha256"]
+        expected_src = lib_info["expectedSource"]
+        if workers == 1:
+            loaded = _unpack(sources)
+            scope = NativeScope.open(
+                native_path,
+                chosen_modules,
+                require_source_match=True,
+                expected_sha256=expected_sha,
+                expected_source=expected_src,
+            )
+            collect(_one_scoped(job, loaded, scope) for job in jobs)
+        else:
+            with ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=get_context("spawn"),
+                initializer=_init_worker,
+                initargs=(sources, native_path, chosen_modules, expected_sha, expected_src),
+            ) as pool:
+                collect(pool.map(_worker, jobs, chunksize=1))
+    elif workers == 1:
         loaded = _unpack(sources)
         if native_library is not None:
             with native.use_native(native_library) as api:
@@ -346,7 +482,10 @@ def run_batch(jobs, *, workers=1, rules=None, profiles=None, native_library=None
                    executor_peaks_bytes=sorted(peaks.values()), parent_peak_bytes=_peak())
     if native_calls is not None:
         summary["native_calls"] = native_calls
-        summary["native"] = _native_summary(jobs, workers, native_used)
+        if chosen_modules is None:
+            summary["native"] = _native_summary(jobs, workers, native_used)
+    if chosen_modules is not None:
+        summary["native_modules"] = _native_modules_summary(jobs, workers, chosen_modules, scoped_used)
     return dict(schema="sim.batch.results.v1", summary=summary, rows=rows)
 
 
@@ -415,13 +554,17 @@ def benchmark_jobs(repeats=1):
 
 
 def main(argv=None):
-    cli = argparse.ArgumentParser(description=__doc__)
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("file", nargs="?", type=Path, help="sim.batch.v1 JSON, default: mixed benchmark")
     cli.add_argument("--workers", type=int, default=1)
     cli.add_argument("--rules", type=Path, help="default sim.rules.v1 profile")
     cli.add_argument("--repeats", type=int, help="eight jobs per benchmark seed")
     cli.add_argument("--verify", action="store_true", help="also execute and compare a serial reference")
     cli.add_argument("--native-library", help="trusted local absolute path to C ABI v1 native library")
+    cli.add_argument(
+        "--native-modules",
+        help="comma-separated subset of core,command,combat,research,economy,ai, or 'all' (requires --native-library)",
+    )
     cli_output.options(cli)
     args = cli.parse_args(argv)
     try:
@@ -454,7 +597,13 @@ def main(argv=None):
             profiles = converted.named_profiles(profiles)
             jobs = converted.bind_jobs(jobs, pair, converted.load("arena"))
         options = dict(rules=pair.rules if pair else args.rules, profiles=profiles)
-        results = run_batch(jobs, workers=args.workers, native_library=args.native_library, **options)
+        results = run_batch(
+            jobs,
+            workers=args.workers,
+            native_library=args.native_library,
+            native_modules=args.native_modules,
+            **options,
+        )
         serial = Context().run(run_batch, jobs, **options) if args.verify else None
         if serial:
             results["reference"] = serial["summary"]
@@ -476,7 +625,11 @@ def main(argv=None):
             raise SystemExit(1)
         # A verified native run also has to prove that Rust did the work.
         native_run = results["summary"].get("native")
-        return 3 if serial and native_run and native_run["status"] != "pass" else 0
+        native_mods = results["summary"].get("native_modules")
+        incomplete = (native_run and native_run["status"] != "pass") or (
+            native_mods and native_mods["status"] != "pass"
+        )
+        return 3 if serial and incomplete else 0
     except (ValueError, KeyError, TypeError, OSError, AttributeError, RuntimeError) as exc:
         cli.error(str(exc))
 

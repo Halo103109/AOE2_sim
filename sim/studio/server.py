@@ -12,6 +12,7 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from ..converted import verified, TITLES, load_index, BOOK, WEAPONS
+from ..native.runtime import NativeScope
 from .archive import Store, encoded, packed
 from .catalog import catalog, local_names
 from .imports import MAX_HEAD, MAX_UPLOAD, Conflict
@@ -285,8 +286,8 @@ def import_routes(app, room, library, refresh):
         app.router.add_post("/api/ai/" + name, guarded(action))
 
 
-def application(profiles, data_dir=None, scripts=None, library=None):
-    room = Room(profiles, Store(data_dir), library.scripts() if library else scripts)
+def application(profiles, data_dir=None, scripts=None, library=None, *, backend=None):
+    room = Room(profiles, Store(data_dir), library.scripts() if library else scripts, backend=backend)
     info = {mode: metadata_for(mode, profiles[mode], room.scripts) for mode in ("match", "arena")}
 
     def refresh():
@@ -294,9 +295,14 @@ def application(profiles, data_dir=None, scripts=None, library=None):
             info[mode] = dict(data, scripts=script_rows(room.scripts, profiles[mode].rules))
 
     async def metadata(req):
-        return response(info)
+        native_info = room.backend_host.catalog_info(room.selected_backend)
+        return response({mode: dict(data, native=native_info) for mode, data in info.items()})
 
     preview_lock = asyncio.Lock()
+
+    def build_preview(config):
+        with NativeScope.python().activate():
+            return build(config, profiles["match"], scripts=room.scripts, preview=True)
 
     async def preview(req):
         try:
@@ -306,8 +312,7 @@ def application(profiles, data_dir=None, scripts=None, library=None):
             async with preview_lock:
                 if room.battle:
                     raise ValueError("正在演练，请先返回配置")
-                data = await asyncio.to_thread(build, config, profiles["match"],
-                                               scripts=room.scripts, preview=True)
+                data = await asyncio.to_thread(build_preview, config)
             return response(data)
         except (KeyError, ValueError, TypeError, ArithmeticError, OSError, RecursionError) as exc:
             return web.json_response({"message": str(exc)[:300]}, status=400, headers=HEADERS)
