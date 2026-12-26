@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import sys
 
 from . import Limits, Session
 from .codec import decode, json_extra, read, require
+from ..native.runtime import MODULES, NativeScope, parse_modules
 from ..rules import integer
 
 
@@ -109,28 +111,50 @@ def main(argv=None):
     group = step.add_mutually_exclusive_group()
     group.add_argument("--orders", help="JSON file, or - for stdin, containing one or more batches")
     group.add_argument("--hold", action="store_true", help="keep existing manual orders")
+    for sub in (new, step, show, replay, verify):
+        sub.add_argument("--native-library", help="trusted local absolute path to source-matched aoes_native library")
+        sub.add_argument(
+            "--native-modules",
+            help="comma-separated subset of core,command,combat,research,economy,ai, or 'all' (requires --native-library)",
+        )
     args = cli.parse_args(argv)
     try:
-        if args.action == "replay":
-            for frame in Session.replay(args.input, args.seat, expected=args.expected):
-                _print(asdict(frame))
-            return
-        if args.action == "new":
-            session = _init(args)
+        if args.native_library is None:
+            if args.native_modules is not None:
+                raise ValueError("--native-modules requires --native-library")
+            scope = None
         else:
-            session = Session.load(args.input, expected=args.expected, at=getattr(args, "at", None))
-            if args.action == "show":
-                _print(asdict(session.frame(args.seat)))
+            chosen = parse_modules(args.native_modules) if args.native_modules is not None else MODULES
+            scope = NativeScope.open(args.native_library, chosen, require_source_match=True)
+        with (scope.activate() if scope is not None else nullcontext()):
+            if args.action == "replay":
+                for frame in Session.replay(args.input, args.seat, expected=args.expected):
+                    _print(asdict(frame))
                 return
-            if args.action == "step":
-                require(not session.done, "finished game, select an earlier --at")
-                _step(session, args)
-        if args.action in ("new", "step"):
-            session.save(args.output)
-        _print(dict(turn=asdict(session.turn), seats=session.seats, manual=session.manual,
-                    required=session.required, interval_ticks=session.interval_ticks,
-                    sha256=session.checksum))
-    except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError) as exc:
+            if args.action == "new":
+                session = _init(args)
+            else:
+                session = Session.load(args.input, expected=args.expected, at=getattr(args, "at", None))
+                if args.action == "show":
+                    _print(asdict(session.frame(args.seat)))
+                    return
+                if args.action == "step":
+                    require(not session.done, "finished game, select an earlier --at")
+                    _step(session, args)
+            if args.action in ("new", "step"):
+                session.save(args.output)
+            summary = dict(
+                turn=asdict(session.turn),
+                seats=session.seats,
+                manual=session.manual,
+                required=session.required,
+                interval_ticks=session.interval_ticks,
+                sha256=session.checksum,
+            )
+            if scope is not None:
+                summary["native"] = scope.report(started=args.action != "new")
+            _print(summary)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError, RuntimeError) as exc:
         cli.error(str(exc))
 
 

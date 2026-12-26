@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from uuid import uuid4
 
 from .. import viewer
 from ..converted import TITLES, BOOK, WEAPONS
 from ..economy import audit
+from ..native.runtime import NativeScope
 from ..projectiles import Flight
 from ..run import report
 from .activity import carry_over, fallen, rows, witness
@@ -19,11 +21,12 @@ SPEEDS = (.25, .5, 1, 2, 4, 8, 16, 0)  # zero requests uncapped playback
 class Battle:
     """Use the same public policies, World.issue and World.step as sim.run."""
 
-    def __init__(self, scenario, *, parent=None):
+    def __init__(self, scenario, *, parent=None, backend=None):
         # Names one run and, for a branch, the exact state that it started from.
         self.run = dict(id=uuid4().hex, parent=parent)
         self.s = scenario
         self.world = scenario.world
+        self._backend = backend
         self.running = False
         self.speed = 1
         self.interventions = []
@@ -43,15 +46,23 @@ class Battle:
     def closed(self):
         return bool(self.world.outcome or self.error)
 
+    def _scope(self):
+        return self._backend.activate() if self._backend is not None else nullcontext()
+
+    def backend_report(self):
+        scope = self._backend if self._backend is not None else NativeScope.python()
+        return scope.report(started=self.world.tick > 0 or bool(self.decisions))
+
     def info(self):
         beasts = self.world.systems.wildlife if self.world.systems else None
+        scope = self._backend if self._backend is not None else NativeScope.python()
         return dict(**({"wildlife": beasts.card()} if beasts else {}),
                     config=self.s.source, rows=list(self.world.grid.rows), hz=self.world.hz,
                     limit=self.world.limit, initial=self._initial, run=self.run, periods=self.s.periods,
                     scripts=self.s.scripts, rules=self.world.rules.fingerprint,
                     provenance=TITLES[self.world.rules.fingerprint],
                     mechanics=BOOK if self.s.mode == "match" else WEAPONS,
-                    label=self.world.rules.label)
+                    label=self.world.rules.label, backend=scope.meta())
 
     def status(self):
         return dict(tick=self.world.tick, speed=self.speed, running=self.running,
@@ -76,7 +87,8 @@ class Battle:
         from .intervention import amend
         if len(self.interventions) >= 512:
             raise ValueError("本场干预次数过多")
-        fresh, details = amend(self.world, change)
+        with self._scope():
+            fresh, details = amend(self.world, change)
         if len(fresh.units) > 4096:
             raise ValueError("本场单位数量超过实时演练预算")
         self.tracks = carry_over(self.tracks, self.world, fresh)
@@ -85,6 +97,10 @@ class Battle:
         return details
 
     def _step(self):
+        with self._scope():
+            self._step_locked()
+
+    def _step_locked(self):
         w = self.world
         active = {k: w.observe(k) for k in sorted(w.players)
                   if not w.players[k].defeated and w.tick % self.s.periods[k] == 0}
@@ -166,6 +182,10 @@ class Battle:
         self.advance(n, sampled=sampled)
 
     def snapshot(self, seat=None):
+        with self._scope():
+            return self._snapshot_locked(seat)
+
+    def _snapshot_locked(self, seat=None):
         w = self.world
         if seat is not None and (type(seat) is not int or seat not in w.players):
             raise ValueError("无效的观战席位")
@@ -221,4 +241,5 @@ class Battle:
         return dict(status=self.status(), checksum=self.world.checksum(), result=report(self.world),
                     interventions=self.interventions, modified=bool(self.interventions),
                     decisions=dict(self.decisions), issued=dict(self.orders), rejected=dict(self.failed),
-                    approximateCalls=dict(self.approximations), trainingEligible=False, calibrated=False)
+                    approximateCalls=dict(self.approximations), backend=self.backend_report(),
+                    trainingEligible=False, calibrated=False)

@@ -123,7 +123,7 @@
 - 回放文件的 `actions` 保存全部行，上限 12 MB。写满后停止记录并注明结束拍，之后按「动作时序未记录」处理，不影响画面和对局。
 - 席位视角只收到本席单位的动作、携带量和命令，没有目标、弹体和命中。
 - 较早的录制没有携带量、命令或目标的逐拍记录。页面不猜测：数值旁注明「（第 N 拍）」，即所取画面的拍号，瞄准线在两帧之间不画。原文件不改写。
-- 旁听通过 `World` 的事件和模块方法取得事实，不区分底层用哪种实现。主线可选的[六组 Rust 模块](../sim/native/unified.md)替换计算和结算，事件仍经同一个入口发出，所以动作不会重复或漏记。Studio 默认全部使用 Python，页面没有开启这些模块的选项。设置 `SIM_NATIVE_LIBRARY` 后，`test_studio_film` 在六个短场景中比较六组全开与全关：动作、携带量、命令和目标的记录、事件和校验和完全相同，每组都确实进入过动态库。没有比较整局，也没有逐个覆盖每个原生函数。
+- 旁听通过 `World` 的事件和模块方法取得事实，不区分底层用哪种实现。主线可选的[六组 Rust 模块](../sim/native/unified.md)替换计算和结算，事件仍经同一个入口发出，所以动作不会重复或漏记。Studio 默认全部使用 Python；管理员在启动时显式配置本机源码匹配的动态库及预设后，页面可选择已批准的后端组合并查看实际执行统计。设置 `SIM_NATIVE_LIBRARY` 后，`test_studio_film` 在六个短场景中比较六组全开与全关：动作、携带量、命令和目标的记录、事件和校验和完全相同，每组都确实进入过动态库。没有比较整局，也没有逐个覆盖每个原生函数。
 
 ### 全单位覆盖
 
@@ -264,6 +264,7 @@ py -3.11 -B -E -X utf8 -m sim.studio --builtin-only --no-browser --port 8621
 - 路径优先级为命令行、环境变量、本机 `.env` 和默认目录。相对路径从工作目录解析。指定 `AOE2_PROFILE_DIR` 时填写 `live-v1` 的父目录。Studio 总会验证规则、机制和索引，找不到或不匹配时拒绝启动。仅载入当前规则和机制匹配的 Studio 回放。
 - 在已配置工作目录中，`sim`、`sim.viewer`、`sim.armies`、`sim.session new`、`sim.per`、`sim.batch`、`sim.matrix` 的新任务和 `sim.timeout_report` 也使用转换配置。不同的自定义输入不能混入。历史回放、专用基准、未配置的旧版无界面入口和低层 Python 库保留原有兼容性，不能直接作为本次演练验收。调用低层库时显式传入 `sim.converted.load("match")` 或 `sim.converted.load("arena")` 返回的规则和配置。
 - 可在 `AOE2_STUDIO_AI` 或 `--ai-config` 指定可信的本地脚本清单。清单键为控制器代号，值含 `label`、`root`、`entry`，可选 `per_root`、`xs_root`、`defines`、`sha256`、`approximate`、`gather`、`civ`、`require_civ`。根路径相对清单解析，压缩包可指定摘要。网页只接收代号。用 `--builtin-only` 可跳过本机清单和已导入的脚本。一般情况请用「[导入外部 AI](#导入外部-ai)」，需要自定义 `defines` 时再手写清单。
+- **可选 Rust 后端**：默认纯 Python。管理员可在启动命令行传入 `--native-library <本机绝对路径>`（或 `.env` 中的 `AOE2_STUDIO_NATIVE_LIBRARY`），并可选 `--native-modules`（默认仍 `python`）与可重复的 `--native-preset`（如 `--native-preset core --native-preset core+combat --native-preset all`），或用 `--no-native` 强制纯 Python。启动前严格核验本地路径、ABI/模块版本与当前检出 Rust 源码标识，缺库、过期或启动后文件被改动时直接拒绝，不静默假装开启成功。网页、HTTP/WebSocket API、场景 JSON 与回放均不接受动态库路径或上传/下载执行库文件。界面在配置与观战面板展示库源码匹配状态、当前启用及实际调用过的模块、Python 回退或未使用原因；未配置库时不展示可选 Rust 选项。切换视角、暂停、回放或断线重连不改变对局后端，从实时对局分支默认继承原对局后端，旧版回放继续兼容打开与分支。
 - 服务只监听 `127.0.0.1`，默认随机端口，只允许一个控制页面。意外关闭页面会暂停，重新连接同一个地址可以继续。关闭服务前请保存。
 
 ## 回放与验证

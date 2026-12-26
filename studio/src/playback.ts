@@ -116,6 +116,7 @@ export function diagnose(live:Live,frames:Frame[],shown:Frame,source:string,conn
     source,connected,running:live.status.running,error:live.status.error,result:live.status.result?.status??null,
     shownTick:shown.tick,frontTick:front.tick,hz,speed:live.status.speed,actual:live.actual,view:live.seat??'all',
     run:live.meta.run??null,recordedFrames:frames.length,
+    backend:live.backend??live.meta.backend??null,
     unchangedTicks:front.tick-still,
     seats:front.stats.map(s=>({seat:s.owner,controller:live.meta.scripts[s.owner]?.label??'builtin',
       period:live.meta.periods[s.owner],defeated:s.defeated,decisions:s.decisions,issued:s.issued,rejected:s.rejected,

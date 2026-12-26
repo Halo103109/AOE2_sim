@@ -1,8 +1,9 @@
 import React,{ReactNode,useEffect,useState} from 'react'
 import { Plus, Minus, X, ChevronDown, Trash2, Shuffle, Dices, RotateCcw, Check, Swords, Hourglass, UsersRound, Settings2, PackagePlus } from 'lucide-react'
 import {MapPreview} from './MapPreview'
+import {BackendPicker} from './BackendPanel'
 import {originText} from './animals'
-import {ages,tactics,formations,Mode,Seat,Setup,Catalog,colors,seat,preset} from './model'
+import {ages,tactics,formations,Mode,Seat,Setup,Catalog,NativeCatalog,colors,seat,preset} from './model'
 
 export function Modal({title,close,children,wide=false}:{title:string;close:()=>void;children:ReactNode;wide?:boolean}){
   useEffect(()=>{
@@ -101,7 +102,7 @@ export function FieldSettings({cfg,close,apply}:{cfg:Setup;close:()=>void;apply:
   </Modal>
 }
 const lands={open:'开阔陆地',coast:'海岸',islands:'群岛'}
-export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog:Catalog;change:(s:Setup)=>void;start:()=>void;ready:boolean;manage:()=>void}){
+export function Lobby({cfg,catalog,change,start,ready,manage,native,selectedBackend,onSelectBackend}:{cfg:Setup;catalog:Catalog;change:(s:Setup)=>void;start:()=>void;ready:boolean;manage:()=>void;native?:NativeCatalog;selectedBackend:string;onSelectBackend:(id:string)=>void}){
   const strategies=options(catalog.strategies),difficulties=options(catalog.levels)
   const scripts={builtin:'内置 AI',...options(catalog.scripts)}
   const civs={'':'通用',...options(catalog.civs)}
@@ -162,6 +163,7 @@ export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog
       <label className="check"><input type="checkbox" checked={cfg.stock!=null} onChange={e=>change({...cfg,stock:e.target.checked?[200,200,100,150]:null})}/>自定义初始资源</label>
       {cfg.stock&&<div className="pairs">{cfg.stock.map((v,i)=><label key={i}>{fields[i]}<Numeric label={fields[i]} value={v} onChange={n=>change({...cfg,stock:cfg.stock!.map((a,j)=>i===j?n:a)})}/></label>)}</div>}
       <div className="hint">{catalog.provenance}<br/>征服胜利 · 超时记为未决</div>
+      <BackendPicker native={native} selected={selectedBackend} disabled={!ready} onSelect={onSelectBackend}/>
       <button className="primary" disabled={!ready} onClick={start}><Swords/>开始对局</button>
     </aside>
   </section>

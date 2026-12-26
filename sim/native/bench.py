@@ -1,0 +1,795 @@
+"""Same-scene Python vs Rust (single-module & combinations) parity and speed measurement.
+
+    python -B -m sim.native.bench --scenes per_xs,skirmish --modes headless,studio --repeats 1
+    python -B -m sim.native.bench --native-library /abs/libaoes_native.so \
+        --configs python,core,command,combat,research,economy,ai,all \
+        --scenes per_xs,skirmish,battle,economy_tech --modes headless,studio,studio-fast \
+        --repeats 3 --output bench.json
+
+Every run compares Python and Rust on the exact same engine, map seed, AI controllers,
+time limit and tick count without changing any physics or AI rule. Per-tick verification
+checks world checksums, per-tick event digests, and order/receipt digests separately from
+the timed repeats so hashing does not distort timing. Studio modes measure simulation
+throughput (ticks/s and match-seconds/s) separately from UI picture rate (pictures/s).
+
+Short public scenes do not guarantee full-match speedups. Modules with fine-grained Python
+packing (such as economy) may be slower than Python. Never forge a native library when no
+Rust toolchain is installed.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import asdict
+import gc
+from hashlib import sha256
+import json
+from pathlib import Path
+from platform import machine, python_version, system
+from statistics import median
+import sys
+from time import perf_counter, process_time
+import tracemalloc
+
+from .. import armies
+from ..batch import _peak
+from ..economy import audit
+from ..match import Match, openings, setup as match_setup
+from ..per.host_controller import for_match
+from ..rules import Rules, digest
+from ..studio import battle as studio_battle
+from ..studio.archive import Tape, packed
+from ..studio.battle import Battle
+from ..studio.branch import Points, freeze
+from ..studio.room import Room
+from ..studio.scenes import Scenario
+from .ai_check import program as public_per_xs_program
+from .runtime import (
+    MODULES,
+    NativeScope,
+    Preset,
+    inspect_library,
+    parse_preset,
+)
+from .unified import VERSIONS
+
+SCHEMA = "sim.native-bench.v1"
+MODES = ("headless", "studio", "studio-fast")
+HONEST_NOTES = (
+    "Short public scenes measure same-config parity and relative cost; they are not full-match speed promises.",
+    "Modules with fine-grained call boundaries (such as economy) may run slower than Python.",
+    "In Studio modes, rendered_pictures and pictures_per_s_wall track UI frames only and are never treated as simulation throughput.",
+    "No physics, pathing, combat, economy, or AI decision rules are altered between Python and Rust runs.",
+)
+
+
+@contextmanager
+def _public_title(rules: Rules):
+    fp = rules.fingerprint
+    added = fp not in studio_battle.TITLES
+    if added:
+        studio_battle.TITLES[fp] = f"{rules.label} (公开测速规则)"
+    try:
+        yield
+    finally:
+        if added:
+            studio_battle.TITLES.pop(fp, None)
+
+
+# ----- public deterministic scenes -------------------------------------------------------
+
+def _match_book(*, with_army: bool, with_battlefield: bool) -> dict:
+    book = openings()
+    start = list(book["start"])
+    if with_army:
+        army = [[k, 5 + i, j] for i, k in enumerate(("archer", "militia", "archer")) for j in (-2, 0, 2)]
+        start.extend([["range", -6.5, -6.5], ["barracks", -6.5, 4.5], *army])
+    systems = dict(construction={})
+    if with_battlefield:
+        systems["battlefield"] = dict(
+            weapons=dict(archer=dict(radius=0.9, falloff="linear", on_miss="splash")),
+            elevation=dict(high_multiplier=1.25, low_multiplier=0.75),
+        )
+        systems["projectiles"] = dict(
+            default={},
+            weapons=dict(archer=dict(mode="ground", radius=0.1, spread=0.5)),
+        )
+    book = dict(book, start=start, systems=systems)
+    return book
+
+
+def _scene_per_xs(seed: int, ticks: int) -> Scenario:
+    """Public PER+XS script vs built-in governor with army, range, tech, economy and splash combat."""
+    hz = 2
+    limit_s = ticks / hz
+    book = _match_book(with_army=True, with_battlefield=True)
+    cfg = Match(
+        spacing=26,
+        strategies=("balanced", "rush"),
+        ages=(3, 3),
+        stock=(900, 900, 900, 400),
+        limit_s=limit_s,
+        hz=hz,
+        interval=3,
+    )
+    world, bots = match_setup(cfg, seed=seed, book=book, trace=True)
+    bots[1] = for_match(public_per_xs_program(40), cfg, 1, seed=seed, book=book, auto_gather=True)
+    periods = {k: world.ticks(cfg.interval) for k in sorted(bots)}
+    seats = [dict(name="席位 1 (PER+XS)", ai="public_per_xs"), dict(name="席位 2 (内置)", ai="builtin")]
+    source = dict(mode="match", scene="per_xs", seed=seed, ticks=ticks, limit_s=limit_s, seats=seats)
+    return Scenario(source, "match", seats, seed, False, world, bots, periods, {1: {"label": "public-per-xs"}}, cfg)
+
+
+def _scene_skirmish(seed: int, ticks: int) -> Scenario:
+    """Built-in rush vs balanced governors with pathing, combat, resources, construction and research."""
+    hz = 2
+    limit_s = ticks / hz
+    book = _match_book(with_army=True, with_battlefield=True)
+    cfg = Match(
+        spacing=28,
+        strategies=("rush", "balanced"),
+        ages=(3, 3),
+        stock=(900, 900, 900, 400),
+        limit_s=limit_s,
+        hz=hz,
+        interval=2,
+    )
+    world, bots = match_setup(cfg, seed=seed, book=book, trace=True)
+    periods = {k: world.ticks(cfg.interval) for k in sorted(bots)}
+    seats = [dict(name="席位 1 (rush)", ai="builtin"), dict(name="席位 2 (balanced)", ai="builtin")]
+    source = dict(mode="match", scene="skirmish", seed=seed, ticks=ticks, limit_s=limit_s, seats=seats)
+    return Scenario(source, "match", seats, seed, False, world, bots, periods, {}, cfg)
+
+
+def _scene_battle(seed: int, ticks: int) -> Scenario:
+    """Choke/hill arena with melee, ranged, projectiles, splash and starting technologies."""
+    hz = 4
+    limit_s = ticks / hz
+    rows = [("." * 14 + "###" + "." * 15) if y not in (7, 8, 9, 10) else "." * 32 for y in range(18)]
+    systems = dict(
+        battlefield=dict(
+            weapons=dict(archer=dict(radius=1.0, falloff="linear", on_miss="splash")),
+            elevation=dict(high_multiplier=1.25, low_multiplier=0.75),
+        ),
+        projectiles=dict(default={}, weapons=dict(archer=dict(mode="ground", radius=0.1, spread=0.45))),
+    )
+    left_units = (
+        [dict(kind="knight", pos=[6.5, 5.5 + 1.5 * i]) for i in range(6)]
+        + [dict(kind="archer", pos=[4.5, 5.0 + 1.4 * i]) for i in range(8)]
+    )
+    right_units = (
+        [dict(kind="pikeman", pos=[24.5, 5.5 + 1.5 * i]) for i in range(6)]
+        + [dict(kind="skirmisher", pos=[26.5, 5.0 + 1.4 * i]) for i in range(8)]
+    )
+    settings = dict(
+        map=dict(terrain="custom", rows=rows),
+        hz=hz,
+        interval=1,
+        limit_s=limit_s,
+        victory="last_standing",
+        systems=systems,
+        seats=[
+            dict(id=1, team=1, age=4, civ="", techs=["forging", "fletching"], tactic="focus", units=left_units),
+            dict(id=2, team=2, age=4, civ="", techs=["scale", "fletching"], tactic="kite", units=right_units),
+        ],
+    )
+    world, bots = armies.setup(settings, seed=seed, trace=True)
+    periods = {k: world.ticks(1) for k in sorted(bots)}
+    seats = [dict(name="蓝方", ai="builtin"), dict(name="红方", ai="builtin")]
+    source = dict(mode="arena", scene="battle", seed=seed, ticks=ticks, limit_s=limit_s, seats=seats)
+    return Scenario(source, "arena", seats, seed, False, world, bots, periods, {}, settings)
+
+
+def _scene_economy_tech(seed: int, ticks: int) -> Scenario:
+    """Dark/Feudal economic development with harvesting, building, queuing and research."""
+    hz = 2
+    limit_s = ticks / hz
+    book = _match_book(with_army=False, with_battlefield=False)
+    cfg = Match(
+        spacing=34,
+        strategies=("boom", "balanced"),
+        ages=(1, 1),
+        stock=(600, 600, 400, 200),
+        limit_s=limit_s,
+        hz=hz,
+        interval=2,
+    )
+    world, bots = match_setup(cfg, seed=seed, book=book, trace=True)
+    periods = {k: world.ticks(cfg.interval) for k in sorted(bots)}
+    seats = [dict(name="席位 1 (boom)", ai="builtin"), dict(name="席位 2 (balanced)", ai="builtin")]
+    source = dict(mode="match", scene="economy_tech", seed=seed, ticks=ticks, limit_s=limit_s, seats=seats)
+    return Scenario(source, "match", seats, seed, False, world, bots, periods, {}, cfg)
+
+
+SCENES = {
+    "per_xs": (_scene_per_xs, 72, 2, "公开 PER+XS 脚本 vs 内置 AI（含寻路、战斗、弹道、资源、科技）"),
+    "skirmish": (_scene_skirmish, 80, 2, "内置 AI 常规对战（含寻路、战斗、资源、施工、科技）"),
+    "battle": (_scene_battle, 80, 4, "狭口混编对战（含寻路、战斗、弹道范围伤害、科技）"),
+    "economy_tech": (_scene_economy_tech, 100, 2, "经济开发与科技推进（含采集、建造、账目、研究）"),
+}
+
+
+def scene_ticks(scene_name: str, *, ticks: int | None = None, seconds: int | None = None) -> int:
+    if scene_name not in SCENES:
+        raise ValueError(f"unknown benchmark scene {scene_name!r}; choose from {tuple(SCENES)}")
+    _, default_ticks, hz, _ = SCENES[scene_name]
+    if ticks is not None and seconds is not None:
+        raise ValueError("choose at most one of ticks or seconds")
+    if ticks is not None:
+        if type(ticks) is not int or ticks < 1:
+            raise ValueError("ticks must be a positive integer")
+        return ticks
+    if seconds is not None:
+        if type(seconds) is not int or seconds < 1:
+            raise ValueError("seconds must be a positive integer")
+        return seconds * hz
+    return default_ticks
+
+
+def parse_configs(spec: str | None, *, has_library: bool) -> list[Preset]:
+    if spec is None:
+        raw = ["python", *MODULES, "all"] if has_library else ["python"]
+    else:
+        raw = [part.strip() for part in spec.split(",") if part.strip()]
+        if not raw:
+            raise ValueError("configs must not be empty")
+    presets = []
+    seen = set()
+    for item in raw:
+        preset = parse_preset(item)
+        if preset.id in seen:
+            raise ValueError(f"duplicate benchmark config {preset.id!r}")
+        if preset.modules and not has_library:
+            raise ValueError(f"config {preset.id!r} requires --native-library")
+        seen.add(preset.id)
+        presets.append(preset)
+    if "python" not in seen:
+        presets.insert(0, parse_preset("python"))
+    return presets
+
+
+# ----- execution & per-tick verification -------------------------------------------------
+
+def _open_scope(path: str | None, preset: Preset, lib_info: dict | None) -> NativeScope:
+    if not preset.modules:
+        return NativeScope.python(lib_info)
+    return NativeScope.open(
+        path,
+        preset.modules,
+        preset=preset,
+        require_source_match=True,
+        expected_sha256=lib_info["sha256"] if lib_info else None,
+        expected_source=lib_info["expectedSource"] if lib_info else None,
+    )
+
+
+def _orders_digest(batches: dict, receipts: tuple | list) -> str:
+    payload = (
+        {str(k): [asdict(o) for o in batch] for k, batch in sorted(batches.items())},
+        [tuple(r) for r in receipts],
+    )
+    return digest(payload)
+
+
+def _verify_headless(build_fn, scope: NativeScope, ticks: int) -> dict:
+    world_hash = sha256()
+    events_hash = sha256()
+    orders_hash = sha256()
+    rows = []
+    orders_total = receipts_total = events_total = 0
+    with scope.activate():
+        s = build_fn()
+        w = s.world
+        cursor = len(w.events)
+        while w.tick < ticks and w.outcome is None:
+            active = {
+                k: w.observe(k)
+                for k in sorted(w.players)
+                if not w.players[k].defeated and w.tick % s.periods[k] == 0
+            }
+            batches = {k: tuple(s.controllers[k](view)) for k, view in active.items()}
+            receipts = ()
+            if batches:
+                scans = {k: [] for k in batches if k in s.scripts}
+                receipts = w.issue(batches)
+                for row in receipts:
+                    if row[0] in scans:
+                        scans[row[0]].append(row)
+                for seat, seat_receipts in scans.items():
+                    s.controllers[seat].acknowledge(w.tick, seat_receipts)
+                orders_total += sum(len(b) for b in batches.values())
+                receipts_total += len(receipts)
+            w.step()
+            tick_events = w.events[cursor:]
+            cursor = len(w.events)
+            events_total += len(tick_events)
+            wd = w.checksum()
+            ed = digest(tick_events)
+            od = _orders_digest(batches, receipts)
+            world_hash.update(wd.encode("ascii"))
+            events_hash.update(ed.encode("ascii"))
+            orders_hash.update(od.encode("ascii"))
+            rows.append((w.tick, dict(world=wd, events=ed, orders=od)))
+        audit(w)
+        final_world = w.checksum()
+    return dict(
+        ticks=w.tick,
+        hz=w.hz,
+        outcome=w.outcome,
+        rows=rows,
+        checksums=dict(
+            world=final_world,
+            world_trace=world_hash.hexdigest(),
+            events=events_hash.hexdigest(),
+            orders=orders_hash.hexdigest(),
+            events_total=events_total,
+            orders_total=orders_total,
+            receipts_total=receipts_total,
+        ),
+        execution=scope.report(started=w.tick > 0),
+    )
+
+
+def _verify_studio(build_fn, scope: NativeScope, ticks: int, display: str) -> dict:
+    world_hash = sha256()
+    events_hash = sha256()
+    orders_hash = sha256()
+    rows = []
+    orders_total = receipts_total = events_total = 0
+    midpoint = max(1, ticks // 2)
+    midpoint_state = None
+    with scope.activate():
+        s = build_fn()
+        with _public_title(s.world.rules):
+            battle = Battle(s, backend=scope)
+            room = Room(None, None)
+            room.display = display
+            battle.set_speed(0)
+            room.adopt(battle, Tape(battle), Points(battle), scope=scope)
+            w = battle.world
+            cursor = len(w.events)
+            recorded: list[tuple[dict, tuple]] = []
+            orig_issue = w.issue
+
+            def tapped_issue(batches):
+                res = orig_issue(batches)
+                recorded.append((batches, res))
+                return res
+
+            while w.tick < ticks and not battle.closed:
+                recorded.clear()
+                w.issue = tapped_issue
+                try:
+                    battle.advance(1)
+                finally:
+                    w.__dict__.pop("issue", None)
+                if battle.error:
+                    raise RuntimeError(f"Studio battle failed at tick {w.tick}: {battle.error}")
+                room.sample(battle)
+                tick_events = w.events[cursor:]
+                cursor = len(w.events)
+                events_total += len(tick_events)
+                batches = recorded[0][0] if recorded else {}
+                receipts = recorded[0][1] if recorded else ()
+                orders_total += sum(len(b) for b in batches.values())
+                receipts_total += len(receipts)
+                wd = w.checksum()
+                ed = digest(tick_events)
+                od = _orders_digest(batches, receipts)
+                world_hash.update(wd.encode("ascii"))
+                events_hash.update(ed.encode("ascii"))
+                orders_hash.update(od.encode("ascii"))
+                row = dict(world=wd, events=ed, orders=od)
+                if w.tick == midpoint and not battle.closed:
+                    midpoint_state = freeze(battle).state
+                    row["point"] = midpoint_state
+                rows.append((w.tick, row))
+            audit(w)
+            final_world = w.checksum()
+    return dict(
+        ticks=w.tick,
+        hz=w.hz,
+        outcome=w.outcome,
+        rows=rows,
+        checksums=dict(
+            world=final_world,
+            world_trace=world_hash.hexdigest(),
+            events=events_hash.hexdigest(),
+            orders=orders_hash.hexdigest(),
+            midpoint_point=midpoint_state,
+            events_total=events_total,
+            orders_total=orders_total,
+            receipts_total=receipts_total,
+        ),
+        execution=scope.report(started=w.tick > 0),
+    )
+
+
+def _time_headless_once(build_fn, scope: NativeScope, ticks: int) -> dict:
+    gc.collect()
+    with scope.activate():
+        wall0, cpu0 = perf_counter(), process_time()
+        s = build_fn()
+        w = s.world
+        while w.tick < ticks and w.outcome is None:
+            active = {
+                k: w.observe(k)
+                for k in sorted(w.players)
+                if not w.players[k].defeated and w.tick % s.periods[k] == 0
+            }
+            batches = {k: tuple(s.controllers[k](view)) for k, view in active.items()}
+            if batches:
+                scans = {k: [] for k in batches if k in s.scripts}
+                for row in w.issue(batches):
+                    if row[0] in scans:
+                        scans[row[0]].append(row)
+                for seat, seat_receipts in scans.items():
+                    s.controllers[seat].acknowledge(w.tick, seat_receipts)
+            w.step()
+        audit(w)
+        wall = perf_counter() - wall0
+        cpu = process_time() - cpu0
+        final_world = w.checksum()
+        ran = w.tick
+        hz = w.hz
+    return dict(ticks=ran, hz=hz, wall_s=wall, cpu_s=cpu, world=final_world, peak_rss_bytes=_peak())
+
+
+def _time_studio_once(build_fn, scope: NativeScope, ticks: int, display: str) -> dict:
+    gc.collect()
+    pictures = 0
+    max_frame_bytes = 0
+    with scope.activate():
+        wall0, cpu0 = perf_counter(), process_time()
+        s = build_fn()
+        with _public_title(s.world.rules):
+            battle = Battle(s, backend=scope)
+            room = Room(None, None)
+            room.display = display
+            battle.set_speed(0)
+            room.adopt(battle, Tape(battle), Points(battle), scope=scope)
+            battle.start()
+            while battle.running and battle.world.tick < ticks:
+                msg = room.pulse(wanted=True)
+                if msg is not None:
+                    pictures += 1
+                    max_frame_bytes = max(max_frame_bytes, len(packed(msg)))
+            if battle.error:
+                raise RuntimeError(f"Studio battle failed at tick {battle.world.tick}: {battle.error}")
+            audit(battle.world)
+            wall = perf_counter() - wall0
+            cpu = process_time() - cpu0
+            final_world = battle.world.checksum()
+            ran = battle.world.tick
+            hz = battle.world.hz
+    return dict(
+        ticks=ran,
+        hz=hz,
+        wall_s=wall,
+        cpu_s=cpu,
+        world=final_world,
+        peak_rss_bytes=_peak(),
+        rendered_pictures=pictures,
+        max_frame_bytes=max_frame_bytes,
+    )
+
+
+def _measure_heap(build_fn, scope: NativeScope, ticks: int, mode: str) -> int:
+    """Measure Python heap peak in an isolated untimed pass so tracemalloc does not skew CPU/wall."""
+    gc.collect()
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    try:
+        if mode == "headless":
+            _time_headless_once(build_fn, scope, ticks)
+        else:
+            _time_studio_once(build_fn, scope, ticks, "fast" if mode == "studio-fast" else "smooth")
+        _, peak = tracemalloc.get_traced_memory()
+        return int(peak)
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def first_mismatch(expected_rows, actual_rows):
+    for (tick, want), (at, got) in zip(expected_rows, actual_rows):
+        parts = [k for k in want if want[k] != got.get(k)] if tick == at else ["tick"]
+        if parts or want.keys() != got.keys():
+            return dict(tick=tick, parts=parts or sorted(want.keys() ^ got.keys()))
+    if len(expected_rows) != len(actual_rows):
+        return dict(tick=min(len(expected_rows), len(actual_rows)) + 1, parts=["length"])
+    return None
+
+
+def _metrics(samples: list[dict], heap_peak: int | None) -> dict:
+    walls = [s["wall_s"] for s in samples]
+    cpus = [s["cpu_s"] for s in samples]
+    ticks = samples[-1]["ticks"]
+    hz = samples[-1]["hz"]
+    sim_s = ticks / hz
+    med_wall = median(walls)
+    med_cpu = median(cpus)
+    out = dict(
+        repeats=len(samples),
+        ticks=ticks,
+        hz=hz,
+        sim_seconds=round(sim_s, 4),
+        wall_s=dict(median=round(med_wall, 6), min=round(min(walls), 6), max=round(max(walls), 6),
+                    samples=[round(v, 6) for v in walls]),
+        cpu_s=dict(median=round(med_cpu, 6), min=round(min(cpus), 6), max=round(max(cpus), 6),
+                   samples=[round(v, 6) for v in cpus]),
+        ms_per_tick_wall=round(med_wall * 1e3 / max(1, ticks), 4),
+        ms_per_tick_cpu=round(med_cpu * 1e3 / max(1, ticks), 4),
+        ticks_per_s_wall=round(ticks / max(med_wall, 1e-9), 2),
+        ticks_per_s_cpu=round(ticks / max(med_cpu, 1e-9), 2),
+        sim_x_realtime_wall=round(sim_s / max(med_wall, 1e-9), 3),
+        sim_x_realtime_cpu=round(sim_s / max(med_cpu, 1e-9), 3),
+        matches_per_s_wall=round(1.0 / max(med_wall, 1e-9), 4),
+        matches_per_s_cpu=round(1.0 / max(med_cpu, 1e-9), 4),
+        peak_rss_bytes=max((s["peak_rss_bytes"] for s in samples if s["peak_rss_bytes"] is not None), default=None),
+        python_heap_peak_bytes=heap_peak,
+    )
+    if "rendered_pictures" in samples[-1]:
+        pics = [s["rendered_pictures"] for s in samples]
+        med_pics = median(pics)
+        out["ui"] = dict(
+            rendered_pictures_median=round(med_pics, 2),
+            pictures_per_s_wall=round(med_pics / max(med_wall, 1e-9), 2),
+            max_frame_bytes=max(s["max_frame_bytes"] for s in samples),
+            note="UI picture count only; not simulation throughput.",
+        )
+    return out
+
+
+def benchmark(
+    *,
+    native_library: str | Path | None = None,
+    configs: list[Preset] | None = None,
+    scenes: tuple[str, ...] = ("per_xs", "skirmish"),
+    modes: tuple[str, ...] = ("headless", "studio"),
+    seed: int = 72,
+    ticks: int | None = None,
+    seconds: int | None = None,
+    warmup: int = 1,
+    repeats: int = 3,
+    verify_ticks: bool = True,
+    measure_heap: bool = True,
+    require_executed: bool = False,
+) -> dict:
+    if warmup < 0 or repeats < 1:
+        raise ValueError("warmup must be >= 0 and repeats must be >= 1")
+    for mode in modes:
+        if mode not in MODES:
+            raise ValueError(f"unknown benchmark mode {mode!r}; expected subset of {MODES}")
+    lib_path = str(native_library) if native_library is not None else None
+    presets = configs if configs is not None else parse_configs(None, has_library=lib_path is not None)
+    needed = tuple(m for m in MODULES if any(m in p.modules for p in presets))
+    lib_info = None
+    if lib_path is not None:
+        lib_info = inspect_library(lib_path, needed or MODULES, require_source_match=True)
+    elif needed:
+        raise ValueError("Rust configs require native_library")
+
+    results = []
+    all_parity_ok = True
+    all_executed_ok = True
+    for scene_name in scenes:
+        builder, _, hz, desc = SCENES[scene_name]
+        n_ticks = scene_ticks(scene_name, ticks=ticks, seconds=seconds)
+
+        def make(fn=builder, s=seed, t=n_ticks):
+            return fn(s, t)
+
+        for mode in modes:
+            display = "fast" if mode == "studio-fast" else "smooth"
+            ref_verify = None
+            ref_timing = None
+            for preset in presets:
+                verify_out = None
+                if verify_ticks:
+                    v_scope = _open_scope(lib_path, preset, lib_info)
+                    verify_out = (
+                        _verify_headless(make, v_scope, n_ticks)
+                        if mode == "headless"
+                        else _verify_studio(make, v_scope, n_ticks, display)
+                    )
+                    if preset.id == "python":
+                        ref_verify = verify_out
+
+                # Warmup + measured repeats with fresh scopes so counters reflect one run cleanly.
+                for _ in range(warmup):
+                    w_scope = _open_scope(lib_path, preset, lib_info)
+                    if mode == "headless":
+                        _time_headless_once(make, w_scope, n_ticks)
+                    else:
+                        _time_studio_once(make, w_scope, n_ticks, display)
+
+                samples = []
+                last_scope = None
+                for _ in range(repeats):
+                    t_scope = _open_scope(lib_path, preset, lib_info)
+                    sample = (
+                        _time_headless_once(make, t_scope, n_ticks)
+                        if mode == "headless"
+                        else _time_studio_once(make, t_scope, n_ticks, display)
+                    )
+                    samples.append(sample)
+                    last_scope = t_scope
+
+                heap_peak = (
+                    _measure_heap(make, _open_scope(lib_path, preset, lib_info), n_ticks, mode)
+                    if measure_heap
+                    else None
+                )
+                timing = _metrics(samples, heap_peak)
+                if preset.id == "python":
+                    ref_timing = timing
+
+                execution = verify_out["execution"] if verify_out is not None else last_scope.report(started=True)
+                mismatch = None
+                if verify_out is not None and ref_verify is not None:
+                    mismatch = first_mismatch(ref_verify["rows"], verify_out["rows"])
+                elif samples and ref_timing is not None:
+                    # Still check final world checksum even if --no-verify-ticks was requested.
+                    if any(s["world"] != samples[0]["world"] for s in samples):
+                        mismatch = dict(tick=samples[0]["ticks"], parts=["repeat_world_drift"])
+
+                unused = [m for m in preset.modules if not execution["modules"][m]["called"]]
+                parity_ok = mismatch is None
+                if verify_out is not None and samples:
+                    if any(s["world"] != verify_out["checksums"]["world"] for s in samples):
+                        parity_ok = False
+                        mismatch = mismatch or dict(tick=verify_out["ticks"], parts=["timed_vs_verified_world"])
+                if not parity_ok:
+                    all_parity_ok = False
+                if require_executed and unused:
+                    all_executed_ok = False
+
+                vs_python = None
+                if ref_timing is not None and preset.id != "python":
+                    vs_python = dict(
+                        wall_speedup=round(ref_timing["wall_s"]["median"] / max(timing["wall_s"]["median"], 1e-9), 4),
+                        cpu_speedup=round(ref_timing["cpu_s"]["median"] / max(timing["cpu_s"]["median"], 1e-9), 4),
+                    )
+
+                results.append(
+                    dict(
+                        scene=scene_name,
+                        scene_description=desc,
+                        mode=mode,
+                        config=preset.id,
+                        label=preset.label,
+                        modules=list(preset.modules),
+                        seed=seed,
+                        requested_ticks=n_ticks,
+                        hz=hz,
+                        parity=dict(
+                            verified_per_tick=verify_ticks,
+                            exact_match=parity_ok,
+                            first_mismatch=mismatch,
+                            ticks_verified=len(verify_out["rows"]) if verify_out else 0,
+                        ),
+                        checksums=verify_out["checksums"] if verify_out else dict(world=samples[-1]["world"]),
+                        timing=timing,
+                        vs_python=vs_python,
+                        execution=execution,
+                        unused_enabled_modules=unused,
+                    )
+                )
+
+    return dict(
+        schema=SCHEMA,
+        ok=all_parity_ok and all_executed_ok,
+        parity_ok=all_parity_ok,
+        executed_ok=all_executed_ok,
+        platform=f"{system()} {machine()}",
+        python=python_version(),
+        versions=dict(VERSIONS),
+        native_configured=lib_path is not None,
+        library=lib_info,
+        notes=list(HONEST_NOTES),
+        runs=results,
+    )
+
+
+def _format_summary(report: dict) -> str:
+    lines = [
+        f"Schema: {report['schema']} | parity_ok={report['parity_ok']} | native_configured={report['native_configured']}"
+    ]
+    for run in report["runs"]:
+        t = run["timing"]
+        vs = ""
+        if run["vs_python"]:
+            vs = f" | wall={run['vs_python']['wall_speedup']}x cpu={run['vs_python']['cpu_speedup']}x"
+        ui = ""
+        if "ui" in t:
+            ui = f" | ui_pics={t['ui']['rendered_pictures_median']} ({t['ui']['pictures_per_s_wall']}/s)"
+        called = ",".join(run["execution"]["called"]) or "python"
+        status = "OK" if run["parity"]["exact_match"] else "MISMATCH"
+        lines.append(
+            f"  [{status}] {run['scene']}/{run['mode']}/{run['config']}: "
+            f"{t['ticks']}t wall={t['wall_s']['median']}s ({t['ms_per_tick_wall']}ms/t, {t['ticks_per_s_wall']}t/s) "
+            f"cpu={t['cpu_s']['median']}s{vs}{ui} | called={called}"
+        )
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--native-library", type=Path, help="trusted local absolute path to source-matched aoes_native library")
+    cli.add_argument(
+        "--configs",
+        help="comma-separated backend configs, e.g. python,core,combat,core+combat,all (default: python, or python + all 6 + all when library given)",
+    )
+    cli.add_argument(
+        "--scenes",
+        default="per_xs,skirmish",
+        help=f"comma-separated scenes from {','.join(SCENES)} (default: per_xs,skirmish)",
+    )
+    cli.add_argument(
+        "--modes",
+        default="headless,studio",
+        help=f"comma-separated runners from {','.join(MODES)} (default: headless,studio)",
+    )
+    cli.add_argument("--seed", type=int, default=72)
+    duration = cli.add_mutually_exclusive_group()
+    duration.add_argument("--ticks", type=int, help="override simulation ticks per scene")
+    duration.add_argument("--seconds", type=int, help="override simulated seconds per scene")
+    cli.add_argument("--warmup", type=int, default=1, help="unmeasured warmup runs per config")
+    cli.add_argument("--repeats", type=int, default=3, help="measured timed runs per config")
+    cli.add_argument("--no-verify-ticks", action="store_true", help="skip per-tick world/event/order checksum verification")
+    cli.add_argument("--no-heap", action="store_true", help="skip isolated tracemalloc Python heap probe")
+    cli.add_argument(
+        "--require-executed",
+        action="store_true",
+        help="return exit code 3 if any enabled Rust module recorded zero calls in a run",
+    )
+    cli.add_argument("--output", type=Path, help="write new JSON report (refuses to overwrite existing files)")
+    args = cli.parse_args(argv)
+    try:
+        if args.output and (args.output.exists() or args.output.is_symlink()):
+            raise FileExistsError(f"output already exists: {args.output}")
+        scenes = tuple(s.strip() for s in args.scenes.split(",") if s.strip())
+        modes = tuple(m.strip() for m in args.modes.split(",") if m.strip())
+        if not scenes:
+            raise ValueError("scenes must not be empty")
+        if not modes:
+            raise ValueError("modes must not be empty")
+        presets = parse_configs(args.configs, has_library=args.native_library is not None)
+        report = benchmark(
+            native_library=args.native_library,
+            configs=presets,
+            scenes=scenes,
+            modes=modes,
+            seed=args.seed,
+            ticks=args.ticks,
+            seconds=args.seconds,
+            warmup=args.warmup,
+            repeats=args.repeats,
+            verify_ticks=not args.no_verify_ticks,
+            measure_heap=not args.no_heap,
+            require_executed=args.require_executed,
+        )
+    except (ValueError, TypeError, KeyError, OSError, AttributeError, RuntimeError) as exc:
+        cli.error(str(exc))
+
+    text = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(text + "\n")
+    print(_format_summary(report), file=sys.stderr)
+    if not args.output:
+        print(text)
+    if not report["parity_ok"]:
+        return 1
+    if not report["executed_ok"]:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

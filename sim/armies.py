@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 from math import ceil, cos, floor, hypot, isfinite, sin, sqrt, tau
@@ -1665,6 +1666,11 @@ def parser():
     cli.add_argument("--rotations", action="store_true", help="sweep all cyclic seat rotations 0..N-1")
     cli.add_argument("--rules", type=Path, help="custom sim.rules.v1 JSON profile")
     cli.add_argument("--trace", action="store_true", help="include full event trace for a single run")
+    cli.add_argument("--native-library", help="trusted local absolute path to source-matched aoes_native library")
+    cli.add_argument(
+        "--native-modules",
+        help="comma-separated subset of core,command,combat,research,economy,ai, or 'all' (requires --native-library)",
+    )
     cli_output.options(cli)
     return cli
 
@@ -1676,6 +1682,14 @@ def main(argv=None):
     try:
         if args.output and args.output.exists():
             raise FileExistsError(args.output)
+        from .native.runtime import MODULES, NativeScope, parse_modules
+        if args.native_library is None:
+            if args.native_modules is not None:
+                raise ValueError("--native-modules requires --native-library")
+            scope = None
+        else:
+            chosen = parse_modules(args.native_modules) if args.native_modules is not None else MODULES
+            scope = NativeScope.open(args.native_library, chosen, require_source_match=True)
         cfg = load(args.config)
         from .converted import apply_systems, configured
         profile = configured("arena", args)
@@ -1683,38 +1697,44 @@ def main(argv=None):
             cfg = apply_systems(cfg, profile)
         rules = profile.rules if profile else Rules.load(args.rules)
         sweep = args.pairs is not None or args.rotations
-        if sweep:
-            if args.trace:
-                raise ValueError("use --trace for a single run")
-            if args.reverse:
-                raise ValueError("--reverse cannot be combined with --pairs or --rotations")
-            if args.rotations and args.rotation is not None:
-                raise ValueError("--rotation cannot be combined with --rotations")
-            result = series(
-                cfg,
-                seed=args.seed,
-                repeats=args.pairs if args.pairs is not None else 1,
-                rules=rules,
-                rotations=args.rotations,
-                reverse_pairs=args.pairs is not None,
-                rotation=args.rotation,
-            )
-            result["cli"] = dict(config=str(args.config), argv=actual_argv)
-        else:
-            result = play(
-                cfg,
-                seed=args.seed,
-                rules=rules,
-                reverse=args.reverse,
-                trace=args.trace,
-                rotation=args.rotation,
-            )
-            result["commands"]["invocation"]["config_file"] = str(args.config)
-            result["commands"]["invocation"]["argv"] = actual_argv
+        safe_argv = [a for i, a in enumerate(actual_argv)
+                     if a != "--native-library" and (i == 0 or actual_argv[i - 1] != "--native-library")
+                     and not a.startswith("--native-library=")]
+        with (scope.activate() if scope is not None else nullcontext()):
+            if sweep:
+                if args.trace:
+                    raise ValueError("use --trace for a single run")
+                if args.reverse:
+                    raise ValueError("--reverse cannot be combined with --pairs or --rotations")
+                if args.rotations and args.rotation is not None:
+                    raise ValueError("--rotation cannot be combined with --rotations")
+                result = series(
+                    cfg,
+                    seed=args.seed,
+                    repeats=args.pairs if args.pairs is not None else 1,
+                    rules=rules,
+                    rotations=args.rotations,
+                    reverse_pairs=args.pairs is not None,
+                    rotation=args.rotation,
+                )
+                result["cli"] = dict(config=str(args.config), argv=safe_argv if scope is not None else actual_argv)
+            else:
+                result = play(
+                    cfg,
+                    seed=args.seed,
+                    rules=rules,
+                    reverse=args.reverse,
+                    trace=args.trace,
+                    rotation=args.rotation,
+                )
+                result["commands"]["invocation"]["config_file"] = str(args.config)
+                result["commands"]["invocation"]["argv"] = safe_argv if scope is not None else actual_argv
+        if scope is not None:
+            result["native"] = scope.report(started=True)
 
         out = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
         cli_output.emit(args, "armies", out)
-    except (ValueError, KeyError, TypeError, OSError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, AttributeError, RuntimeError) as exc:
         cli.error(str(exc))
 
 

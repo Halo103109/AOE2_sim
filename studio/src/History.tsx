@@ -6,8 +6,8 @@ import {saveFile} from './connect'
 import {Modal} from './forms'
 
 /** Offers only ticks whose complete state was kept. A recorded picture alone is never enough. */
-export function BranchDialog({tick,hz,points,reason,busy,saved,close,start}:{
-  tick:number;hz:number;points:number[];reason:string;busy:boolean;saved:boolean;close:()=>void;start:(tick:number)=>void
+export function BranchDialog({tick,hz,points,reason,busy,saved,backendLabel,close,start}:{
+  tick:number;hz:number;points:number[];reason:string;busy:boolean;saved:boolean;backendLabel?:string;close:()=>void;start:(tick:number)=>void
 }){
   const options=nearby(points,tick),exact=options.length===1&&options[0]===tick
   return <Modal title="从历史时刻创建分支" close={close}>
@@ -16,7 +16,7 @@ export function BranchDialog({tick,hz,points,reason,busy,saved,close,start}:{
       <>没有可用的精确恢复点，不能分支。{reason}</>}</p>
     <div className="examples">{options.map(t=><button className="example" key={t} disabled={busy} onClick={()=>start(t)}>
       <GitBranch/><span><b>从 {time(t/hz)} 分支</b><small>第 {t} 拍{t===tick?' · 当前画面':t<tick?' · 早 '+(tick-t)+' 拍':' · 晚 '+(t-tick)+' 拍'}</small></span></button>)}</div>
-    <p className="hint">世界、全部 AI 的记忆、计时器和随机状态会一起恢复，并在开始前核对。{saved?'原回放文件不会改动。':'原对局会先存入回放库，之后可从它的末尾继续。'}</p>
+    <p className="hint">世界、全部 AI 的记忆、计时器和随机状态会一起恢复，并在开始前核对。{backendLabel?'新分支将使用后端：'+backendLabel+'。':''}{saved?'原回放文件不会改动。':'原对局会先存入回放库，之后可从它的末尾继续。'}</p>
     {options.length>0&&reason&&<p className="warn">{reason}</p>}
   </Modal>
 }
