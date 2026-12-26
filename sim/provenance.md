@@ -91,7 +91,7 @@ document = report(found, rules, targets=("knight",), fields=("hp",))
 - `final` 和 `report` 展示的是 `found.result`。`Trace` 虽然不可变，内层字典仍可被调用方改写，所以要单独核对。先看 `check.equal`，再使用展示值。
 - `replay` 和 `shown` 比较最终结果时，也核对每个单位和科技定义内部的 `name`。
 - 步骤数或小结数不符时，只报告总数和第一处错位，后面的行都已移位。
-- 规则指纹不同或输入无效时，直接返回这一条差异。
+- 规则标签或指纹不同，或输入无效时，没有可比较的面板，`check` 直接返回这一条差异。报告中 `equal` 和 `sources` 为 `false`，未运行的 `values` 和 `shown` 为 `null`，文本写作 `not checked`。
 - `origins` 不是签名。它能查出记录与规则不符，不能证明记录由谁生成。
 
 ## 步骤字段

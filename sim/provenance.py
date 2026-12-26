@@ -438,10 +438,15 @@ def shown(found, rules, result=None):
     return list(out)
 
 
+def _unmatched(differences):
+    """Whether ``origins`` refused the rules or the input, so that no profile was compared."""
+    return any(row["part"] == "sources" and row["where"] in ("rules", "input") for row in differences)
+
+
 def check(found, rules, result=None):
     """``origins``, ``replay`` and ``shown`` together. [] means that all three agree."""
     wrong = origins(found, rules)
-    if any(row["where"] in ("rules", "input") for row in wrong):
+    if _unmatched(wrong):
         return wrong        # there is no profile to compare with
     if result is None:
         result = rules.profile(found.civ, found.researched)
@@ -452,7 +457,8 @@ def report(found, rules, targets=(), fields=(), *, changed_only=False):
     """A JSON document. ``targets`` and ``fields`` select steps, ``check`` covers them all.
 
     A field name that nothing can have is refused. ``absent`` lists requested fields that
-    exist elsewhere but not on this target, so they cannot be mistaken for zero.
+    exist elsewhere but not on this target, so they cannot be mistaken for zero. In ``check``,
+    None marks a part that did not run because the rules or the input do not match.
     """
     for field in fields:
         _known(field)
@@ -464,7 +470,9 @@ def report(found, rules, targets=(), fields=(), *, changed_only=False):
         steps = [s for s in found.steps if not fields or any(_selects(f, s.field) for f in fields)]
     final = {name: found.final(name) for name in targets}
     differences = check(found, rules)
-    parts = {row["part"] for row in differences}
+    parts = {row["part"]: False for row in differences}
+    if _unmatched(differences):
+        parts.update(values=None, shown=None)
     return dict(
         schema=SCHEMA, rules=dict(label=found.label, fingerprint=found.fingerprint),
         civ=found.civ, researched=list(found.researched), fields=list(fields),
@@ -477,7 +485,7 @@ def report(found, rules, targets=(), fields=(), *, changed_only=False):
                 for name, row in final.items()},
         disabled=sorted(found.result[5]),
         check=dict(equal=not differences, differences=differences,
-                   **{part: part not in parts for part in ("values", "shown", "sources")}),
+                   **{part: parts.get(part, True) for part in ("values", "shown", "sources")}),
         excluded=[dict(where=where, what=what) for where, what in EXCLUDED])
 
 
@@ -506,10 +514,11 @@ def text(document):
             shown = [f"{k}={v}" for k, v in values.items() if v not in (0, "", ())]
         note = "" if document["fields"] else " (without zero and empty fields)"
         lines.append(f"final {name}{note}: {' '.join(shown)}")
-    lines.append("values against Rules.profile: " + ("equal" if document["check"]["values"] else "DIFFERENT"))
-    lines.append("shown result against Rules.profile: "
-                 + ("equal" if document["check"]["shown"] else "DIFFERENT"))
-    lines.append("sources against a new trace: " + ("equal" if document["check"]["sources"] else "DIFFERENT"))
+    verdict = {True: "equal", False: "DIFFERENT", None: "not checked"}
+    for part, label in (("values", "values against Rules.profile"),
+                        ("shown", "shown result against Rules.profile"),
+                        ("sources", "sources against a new trace")):
+        lines.append(f"{label}: {verdict[document['check'][part]]}")
     lines += [f"  {d['part']} {d['where']}: steps {d['steps']!r}, expected {d['expected']!r}"
               for d in document["check"]["differences"]]
     lines.append("not included:")

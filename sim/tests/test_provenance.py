@@ -384,11 +384,27 @@ class OriginTest(unittest.TestCase):
         self.assertEqual({row["part"] for row in check(wrong, self.rules)}, {"sources", "values"})
 
     def test_the_input_and_label_belong_to_the_source(self):
-        self.refused(["rules"], label="another label")
         self.assertTrue(check(replace(self.found, researched=("gold_mining", "double_bit_axe")), self.rules))
         for changes in (dict(civ="nobody"), dict(researched=("nothing",)), dict(researched=("loom",) * 2)):
             self.assertEqual([row["where"] for row in check(replace(self.found, **changes), self.rules)],
                              ["input"])
+
+    def test_parts_that_did_not_run_are_not_reported_as_equal(self):
+        for changes, where in ((dict(label="another label"), "rules"), (dict(fingerprint="0" * 64), "rules"),
+                               (dict(researched=("nothing",)), "input"), (dict(civ="nobody"), "input")):
+            with self.subTest(changes=changes):
+                wrong = replace(self.found, **changes)
+                with mock.patch.object(Rules, "profile", autospec=True, side_effect=Rules.profile) as profile:
+                    document = report(wrong, self.rules, ("wood",))
+                    self.assertEqual(check(wrong, self.rules), document["check"]["differences"])
+                profile.assert_not_called()
+                state = json.loads(json.dumps(document))["check"]
+                self.assertEqual([row["where"] for row in state.pop("differences")], [where])
+                self.assertEqual(state, dict(equal=False, values=None, shown=None, sources=False))
+                out = provenance.text(document)
+                self.assertIn("\nvalues against Rules.profile: not checked\n"
+                              "shown result against Rules.profile: not checked\n"
+                              "sources against a new trace: DIFFERENT\n", out)
 
     def test_names_inside_definitions_are_compared(self):
         types, techs, *rest = self.found.result
