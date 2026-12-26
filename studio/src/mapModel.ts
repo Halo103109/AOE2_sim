@@ -1,0 +1,73 @@
+import {seat, preset} from './model'
+import type {Catalog,Setup,Point} from './model'
+
+export type Terrain = {
+  rules:string; rows:string[]; forest:Point[]; heights?:number[][]; terrainIds?:number[][]
+  resources:[string,Point][]; spawns:[string,Point][]; wildlife?:[string,string,Point][]
+  sites?:[string,number,Point][]
+  animals?:[string,Point][]; relics?:Point[]; units?:[number,string,Point][]
+}
+type Slot = {id:number;team:number|null;age:number;civ:string;cap:number;stock:number[]}
+type Issue = {level:'info'|'review'|'block';code:string;message:string;count:number;examples:unknown[]}
+export type MapCard = {
+  id:string;name:string;players:number;slots:Slot[];width:number;height:number;levels:[number,number]
+  issues:Issue[];blocked:boolean;tags:[string,string|null];rules:string
+  counts:Record<string,number>;supply:Record<string,number>;trainingEligible:false
+  source:{format:string;version:string;build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
+    parsed?:boolean;generated?:boolean;statements?:number;blocks?:number}
+}
+export type MapDetail = MapCard & {preview:Terrain|null}
+export type MapList = {maps:MapCard[];errors:{id:string;message:string}[]}
+
+export function selectMap(cfg:Setup,card:MapCard):Setup{
+  if(card.blocked)throw Error('本地图只能预览')
+  const same=cfg.mapKey===card.id
+  return {...preset('match'),seed:cfg.seed,limit_s:cfg.limit_s,mapKey:card.id,mapReview:true,reverse:same&&cfg.reverse,
+    cap:card.slots[0].cap,seats:card.slots.map(({age,civ,team},i)=>{
+      const {name,color,ai,strategy,difficulty}=cfg.seats[i]??seat(i)
+      return {...seat(i),name,color,ai,strategy,difficulty,age,civ:civ||(same?cfg.seats[i]?.civ||'':''),team}
+    })}
+}
+
+export function swapControls(cfg:Setup,a:number,b:number):Setup{
+  if(a===b||!cfg.seats[a]||!cfg.seats[b])return cfg
+  const seats=cfg.seats.map((s,i)=>{
+    if(i!==a&&i!==b)return s
+    const {ai,strategy,difficulty}=cfg.seats[i===a?b:a]
+    return {...s,ai,strategy,difficulty}
+  })
+  return {...cfg,seats}
+}
+
+// A fixed opening is referred to by content. Generator defaults and editor
+// geometry are deliberately absent from the wire format and saved request.
+export function requestConfig(cfg:Setup){
+  if(!cfg.mapKey)return cfg
+  const {version,mode,seats,seed,limit_s,reverse,mapKey,mapReview}=cfg
+  return {version,mode,seats,seed,limit_s,reverse,mapKey,mapReview}
+}
+
+export function blockedReason(cfg:Setup,card:MapCard|undefined,catalog:Catalog){
+  if(!cfg.mapKey)return ''
+  if(!card||cfg.mapKey!==card.id)return '正在核对本机地图'
+  if(card.rules!==catalog.rules||card.blocked)return '该地图不可用于当前规则'
+  if(!cfg.mapReview)return '请在地图库确认地图差异'
+  if(card.slots.length!==cfg.seats.length)return '席位数与地图不符'
+  for(const [i,s] of cfg.seats.entries()){
+    const original=card.slots[i], label='席位 '+(i+1)+' · '
+    if(!s.civ)return label+'请选择明确文明'
+    if(original.civ&&original.civ!==s.civ||s.age!==original.age||s.team!==original.team)return label+'与地图开局不符'
+    if(s.ai==='builtin')continue
+    const ai=catalog.scripts.find(a=>a.kind===s.ai)
+    if(!ai)return label+'未找到本机 AI'
+    if(ai.playable.length&&!ai.playable.includes(s.civ))return label+ai.label+' 不支持此文明，请换用其他控制器'
+  }
+  return ''
+}
+
+export async function queryMaps<T>(path='',init?:RequestInit):Promise<T>{
+  const res=await fetch('/api/maps'+path,init)
+  const data=await res.json()
+  if(!res.ok)throw Error(data.message||'无法读取本机地图库')
+  return data
+}

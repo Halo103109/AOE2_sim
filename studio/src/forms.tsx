@@ -1,6 +1,8 @@
 import React,{ReactNode,useEffect,useState} from 'react'
 import { Plus, Minus, X, ChevronDown, Trash2, Shuffle, Dices, RotateCcw, Check, Swords, Hourglass, UsersRound, Settings2, PackagePlus } from 'lucide-react'
 import {MapPreview} from './MapPreview'
+import {MapShelf,Swap} from './MapShelf'
+import {blockedReason,queryMaps,type MapCard} from './mapModel'
 import {originText,wildlifeChoiceValue} from './animals'
 import {ages,tactics,formations,Mode,Seat,Setup,Catalog,colors,seat,preset} from './model'
 
@@ -101,7 +103,28 @@ export function FieldSettings({cfg,close,apply}:{cfg:Setup;close:()=>void;apply:
   </Modal>
 }
 const lands={open:'开阔陆地',coast:'海岸',islands:'群岛'}
-export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog:Catalog;change:(s:Setup)=>void;start:()=>void;ready:boolean;manage:()=>void}){
+export function useMapGate(cfg:Setup,catalog:Catalog,editing:boolean){
+  const key=editing?cfg.mapKey:undefined
+  const [record,setCard]=useState<MapCard>()
+  const [error,warnMap]=useState<{id:string;message:string}>()
+  useEffect(()=>{
+    setCard(undefined);warnMap(undefined)
+    if(!key)return
+    const task=new AbortController()
+    queryMaps<MapCard>('/'+key,{signal:task.signal}).then(v=>{
+      if(!task.signal.aborted)setCard(v)
+    }).catch(e=>{if(!task.signal.aborted)warnMap({id:key,message:e.message})})
+    return ()=>task.abort()
+  },[key])
+  const card=record?.id===key?record:undefined
+  return {card,why:!key?'':error?.id===key?error.message:blockedReason(cfg,card,catalog)}
+}
+
+export function Lobby({cfg,catalog,change,start,ready,manage,gate}:{cfg:Setup;catalog:Catalog;change:(s:Setup)=>void;
+  start:()=>void;ready:boolean;manage:()=>void;gate:ReturnType<typeof useMapGate>}){
+  const [library,showMaps]=useState(false)
+  const fixed=!!cfg.mapKey
+  const {card,why}=gate
   const strategies=options(catalog.strategies),difficulties=options(catalog.levels)
   const scripts={builtin:'内置 AI',...options(catalog.scripts)}
   const civs={'':'通用',...options(catalog.civs)}
@@ -120,6 +143,9 @@ export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog
   else if(wMode==='release_only')wOptions.release_only='仅发布档研究模式 · 不可用'
   if(canDemo||wMode==='illustrative')wOptions.illustrative='公开演示模式（非原版数值）'
   return <section className="lobby">
+    {library&&<Modal title="本机地图库" close={()=>showMaps(false)} wide>
+      <MapShelf cfg={cfg} catalog={catalog} apply={v=>{change(v);showMaps(false)}}/>
+    </Modal>}
     <div className="hall">
       <div className="welcome"><div><div className="kicker">SKIRMISH</div><h1>常规对局</h1>
         <p>从城镇中心起步，观察经济、升代、生产和交战。地图上的数字对应参战席位。</p></div>
@@ -127,46 +153,54 @@ export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog
       </div>
       <div className="panel lobbyPanel">
         <h2><UsersRound/>参战席位 <small>{cfg.seats.length} 席</small><button className="outline" onClick={manage}><PackagePlus/>外部 AI</button></h2>
+        {fixed&&<Swap key={cfg.mapKey} cfg={cfg} change={change}/>}
         {cfg.seats.map((s,i)=>{
           function edit(p:Partial<Seat>){change(fieldSeat(cfg,i,p))}
+          const source=card?.slots[i]
           const per=catalog.scripts.find(a=>a.kind===s.ai)
           const missing=s.ai!=='builtin'&&!per
           const readyCivs=per?.playable.length?options(catalog.civs.filter(c=>per.playable.includes(c.kind))):civs
           const needsCiv=per?.playable.length&&!per.playable.includes(s.civ)
           function pickController(ai:string){
             const list=catalog.scripts.find(a=>a.kind===ai)?.playable
-            edit(list?.length&&!s.civ?{ai,civ:list.includes('britons')?'britons':list[0]}:{ai})
+            edit(!fixed&&list?.length&&!s.civ?{ai,civ:list.includes('britons')?'britons':list[0]}:{ai})
           }
           return <section className="seatCard" key={i} style={{borderLeftColor:s.color}}>
             <div><Faction s={s} onChange={edit}/>
-              <Pick label={'队伍 '+(i+1)} value={String(s.team??'free')} options={teams} onChange={v=>edit({team:v==='free'?null:+v})}/>
-              <button className="icon danger" title="移除席位" disabled={cfg.seats.length<=2} onClick={()=>change(withoutSeat(cfg,i))}><Trash2/></button>
+              <Pick disabled={fixed} label={'队伍 '+(i+1)} value={String(s.team??'free')} options={teams} onChange={v=>edit({team:v==='free'?null:+v})}/>
+              <button className="icon danger" title="移除席位" disabled={fixed||cfg.seats.length<=2} onClick={()=>change(withoutSeat(cfg,i))}><Trash2/></button>
             </div>
             <div className="seatFields">
               <label>控制器<Pick label={'控制器 '+(i+1)} value={s.ai} options={missing?{...scripts,[s.ai]:'未挂载 · '+s.ai}:scripts} onChange={pickController}/></label>
-              <label>文明<Pick label={'文明 '+(i+1)} value={s.civ} options={needsCiv?{[s.civ]:'请重新选择文明',...readyCivs}:readyCivs} onChange={civ=>edit({civ})}/></label>
+              <label>文明<Pick label={'文明 '+(i+1)} value={s.civ} disabled={fixed&&(!source||!!source.civ)}
+                options={fixed?(source?.civ?civs:{...readyCivs,'':'请选择文明'}):needsCiv?{[s.civ]:'请重新选择文明',...readyCivs}:readyCivs}
+                onChange={civ=>edit({civ})}/></label>
               <label>难度<Pick label={'难度 '+(i+1)} value={s.difficulty} options={difficulties} onChange={difficulty=>edit({difficulty})}/></label>
-              <label>起始时代<Pick label={'时代 '+(i+1)} value={String(s.age)} options={ageOptions} onChange={v=>edit({age:+v})}/></label>
+              <label>起始时代<Pick disabled={fixed} label={'时代 '+(i+1)} value={String(s.age)} options={ageOptions} onChange={v=>edit({age:+v})}/></label>
               {!per&&<label>策略<Pick label={'策略 '+(i+1)} value={s.strategy} options={strategies} onChange={strategy=>edit({strategy})}/></label>}
             </div>
-            <small>{needsCiv?'当前文明的特色科技编号未核实，请另选文明':missing?'本机未挂载此脚本，请选择可用控制器':per?'PER + XS · '+(per.approximate?'实验近似':'严格运行')+(per.gather?' · 辅助派工':'')+' · 难度传入脚本':'内置决策间隔 '+catalog.levels.find(l=>l.kind===s.difficulty)?.seconds+' 秒'}</small>
+            <small>{needsCiv?(fixed?'该 AI 未核验此文明，请更换控制器':'当前文明的特色科技编号未核实，请另选文明'):missing?'本机未挂载此脚本，请选择可用控制器':per?'PER + XS · '+(per.approximate?'实验近似':'严格运行')+(per.gather?' · 辅助派工':'')+' · 难度传入脚本':'内置决策间隔 '+catalog.levels.find(l=>l.kind===s.difficulty)?.seconds+' 秒'}</small>
+            {fixed&&source&&<small className="mapStock">人口上限 {source.cap}　{fields.map((k,i)=>k+' '+source.stock[i]).join('　')}</small>}
           </section>
         })}
-        <button className="addSeat" disabled={cfg.seats.length>=32} onClick={add}><Plus/>添加席位</button>
+        {!fixed&&<button className="addSeat" disabled={cfg.seats.length>=32} onClick={add}><Plus/>添加席位</button>}
         <p className="hint">同队共享胜负，独立席位互为敌方。内置 AI 的难度只影响决策频率，实际表现取决于控制器。{catalog.scripts.length?'脚本仅列出已核验特色编号的文明。地图和资源标签用于兼容，脚本能力仍需实机验证。':'可从「外部 AI」导入本机的 PER + XS 脚本。'}</p>
       </div>
     </div>
     <aside className="panel gameOptions">
-      <h2><Settings2/>对局设置</h2>
+      <h2><Settings2/>对局设置<button className="outline openMaps" onClick={()=>showMaps(true)}>本机地图库</button></h2>
+      {fixed&&<div className="mapSelected"><strong title={card?.name}>{card?.name||'核对地图中…'}</strong>
+        <small>{card&&card.width+' × '+card.height+' · '}{cfg.mapKey?.slice(0,8)} · 仅诊断</small></div>}
       <MapPreview cfg={cfg} rules={catalog.rules}/>
-      <label>地图类型<Pick label="地图类型" options={lands} value={cfg.terrain} onChange={terrain=>change({...cfg,terrain})}/></label>
+      {!fixed&&<><label>地图类型<Pick label="地图类型" options={lands} value={cfg.terrain} onChange={terrain=>change({...cfg,terrain})}/></label>
       <div className="pairs">
         <label>出生间距<Numeric label="出生间距" value={cfg.spacing} min={25} max={80} onChange={spacing=>change({...cfg,spacing})}/></label>
         <label>人口上限<Numeric label="人口上限" value={cfg.cap} min={5} max={500} onChange={cap=>change({...cfg,cap})}/></label>
-      </div>
-      <label>随机种子<Seed cfg={cfg} change={change}/></label>
+      </div></>}
+      <label>{fixed?'对局种子 · 不改变地图':'随机种子'}<Seed cfg={cfg} change={change}/></label>
       <label>对局时限 · 秒<Numeric label="对局时限" min={1} max={14400} value={cfg.limit_s} onChange={limit_s=>change({...cfg,limit_s})}/></label>
-      <label className="check"><input type="checkbox" checked={cfg.reverse} onChange={e=>change({...cfg,reverse:e.target.checked})}/>镜像换边</label>
+      <label className="check"><input type="checkbox" checked={cfg.reverse} onChange={e=>change({...cfg,reverse:e.target.checked})}/>{fixed?'水平镜像地图':'镜像换边'}</label>
+      {!fixed&&<>
       <label className="check"><input type="checkbox" data-testid="wildlife" checked={wMode!=='off'} disabled={wMode==='off'&&!canEnable}
         onChange={e=>{const {wildlife,...rest}=cfg;change(e.target.checked?{...rest,wildlife:canConv?'converted':'illustrative'}:rest)}}/>野生动物（独立开局）</label>
       {wMode!=='off'&&<label>野生动物来源<Pick label="野生动物来源" value={wMode} options={wOptions} disabled={Object.keys(wOptions).length<=1}
@@ -181,8 +215,11 @@ export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog
       {wMode==='off'&&wInfo&&!wInfo.available&&canDemo&&wInfo.reason&&<div className="hint" data-testid="wildlifeConvertedReason">版本化转换档未启用：{wInfo.reason}（仅可选公开演示模式）</div>}
       <label className="check"><input type="checkbox" checked={cfg.stock!=null} onChange={e=>change({...cfg,stock:e.target.checked?[200,200,100,150]:null})}/>自定义初始资源</label>
       {cfg.stock&&<div className="pairs">{cfg.stock.map((v,i)=><label key={i}>{fields[i]}<Numeric label={fields[i]} value={v} onChange={n=>change({...cfg,stock:cfg.stock!.map((a,j)=>i===j?n:a)})}/></label>)}</div>}
-      <div className="hint">{catalog.provenance}<br/>征服胜利 · 超时记为未决</div>
-      <button className="primary" disabled={!ready} onClick={start}><Swords/>开始对局</button>
+      </>}
+      {fixed&&<button className="outline" onClick={()=>change(preset('match'))}>返回生成地图</button>}
+      {why&&<p role="alert" className="warn mapReason">{why}</p>}
+      <div className="hint">{catalog.provenance}<br/>{fixed?'地图与动物未经标定，禁止训练':'征服胜利 · 超时记为未决'}</div>
+      <button className="primary" disabled={!ready||!!why} onClick={start}><Swords/>开始对局</button>
     </aside>
   </section>
 }

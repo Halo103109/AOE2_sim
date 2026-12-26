@@ -1,0 +1,226 @@
+"""Map measurements. Geometric similarity never grants training or DE seed parity."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from itertools import combinations, product
+import math
+
+from .projection import key
+from .setup import create
+
+
+def _woodline(cfg):
+    """Count 4-connected stands and edges that border an in-bounds non-tree land tile."""
+    rows = cfg["map"]["rows"]
+    w, h = len(rows[0]), len(rows)
+    trees = {tuple(map(math.floor, n["pos"])) for n in cfg["nodes"] if n["blocks"]}
+    seen = set()
+    edges = count = largest = 0
+    for root in trees:
+        if root in seen:
+            continue
+        seen.add(root)
+        stack = [root]
+        count += 1
+        size = 0
+        while stack:
+            x, y = stack.pop()
+            size += 1
+            for i, j in ((x-1, y), (x+1, y), (x, y-1), (x, y+1)):
+                if (i, j) in trees:
+                    if (i, j) not in seen:
+                        seen.add((i, j))
+                        stack.append((i, j))
+                elif 0 <= i < w and 0 <= j < h and rows[j][i] in ".=":
+                    edges += 1
+        largest = max(size, largest)
+    return dict(forestTiles=len(trees), woodlineEdges=edges, stands=count, largestStand=largest)
+
+
+def _geometry(doc):
+    cfg = doc["scenario"]
+    rows, heights = cfg["map"]["rows"], cfg["map"]["heights"]
+    grade = Counter()
+    for y, row in enumerate(heights):
+        for x, n in enumerate(row):
+            if x:
+                grade[abs(row[x-1]-n)] += 1
+            if y:
+                grade[abs(heights[y-1][x]-n)] += 1
+    return dict(width=len(rows[0]), height=len(rows), players=len(cfg["slots"]),
+                terrain=dict(Counter("".join(rows))), elevations=dict(Counter(z for row in heights for z in row)),
+                grade=dict(grade), slopeFraction=round(1-grade[0]/sum(grade.values()), 6),
+                **_woodline(cfg))
+
+
+def _resource_metrics(doc):
+    cfg = doc["scenario"]
+    totals = Counter()
+    for item in cfg["nodes"]:
+        totals[item["source"]] += item["amount"]
+    seats, distances = {}, defaultdict(list)
+    for k, home in doc["starts"].items():
+        nearest, nearby = {}, Counter()
+        for item in cfg["nodes"]:
+            d = math.dist(home, item["pos"])
+            source = item["source"]
+            nearest[source] = min(d, nearest.get(source, math.inf))
+            if d <= 15:
+                nearby[source] += item["amount"]
+        for group, d in nearest.items():
+            distances[group].append(d)
+        seats[k] = dict(nearest={g: round(v, 3) for g, v in nearest.items()}, supplyWithin15=dict(nearby),
+                        elevation=cfg["map"]["heights"][int(home[1])][int(home[0])])
+    gap = {name: round(max(ds)-min(ds), 3) for name, ds in distances.items()}
+    supply_gap = {}
+    for name in totals:
+        values = [s["supplyWithin15"].get(name, 0) for s in seats.values()]
+        if values:
+            supply_gap[name] = max(values)-min(values)
+    return dict(seats=seats, supply=dict(totals), nearestSpread=gap, supplySpreadWithin15=supply_gap)
+
+
+def _paths(doc, profile):
+    # One reproducible path query from each base's nearest free land cell
+    # to within 3 tiles of another base. Includes buildings and live trees.
+    world = create(doc, profile, seed=0, duration=1)
+    grid = world.grid
+    result = []
+    for (i, a), (j, b) in combinations(sorted(doc["starts"].items()), 2):
+        cells = grid.around(a, 4, "land")
+        route = grid.route(cells[0], b, "land", 3) if cells else []
+        length = math.fsum(math.dist(p, q) for p, q in zip([*cells[:1], *route], route))
+        result.append(dict(seats=[int(i), int(j)], straight=round(math.dist(a, b), 3),
+                           reachable=bool(route), path=round(length, 3) if route else None))
+    return result
+
+
+def _diff(doc, ref):
+    first, second = doc["scenario"], ref["scenario"]
+    a, b = first["map"], second["map"]
+    equal = (len(a["rows"]), len(a["rows"][0])) == (len(b["rows"]), len(b["rows"][0]))
+    def changed(f1, f2):
+        if not equal or not f1 or not f2:
+            return None
+        return sum(u != v for p, q in zip(f1, f2) for u, v in zip(p, q))
+
+    def resources(cfg):
+        return Counter((n["source"], *n["pos"], n["blocks"]) for n in cfg["nodes"])
+
+    def amounts(cfg):
+        return Counter((n["source"], *n["pos"], n["amount"], n["blocks"]) for n in cfg["nodes"])
+
+    def animals(data):
+        return Counter((a[0], *a[1], a[2], a[3]) for a in data["markers"]["animals"])
+
+    def actors(cfg):
+        return Counter((u["owner"], u["kind"], *u["pos"]) for u in cfg["units"])
+
+    def errors(function):
+        lhs, rhs = function(first), function(second)
+        return dict(extra=sum((lhs-rhs).values()), missing=sum((rhs-lhs).values()))
+
+    seed, other = doc["source"].get("seed"), ref["source"].get("seed")
+    eligible = (equal and seed is not None and seed == other and len(first["slots"]) == len(second["slots"])
+                and doc["source"]["format"] == "rms" and ref["source"]["format"] == "aoe2record")
+    return dict(reference=key(ref), referenceBuild=ref["source"].get("build"), referenceSeed=other,
+                sameDimensions=equal, comparableSeedAndSize=eligible,
+                passabilityChanged=changed(a["rows"], b["rows"]), heightChanged=changed(a["heights"], b["heights"]),
+                terrainIdChanged=changed(doc.get("terrainIds"), ref.get("terrainIds")),
+                resources=errors(resources), resourcesWithAmounts=errors(amounts), units=errors(actors),
+                startsEqual=doc["starts"] == ref["starts"], slotsEqual=first["slots"] == second["slots"],
+                animalPlacementsEqual=animals(doc) == animals(ref),
+                relicsEqual=sorted(doc["markers"]["relics"]) == sorted(ref["markers"]["relics"]))
+
+
+def measure(doc, reference=None, *, profile):
+    blocked = any(i["level"] == "block" for i in doc["issues"])
+    layout = doc["source"].get("generated", True)
+    info = dict(id=key(doc), source=doc["source"], geometry=_geometry(doc) if layout else None,
+                trainingEligible=False, deSeedParity="not_verified", blocked=blocked)
+    if not blocked:
+        info.update(**_resource_metrics(doc), paths=_paths(doc, profile))
+    else:
+        info["issues"] = doc["issues"]
+    if reference is not None and layout and reference["source"].get("generated", True):
+        info["comparison"] = _diff(doc, reference)
+    return info
+
+
+def sweep(maps, args, data, deps):
+    """Repeat every requested generation twice. Do not write any training rows or library entries."""
+    from .rms import generate
+    if args.file.suffix.lower() != ".rms":
+        raise ValueError("多种子对照仅支持 .rms 文件")
+    def axis(value):
+        return list(dict.fromkeys(int(n) for n in value.split(",")))
+    axes = axis(args.seeds), axis(args.players), axis(args.sizes)
+    if math.prod(map(len, axes)) > 128:
+        raise ValueError("一次最多对照 128 个组合")
+    reference = maps.get(args.reference) if args.reference else None
+    rows = []
+    for seed, players, size in product(*axes):
+        options = dict(seed=seed, players=players, size=size, dependencies=deps)
+        doc = generate(args.file.name, data, maps.profile, **options)
+        other = generate(args.file.name, data, maps.profile, **options)
+        metrics = measure(doc, reference, profile=maps.profile)
+        # A stable error report is not a successful deterministic generation.
+        metrics["repeatIdentical"] = key(doc) == key(other) if doc["source"]["generated"] else None
+        rows.append(metrics)
+    return dict(runs=rows, trainingEligible=False)
+
+
+def _difference(sample, reference):
+    """Generated minus observed. Omit unavailable resource and route measurements."""
+    a, b = sample["geometry"], reference["geometry"]
+    if not a or not b or sample["blocked"] or reference["blocked"]:
+        return None
+
+    def delta(row, other):
+        return {k: round(row[k]-other[k], 6) for k in sorted(row.keys() & other.keys())}
+
+    factors = ("slopeFraction", "forestTiles", "woodlineEdges", "stands", "largestStand")
+    return dict(geometry={k: round(a[k]-b[k], 6) for k in factors},
+                nearestSpread=delta(sample["nearestSpread"], reference["nearestSpread"]),
+                supplySpreadWithin15=delta(sample["supplySpreadWithin15"], reference["supplySpreadWithin15"]),
+                nearestBySeat={k: delta(seat["nearest"], reference["seats"][k]["nearest"])
+                               for k, seat in sample["seats"].items() if k in reference["seats"]},
+                reachablePairs=sum(p["reachable"] for p in sample["paths"])
+                               - sum(p["reachable"] for p in reference["paths"]))
+
+
+def compare_recordings(profile, name, data, deps, recordings):
+    """A read-only comparison, independent of the contents of any user library.
+
+    Each input must be paired by the user. An RMS map ID or a numeric seed does
+    not prove that a recording was created with these script and dependency bytes.
+    """
+    from .binary import read_binary
+    from .projection import project
+    from .rms import generate
+    rows = []
+    for label, raw in recordings:
+        ref = project(read_binary(raw, ".aoe2record"), profile)
+        source = ref["source"]
+        info = measure(ref, profile=profile)
+        width, height = info["geometry"]["width"], info["geometry"]["height"]
+        opts = dict(seed=source["seed"], players=info["geometry"]["players"], size=width,
+                    teams=[s["team"] for s in ref["scenario"]["slots"]])
+        row = dict(file=label, settings=opts, reference=info, scriptMatch="not_verified",
+                   deSeedParity="not_verified", repeatIdentical=None, generated=None, delta=None)
+        rows.append(row)
+        if source["seed"] is None:
+            row["error"] = "录像没有可核对的地图种子"
+        elif any(i["code"] in ("diplomacy", "asymmetric_teams", "team_conflict", "no_opponent")
+                 for i in ref["issues"]):
+            row["error"] = "原录像的外交无法映射到生成席位"
+        elif width != height or not 40 <= width <= 480:
+            row["error"] = "此尺寸不在 RMS 当前生成范围内"
+        else:
+            doc = generate(name, data, profile, dependencies=deps, **opts)
+            sample = row["generated"] = measure(doc, ref, profile=profile)
+            if doc["source"]["generated"]:
+                other = generate(name, data, profile, dependencies=deps, **opts)
+                row["repeatIdentical"] = key(doc) == key(other)
+            row["delta"] = _difference(sample, info)
+    return dict(script=name, runs=rows, trainingEligible=False, calibrated=False)

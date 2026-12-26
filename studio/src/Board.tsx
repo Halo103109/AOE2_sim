@@ -2,6 +2,7 @@ import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import {Crosshair, Grid2X2, Minus, Plus, Scan, Swords, Eye, EyeOff, MousePointer2, Hand, Undo2, Redo2, CircleDashed, Target, Bomb} from 'lucide-react'
 import {drawUnit,inkBounds} from './art/units'
 import {drawResource,drawTerrain} from './art/terrain'
+import {relief} from './relief'
 import {drawBeast} from './art/animals'
 import {beastAt,describeBeast,hostile,trail} from './animals'
 import {Beast, Fighter, Frame, Piece, Point, Soldier, snap, stamp, uid, valid} from './model'
@@ -10,6 +11,7 @@ import {Seen, describe, fading, idleWorker, look} from './activity'
 import {Blast, effective, engagement, extent, falloff, Mark, marks, round} from './combat'
 
 type Props = {
+  heights?:number[][]
   rows:string[]; seed:number; colors:Record<string,string>; types:Map<string,Soldier>
   frame:Frame; hz:number; speed:number; playing:boolean; fog:boolean; interactive:boolean
   selection:string[]; brush:Soldier|null; mark:string|null; owner:number; count:number
@@ -148,8 +150,9 @@ export function Board(props:Props){
     const bitmap=document.createElement('canvas')
     bitmap.width=tile*cols;bitmap.height=tile*rows
     drawTerrain(bitmap.getContext('2d')!,props.rows,tile,props.seed)
+    relief(bitmap.getContext('2d')!,props.heights,tile)
     return bitmap
-  },[tile,cols,rows,ground,props.seed])
+  },[tile,cols,rows,ground,props.seed,props.heights])
   const hide=useMemo(()=>document.createElement('canvas'),[])
   const land=useRef<{key:string;map:unknown;frame:Frame|null;picture:HTMLCanvasElement|null}>({key:'',map:null,frame:null,picture:null})
   const last=useRef<{data:Frame;from:Map<string,Fighter>;tick:number;since:number;span:number;beasts:Beast[]}>({data:props.frame,from:new Map(),tick:props.frame.tick,since:0,span:0,beasts:[]})
@@ -259,6 +262,17 @@ export function Board(props:Props){
         hide.width=canvas.width; hide.height=canvas.height
         const fog=hide.getContext('2d')!
         fog.setTransform(dpi,0,0,dpi,0,0);fog.fillStyle='#0c1725da';fog.fillRect(0,0,w,h)
+        // Fixed maps carry the same explored cells as the selected controller.
+        // Never show a faint coastline or hill through unexplored ground.
+        if(frame.explored){
+          fog.fillStyle='#0c1725'
+          for(const [y,row] of frame.explored.entries()){
+            for(const span of row.matchAll(/0+/g)){
+              const [x0,y0]=at([span.index!,y])
+              fog.fillRect(x0-.5,y0-.5,span[0].length*t+1,t+1)
+            }
+          }
+        }
         fog.globalCompositeOperation='destination-out'
         for(const u of frame.units) if(u.sight!==undefined){
           fog.beginPath();fog.arc(...at(u.pos),u.sight*t,0,2*Math.PI);fog.fill()

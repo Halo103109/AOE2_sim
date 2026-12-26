@@ -1,0 +1,89 @@
+"""Local-only HTTP map library contract. No DAT, workshop assets or real AI required."""
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from sim import converted
+from sim.tests import studio_standin
+from sim.tests.test_maps import SAMPLE, DEPENDENCY
+
+
+@unittest.skipUnless(importlib.util.find_spec("aiohttp"), "needs the studio extra")
+class MapTransport(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import ClientSession
+        from aiohttp.test_utils import TestServer
+        from sim.studio.server import application
+        self.enterContext(studio_standin.pinned())
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        studio_standin.write(folder)
+        profiles = {name: converted.load(name, folder) for name in ("arena", "match")}
+        rules, opts = profiles["match"].rules, profiles["match"].options
+        catalog = SimpleNamespace(objects={109: opts["base"], 83: opts["worker"], 448: "scout"},
+                                  rules=rules, civilizations={})
+        self.enterContext(patch.object(converted, "script_catalog", return_value=(catalog, ())))
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        host = await self.enterAsyncContext(TestServer(application(profiles, self.root)))
+        self.url = str(host.make_url("/")).rstrip("/")
+        self.client = await self.enterAsyncContext(ClientSession())
+        self.headers = {"Origin": self.url}
+
+    async def upload(self, name, data, expected=400, **params):
+        async with self.client.post(self.url+"/api/maps/import", headers=self.headers,
+                                    params=dict(name=name, **params), data=data) as response:
+            body = await response.json()
+            self.assertEqual(response.status, expected, str(body)[:200])
+            return body
+
+    async def test_origin_types_and_dependency_fails_closed(self):
+        async with self.client.post(self.url+"/api/maps/import?name=selected.rms", data=SAMPLE) as r:
+            self.assertEqual(r.status, 403)
+        async with self.client.get(self.url+"/api/maps", headers={"Origin": "https://example.org"}) as r:
+            self.assertEqual(r.status, 403)
+        for name in ("../parent.rms", "test.xs", "other:part.rms", "unknown.zip"):
+            await self.upload(name, b"ignored")
+        await self.upload("test.rms", b"not a number", players="many")
+        await self.upload("test.rms", SAMPLE, players=2, teams="1,1")
+        await self.upload("test.rms", b'{"test.rms": "%"}', bundle=1)
+        await self.upload("test.rms", b'{"test.rms": "AQ==", "../bad": "AA=="}', bundle=1)
+        await self.upload("test.rms", SAMPLE, path="unused")
+        await self.upload("test.aoe2record", b"invalid", seed=1)
+        await self.upload("test.aoe2scenario", b"")
+        self.assertFalse(list(self.root.rglob("*.json")))
+        body = await self.upload("test.rms", SAMPLE, 200)
+        self.assertTrue(body["blocked"])
+        async with self.client.get(self.url+"/api/maps/"+body["id"]) as r:
+            self.assertIsNone((await r.json())["preview"])
+
+    async def test_explicit_bundle_and_real_preview_path(self):
+        files = {"groves.rms": SAMPLE, **DEPENDENCY}
+        bundle = json.dumps({k: base64.b64encode(v).decode("ascii") for k, v in files.items()})
+        result = await self.upload("groves.rms", bundle, 200, bundle=1, seed="-1234", size=80, players=2, teams="1,2")
+        self.assertEqual([p["team"] for p in result["slots"]], [1, 2])
+        self.assertFalse(result["blocked"], str(result["issues"])[:300])
+        self.assertFalse(result["trainingEligible"])
+        self.assertEqual(result["source"]["seed"], -1234)
+        async with self.client.get(self.url+"/api/maps") as r:
+            listing = await r.json()
+            self.assertEqual([result], listing["maps"])
+            self.assertNotIn(str(self.root), str(listing))
+        async with self.client.get(self.url+"/api/maps/"+result["id"]) as r:
+            doc = (await r.json())["preview"]
+        cfg = dict(mode="match", seats=[{"team": 1}, {"team": 2}], mapReview=False, mapKey=result["id"])
+        async with self.client.post(self.url+"/api/preview", json=cfg, headers=self.headers) as r:
+            candidate = await r.json()
+            self.assertEqual(r.status, 200, str(candidate)[:300])
+            for key in ("rows", "terrainIds", "heights", "sites", "animals", "relics", "units"):
+                self.assertEqual(candidate[key], doc[key], key)
+            self.assertEqual(sorted(doc["forest"]), sorted(candidate["forest"]))
+        for change in (dict(stock=[0]*4), dict(wildlife=True), dict(terrain="islands"),
+                       dict(mapKey="0"*64), dict(seats=[{}, {}, {}]), dict(seats=[{}, {}]), dict(mapReview=1)):
+            async with self.client.post(self.url+"/api/preview", json={**cfg, **change}, headers=self.headers) as r:
+                self.assertEqual(r.status, 400, str(change))

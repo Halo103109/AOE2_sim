@@ -1,0 +1,66 @@
+import {test} from 'node:test'
+import {strict as assert} from 'node:assert'
+import {build} from 'esbuild'
+
+const result=await build({bundle:true,stdin:{contents:"export * from './src/model'; export * from './src/mapModel'",
+  resolveDir:process.cwd()},format:'esm',write:false})
+const m=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'))
+const slot=(id,civ)=>({id,civ,age:1,team:id,cap:200,stock:[200,200,100,200]})
+const card={id:'9'.repeat(64),rules:'mock',blocked:false,slots:[slot(1,'celts'),slot(2,'ethiopians')]}
+const catalog={rules:'mock',civs:card.slots.map(({civ})=>({kind:civ})),levels:[{kind:'moderate'}],
+  strategies:[{kind:'balanced'}],scripts:[{kind:'test',label:'Test',playable:['celts']}],units:[],techs:[]}
+
+test('swap keeps owners, civilizations, resources and orientation with the map',()=>{
+  const old=m.preset('match')
+  Object.assign(old.seats[0],{name:'A',ai:'test',strategy:'rush',difficulty:'hard'})
+  const opening=m.selectMap(old,card)
+  const swapped=m.swapControls(opening,0,1)
+  assert.equal(swapped.mapKey,card.id)
+  assert.equal(swapped.seats[1].ai,'test')
+  assert.equal(swapped.seats[1].strategy,'rush')
+  assert.equal(swapped.seats[1].difficulty,'hard')
+  assert.equal(swapped.seats[0].name,'A')
+  assert.equal(swapped.seats[0].color,opening.seats[0].color)
+  assert.equal(swapped.seats[0].civ,'celts')
+  assert.equal(swapped.seats[0].team,1)
+  assert.equal(swapped.reverse,opening.reverse)
+  assert.equal(m.blockedReason(opening,card,catalog),'')
+  assert.match(m.blockedReason(swapped,card,catalog),/席位 2.*Test/)
+  assert.deepEqual(m.swapControls(swapped,0,1),opening)
+  assert.throws(()=>m.selectMap(old,{...card,blocked:true}),/只能预览/)
+})
+
+test('map content and unreviewed imports never override the server opening',()=>{
+  const old=m.preset('match')
+  old.wildlife='illustrative'
+  old.stock=[500,500,500,500]
+  const cfg=m.selectMap(old,card)
+  const wire=m.requestConfig(cfg)
+  assert.deepEqual(Object.keys(wire).sort(),['limit_s','mapKey','mapReview','mode','reverse','seats','seed','version'])
+  assert.equal(m.parseSetup(wire,{match:catalog}).mapReview,false)
+  const cli={...wire,seats:card.slots.map(({team,civ,age})=>({team,civ,age}))}
+  const loaded=m.parseSetup(cli,{match:catalog},true)
+  assert.equal(loaded.mapReview,true)
+  assert.equal(loaded.seats[1].ai,'builtin')
+  assert.match(m.blockedReason({...loaded,mapReview:false},card,catalog),/确认/)
+  assert.match(m.blockedReason({...loaded,seats:[...loaded.seats,{...loaded.seats[0]}]},card,catalog),/席位数/)
+  assert.match(m.blockedReason(loaded,{...card,rules:'another'},catalog),/当前规则/)
+  assert.throws(()=>m.parseSetup({...cli,mapKey:'../test'},{match:catalog}))
+  assert.throws(()=>m.parseSetup({...cli,wildlife:true},{match:catalog}))
+  assert.equal(m.requestConfig(old),old)
+})
+
+test('RMS without original civilizations needs an explicit choice for each seat',()=>{
+  const rms={...card,slots:[slot(1,''),slot(2,'')]}
+  const cfg=m.selectMap(m.preset('match'),rms)
+  assert.match(m.blockedReason(cfg,rms,catalog),/席位 1.*文明/)
+  cfg.seats[0].civ='celts'
+  assert.match(m.blockedReason(cfg,rms,catalog),/席位 2.*文明/)
+  cfg.seats[1].civ='ethiopians'
+  assert.equal(m.blockedReason(cfg,rms,catalog),'')
+  const reviewed=m.selectMap({...cfg,reverse:true,mapReview:false},rms)
+  assert.equal(reviewed.reverse,true)
+  assert.deepEqual(reviewed.seats.map(s=>s.civ),['celts','ethiopians'])
+  cfg.seats[1].team=1
+  assert.match(m.blockedReason(cfg,rms,catalog),/不符/)
+})

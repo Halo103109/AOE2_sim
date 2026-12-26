@@ -1,0 +1,122 @@
+# 从本机地图开一场 AI 对照局
+
+在 Studio 打开 **常规对局 → 本机地图库**。选一份自己有权使用的 DE 录像或无剧情的固定场景，点 **导入并预览**。导入只在本机进行。先看地形、资源、出生点、队伍和差异清单，再确认诊断用途，点 **使用这张地图**。
+
+- 原始席位数、已识别文明、时代、库存、人口上限和外交随地图固定。未识别文明和 RMS 开局需逐席明确选择文明。没有城镇中心时拒绝启动，不补资源或工人。
+- 设置两个控制器，记下对局种子与时限，开始第一场，暂停并保存。返回配置，点 **交换 AI** 再开一场。交换控制器、策略和难度，保留地图、位置、队伍、颜色、文明和初始库存。多席可指定任意两席。若脚本不支持目标席位的文明，需另选兼容的 AI。
+- **水平镜像地图** 会左右翻转整个世界。比较同图换边时保持该选项不变。**对局种子** 控制模拟随机流。RMS 的**地图种子**在导入时使用，之后换 AI 不会重新生成。
+- 本机回放库可查看历史。真正重推需要选择一个现存的精确恢复点，保留同名 `.json.gz` 和 `.points`，以及相同地图、模拟器、地图模块、转换档和脚本。升级后请保留原工作树和数据目录。
+- 所有导入和诊断局均为 `trainingEligible=false`。禁止用于正式训练、写回冻结研究或补入采集分片。请不要把本机地图、原始录像、脚本依赖、转换档、缓存和恢复点加入 Git 或发到外部。
+
+## 准备
+
+地图支持是可选功能。核心模拟器无需引入这些第三方库。在当前地图分支的项目根目录运行 PowerShell，使用独立 Python 环境、数据目录和系统分配的端口。示例路径应按本机替换。Python 需 3.11 以上，实际验证使用 3.12。
+
+```powershell
+$lab = Join-Path $env:LOCALAPPDATA 'AOE2Sim\maps-test'
+py -3.12 -m venv "$lab\venv"
+$py = Join-Path $lab 'venv\Scripts\python.exe'
+& $py -m pip install ".[studio,maps]"
+$env:AOE2_PROFILE_DIR = 'D:\AOE2_sim\data\profiles'
+$env:AOE2_DATA_DIR = Join-Path $lab 'diagnostic'
+& $py -m sim.studio --port 0 --no-browser
+```
+
+打开终端打印的 `http://127.0.0.1:端口/`。如需外部控制器，可通过 **外部 AI** 安装受信任的本机包，也可在启动前设置 `$env:AOE2_STUDIO_AI` 指向原有的受信任清单。CLI 同样读取指定数据目录里的 Studio AI 包。使用 `--builtin-only` 可跳过全部外部包。转换档路径指向 `live-v1` 的父目录。详见 [Studio 配置](studio.md)。
+
+## 在有游戏的电脑上准备对照
+
+只需要 Windows PowerShell 和仓库里的 [Find-AoeMaps.ps1](../tools/Find-AoeMaps.ps1) 就可以清点，无需先安装解析器。默认扫描用户游戏目录、Steam 库和工坊目录。Microsoft Store 或自定义路径可传 `-Root`。默认仅记录文件名、大小、时间。只有 `-Sample` 明确列出的文件才会复制和比对 SHA-256。脚本跳过目录链接，不解包，不联网，不启动游戏。
+
+```powershell
+.\tools\Find-AoeMaps.ps1
+.\tools\Find-AoeMaps.ps1 -Root 'D:\My DE maps'
+.\tools\Find-AoeMaps.ps1 -Sample 'D:\Private\fixed.aoe2scenario','D:\Private\start.aoe2record'
+```
+
+输出在 `%LOCALAPPDATA%\AOE2Sim\map-audit\时间戳-随机码\`。清单可能含账号目录名，务必留在本机。`-Build` 仅登记实际看到的版本号，不能证明样本版本。清点也会列出部分当前不支持的旧格式、压缩包和候选依赖。RMS 对照使用原文件及原来的依赖名称，保留相对层级。
+
+建议先在原版编辑器里保存一张无触发器、两方互敌、有城镇中心、村民、资源和高程的自有固定地图，另存一份刚开始就退出的非续存录像。再用相同 RMS 和依赖，分别录制多个地图种子、尺寸、队伍和人数。记录当前构建号、游戏设置、模组版本、地图名称及来源。RMS 和录像必须由持有人在本机配对。无法取得相同版本 RMS 时，录像仍可单独用于固定布局测试。
+
+即使家里暂时没有转换档，也能用已安装 `[maps]` 的环境单独核验。下面的命令在仓库根目录运行，只读文件，输出不含账号和地图坐标的汇总。仅传一个文件可检查构建号、种子、尺寸、活动席位、对象总数、资源储量和地形指纹。
+
+```powershell
+& $py -m tools.check_aoe_maps 'D:\Private\fixed.aoe2scenario' 'D:\Private\start.aoe2record'
+```
+
+`onlyFirstById` 和 `onlySecondById` 按原阵营、原对象编号与精确坐标比较，录像的建筑子部件、装饰物也会进入差异。配对时 `editorQuantityCheck` 只检查两边同位置、同编号且唯一的资源对象，列出编辑器估计量与实录量的差异。没有对应物、存在重叠或没有实测数量都不能判定一致。这份摘要不能证明两份文件来自同一地图脚本。
+
+## 命令行
+
+`--profiles`、`--data-dir`、`--ai-config` 和 `--builtin-only` 写在子命令之前。以下命令沿用前文环境变量。用本机路径和 AI 注册键替换示例。
+
+```powershell
+& $py -m sim.maps scan 'D:\Private'
+$m = & $py -m sim.maps import 'D:\Private\start.aoe2record' | ConvertFrom-Json
+$m | Select-Object id, blocked, slots, counts, supply
+$m.issues | Format-Table level, code, count, message
+& $py -m sim.maps list
+& $py -m sim.maps preview $m.id
+& $py -m sim.maps metrics $m.id
+```
+
+`import` 成功表示有诊断结果。始终查看 `blocked`。为真时即使有预览也不能启动。未能生成的 RMS 返回 `preview=null`。已保存的地图可用 `inspect ID` 重看差异。相同内容去重，原始文件摘要、转换规则和结果共同决定完整地图指纹。
+
+```powershell
+$first = & $py -m sim.maps play $m.id --ai immortal,builtin --ticks 240 --checkpoint 120 --save --ack-diagnostic | ConvertFrom-Json
+$other = & $py -m sim.maps play $m.id --ai immortal,builtin --swap --ticks 240 --save --ack-diagnostic | ConvertFrom-Json
+$again = & $py -m sim.maps resume $first.replay --from-tick 120 --ticks 120 --ack-diagnostic | ConvertFrom-Json
+$first.initial -eq $other.initial
+$first.checksum -eq $again.checksum
+$first.state -eq $again.state
+$first.orderedEvents -eq $again.orderedEvents
+$first.players | ConvertTo-Json -Depth 8
+```
+
+每模拟秒 2 拍。`--ticks` 表示新增拍数，`--checkpoint`、`--from-tick` 是绝对拍。获胜或超时可能提前停止，以 `outcome` 和 `tick` 为准。控制器报错终止运行，未替换策略。`eventsAfterTick` 标出哈希比较的共同起点，`orderedEvents` 覆盖该点后每拍的有序事件和空拍。`state` 还含控制器状态。`eventCountsByTick` 则覆盖本次调用的完整区间，区间不同不可直接比。移动距离以相邻采样坐标累计，含出入驻军等位置变化的可能影响。请同时核对累计 `totals.collected`、`totals.delivered`、`stock`、命令拒绝和 PER 近似调用次数。未指定 AI 时使用内置 AI。多席举例 `--swap 1,3`，未定文明举例 `--civs celts,ethiopians`。
+
+## RMS 验收与实机对照
+
+```powershell
+& $py -m sim.maps import examples/maps/groves.rms --dependency "grove.inc=examples/maps/grove.inc" --seed 771 --players 4 --size 120 --teams 1,1,2,2
+& $py -m sim.maps sweep examples/maps/groves.rms --dependency "grove.inc=examples/maps/grove.inc" --seeds 1,7,771 --players 2,4 --sizes 120,168
+& $py -m sim.maps compare 'D:\Private\MyMap.rms' 'D:\Private\A.aoe2record' 'D:\Private\B.aoe2record'
+```
+
+- **脚本解析**。检查 `source.parsed`、`sections`、`blocks`、`branches` 和依赖摘要。用 `--dependency "逻辑名称=本机路径"` 逐个指定文件，支持相对层级。浏览器可手选同层依赖。非 UTF-8、跨目录、未提供的文件、循环引用、未知表达式和指令会有错误或阻塞记录。只展开当前生效分支，其他分支要另选条件和种子。支持清单见 [rms_parser.py](../sim/maps/rms_parser.py)。
+- **生成和可复现性**。检查 `source.generated`、`blocked` 和 `repeatIdentical`。未生成时重复性为 `null`。`sweep` 最多 128 个组合，每个组合独立生成两次。选择 `--teams` 时在单次 `import` 使用，每席一项，0 代表独立，默认全部独立。数值种子可为有符号 32 位整数，尺寸为 40 到 480。负种子列表可写成 `--seeds=-123,-456`。
+- **和原版比较**。`compare` 只读配对 1 至 32 份 DE 录像，用录像的地图种子、尺寸、人数和队伍设置生成。不会写入地图库。缺种子、无法映射外交或生成失败时明确提示。若要比较两张已导入的图，使用 `metrics 当前ID --reference 参考ID`。工具无法由录像自动证明脚本和依赖版本相同，所以 `deSeedParity` 保持 `not_verified`。即使两次模拟器生成相同，也需另核原版。
+- **指标含义**。`slopeFraction` 是水平与垂直相邻格中高程不同的比例。`woodlineEdges` 统计有树格与图内无树陆地或浅滩的共边，`stands` 和 `largestStand` 使用四邻连通。距离按城镇中心到资源点的直线距离，`nearestSpread` 是最远席与最近席的差。`supplySpreadWithin15` 比较 15 格内供给极差。通路利用真实 Grid 阻挡，从首方基地最近的空闲陆地查询到另一方基地 3 格内的路线。它不代表所有兵种、登陆路线或多人通行。配对 `delta` 为生成值减实录值，只有双方都能启动时才计算。请结合多局、换边和交付率评估公平性，单一差值不决定胜负。
+
+## 支持边界
+
+| 输入 | 当前能做 | 限制 |
+| --- | --- | --- |
+| `.aoe2record` | 从 DE 录像头提取地形格、高程、对象、真实资源量、库存、外交和可读取的种子 | [mgz 1.8.51](https://pypi.org/project/mgz/1.8.51/)，只尝试 DE 37 以上格式。未覆盖所有版本。拒绝续存开局，不播放原版操作流，不运行录制时的模组 |
+| `.aoe2scenario` | 读取固定场景的地形、单位、原始位置、阵营和开局设置 | [AoE2ScenarioParser 0.9.9](https://pypi.org/project/AoE2ScenarioParser/0.9.9/)，只尝试 1.36、1.37、1.40–1.49、1.51、1.53–1.59。场景缺储量时逐项列出假定值。触发器、开局驻军、自定义禁用项、不对称外交等只允许检查 |
+| `.rms` | 条件、随机分支、数值常量、显式依赖、玩家分区、地形、高程、连接、分组投放等子集 | 使用独立生成算法。未实现完整 DE 随机数流、所有参数或所有官方和工坊脚本。未自动读取 DRS。超出能力的脚本不会回退到预设图 |
+| ZIP、RMS2、战役容器、旧版地图、整包模组 | 采集工具可登记部分候选文件 | 不自动解包、下载或执行。请选择可读的单个地图文件和明确的依赖 |
+
+解析器在临时目录的独立 Python 子进程中读取二进制，设有超时和解压上限。审计钩子拒绝从读取器启动外部进程或发起网络连接，场景引用外部 XS 会阻塞开局。子进程隔离无法替代系统级沙盒，请使用可信来源的合法样本。RMS 仅由受限语法读取器解释数据，不执行 Python、XS、外部脚本、动态库或系统命令。格式参考 [RMS 区段](https://docs.racket-lang.org/aoe2-rms/sections.html)、[代码块](https://docs.racket-lang.org/aoe2-rms/blocks.html)、[参数](https://docs.racket-lang.org/aoe2-rms/attributes.html) 和 [DE 地图脚本功能](https://www.forgottenempires.net/age-of-empires-ii-definitive-edition/rms-features)。
+
+### 从地图到推演
+
+1. `sim.maps.binary` 或 `sim.maps.rms` 读取源。地图库保存内容寻址的 `sim.fixed-map.v1` 文档，内含 `sim.scenario.v1`、地形编号、规范化原对象、原玩家设置、动物与遗迹标记、开局位置和差异。二进制原文件、聊天、账号与原始脚本不写进地图库。规范化数据也应保密。
+2. `sim.maps.projection` 识别资源和实体。复合城镇中心的子对象归入主建筑。未知对象、地形、无城镇中心、无法表示的储量、坐标和外交等会阻塞开局。按原因计数并保留最多 4 个定位示例。原始文件 64 MiB、解压内容 128 MiB、原始对象 60,000、地图 250,000 格、运行单位和资源共 4,096 个。RMS 主文件加最多 64 个依赖合计 2 MiB。
+3. `sim.maps.setup` 直接调用 `scenario.reset`，使用 `Grid` 的高程、地形、森林和建筑阻挡。地形纹理按通行类别显示，海滩和浅滩近似为陆海可通行且不能建造的格。坡线来自相邻高程，尚未逐格标定原版坡形、悬崖边缘、碰撞半径、单位朝向或模组属性。开局使用征服胜利。
+4. 动物保留原编号、位置、归属与可得数量。可采动物使用现有食物源和归属逻辑，不启用独立野生动物生成。猛兽和遗迹目前仅标出来源位置，不执行袭击、赶鹿、引猪、遗迹拾取或胜利逻辑。
+5. 全图预览和裁判可查看地图。AI 只得到自己的探索记录、可知资源和单位视野。没有侦察到的地形在策略网格中暂作普通低地，不能由此获知真实海岸、森林或高地。敌方未知出生方向以地图中心作为探索目标。真实世界负责物理通行和碰撞。局部视角隐藏未探索地形，记住已知地形。Studio 是本地裁判工具，允许切换回全图，不能用作隔离不同用户权限的联机服务。
+6. 地图库在 `AOE2_DATA_DIR\maps`。回放和恢复点在 `AOE2_DATA_DIR\simulations\studio`。不要编辑指纹记录，恢复原样本和对应代码或使用新的独立目录重新导入。录制和诊断不用训练接口。
+
+## 复测入口
+
+```powershell
+& $py -B -m unittest sim.tests.test_maps sim.tests.test_maps_http
+$env:AOE2_TEST_PROFILES = $env:AOE2_PROFILE_DIR
+$env:AOE2_MAP_SAMPLES = 'D:\Private\map-fixtures'
+& $py -B -m unittest sim.tests.test_maps_local
+```
+
+公开合约测试使用替身。真实输入测试要求自行放置 [aoc-mgz 公开测试集](https://github.com/happyleavesaoc/aoc-mgz/tree/2592a1b0c548ef94abb9ce91be61ed093e5b8994/tests/recs) 的 `de-62.0.aoe2record` 并验证摘要。另可放置 [chapter_1.aoe2scenario](https://github.com/ptazithos/aoe2-probe/tree/7a960162d4c468b662fb01eb1fd765aa29adffdc/resources) 和 [simple_arabia.rms](https://github.com/kroffske/aoe2-rms-with-llm/tree/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps)。跨进程 AI 测试读取 `AOE2_STUDIO_AI` 和可选的 `AOE2_MAP_AI` 注册键，默认 `immortal`。缺材料时用例跳过，不能据此判定通过。
+
+网页改动在 `studio` 中运行 `npm ci`、`npm test`、`npm run build`。对一个**空的隔离数据目录**启动 Studio，在另一终端设置 `STUDIO_TEST_URL` 为打印出来的回环地址、`AOE2_MAP_SAMPLE` 为上述实录文件路径、`AOE2_MAP_AI` 为控制器键，再运行 `npm run test:maps`。可附加 `AOE2_MAP_SOURCES` 目录、`AOE2_MAP_BLOCKED` 剧情场景、`AOE2_MAP_RMS` 简化脚本、`AOE2_MAP_UNSUPPORTED` 未支持的 RMS、指向 `examples/maps` 的 `AOE2_MAP_TEMPLATE`（四席选文明、分队、依赖导入与开局）及 `AOE2_MAP_SHOTS` 截图输出目录。测试会真实导入地图、运行两边 AI、保存和恢复，请不要指向正在使用的 Studio。

@@ -1,0 +1,291 @@
+"""Read the initial world only. No scenario AI, XS, victory trigger or replay body runs.
+
+The optional readers run in a fresh interpreter. They receive the selected bytes,
+never the path to the mod, the private library or an executable supplied by a map.
+"""
+from __future__ import annotations
+
+import contextlib
+from hashlib import sha256
+from importlib import metadata, util
+import io
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+PACKAGES = {".aoe2record": ("mgz", "1.8.51"), ".aoe2scenario": ("AoE2ScenarioParser", "0.9.9")}
+MAX_BINARY = 64 * 1024**2
+MAX_INFLATED = 128 * 1024**2
+MAX_OUTPUT = 20 * 1024**2
+MAX_OBJECTS = 60_000
+MAX_CELLS = 250_000
+# Version directories actually shipped with the pinned reader. In particular
+# do not let it try to load an adjacent revision for an unknown scenario.
+DE_SCENARIOS = {36, 37, *range(40, 50), 51, *range(53, 60)}
+
+
+def dimensions(w, h):
+    if not (type(w) is type(h) is int and 8 <= w <= 1024 and 8 <= h <= 1024 and w*h <= MAX_CELLS):
+        raise ValueError("地图尺寸超出范围，最多 250000 格")
+
+
+def _inflate(data):
+    d = zlib.decompressobj(-15)
+    plain = d.decompress(data, MAX_INFLATED + 1)
+    if not d.eof or d.unconsumed_tail or len(plain) > MAX_INFLATED:
+        raise ValueError("地图压缩数据不完整或解压后超过 128 MiB")
+    return plain
+
+
+def read_binary(data, ext, *, timeout=60):
+    if not data or len(data) > MAX_BINARY:
+        raise ValueError("所选文件为空或超过 64 MiB")
+    package, version = PACKAGES[ext]
+    spec = util.find_spec(package)
+    if not spec or not spec.origin:
+        raise ValueError(f"读取 {ext} 需要安装 {package}=={version}")
+    # -I ignores cwd, user site and PYTHONPATH. Only the installed parser's
+    # directory is added (also supports an explicit, isolated pip --target).
+    cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()),
+           ext, str(Path(spec.origin).resolve().parents[1])]
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            done = subprocess.run(cmd, input=data, cwd=root, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise ValueError("解析超时，已停止子进程") from None
+    if done.returncode or not done.stdout or len(done.stdout) > MAX_OUTPUT:
+        raise ValueError("解析器未完成，输入损坏、格式不兼容或超过解析预算")
+    result = json.loads(done.stdout)
+    if "error" in result:
+        raise ValueError(result["error"])
+    result["source"]["sha256"] = sha256(data).hexdigest()
+    return result
+
+
+def _limit_worker():
+    # Limit common hostile allocations as well as the parent wall-time limit.
+    limit = 1024**3
+    if os.name == "posix":
+        import resource
+        if hasattr(resource, "RLIMIT_AS") and sys.platform != "darwin":
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    elif os.name == "nt":
+        import ctypes
+        from ctypes import wintypes as wt
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("user", ctypes.c_int64), ("job", ctypes.c_int64), ("flags", wt.DWORD),
+                        ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t), ("active", wt.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wt.DWORD), ("schedule", wt.DWORD)]
+
+        class Limits(ctypes.Structure):
+            _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6), ("process_mem", ctypes.c_size_t),
+                        ("job_mem", ctypes.c_size_t), ("peak", ctypes.c_size_t * 2)]
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.CreateJobObjectW.restype = wt.HANDLE
+        api.GetCurrentProcess.restype = wt.HANDLE
+        api.SetInformationJobObject.argtypes = (wt.HANDLE, wt.INT, wt.LPVOID, wt.DWORD)
+        api.AssignProcessToJobObject.argtypes = (wt.HANDLE, wt.HANDLE)
+        job = api.CreateJobObjectW(None, None)
+        info = Limits()
+        info.basic.flags = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        info.process_mem = limit
+        if not (job and api.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+                and api.AssignProcessToJobObject(job, api.GetCurrentProcess())):
+            raise ValueError("无法为解析器设置独立内存上限")
+
+
+def _lobby_seed(stream, parser, count, version, save):
+    """Optional recording tail. Do not retain chat, file names, or player details."""
+    # The points section follows the last player. Match mgz 1.8.51's
+    # parse_players alignment without having to decode all players twice.
+    marker = b"\x66\x66\x06\x40" if save >= 61.5 else b"\x00\x00\x00@"
+    offset = stream.getvalue().find(marker, stream.tell())
+    if offset == -1:
+        return None
+    try:
+        stream.seek(offset)
+        for _ in range(count):
+            _, entries = struct.unpack("<fi", stream.read(8))
+            if not 0 <= entries <= 100_000:
+                return None
+            stream.seek(5 + entries*44, 1)
+            points, = struct.unpack("<i", stream.read(4))
+            if not 0 <= points <= 100_000:
+                return None
+            stream.seek(8 + points*32, 1)
+        parser.parse_scenario(stream, count, version, save)
+        return parser.parse_lobby(stream, version, save)["seed"]
+    except (struct.error, ValueError, KeyError, IndexError, AttributeError, AssertionError, OverflowError):
+        return None
+
+
+def _record(data):
+    from mgz.fast import header as h
+    size, = struct.unpack_from("<I", data)
+    if not 8 < size <= len(data)-4:
+        raise ValueError("录像头长度无效")
+    raw = _inflate(data[8:size])
+    stream = io.BytesIO(raw)
+    version, _, save, _ = h.parse_version(stream, io.BytesIO(data[size:size+4]))
+    if version is not h.Version.DE or not math.isfinite(save) or save < 37:
+        raise ValueError("目前仅解析 DE 37 及以上格式的录像头")
+    de = h.parse_de(stream, version, save)
+    _, count = h.parse_metadata(stream, save)
+    if not 3 <= count <= 9:
+        raise ValueError("录像应当包含 2 到 8 个活动席位")
+    w, height, zones = struct.unpack_from("<III", raw, stream.tell()+8)
+    dimensions(w, height)
+    if zones > 256:
+        raise ValueError("录像地图分区过多")
+    terrain = h.parse_map(stream, version, save)
+    if terrain["restore_time"]:
+        raise ValueError("续存录像不是初始开局，拒绝按新开局导入")
+    if terrain["dimension"] != w or len(terrain["tiles"]) != w * height:
+        raise ValueError("录像头地图格数不一致")
+    # Do not require mgz's later scenario/lobby or action decoder. The initial
+    # player and map sections precede them, even in a recorded custom scenario.
+    gaia = raw.find(b"\x05\x00Gaia\x00", stream.tell())
+    rep = count if save >= 61.5 else 9
+    offset = gaia - count - 7 - rep * 4
+    if offset < stream.tell():
+        raise ValueError("找不到录像的中立阵营")
+    stream.seek(offset)
+    options = {x["number"]: x for x in de["players"] if x["number"] > 0}
+    slots, objects = [], []
+    for owner in range(count):
+        start = stream.tell()
+        # mgz skips the resource table. DE stores food/wood/stone/gold as
+        # little-endian floats. Sim's order is food/wood/gold/stone.
+        pos = start + 2 + count + rep*4 + 5
+        length, = struct.unpack_from("<h", raw, pos)
+        pos += 3 + length
+        entries, = struct.unpack_from("<I", raw, pos)
+        if not 1 <= length <= 8192 or not 4 <= entries <= 4096:
+            raise ValueError("录像席位或初始库存表长度异常")
+        food, wood, stone, gold = struct.unpack_from("<4f", raw, pos + 5)
+        player, _ = h.parse_player(stream, owner, count, save)
+        if owner:
+            opt = options.get(owner, {})
+            slots.append(dict(id=owner, team=opt.get("team_id"), diplomacy=player["diplomacy"][:count],
+                              civ=opt.get("civilization_id") or player["civilization_id"],
+                              stock=[food, wood, gold, stone], cap=de["population_limit"],
+                              age=de["starting_age_id"] + 1))
+        # Recover actual object resource amounts instead of assigning a
+        # standard value to each tile. Match both instance and exact pose.
+        matches = {}
+        for found in h.REGEXES[owner].finditer(raw, start, stream.tell()):
+            p = found.start()
+            kind, ident, x, y, z, resource, amount = struct.unpack_from("<2xH14xIxfff8xhf", raw, p)
+            key = (ident, kind, x, y)
+            if key in matches:
+                raise ValueError("录像对象记录不唯一")
+            matches[key] = (z, resource, amount)
+        for row in player["objects"]:
+            if len(objects) >= MAX_OBJECTS:
+                raise ValueError("地图对象过多")
+            x, y = row["position"]["x"], row["position"]["y"]
+            ident, kind = row["instance_id"], row["object_id"]
+            z, resource, amount = matches.pop((ident, kind, x, y))
+            objects.append(dict(owner=owner, id=kind, ref=ident, pos=[x, y], z=z,
+                                resource=resource, amount=amount, group=row["index"]))
+    return dict(source=dict(format="aoe2record", version=str(save), build=de["build"],
+                            seed=_lobby_seed(stream, h, count, version, save),
+                            mapId=de["rms_map_id"], headerOnly=True, visible=terrain["all_visible"],
+                            custom=bool(de.get("rms_mod_id")), startingResources=de["starting_resources_id"],
+                            reveal=de["visibility_id"], victory=de["victory_type_id"],
+                            ageLimit=de["ending_age_id"], allTechs=de["all_technologies"],
+                            treaty=de["treaty_length"], turbo=de["turbo_enabled"],
+                            sharedExploration=de["shared_exploration"]),
+                width=w, height=height, tiles=[[a & 255, b] for a, b in terrain["tiles"]],
+                players=slots, objects=objects)
+
+
+def _scenario(data):
+    from AoE2ScenarioParser.scenarios import aoe2_scenario
+    from AoE2ScenarioParser.scenarios.aoe2_de_scenario import AoE2DEScenario
+    if not (data[:2] == b"1." and len(data) >= 4 and data[2:4].isdigit() and int(data[2:4]) in DE_SCENARIOS):
+        raise ValueError("不支持此场景版本，允许 DE 1.36、1.37、1.40–1.49、1.51、1.53–1.59")
+    # Private hook is confined to this short-lived, pinned parser process.
+    aoe2_scenario._decompress_bytes = _inflate
+    path = Path("selected.aoe2scenario")
+    path.write_bytes(data)
+    scene = AoE2DEScenario.from_file(str(path))
+    grid = scene.map_manager
+    w, h = grid.map_width, grid.map_height
+    dimensions(w, h)
+    tiles = [None] * (w * h)
+    for cell in grid.terrain:
+        if not (0 <= cell.x < w and 0 <= cell.y < h):
+            raise ValueError("场景地形坐标越界")
+        index = cell.y*w+cell.x
+        if tiles[index] is not None:
+            raise ValueError("重复地形格")
+        tiles[index] = [int(cell.terrain_id), cell.elevation]
+    if None in tiles:
+        raise ValueError("场景地形不完整")
+    slots = []
+    for p in scene.player_manager.players:
+        if not p.player_id or not p.active:
+            continue
+        civ = getattr(p.civilization, "name", p.civilization)
+        slots.append(dict(id=int(p.player_id), team=None, diplomacy=list(p.diplomacy or []),
+                          civ=str(civ).lower(), age=int(p.starting_age)-1,
+                          stock=[p.food, p.wood, p.gold, p.stone], cap=p.population_cap,
+                          restrictions=bool(p.disabled_buildings or p.disabled_techs or p.disabled_units)))
+    objects = []
+    for obj in scene.unit_manager.get_all_units():
+        if len(objects) >= MAX_OBJECTS:
+            raise ValueError("地图对象过多")
+        objects.append(dict(owner=int(obj.player), id=int(obj.unit_const), ref=obj.reference_id,
+                            pos=[obj.x, obj.y], z=obj.z, garrison=obj.garrisoned_in_id,
+                            status=obj.status, rotation=obj.rotation))
+    # Only read the flag, not the referenced path or external XS file.
+    external = bool(int(data[2:4]) >= 40 and scene.xs_manager.script_name)
+    return dict(source=dict(format="aoe2scenario", version=str(scene.scenario_version),
+                            build=None, triggers=len(scene.trigger_manager.triggers), externalXS=external),
+                width=w, height=h, tiles=tiles, players=slots, objects=objects)
+
+
+def _local_only(event, args):
+    """The parser has no reason to launch a validator or contact another process."""
+    if event in {"subprocess.Popen", "os.system", "os.startfile", "os.exec", "os.posix_spawn",
+                 "os.fork", "socket.connect", "socket.bind", "socket.getaddrinfo", "socket.sendto"}:
+        raise PermissionError("地图读取不允许启动外部程序或联网")
+
+
+def _worker():
+    ext, packages = sys.argv[1:]
+    package, version = PACKAGES[ext]
+    sys.path.insert(0, packages)
+    try:
+        _limit_worker()
+        if metadata.version(package) != version:
+            raise ValueError(f"解析器版本不匹配，需要 {package}=={version}")
+        data = sys.stdin.buffer.read(MAX_BINARY+1)
+        if len(data) > MAX_BINARY:
+            raise ValueError("文件超出大小限制")
+        sys.addaudithook(_local_only)
+        with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
+            result = _record(data) if ext == ".aoe2record" else _scenario(data)
+        result["source"]["parser"] = f"{package} {version}"
+        payload = json.dumps(result, separators=(",", ":"), allow_nan=False)
+        if len(payload) > MAX_OUTPUT:
+            raise ValueError("解析输出过大")
+    except Exception as exc:
+        reason = str(exc)[:200] if isinstance(exc, ValueError) else type(exc).__name__
+        payload = json.dumps({"error": f"读取 {ext} 失败，{reason}"})
+    sys.stdout.write(payload)
+
+
+if __name__ == "__main__":
+    _worker()

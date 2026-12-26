@@ -45,7 +45,10 @@ class Battle:
 
     def info(self):
         beasts = self.world.systems.wildlife if self.world.systems else None
+        fixed = (dict(heights=self.world.grid.heights, trainingEligible=False)
+                 if "mapKey" in self.s.source else {})
         return dict(**({"wildlife": beasts.card()} if beasts else {}),
+                    **fixed,
                     config=self.s.source, rows=list(self.world.grid.rows), hz=self.world.hz,
                     limit=self.world.limit, initial=self._initial, run=self.run, periods=self.s.periods,
                     scripts=self.s.scripts, rules=self.world.rules.fingerprint,
@@ -81,6 +84,9 @@ class Battle:
             raise ValueError("本场单位数量超过实时演练预算")
         self.tracks = carry_over(self.tracks, self.world, fresh)
         self.world = self.s.world = fresh
+        if "mapKey" in self.s.source:
+            from ..maps import fog
+            fog.refresh(fresh, self.s.controllers)
         self.interventions.append(dict(tick=fresh.tick, change=change, details=details))
         return details
 
@@ -121,6 +127,9 @@ class Battle:
                 self.s.controllers[seat].acknowledge(w.tick, receipts)
         with explosions(w) as self.impacts, witness(w, self.tracks):
             w.step()
+        if "mapKey" in self.s.source:
+            from ..maps import fog
+            fog.refresh(w, self.s.controllers)
         # Legacy Shot has an aim and due tick, but no continuous trajectory.
         # Rendering estimates a segment, never mutating collision or hit timing.
         self.hits = []
@@ -171,6 +180,9 @@ class Battle:
             raise ValueError("无效的观战席位")
         frame = viewer.frame(w, seat, seats=False)
         view = frame["views"]["ref" if seat is None else str(seat)]
+        if seat is not None and "mapKey" in self.s.source:
+            from ..maps import fog
+            view["explored"] = fog.terrain(self.s.controllers[seat]).explored
         for row in view["stats"]:
             k = int(row["owner"])
             row.update(decisions=self.decisions[k], issued=self.orders[k],

@@ -13,14 +13,16 @@ dependencies = []
 
 [project.optional-dependencies]
 studio = ["aiohttp>=3.12,<4"]
+maps = ["AoE2ScenarioParser==0.9.9", "mgz==1.8.51"]
 
 [project.scripts]
 aoe2-sim = "sim.__main__:main"
 aoe2-sim-viewer = "sim.viewer.__main__:main"
 aoe2-sim-studio = "sim.studio.__main__:main"
+aoe2-sim-maps = "sim.maps.__main__:main"
 
 [tool.setuptools]
-packages = ["sim", "sim.native", "sim.per", "sim.session", "sim.viewer", "sim.studio"]
+packages = ["sim", "sim.maps", "sim.native", "sim.per", "sim.session", "sim.viewer", "sim.studio"]
 include-package-data = false
 
 [tool.setuptools.package-data]

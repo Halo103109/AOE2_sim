@@ -1,0 +1,339 @@
+"""Translate DE map data into an inert, auditable sim.scenario.v1 opening.
+
+The source provenance and original objects live next to the scenario. Only
+validated runtime fields ever enter World. Nothing here grants training status.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from hashlib import sha256
+import json
+import math
+
+from .. import converted
+from ..per.host_map import TYPE_TAGS
+from ..per.host_scenario import civ_name
+from .binary import dimensions, MAX_OBJECTS
+
+SCHEMA = "sim.fixed-map.v1"
+PROJECTION = 1
+MAX_ENTITIES = 4096
+WATER = {1, 15, 22, 23, 57, 58, 95, 96, 114, 116, 130}
+FORD = {4, 26, 28, 54, 59, 90, 111, 115}
+BEACH = {2, 37, 51, 52, 53, 91, 107, 108, 109}
+ROCK = {47}
+# Mod-defined terrain cannot be inferred safely from the id alone.
+LAND = set(range(134)) - WATER - FORD - BEACH - ROCK - {68, *range(84, 88), *range(93, 100)}
+CLIFFS = set(range(264, 274))
+TREES = {284, 348, 349, 350, 351, *range(399, 412), 413, 414, 768, 1051, 1052, 1053, 1054, 1063, 1144,
+         1146, 1248, 1249, 1250, 1347, 1348, 1349, 1350, 1717, 1984, 2016, 2017, 2025,
+         2027, 2028, 2567, 2570, 2580, 2583, 2599, 2731, 2732}
+HERDS = {594: "sheep", 1060: "goat", 705: "cow", 1596: "cow", 1598: "cow", 1600: "cow",
+         305: "llama", 1963: "llama", 833: "turkey", 1142: "buffalo", 1243: "goose", 1245: "pig"}
+GAME = {48: "boar", 65: "deer", 1026: "ostrich", 1019: "zebra", 1239: "ibex", 1796: "gazelle",
+        1301: "elephant", 1139: "rhino", 2100: "hare"}
+WILD = {126: "wolf", 89: "wolf", 486: "bear", 1031: "crocodile", 1029: "lion", 1137: "tiger",
+        2089: "bear", 2090: "bear", 2091: "wolf", 1965: "arctic_wolf", 1958: "arctic_fox",
+        884: "wild_camel", 1135: "komodo_dragon", 1056: "falcon", 835: "wild_horse"}
+ANIMALS = HERDS | GAME | WILD
+# Defaults apply only to resource objects without an amount, such as editor
+# placements. Never override quantities measured in a recorded opening.
+SOURCES = {
+    "forest": ("wood", "land", 100), "gold_vein": ("gold", "land", 800),
+    "stone_vein": ("stone", "land", 350), "berry": ("food", "land", 125),
+    "deep_fish": ("food", "water", 225), "shore_fish": ("food", "water", 200),
+    "herd": ("food", "land", 100), "hunt": ("food", "land", 140),
+}
+SCENARIO_AMOUNTS = {48: 340, 705: 150, 1596: 150, 1598: 150, 1600: 150, 1301: 400, 1139: 400}
+SOURCE_IDS = {66: "gold_vein", 102: "stone_vein", 59: "berry", 1059: "berry", 69: "shore_fish",
+              **dict.fromkeys({53, 450, 455, 456, 457, 458}, "deep_fish"),
+              **dict.fromkeys(TREES, "forest"), **dict.fromkeys(HERDS, "herd"), **dict.fromkeys(GAME, "hunt")}
+# Composite town centers in recorded games also have these child objects.
+TC_PARTS = {618, 619, 620, 890, 1649}
+DECORATION = {96, 332, 649, 709, 711, 809, 917, 1028, 1091, 1305, 1358, 1359,
+              1360, 1362, 1364, 1365, 1366, 1909}
+
+
+def canonical(data):
+    return json.dumps(data, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def key(data):
+    return sha256(canonical(data)).hexdigest()
+
+
+class Issues:
+    """Count every occurrence, retaining locations for diagnostics without flooding Studio."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def add(self, severity, code, message, where=None):
+        row = self.rows.setdefault((severity, code, message),
+                                   dict(level=severity, code=code, message=message, count=0, examples=[]))
+        row["count"] += 1
+        if where is not None and len(row["examples"]) < 4:
+            row["examples"].append(where)
+
+    def output(self):
+        return list(self.rows.values())
+
+
+def exact_int(n, low, high, label):
+    if type(n) not in (int, float) or not low <= n <= high or n != int(n):
+        raise ValueError(f"{label}需要 {low} 至 {high} 的整数")
+    return int(n)
+
+
+def point(value, w, h):
+    if not (isinstance(value, (list, tuple)) and len(value) == 2
+            and all(type(x) in (int, float) and 0 <= x < stop for x, stop in zip(value, (w, h)))):
+        raise ValueError("地图对象坐标无效")
+    return list(value)
+
+
+def terrain_symbol(k):
+    if k in WATER:
+        return "~"
+    if k in FORD or k in BEACH:
+        return "="
+    if k in ROCK:
+        return "#"
+    if k in LAND:
+        return "."
+    return None
+
+
+def _diplomacy(raw, issues):
+    # DE scenario arrays are zero-based. Recording diplomacy includes Gaia.
+    players = raw["players"]
+    record = raw["source"]["format"] == "aoe2record"
+    table = {}
+    ids = {p["id"] for p in players}
+    for row in players:
+        alliances = {row["id"]}
+        for other in ids - alliances:
+            index = other if record else other - 1
+            entries = row["diplomacy"]
+            relation = entries[index] if index < len(entries) else None
+            if relation == (2 if record else 0):
+                alliances.add(other)
+            elif relation != (4 if record else 3):
+                issues.add("block", "diplomacy", "非敌对或非同盟关系无法表示", [row["id"], other])
+        table[row["id"]] = frozenset(alliances)
+    for owner, members in table.items():
+        if any(table[k] != members for k in members):
+            issues.add("block", "asymmetric_teams", "不支持单向同盟或不对称外交", owner)
+    if len(set(table.values())) < 2:
+        issues.add("block", "no_opponent", "完整对局需要两个敌对阵营")
+    if raw["source"]["format"] == "rms":
+        return {p["id"]: p["team"] for p in players}
+    # The record header uses 1 for no team and n+1 for team n.
+    # Preserve the original numbers when verified against the diplomacy table.
+    if record and all(type(p.get("team")) is int and 1 <= p["team"] <= 33 for p in players):
+        teams = {p["id"]: p["team"]-1 or None for p in players}
+        for k, team in teams.items():
+            same = {k} | {i for i, t in teams.items() if t and t == team}
+            if same != table[k]:
+                issues.add("block", "team_conflict", "队伍编号与开局外交不一致", k)
+        return teams
+    return {k: (min(group) if len(group) > 1 else None) for k, group in table.items()}
+
+
+def _slots(raw, cat, profile, issues):
+    players = raw["players"]
+    if len(players) < 2 or len(players) > 8:
+        issues.add("block", "seats", "导入开局需要 2 到 8 个活动席位")
+    mapping = {row["id"]: i for i, row in enumerate(players, 1)}
+    if len(mapping) != len(players):
+        raise ValueError("地图席位编号重复")
+    sides = _diplomacy(raw, issues)
+    named = {cat.civilizations.get(civ_name(k)): k for k in profile.rules.civilizations}
+    out = []
+    for row in players:
+        sid = mapping[row["id"]]
+        value = row["civ"]
+        civ = named.get(value) if type(value) is int else value
+        if civ == "magyars":
+            civ = "magyar"
+        if civ not in profile.rules.civilizations:
+            issues.add("review", "civilization", f"席位 {sid} 的文明 {value} 需手动指定", sid)
+            civ = ""
+        if row.get("restrictions"):
+            issues.add("block", "restrictions", "场景包含自定义禁用单位、建筑或科技", sid)
+        n = row["age"]
+        if n not in (1, 2, 3, 4):
+            issues.add("block", "age", f"不支持原始开局时代 {n}", sid)
+        cap = row["cap"]
+        if not isinstance(cap, int) or not 5 <= cap <= 500:
+            issues.add("block", "cap", f"人口上限 {cap} 超出 Studio 范围", sid)
+        stock = [exact_int(x, 0, 999999, "原始资源") for x in row["stock"]]
+        out.append(dict(id=sid, team=sides[row["id"]], age=n, civ=civ, cap=cap, stock=stock))
+    return mapping, out
+
+
+def _project_object(obj, pos, owner, catalog, scenario, issues, annotations):
+    oid, where = obj["id"], [obj["ref"], *pos]
+    unit = catalog.objects.get(oid)
+    if oid == 293:
+        unit = "villager"  # Female villager and male villager share a simulator type.
+    tag = "o" + str(obj["ref"])
+    if obj.get("garrison", -1) != -1:
+        issues.add("block", "garrison", "开局驻军尚未还原", where)
+    if obj.get("status", 2) not in (2,):
+        issues.add("block", "object_state", f"场景对象 {oid} 不是已完成状态", where)
+    if oid in CLIFFS and owner == 0:
+        issues.add("review", "cliffs", "悬崖按占地格阻挡，未校准斜边碰撞", where)
+        return "#"
+    if oid == 285 and not owner:
+        annotations["relics"].append(pos)
+        issues.add("review", "relic", "已保留遗迹位置，当前规则未启用拾取与存放", where)
+        return
+    if oid in ANIMALS:
+        annotations["animals"].append([ANIMALS[oid], pos, owner, oid, obj.get("amount")])
+        if oid in WILD:
+            issues.add("review", f"beast_{oid}", f"{ANIMALS[oid]} 仅保留出生点，不模拟攻击", where)
+            return
+        issues.add("review", "animal_food", "动物按原位置的食物源处理，未启用实机行为", where)
+        if owner:
+            issues.add("review", "ownership", "动物原归属已记录，运行中按附近单位重新认领", where)
+    source = SOURCE_IDS.get(oid)
+    if oid in (1053, 1054):
+        issues.add("review", f"bush_{oid}", f"灌木 {oid} 的木材按树木阻挡处理，碰撞待核验", where)
+    if source and (not owner or oid in HERDS):
+        resource, medium, fallback = SOURCES[source]
+        if "amount" in obj:
+            amount = obj["amount"]
+            # A zero is an observed state, never a missing default.
+            if not amount:
+                issues.add("info", "empty", f"对象 {oid} 初始储量为零，保留原始记录", where)
+                return
+            if obj.get("resource") not in (None, {"food": 0, "wood": 1, "stone": 2, "gold": 3}[resource],
+                                           17 if resource == "food" else None):
+                issues.add("block", "resource_id", f"资源类型与对象 {oid} 不符", where)
+                return
+        else:
+            amount = SCENARIO_AMOUNTS.get(oid, fallback)
+            issues.add("review", f"assume_{oid}", f"对象 {oid} 未给储量，使用待标定值 {amount}", where)
+        if type(amount) not in (int, float) or not 1 <= amount <= 10**7 or amount != int(amount):
+            issues.add("block", "resource_amount", f"对象 {oid} 的储量不能精确表示", where)
+            return
+        scenario["nodes"].append(dict(label=tag, kind=resource, source=source, amount=int(amount),
+                                      pos=pos, medium=medium, blocks=source == "forest"))
+        return
+    if owner and unit in catalog.rules.types:
+        scenario["units"].append(dict(label=tag, owner=owner, kind=unit, pos=pos))
+        return
+    if oid in DECORATION:
+        issues.add("info", f"decoration_{oid}", f"辅助或装饰对象 {oid} 只保留来源", where)
+        return
+    issues.add("block", f"object_{oid}", f"无法映射对象 {oid}，未替换", where)
+
+
+def project(raw, profile):
+    """Build a map and a coverage report without dropping unknown entries from the source."""
+    w, h = raw["width"], raw["height"]
+    dimensions(w, h)
+    if len(raw["tiles"]) != w*h or len(raw["objects"]) > MAX_OBJECTS:
+        raise ValueError("原始对象或格数超出范围")
+    issues = Issues()
+    catalog, _ = converted.script_catalog(profile)
+    src = raw["source"]
+    if src.get("build") != 188329:
+        issues.add("review", "version", "原始版本未知或与 DAT 188329 不同，不能认定原版一致")
+    if src.get("triggers"):
+        issues.add("block", "triggers", f"场景有 {src['triggers']} 个触发器，未执行剧情或脚本")
+    if src.get("externalXS"):
+        issues.add("block", "external_xs", "场景引用外部 XS，未读取或执行")
+    if src.get("headerOnly"):
+        issues.add("review", "header_only", "只导入录像初始局面，不执行原局脚本和后续操作")
+        if src.get("seed") is None:
+            issues.add("review", "missing_seed", "录像的大厅段无法解读，未知原局种子")
+    if src.get("custom"):
+        issues.add("review", "custom", "录像使用自定义地图，模组规则未载入")
+    if src.get("visible") or src.get("reveal"):
+        issues.add("review", "visibility", "原局已探索或全图可见，诊断改用逐席战争迷雾")
+    if src.get("format") == "aoe2record":
+        if src.get("mapId") not in TYPE_TAGS.values():
+            issues.add("review", "map_type", f"地图编号 {src.get('mapId')} 无 PER 标签，使用 custom-map")
+        if src.get("victory") != 1:
+            issues.add("review", "victory", "原局胜利条件不属于征服，诊断局使用征服")
+        if src.get("ageLimit") != 3:
+            issues.add("review", "age_limit", "原局时代上限未知或不同，模拟器使用帝王时代上限")
+        if src.get("startingResources") not in (0, 1, 2, 3):
+            issues.add("review", "resources", "库存按原数值，未知资源等级的 PER 标签近似为低资源")
+        if len(raw["players"]) > 2:
+            issues.add("review", "team_vision", "队伍按原局，盟友视野共享规则以模拟器配置为准")
+        for field, title in (("allTechs", "全科技"), ("treaty", "停战期"), ("turbo", "极速经济")):
+            if src.get(field):
+                issues.add("block", "mode_"+field, f"当前固定地图尚未支持{title}")
+    else:
+        issues.add("review", "resource_label", "开局库存逐席保留，PER 资源等级标签按低资源近似")
+    mapping, slots = _slots(raw, catalog, profile, issues)
+    ids, heights, cells = [], [], []
+    for y in range(h):
+        terrain, elevation, row = [], [], []
+        for x, (k, z) in enumerate(raw["tiles"][w*y:w*(y+1)]):
+            k = exact_int(k, 0, 65535, "地形编号")
+            symbol = terrain_symbol(k)
+            if symbol is None:
+                issues.add("block", f"terrain_{k}", f"未识别地形 {k}，禁止开局", [x, y])
+                symbol = "#"  # An explicit blocked preview, never passable grass.
+            if k in BEACH:
+                issues.add("review", "beach", "海滩按陆海均可经过的不可建造格表示", [x, y])
+            row.append(symbol)
+            terrain.append(k)
+            elevation.append(exact_int(z, 0, 255, "高程"))
+        cells.append(row)
+        ids.append(terrain)
+        heights.append(elevation)
+
+    scenario = dict(schema="sim.scenario.v1", map=dict(rows=[], heights=heights), slots=slots, units=[], nodes=[])
+    annotations = dict(animals=[], relics=[])
+    bases = defaultdict(list)
+    for obj in raw["objects"]:
+        if obj["id"] == 109:
+            bases[obj["owner"]].append(obj["pos"])
+    refs = set()
+    for obj in raw["objects"]:
+        oid = obj["id"]
+        owner = mapping.get(obj["owner"], 0)
+        if obj["owner"] and not owner:
+            issues.add("block", "owner", f"对象 {oid} 属于未启用的席位 {obj['owner']}", obj["ref"])
+            continue
+        if obj["ref"] in refs:
+            issues.add("block", "ref", "对象引用编号重复", obj["ref"])
+        refs.add(obj["ref"])
+        try:
+            pos = point(obj["pos"], w, h)
+        except ValueError:
+            issues.add("block", "position", f"对象 {oid} 的坐标越界", obj["ref"])
+            continue
+        if owner and oid in TC_PARTS and any(math.dist(p, pos) <= 2.5 for p in bases[obj["owner"]]):
+            issues.add("info", "tc_parts", "城镇中心附属部件已归入主建筑", obj["ref"])
+            continue
+        if _project_object(obj, pos, owner, catalog, scenario, issues, annotations) == "#":
+            cells[int(pos[1])][int(pos[0])] = "#"
+    scenario["map"]["rows"] = ["".join(r) for r in cells]
+    return assemble(profile, src, scenario, issues, terrainIds=ids, markers=annotations,
+                    original=dict(players=raw["players"], objects=raw["objects"]))
+
+
+def assemble(profile, source, scenario, issues, **layers):
+    starts = {}
+    for u in scenario["units"]:
+        if u["kind"] == profile.options["base"]:
+            seat = str(u["owner"])
+            if seat in starts:
+                issues.add("review", "many_bases", "同席多个基地，以文件中首个基地为公开出生点", u["owner"])
+            starts.setdefault(seat, u["pos"])
+    for seat in scenario["slots"]:
+        if str(seat["id"]) not in starts:
+            issues.add("block", "missing_start", f"席位 {seat['id']} 缺少城镇中心，未自动补建")
+    if len(scenario["nodes"]) + len(scenario["units"]) > MAX_ENTITIES:
+        issues.add("block", "budget", f"地图单位和资源数量超过 {MAX_ENTITIES} 个，未截断")
+    if len({p["cap"] for p in scenario["slots"]}) > 1:
+        issues.add("block", "population", "各席人口上限不同，当前对局接口不能统一表示")
+    return dict(schema=SCHEMA, revision=PROJECTION, rules=profile.rules.fingerprint, source=source,
+                trainingEligible=False, starts=starts, scenario=scenario, issues=issues.output(), **layers)

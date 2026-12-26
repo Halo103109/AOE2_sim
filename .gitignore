@@ -10,3 +10,12 @@ __pycache__/
 *.egg-info/
 /dist/
 .pytest_cache/
+
+# Local DE map sources and recordings. Only the authored diagnostic example ships.
+*.aoe2scenario
+*.aoe2record
+*.rms
+*.rms.zip
+*.rms2
+*.aoe2map
+!/examples/maps/groves.rms

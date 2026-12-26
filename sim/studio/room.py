@@ -18,8 +18,9 @@ BEHIND = 25     # pictures that a slow page may be behind while every tick has o
 
 
 class Room:
-    def __init__(self, profiles, store, scripts=None):
+    def __init__(self, profiles, store, scripts=None, maps=None):
         self.profiles = profiles
+        self.maps = maps
         self.store = store
         self.scripts = scripts or {}
         self.battle = self.tape = self.points = self.seat = None
@@ -109,6 +110,10 @@ class Room:
             raise ValueError(f"未能完整保存原对局，已取消分支。{self.save_error or '没有可用的保存位置'}")
         return self.saved
 
+    def _build(self, config, mode):
+        options = {"maps": self.maps} if "mapKey" in config else {}
+        return Battle(build(config, self.profiles[mode], scripts=self.scripts, **options))
+
     def branch(self, req):
         """Start a new run from an exact point. The source run and its files stay as they are."""
         name, tick = req.get("replay"), req.get("tick")
@@ -130,7 +135,7 @@ class Room:
                 point = pick(stream, body, tick)
             run, config, bound, mode = body["run"], body["config"], body["bindings"], body["mode"]
             seat, speed = None, req.get("speed", 1)
-        new = Battle(build(config, self.profiles[mode], scripts=self.scripts))
+        new = self._build(config, mode)
         require(bindings(new) == bound, "当前规则、脚本或开局与原对局不同，不能精确恢复")
         restore(point, new)
         new.set_speed(speed)
@@ -158,7 +163,7 @@ class Room:
             cfg = req["config"]
             if not isinstance(cfg, dict) or cfg.get("mode") not in ("arena", "match"):
                 raise ValueError("请选择有效的演练模式")
-            new = Battle(build(cfg, self.profiles[cfg["mode"]], scripts=self.scripts))
+            new = self._build(cfg, cfg["mode"])
             new.set_speed(req.get("speed", 1))
             self.adopt(new, Tape(new), Points(new))
             return self.message(meta=True, ack=request_id)

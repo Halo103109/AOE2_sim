@@ -1,0 +1,184 @@
+import React,{useEffect,useRef,useState} from 'react'
+import {AlertTriangle,Check,FilePlus2,FolderOpen,Map as Atlas,Shuffle} from 'lucide-react'
+import type {Catalog,Setup} from './model'
+import {MapCanvas} from './MapPreview'
+import {queryMaps,selectMap,swapControls,type MapCard,type MapDetail,type MapList} from './mapModel'
+
+const labels:Record<string,string>={aoe2scenario:'场景',aoe2record:'录像开局',rms:'随机脚本'}
+const order={block:0,review:1,info:2}
+const supported=/\.(aoe2scenario|aoe2record|rms)$/i
+
+export function Swap({cfg,change}:{cfg:Setup;change:(v:Setup)=>void}){
+  const [a,left]=useState(0),[b,right]=useState(1)
+  const pair=(x:number,update:(v:number)=>void,label:string)=>
+    <select value={x} aria-label={label} onChange={e=>update(+e.target.value)}>
+      {cfg.seats.map((s,i)=><option key={i} value={i}>{i+1} · {s.name}</option>)}
+    </select>
+  return <div className="mapSwap">{cfg.seats.length>2&&<>{pair(a,left,'换边席位甲')}{pair(b,right,'换边席位乙')}</>}
+    <button className="outline" disabled={a===b} onClick={()=>change(swapControls(cfg,a,b))}><Shuffle/>交换 AI</button>
+    <small>只换控制器、策略和难度，保留原席位与文明。</small>
+  </div>
+}
+
+function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
+  const {counts:n,supply:s,source}=card
+  if(!card.preview)return <div className="mapMissing"><h3>{card.name}</h3>
+    <p>RMS · {source.parsed?'已解析，生成受阻':'未完全解析'} · {source.blocks} 个代码块 · 种子 {source.seed}</p>
+    <p>未生成地图。请核对下列指令和依赖，补齐后重新导入。</p></div>
+  const names=card.slots.map(p=>'P'+p.id+' '+(catalog.civs.find(c=>c.kind===p.civ)?.label||p.civ||'待选')).join('　')
+  return <div className="mapFocus">
+    <div className="mapFigure">
+      <MapCanvas land={card.preview} seats={cfg.seats} inspect/>
+    </div>
+    <div className="mapText">
+      <div className="mapEyebrow">{labels[source.format]}　{source.build?'Build '+source.build:source.version}</div>
+      <h3 title={card.name}>{card.name}</h3>
+      <div className="mapSize">{card.width} × {card.height}　{card.players} 席　高程 {card.levels.join('–')}</div>
+      <p>{names}</p>
+      {source.format==='rms'&&<p>已解析 {source.blocks} 个代码块 · 同种子原版一致性未验证</p>}
+      {card.issues.some(i=>i.code==='no_workers')&&<p className="mapCaution">脚本未放置开局村民，部分 AI 可能无法启动经济。</p>}
+      <div className="mapNumbers">
+        <span>单位与建筑 <b>{n.units}</b></span><span>资源点 <b>{n.nodes}</b></span>
+        <span>阻挡树 <b>{n.trees}</b></span><span>动物来源 <b>{n.animals}</b></span>
+        <span>水域 <b>{n.water}</b></span><span>浅滩与岸线 <b>{n.fords}</b></span>
+      </div>
+      <div className="mapLegend">
+        {Object.entries({food:'食物',wood:'木材',gold:'黄金',stone:'石料'}).map(([k,t])=>
+          <span key={k}><i className={k}/>{t} {(s[k]||0).toLocaleString('zh-CN')}</span>)}
+        <span><i className="relic"/>遗迹 {n.relics}</span>
+      </div>
+      <p>编号代表出生点，菱形代表遗迹。动物图标只标来源，实际行为未标定。</p>
+      <p className="mapId" title={card.id}>地图指纹　{card.id.slice(0,16)}</p>
+      {source.seed!=null&&<p>地图种子　{source.seed}</p>}
+      <details><summary>版本与开局库存</summary>
+        <p>PER　{card.tags.filter(Boolean).join(' · ')}</p>
+        {card.slots.map(p=><p key={p.id}>P{p.id}　{p.team?'队伍 '+p.team:'独立'} · 人口 {p.cap}<br/>食 / 木 / 金 / 石　{p.stock.join(' / ')}</p>)}
+        <p>源文件 SHA-256<br/>{source.sha256}</p>
+        <p>规则 SHA-256<br/>{card.rules}</p>
+        <p>地图 SHA-256<br/>{card.id}</p>
+      </details>
+    </div>
+  </div>
+}
+
+async function encoded(file:File){
+  const bytes=new Uint8Array(await file.arrayBuffer())
+  let raw=''
+  for(let i=0;i<bytes.length;i+=16384)raw+=String.fromCharCode(...bytes.subarray(i,i+16384))
+  return btoa(raw)
+}
+
+export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s:Setup)=>void}){
+  const [list,setList]=useState<MapList>({maps:[],errors:[]})
+  const [selected,choose]=useState(cfg.mapKey||'')
+  const [card,setCard]=useState<MapDetail>()
+  const [error,warn]=useState(''),[busy,setBusy]=useState(false)
+  const [files,scan]=useState<File[]>([]),[index,pick]=useState(0),[deps,include]=useState<File[]>([])
+  const [size,resize]=useState(120),[players,slots]=useState(2),[seed,roll]=useState(cfg.seed)
+  const [teams,arrange]=useState('')
+  const [accepted,ack]=useState(false)
+  const folder=useRef<HTMLInputElement>(null)
+  useEffect(()=>{
+    folder.current?.setAttribute('webkitdirectory','')
+    const task=new AbortController()
+    queryMaps<MapList>('',{signal:task.signal}).then(value=>{
+      if(task.signal.aborted)return
+      setList(value);choose(old=>old||value.maps[0]?.id||'')
+    }).catch(e=>{if(!task.signal.aborted)warn(e.message)})
+    return ()=>task.abort()
+  },[])
+  useEffect(()=>{
+    if(!selected)return
+    const task=new AbortController()
+    ack(false);setCard(undefined)
+    queryMaps<MapDetail>('/'+selected,{signal:task.signal}).then(value=>{
+      if(!task.signal.aborted)setCard(value)
+    }).catch(e=>{if(!task.signal.aborted)warn(e.message)})
+    return ()=>task.abort()
+  },[selected])
+  const file=files[index]
+  const rms=file&&/\.rms$/i.test(file.name)
+  function stage(input:HTMLInputElement){
+    const found=Array.from(input.files||[]).filter(f=>supported.test(f.name))
+    warn(found.length?'':'没有找到可识别的地图文件')
+    scan(found);pick(0);include([]);input.value='';ack(false)
+  }
+  async function add(){
+    warn('');setBusy(true);ack(false)
+    try{
+      if(file.size>64*1024**2)throw Error('所选文件超过 64 MiB')
+      const q=new URLSearchParams({name:file.name})
+      let body:BodyInit=file
+      if(rms){
+        q.set('players',String(players));q.set('size',String(size));q.set('seed',String(seed))
+        if(teams.trim())q.set('teams',teams.trim().replaceAll('，',','))
+        if(file.size+deps.reduce((n,f)=>n+f.size,0)>2*1024**2)throw Error('脚本及依赖不得超过 2 MiB')
+        if(deps.length){
+          q.set('bundle','1')
+          const names:Record<string,string>=Object.create(null)
+          for(const item of [file,...deps]){
+            if(item.name in names)throw Error('有同名依赖，请用命令行逐个指定逻辑名称')
+            names[item.name]=await encoded(item)
+          }
+          body=JSON.stringify(names)
+        }
+      }
+      const item=await queryMaps<MapCard>('/import?'+q,{method:'POST',body})
+      setList(old=>({...old,maps:[item,...old.maps.filter(x=>x.id!==item.id)]}))
+      choose(item.id);scan([]);include([])
+    }catch(e){warn((e as Error).message)}
+    finally{setBusy(false)}
+  }
+  return <>
+    <div className="mapToolbar">
+      <label><FilePlus2/>选择文件<input type="file" aria-label="选择地图文件" disabled={busy}
+        accept=".aoe2scenario,.aoe2record,.rms" onChange={e=>stage(e.currentTarget)}/></label>
+      <label><FolderOpen/>扫描目录<input type="file" ref={folder} aria-label="扫描地图目录" disabled={busy}
+        multiple onChange={e=>stage(e.currentTarget)}/></label>
+      <small>只读取选中的文件，数据留在本机。</small>
+    </div>
+    {file&&<div className="mapImport">
+      <label>候选文件 · {files.length}<select aria-label="候选地图" value={index} onChange={e=>{pick(+e.target.value);include([])}}>
+        {files.map((f,i)=><option key={i} value={i}>{f.webkitRelativePath||f.name}</option>)}</select></label>
+      {rms&&<>
+        <label>尺寸<select aria-label="生成尺寸" value={size} onChange={e=>resize(+e.target.value)}>
+          {[80,120,144,168,200,220,240,252].map(n=><option key={n}>{n}</option>)}</select></label>
+        <label>人数<select aria-label="生成人数" value={players} onChange={e=>{slots(+e.target.value);arrange('')}}>
+          {[2,3,4,5,6,7,8].map(n=><option key={n}>{n}</option>)}</select></label>
+        <label>地图种子<input type="number" aria-label="地图种子" value={seed} min={-2147483648} max={2147483647}
+          onChange={e=>roll(+e.target.value)}/></label>
+        <label>队伍 · 空白为独立<input type="text" aria-label="生成队伍" value={teams} maxLength={40}
+          placeholder={players===4?'1,1,2,2':'0 表示独立'} onChange={e=>arrange(e.target.value)}/></label>
+        <label className="mapDeps">附加依赖 · {deps.length}<input type="file" multiple aria-label="脚本依赖"
+          onChange={e=>include(Array.from(e.target.files||[]))}/></label>
+      </>}
+      <button disabled={busy} className="outline" onClick={add}>{busy?'正在解析…':'导入并预览'}</button>
+      <button disabled={busy} onClick={()=>scan([])}>取消</button>
+    </div>}
+    {!!list.maps.length&&<div className="mapSelect"><label>本机收藏 · {list.maps.length}</label>
+      <select value={selected} aria-label="本机地图" disabled={busy} onChange={e=>{choose(e.target.value);warn('')}}>
+        {list.maps.map(m=><option key={m.id} value={m.id}>{m.name}　{m.width}×{m.height} · {m.players} 席
+          {m.source.seed!=null?' · 种子 '+m.source.seed:''}{m.source.generated===false?' · 未生成':m.blocked?' · 仅预览':''}　{m.id.slice(0,7)}</option>)}
+      </select></div>}
+    {error&&<p className="warn" role="alert">{error}</p>}
+    {list.errors.map(e=><p className="warn" key={e.id}>{e.id.slice(0,8)} · {e.message}</p>)}
+    {card&&card.id===selected?<>
+      <Details card={card} cfg={cfg} catalog={catalog}/>
+      <details className="mapIssues" key={card.id} open={card.blocked}>
+        <summary>{card.blocked?'不能开局 · 查看原因':'开局差异与对象清单'}　{card.issues.length} 项</summary>
+        {card.issues.slice().sort((a,b)=>order[a.level]-order[b.level]).map((i,k)=>
+          <p key={k} data-level={i.level}>{i.level==='block'?'阻塞':i.level==='review'?'待核对':'说明'} · {i.message} × {i.count}
+            {i.examples.length>0&&<small>{i.examples.map(x=>JSON.stringify(x)).join('　')}</small>}</p>)}
+      </details>
+      <footer className="mapFoot">
+        {card.blocked?<span className="warn"><AlertTriangle/>有未支持项，不能开局</span>:
+          <label className="check"><input type="checkbox" checked={accepted} onChange={e=>ack(e.target.checked)}/>
+            已知开局存在近似，仅用于本机诊断，不用于训练</label>}
+        <button className="primary" disabled={busy||card.blocked||!accepted||!!file}
+          onClick={()=>apply(selectMap(cfg,card))}><Check/>使用这张地图</button>
+      </footer>
+    </>:!error&&<div className="emptyShelf"><Atlas/><h3>{selected?'读取地图中…':'导入第一张本机地图'}</h3>
+      <p>选择 .aoe2scenario 场景、.aoe2record 录像或 .rms 脚本。<br/>
+        录像只提取初始布局。脚本按支持清单生成，未知指令会被报告。</p></div>}
+  </>
+}

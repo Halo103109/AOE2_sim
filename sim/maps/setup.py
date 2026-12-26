@@ -1,0 +1,124 @@
+"""Launch a fixed opening through scenario.reset. No generator or resource top-up."""
+from __future__ import annotations
+
+from copy import deepcopy
+
+from .. import match, scenario
+from ..per.bindings import Seat
+from ..per.host_map import SIZES, TYPE_TAGS
+from ..progression import prepare
+from ..settlement import Governor
+from . import fog
+
+
+def check(doc, cfg, preview=False):
+    if any(i["level"] == "block" for i in doc["issues"]):
+        raise ValueError("该地图只能预览，请检查未支持项")
+    if not preview and cfg.get("mapReview") is not True:
+        raise ValueError("请先阅读地图差异并确认仅用于本机诊断")
+    if cfg.keys() - {"version", "mode", "mapKey", "mapReview", "limit_s", "seed",
+                     "reverse", "seats", "victory"}:
+        raise ValueError("固定地图不能覆盖资源、人口、野生动物或地形")
+    slots = doc["scenario"]["slots"]
+    if len(slots) != len(cfg["seats"]):
+        raise ValueError("固定地图不能增减席位")
+    for seat, slot in zip(cfg["seats"], slots):
+        if any(slot[k] != seat[k] for k in ("age", "team")) or slot["civ"] and slot["civ"] != seat["civ"]:
+            raise ValueError("固定地图不能更改原有文明、队伍或时代")
+        if not seat["civ"] and not preview:
+            raise ValueError(f"请为席位 {slot['id']} 明确选择文明")
+
+
+def lobby(doc, identity, *, seed=771, limit_s=3000, reverse=False, acknowledge=False):
+    """Keep the physical opening fixed. Exchange policy fields only when comparing AIs."""
+    seats = [{k: row[k] for k in ("team", "age", "civ")} for row in doc["scenario"]["slots"]]
+    return dict(version=1, mode="match", mapKey=identity, mapReview=acknowledge,
+                seed=seed, limit_s=limit_s, reverse=reverse, seats=seats)
+
+
+def settings(doc, seats, duration):
+    cfg = doc["scenario"]
+    water = any("~" in r for r in cfg["map"]["rows"])
+    return match.Match(teams=tuple(s["team"] for s in seats),
+                       strategies=tuple(s["strategy"] for s in seats),
+                       civs=tuple(s["civ"] for s in seats),
+                       ages=tuple(s["age"] for s in seats),
+                       terrain="coast" if water else "open", limit_s=duration,
+                       cap=cfg["slots"][0]["cap"], interval=3, hz=2)
+
+
+def tag_map(doc):
+    """Map identity uses the recording, never a random-map preset inferred from player count."""
+    rows = doc["scenario"]["map"]["rows"]
+    source = doc["source"]
+    kind = source.get("mapId", -1 if source["format"] == "aoe2scenario" else 59)
+    tag = next((k for k, n in TYPE_TAGS.items() if n == kind and k != "custom_map-map"), "custom-map")
+    size = next((k for k, n in SIZES.items() if n == len(rows) == len(rows[0])), None)
+    return tag, size
+
+
+def resource_tag(doc):
+    """The PER contract has no 'standard' tier. It uses low for DE standard/low."""
+    tier = doc["source"].get("startingResources", 0)
+    return {0: "low", 1: "low", 2: "medium", 3: "high"}.get(tier, "low") + "-resources-start"
+
+
+def _mirror(start, width, reverse):
+    x, y = start
+    return (width-x if reverse else x, y)
+
+
+def create(doc, profile, *, seed, duration, reverse=False, civs=()):
+    cfg = deepcopy(doc["scenario"])
+    layout = cfg["map"]
+    width = len(layout["rows"][0])
+    if reverse:
+        for name in ("rows", "heights"):
+            layout[name] = [row[::-1] for row in layout[name]]
+        for group in ("units", "nodes"):
+            for item in cfg[group]:
+                item["pos"] = _mirror(item["pos"], width, True)
+    for slot in cfg["slots"]:
+        k = slot["id"]
+        if civs:
+            slot["civ"] = civs[k-1]
+        x, _ = _mirror(doc["starts"][str(k)], width, reverse)
+        slot["facing"] = 1 if x < width/2 or x == width/2 and not reverse else -1
+    systems = profile.options.get("systems")
+    if systems and "wildlife" in systems:
+        raise ValueError("地图导入不允许叠加野生动物开局")
+    w = scenario.reset(dict(cfg, systems=systems, hz=2, victory="conquest",
+                            limit_s=duration), seed=seed, rules=profile.rules, trace=False)
+    if len(w.units) != len(cfg["units"]) or len(w.nodes) != len(cfg["nodes"]):
+        raise ValueError("创建的对象数与地图不一致")
+    if w.livestock:
+        w.livestock.capture(w)
+    return w
+
+
+def policies(doc, w, opts, profile, reverse):
+    """Never hand an AI the map document, resource layer, or enemy opening positions.
+
+    A PER seat needs an entry for every player. Until scouting, its enemy
+    destination is the public map centre, as is the built-in sweep target.
+    """
+    grid = w.grid
+    # The public map name and bounds do not grant exact knowledge of a coast.
+    book = dict(profile.options, terrain_kind="open")
+    homes = {int(k): _mirror(pos, grid.width, reverse) for k, pos in doc["starts"].items()}
+    centre = (grid.width/2, grid.height/2)
+    teams = dict(enumerate(opts.teams, 1))
+    controllers, public = {}, {}
+    for k, plan in enumerate(opts.strategies, 1):
+        slot = w.players[k].slot
+        known = {i: p if w.allied(i, k) else centre for i, p in homes.items()}
+        knowledge = fog.empty(w)
+        seat = Seat(k, knowledge.rows, known, teams=teams, cap=slot.cap, facing=slot.facing, civ=slot.civ)
+        seat.grid = knowledge
+        public[k] = seat
+        ai = Governor(knowledge.rows, w.rules, prepare(w.rules, book, slot.civ),
+                      plan, homes[k], [centre], slot.cap, slot.facing)
+        ai.grid = knowledge
+        controllers[k] = ai
+    fog.refresh(w, controllers)
+    return controllers, public, book

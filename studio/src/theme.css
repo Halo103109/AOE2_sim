@@ -268,8 +268,9 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
 .seatFields label{font-size:12px;color:var(--muted)}
 .seatFields select,.seatCard input[type=text],.seatCard select{background:#1a2c37;color:#e0e6e6}
 .addSeat{border:1px dashed #4a626e;background:#1c3039;width:100%;padding:10px;color:var(--jade)}
-.previewMap{height:99px;display:grid;place-items:center;overflow:hidden;border-radius:7px;background:#10212c;border:1px solid var(--line)}
-.previewMap canvas{width:100%;height:97px;display:block}
+.previewMap{min-height:99px;display:flex;justify-content:center;align-items:center;overflow:hidden;border-radius:7px;background:#10212c;border:1px solid var(--line)}
+.previewMap canvas{max-width:100%;max-height:153px;width:auto;height:auto;display:block}
+.previewMap.fixedMap canvas{max-height:232px}
 .previewMap small{max-height:90px;overflow:auto;padding:0 10px;font-size:12px}
 .reference{margin:9px 0;border:1px solid var(--line);background:#11212b;border-radius:7px;padding:10px}
 .reference summary{cursor:pointer;color:#ccdae2;font-size:12px}
@@ -361,3 +362,63 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
 .poses canvas{display:block}
 .poses div{display:flex}
 .poses span{flex:none;text-align:center;font-size:11px;color:#c3cdd2}
+.gameOptions .openMaps{margin-left:auto;color:var(--gold);font-weight:500;font-size:13px}
+.mapSelected{padding-bottom:10px}
+.mapSelected strong,.mapSelected small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mapSelected small,.mapId{font-family:ui-monospace,monospace;margin-top:5px;color:var(--muted)}
+.mapReason{margin-top:10px;line-height:1.6}
+.mapToolbar,.mapImport,.mapSelect,.mapSwap,.mapToolbar label,.mapFoot span,.mapLegend span,.mapDeps{display:flex;align-items:center;gap:9px}
+.mapToolbar{flex-wrap:wrap;margin-bottom:12px}
+.mapToolbar label,.mapDeps{position:relative;border-radius:6px;padding:8px 12px;overflow:hidden;color:var(--gold);border:1px solid #725f40;white-space:nowrap;cursor:pointer}
+.mapToolbar label:hover,.mapDeps:hover{background:#644e2738}
+.mapToolbar label:focus-within,.mapDeps:focus-within{outline:2px solid var(--gold)}
+.mapToolbar input,.mapDeps input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.mapToolbar small{margin-left:auto}
+.mapImport,.mapSwap{border:1px solid var(--line);padding:10px 12px;border-radius:8px;background:var(--inset);margin-bottom:12px;flex-wrap:wrap}
+.mapImport{align-items:flex-end}
+.mapImport label:first-child{flex:1;min-width:175px}
+.mapImport input:not([type=file]){display:block;width:120px;height:36px;color:var(--ink);background:var(--inset);border:1px solid #344853;border-radius:6px;padding:0 8px}
+.mapImport select,.mapImport input:not([type=file]){margin-top:5px}
+.mapSelect{margin:9px 0 14px}
+.mapSelect select{flex:1}
+.mapSelect select,.mapSwap select,.mapImport select{appearance:auto;padding-right:6px}
+.mapSwap select{width:auto;max-width:26%}
+.mapSwap small{font-size:12px}
+.seatCard small.mapStock{display:block;font-size:12px;color:var(--brass);margin-top:5px}
+.mapFocus{display:grid;grid-template-columns:minmax(0,1.16fr) minmax(265px,1fr);gap:20px;align-items:start}
+.mapFigure{border:1px solid #3e535c;border-radius:8px;background:#101c24;padding:12px;min-width:0}
+.mapFigure canvas{display:block;max-height:min(41dvh,396px);max-width:100%;width:auto;height:auto;margin:auto;cursor:crosshair}
+.mapReadout{font-size:12px;color:var(--muted);margin-top:9px;text-align:center;line-height:1.5}
+.mapText{min-width:0;padding-right:4px;font-size:13px;color:#ccd4d4}
+.mapText h3{color:var(--ink);font-size:18px;line-height:1.4;overflow-wrap:anywhere;margin:4px 0}
+.mapText p,.mapIssues p{overflow-wrap:anywhere;font-size:12px;line-height:1.6;margin:8px 0;color:#b6c6cd}
+.mapEyebrow{font-weight:600;color:var(--jade);font-size:12px}
+.mapSize{color:var(--gold);font-size:13px;margin-top:6px}
+.mapNumbers,.mapLegend{display:grid;grid-template-columns:1fr 1fr;gap:9px 22px;padding:11px 0;border-top:1px solid var(--line);margin-top:8px;font-size:12px}
+.mapNumbers span{display:flex;justify-content:space-between;color:var(--muted)}
+.mapNumbers b{color:var(--ink)}
+.mapLegend{margin:0;padding-bottom:4px}
+.mapLegend i{display:block;width:9px;height:9px;background:#f28354;border-radius:50%}
+.mapLegend .wood{background:#558653}
+.mapLegend .gold{background:#ffd362}
+.mapLegend .stone{background:#dae0e3}
+.mapLegend .relic{background:#fff6b8;transform:rotate(45deg);border-radius:0}
+.mapIssues{margin-top:14px;background:#101c24;border:1px solid var(--line);border-radius:7px;overflow:auto;max-height:190px;padding:10px 13px}
+.mapIssues summary,.mapText summary{cursor:pointer;color:var(--gold);font-size:13px}
+.mapIssues p[data-level=block]{color:#ff9c8f}
+.mapIssues p[data-level=review]{color:#e9cb96}
+.mapIssues small{margin-left:8px;font-size:11px}
+.mapIssues p:last-child{margin-bottom:0}
+.mapFoot{gap:8px;position:sticky;bottom:-20px;background:#162631;padding-bottom:12px;z-index:1}
+.mapMissing{padding:18px;background:var(--inset);border-radius:8px;line-height:1.8;overflow-wrap:anywhere}
+.mapMissing p,.mapText p.mapCaution{color:#efba77}
+.mapMissing p{font-size:13px}
+.emptyShelf{text-align:center;padding:56px 12px;color:var(--muted)}
+.emptyShelf svg.lucide{height:38px;width:38px;color:var(--brass);margin:0 auto 16px}
+.emptyShelf h3{color:var(--ink);margin-bottom:12px}
+.emptyShelf p{font-size:13px;line-height:1.9}
+@media(max-width:800px){
+  .mapFocus{grid-template-columns:1fr}
+  .mapToolbar small{margin:0}
+  .mapFoot{flex-wrap:wrap}
+}

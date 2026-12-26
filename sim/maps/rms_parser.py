@@ -1,0 +1,370 @@
+"""Bounded RMS reader. Only in-memory, explicitly supplied dependencies exist here."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import PurePosixPath
+import random
+import re
+
+from ..per.host_map import SIZES
+
+MAX_BYTES = 2 * 1024**2
+MAX_TOKENS = 120_000
+MAX_BLOCKS = 3000
+MAX_DEPTH = 32
+SIZES_DE = {n: k.replace("-", "_") for k, n in SIZES.items() if n <= 480}
+# Small, documented names only. Numeric IDs and explicit #const aliases work too.
+NAMES = {
+    "grass": 0, "water": 1, "beach": 2, "shallows": 4, "forest": 10,
+    "dirt": 6, "dirt2": 11, "dirt3": 3, "grass2": 12, "grass3": 9,
+    "desert": 14, "deep_water": 22, "medium_water": 23, "snow": 32,
+    "ice": 35, "pine_forest": 19, "palm_desert": 13, "jungle": 17,
+    "town_center": 109, "villager": 83, "scout": 448, "scout_cavalry": 448,
+    "house": 70, "barracks": 12, "archer": 4, "militia": 74, "dock": 45,
+    "gold": 66, "stone": 102, "forage": 59, "forage_bush": 59, "berry_bush": 59, "relic": 285,
+    "outpost": 598, "snow_forest": 21, "leaves": 71,
+    "sheep": 594, "deer": 65, "boar": 48, "wild_boar": 48, "wolf": 126,
+    "oak_tree": 349, "tree": 349, "turkey": 833, "cow": 705,
+    "fish": 53, "shore_fish": 69, "deep_fish": 457, "transport_ship": 545,
+}
+# Each attribute has a fixed arity. Unknown instructions never become input to a shell.
+SECTIONS = {"player_setup", "land_generation", "elevation_generation", "terrain_generation",
+            "connection_generation", "objects_generation"}
+BLOCKS = {
+    "create_player_lands": ("land_generation", 0), "create_land": ("land_generation", 0),
+    "create_elevation": ("elevation_generation", 1), "create_terrain": ("terrain_generation", 1),
+    "create_connect_all_players_land": ("connection_generation", 0),
+    "create_connect_teams_lands": ("connection_generation", 0),
+    "create_object": ("objects_generation", 1),
+}
+LAND = {"terrain_type", "land_percent", "number_of_tiles", "base_size", "land_position",
+        "clumping_factor", "left_border", "right_border", "top_border", "bottom_border",
+        "assign_to_player", "land_id", "other_zone_avoidance_distance", "zone",
+        "border_fuzziness", "set_circular_base", "set_zone_by_team"}
+TERRAIN = {"base_terrain", "land_percent", "number_of_tiles", "number_of_clumps", "clumping_factor",
+           "set_scale_by_size", "set_scale_by_groups", "set_avoid_player_start_areas",
+           "spacing_to_other_terrain", "spacing_to_other_terrain_types", "terrain_mask", "height_limits"}
+ATTRS = {
+    "land_generation": LAND,
+    "terrain_generation": TERRAIN,
+    "elevation_generation": (TERRAIN - {"spacing_to_other_terrain", "height_limits",
+                                        "spacing_to_other_terrain_types", "terrain_mask"}) | {"spacing"},
+    "connection_generation": {"replace_terrain", "terrain_cost", "terrain_size", "default_terrain_cost",
+                              "default_terrain_size"},
+    "objects_generation": {
+        "number_of_objects", "number_of_groups", "group_placement_radius", "set_loose_grouping",
+        "set_tight_grouping", "set_place_for_every_player", "min_distance_to_players",
+        "max_distance_to_players", "min_distance_group_placement", "min_distance_to_map_edge",
+        "terrain_to_place_on", "set_gaia_object_only", "place_on_specific_land_id",
+        "set_scaling_to_map_size", "set_scaling_to_player_number",
+    },
+}
+FLAGS = {k for group in ATTRS.values() for k in group if k.startswith("set_")}
+ARITY = {**dict.fromkeys(FLAGS, 0), "land_position": 2, "height_limits": 2,
+         "replace_terrain": 2, "terrain_cost": 2, "terrain_size": 3, "default_terrain_size": 2}
+RND = re.compile(r"rnd\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)", re.I)
+TOKEN = re.compile(r'/\*|\*/|//|[{}]|"[^"\r\n]*"|<[^<>\r\n]+>|(?:rnd)?\([^()\r\n]*\)|[^\s{}()"/<>]+|\S', re.I)
+
+
+@dataclass(frozen=True)
+class Token:
+    file: str
+    line: int
+    value: str
+
+    @property
+    def where(self):
+        return f"{self.file} · L{self.line}"
+
+
+@dataclass
+class Block:
+    name: str
+    number: int | None
+    where: str
+    attributes: dict = field(default_factory=dict)
+    repeat: list = field(default_factory=list)
+
+
+@dataclass
+class Program:
+    blocks: list = field(default_factory=list)
+    base: int = 0
+    placement: str = "random_placement"
+    dependencies: dict = field(default_factory=dict)
+    branches: list = field(default_factory=list)
+    sections: list = field(default_factory=list)
+    statements: int = 0
+    inactive: int = 0
+
+
+def logical(name):
+    if (not isinstance(name, str) or not name or len(name) > 210 or name.startswith(("/", "\\"))
+            or any(c in name for c in ':"<>|*?') or any(ord(c) < 32 for c in name)):
+        raise ValueError("无效的 RMS 逻辑文件名")
+    parts = name.replace("\\", "/").split("/")
+    if any(not k or k in (".", "..") or k != k.strip() for k in parts):
+        raise ValueError("RMS 依赖不得跨目录、使用绝对路径或空路径")
+    return "/".join(parts).casefold()
+
+
+def tokenize(name, data):
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(f"{name} 需要 UTF-8 编码，不自动猜测文本编码") from None
+    if "\x00" in text:
+        raise ValueError("RMS 含二进制内容")
+    comment = 0
+    for number, line in enumerate(text.splitlines(), 1):
+        if len(line) > 16_384:
+            raise ValueError(f"{name} 第 {number} 行过长")
+        for m in TOKEN.finditer(line):
+            value = m[0]
+            if value == "/*":
+                comment += 1
+            elif value == "*/":
+                if not comment:
+                    raise ValueError(f"{name} 第 {number} 行的注释未配对")
+                comment -= 1
+            elif not comment:
+                if value == "//":
+                    break
+                if len(value) > 256:
+                    raise ValueError(f"{name} 第 {number} 行的标记过长")
+                yield Token(name, number, value.lower())
+    if comment:
+        raise ValueError(f"{name} 缺少注释结束符")
+
+
+class Reader:
+    def __init__(self, name, data, dependencies, seed, players, size, issues):
+        if len(dependencies) > 64 or len(data) + sum(map(len, dependencies.values())) > MAX_BYTES:
+            raise ValueError("RMS 主文件及依赖合计最多 2 MiB、64 个依赖")
+        self.name = logical(name)
+        self.sources = {self.name: data}
+        for label, content in dependencies.items():
+            label = logical(label)
+            if label in self.sources:
+                raise ValueError("重复的 RMS 依赖名称")
+            self.sources[label] = content
+        self.issues = issues
+        self.program = Program()
+        self.rng = random.Random(seed)
+        self.constants = dict(NAMES)
+        self.symbols = {f"{players}_player_game", SIZES_DE.get(size), "de_available"}
+        self.active, self.stack = True, []
+        self.remaining = MAX_TOKENS
+        # Comments and whitespace can be large while costing no tokens. Bound
+        # re-expansion even if a dependency contains no statements at all.
+        self.bytes_left = 4*MAX_BYTES
+        self.expansions_left = 512
+        self.files = []
+        self.stream = deque()
+
+    def block(self, token, message, code=None):
+        self.issues.add("block", code or "rms_" + token.value[:50], message, token.where)
+
+    def tokens(self, name):
+        self.bytes_left -= len(self.sources[name])
+        self.expansions_left -= 1
+        if self.bytes_left < 0 or self.expansions_left < 0:
+            raise ValueError("RMS 依赖展开次数或总字节数超过上限")
+        result = deque()
+        for token in tokenize(name, self.sources[name]):
+            self.remaining -= 1
+            if self.remaining < 0:
+                raise ValueError("RMS 展开长度超过上限")
+            result.append(token)
+        return result
+
+    def take(self, token):
+        if not self.stream:
+            raise ValueError(f"{token.where} · {token.value} 缺少参数")
+        return self.stream.popleft()
+
+    def number(self, token):
+        value = token.value
+        if value in self.constants:
+            return self.constants[value]
+        if match := RND.fullmatch(value):
+            a, b = map(int, match.groups())
+            if -(2**31) <= a <= b <= 2**31-1:
+                return self.rng.randint(a, b)
+        elif re.fullmatch(r"[+-]?\d+", value):
+            n = int(value)
+            if -(2**31) <= n < 2**31:
+                return n
+        self.block(token, f"未解析的数值、常量或表达式 {value}", "rms_value")
+        return 0  # Syntax recovery only. An invalid program cannot be generated.
+
+    def condition(self, token):
+        op, args = token.value, self.program
+        if op in ("if", "start_random"):
+            if len(self.stack) >= MAX_DEPTH:
+                raise ValueError(f"{token.where} · 条件嵌套超过上限")
+            state = dict(kind=op, parent=self.active, matched=False, final=False, total=0)
+            self.stack.append(state)
+            if op == "if":
+                test = self.take(token).value in self.symbols
+                self.active = self.active and test
+                state["matched"] = test
+            else:
+                state["roll"] = self.rng.randrange(100) if self.active else None
+                self.active = False
+            return
+        conditional = op in ("elseif", "else", "endif")
+        if not self.stack or self.stack[-1]["kind"] != ("if" if conditional else "start_random"):
+            raise ValueError(f"{token.where} · {op} 没有对应的开始标记")
+        state = self.stack[-1]
+        if op in ("endif", "end_random"):
+            self.active = self.stack.pop()["parent"]
+            return
+        if op == "percent_chance":
+            weight = self.take(token)
+            if not state["parent"]:
+                return
+            chance = self.number(weight)
+            total = state["total"]
+            if not 0 <= chance <= 100-total:
+                self.block(token, "随机分支的概率为负或合计超过 100")
+            self.active = total <= state["roll"] < total+chance
+            state["total"] += chance
+            if self.active:
+                args.branches.append(dict(at=token.where, roll=state["roll"], chance=chance))
+            return
+        if state["final"]:
+            raise ValueError(f"{token.where} · else 之后仍有分支")
+        test = op == "else" or self.take(token).value in self.symbols
+        self.active = state["parent"] and not state["matched"] and test
+        state["matched"] |= test
+        state["final"] = op == "else"
+
+    def include(self, token):
+        name = self.take(token)
+        resource_id = None
+        if token.value == "#include_drs" and self.stream and re.fullmatch(r"\d+", self.stream[0].value):
+            resource_id = int(self.take(token).value)
+        if not self.active:
+            return []
+        raw = name.value.strip('"')
+        child = logical(raw)
+        parent = PurePosixPath(name.file).parent
+        path = logical(str(parent / child))
+        if path in self.files or len(self.files) >= 12:
+            raise ValueError(f"{token.where} · 循环或过深的依赖 {path}")
+        if path not in self.sources:
+            self.block(token, f"未提供依赖 {path}"+(f" · DRS {resource_id}" if resource_id is not None else ""),
+                       "missing_include")
+            return []
+        self.program.dependencies[path] = sha256(self.sources[path]).hexdigest()
+        if resource_id is not None:
+            self.issues.add("review", "drs", f"DRS {resource_id} 来自显式提供的 {path}，未打开游戏包", token.where)
+        return self.expand(path)
+
+    def expand(self, name):
+        parent, nesting = self.stream, len(self.stack)
+        self.files.append(name)
+        self.stream = self.tokens(name)
+        out = []
+        while self.stream:
+            token = self.stream.popleft()
+            op = token.value
+            if op in ("if", "elseif", "else", "endif", "start_random", "percent_chance", "end_random"):
+                if op not in ("if", "start_random") and len(self.stack) <= nesting:
+                    raise ValueError(f"{token.where} · 不允许跨文件结束条件")
+                self.condition(token)
+            elif op in ("#include", "#include_drs"):
+                out.extend(self.include(token))
+            elif op in ("#const", "#define", "#undefine"):
+                key = self.take(token).value
+                value = self.take(token) if op == "#const" else None
+                if self.active:
+                    if not re.fullmatch(r"[\w-]+", key):
+                        self.block(token, f"无效的标识符 {key}")
+                    elif value is not None:
+                        self.constants[key] = self.number(value)
+                    elif op == "#define":
+                        self.symbols.add(key)
+                    else:
+                        self.symbols.discard(key)
+            elif self.active:
+                v = str(self.constants[op]) if op in self.constants else op
+                out.append(Token(name, token.line, v))
+            else:
+                self.program.inactive += 1
+        if len(self.stack) != nesting:
+            raise ValueError(f"{name} · 条件或随机分支未结束")
+        self.files.pop()
+        self.stream = parent
+        return out
+
+    def unknown(self, token):
+        self.block(token, f"不支持的 RMS 指令或参数 {token.value}", "unsupported")
+        # Report the instruction once, not one diagnostic per numeric operand.
+        while self.stream and re.fullmatch(r"[-+]?\d+", self.stream[0].value):
+            self.stream.popleft()
+
+    def attributes(self, block, section):
+        while self.stream:
+            token = self.stream.popleft()
+            op = token.value
+            if op == "}":
+                return
+            if op == "{" or op.startswith("<"):
+                raise ValueError(f"{token.where} · 代码块未正确结束")
+            if op not in ATTRS[section]:
+                self.unknown(token)
+                continue
+            if op == "spacing_to_other_terrain_types":
+                op = "spacing_to_other_terrain"
+            if op in ("set_scale_by_size", "set_scale_by_groups"):
+                for name in ("set_scale_by_size", "set_scale_by_groups"):
+                    block.attributes.pop(name, None)
+            self.program.statements += 1
+            values = tuple(self.number(self.take(token)) for _ in range(ARITY.get(op, 1)))
+            if op in ("replace_terrain", "terrain_cost", "terrain_size"):
+                block.repeat.append((op, values))
+                continue
+            if op in block.attributes:
+                self.block(token, f"同一代码块重复指定 {op}")
+            block.attributes[op] = values if len(values) > 1 else values[0] if values else True
+        raise ValueError(f"{block.where} · 缺少代码块结束符")
+
+    def parse(self):
+        self.stream = deque(self.expand(self.name))
+        section = None
+        while self.stream:
+            token = self.stream.popleft()
+            op = token.value
+            self.program.statements += 1
+            if op.startswith("<") and op.endswith(">"):
+                section = op[1:-1]
+                if section not in SECTIONS:
+                    self.unknown(token)
+                self.program.sections.append(section)
+            elif op in BLOCKS:
+                expected, n = BLOCKS[op]
+                if section != expected:
+                    self.block(token, f"{op} 必须位于 {expected} 段")
+                number = self.number(self.take(token)) if n else None
+                block = Block(op, number, token.where)
+                if self.stream and self.stream[0].value == "{":
+                    self.stream.popleft()
+                    self.attributes(block, expected)
+                if len(self.program.blocks) >= MAX_BLOCKS:
+                    raise ValueError("RMS 代码块数量超过上限")
+                self.program.blocks.append(block)
+            elif section == "player_setup" and op in ("random_placement", "direct_placement"):
+                self.program.placement = op
+            elif section == "land_generation" and op == "base_terrain":
+                self.program.base = self.number(self.take(token))
+            else:
+                self.unknown(token)
+        if not self.program.blocks:
+            self.issues.add("block", "no_blocks", "没有可生成地图的代码块")
+        if self.program.inactive:
+            self.issues.add("info", "inactive", f"当前条件和种子跳过 {self.program.inactive} 个词元，未展开未选分支")
+        return self.program

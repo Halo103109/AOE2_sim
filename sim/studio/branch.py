@@ -35,16 +35,17 @@ _COUNTERS = ("decisions", "orders", "failed", "approximations", "latest", "hits"
 _PARTS = ("world", "controllers", "flight", *_COUNTERS)
 
 
-def _studio():
+def _studio(package=__package__):
     """Studio drives the match, so its own sources are part of the state version."""
     result = sha256()
-    for item in sorted(files(__package__).iterdir(), key=lambda p: p.name):
+    for item in sorted(files(package).iterdir(), key=lambda p: p.name):
         if item.name.endswith(".py"):
             result.update(item.name.encode() + b"\n" + item.read_bytes().replace(b"\r\n", b"\n"))
     return result.hexdigest()
 
 
 STUDIO = _studio()
+MAPS = _studio("sim.maps")
 
 
 def version():
@@ -58,7 +59,11 @@ def _scripts(battle):
 
 def bindings(battle):
     """Content of everything a point refers to by name, plus the untouched opening."""
-    return dict(initial=battle._initial, rules=battle.world.rules.fingerprint,
+    fixed = {}
+    if "mapKey" in battle.s.source:
+        require(_studio("sim.maps") == MAPS, "地图模块在运行期间已更新，请重新启动 Studio")
+        fixed = dict(mapKey=battle.s.source["mapKey"], mapsVersion=MAPS)
+    return dict(initial=battle._initial, rules=battle.world.rules.fingerprint, **fixed,
                 periods={str(k): v for k, v in battle.s.periods.items()},
                 scripts={str(k): codec.digest(_tree(named_content(ai)))
                          for k, ai in _scripts(battle).items()})

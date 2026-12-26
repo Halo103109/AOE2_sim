@@ -285,8 +285,67 @@ def import_routes(app, room, library, refresh):
         app.router.add_post("/api/ai/" + name, guarded(action))
 
 
+def map_routes(app, room, lock):
+    """Accept user-selected files, never a path on the machine running Studio."""
+    from ..maps.binary import MAX_BINARY
+
+    def guard(action):
+        async def handle(req):
+            try:
+                async with lock:
+                    if room.battle:
+                        raise ValueError("正在演练，请先返回配置")
+                    result = await action(req)
+                    if room.battle:
+                        raise ValueError("已开始演练，请返回配置查看地图")
+                    return response(result)
+            except (KeyError, ValueError, TypeError, ArithmeticError, OSError, RecursionError) as exc:
+                return web.json_response(dict(message=str(exc)[:600] or "无法读取地图"),
+                                         status=400, headers=HEADERS)
+        return handle
+
+    async def listing(req):
+        return await asyncio.to_thread(room.maps.listing)
+
+    async def detail(req):
+        return await asyncio.to_thread(room.maps.describe, req.match_info["identity"], detail=True)
+
+    async def selected(req):
+        from ..maps.library import filename
+        name = filename(req.query.get("name"))
+        rms = name.lower().endswith(".rms")
+        allowed = {"name", "players", "size", "seed", "bundle", "teams"} if rms else {"name"}
+        if set(req.query) - allowed:
+            raise ValueError("不支持的地图参数")
+        limit = 3 * 1024**2 if rms else MAX_BINARY
+        data = bytearray()
+        async for part in req.content.iter_chunked(65536):
+            data.extend(part)
+            if len(data) > limit:
+                raise ValueError("地图文件超出上限")
+        opts = {}
+        if rms:
+            opts = {k: int(req.query[k]) for k in ("players", "size", "seed") if k in req.query}
+            if "teams" in req.query:
+                opts["teams"] = req.query["teams"]
+            if req.query.get("bundle") == "1":
+                import base64
+                parts = json.loads(data)
+                if not isinstance(parts, dict) or not 1 <= len(parts) <= 65 or name not in parts:
+                    raise ValueError("RMS 依赖列表无效")
+                data = base64.b64decode(parts.pop(name), validate=True)
+                opts["dependencies"] = {k: base64.b64decode(v, validate=True) for k, v in parts.items()}
+        return await asyncio.to_thread(room.maps.add, name, bytes(data), **opts)
+
+    app.router.add_get("/api/maps", guard(listing))
+    app.router.add_get("/api/maps/{identity}", guard(detail))
+    app.router.add_post("/api/maps/import", guard(selected))
+
+
 def application(profiles, data_dir=None, scripts=None, library=None):
-    room = Room(profiles, Store(data_dir), library.scripts() if library else scripts)
+    from ..maps.library import Library as MapLibrary
+    room = Room(profiles, Store(data_dir), library.scripts() if library else scripts,
+                MapLibrary(profiles["match"], data_dir))
     info = {mode: metadata_for(mode, profiles[mode], room.scripts) for mode in ("match", "arena")}
 
     def refresh():
@@ -306,8 +365,9 @@ def application(profiles, data_dir=None, scripts=None, library=None):
             async with preview_lock:
                 if room.battle:
                     raise ValueError("正在演练，请先返回配置")
+                options = {"maps": room.maps} if "mapKey" in config else {}
                 data = await asyncio.to_thread(build, config, profiles["match"],
-                                               scripts=room.scripts, preview=True)
+                                               scripts=room.scripts, preview=True, **options)
             return response(data)
         except (KeyError, ValueError, TypeError, ArithmeticError, OSError, RecursionError) as exc:
             return web.json_response({"message": str(exc)[:300]}, status=400, headers=HEADERS)
@@ -346,4 +406,5 @@ def application(profiles, data_dir=None, scripts=None, library=None):
     app.router.add_get("/api/points/{name}", points)
     app.router.add_get("/control", control)
     import_routes(app, room, library, refresh)
+    map_routes(app, room, preview_lock)
     return app

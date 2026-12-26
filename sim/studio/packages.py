@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from ..per.host_catalog import Catalog
-from ..per.host_controller import SHARES, for_match
+from ..per.host_controller import HostController, SHARES, for_match
 from ..per.host_map import SIZES, TYPE_TAGS
 from ..per.host_scenario import civ_name, load_for_match
 from ..per.sources import Archive, Directory
@@ -71,29 +71,47 @@ class LocalAI:
         if self.playable and civ not in self.playable:
             raise ValueError(f"脚本「{self.label}」需要明确文明，请选择已核验特色单位和科技编号的文明")
 
-    def load(self, cfg, owner, difficulty):
+    def load(self, cfg, owner, difficulty, *, map_tags=None, resource_tag=None):
         """Expand for one seat. No world and no controller."""
         civ = cfg.civs[owner-1] if cfg.civs else ""
         self.check_civ(civ)
         defines = [*self.defines, DIFFICULTY_SYMBOLS[difficulty]]
-        # These are declared compatibility presets. The actual map is always sim.match's.
-        if not TYPE_TAGS.keys() & set(defines):
+        if map_tags is not None:
+            # Check fixed manifest constraints before expanding a program.
+            for table, tag in zip((TYPE_TAGS, SIZES), map_tags):
+                for name in set(d.lower() for d in defines) & table.keys():
+                    if table[name] != table.get(tag):
+                        raise ValueError(f"脚本预设 {name} 与导入地图不符")
+                if tag:
+                    defines.append(tag)
+        elif not TYPE_TAGS.keys() & set(defines):
             defines.append({"open": "arabia-map", "coast": "coastal-map", "islands": "islands-map"}[cfg.terrain])
-        if not SIZES.keys() & set(defines):
+        if map_tags is None and not SIZES.keys() & set(defines):
             n = len(cfg.teams)
             defines.append("tiny-map" if n <= 2 else "small-map" if n <= 4 else
                            "medium-map" if n <= 6 else "normal-map" if n <= 8 else "large-map")
-        if not any(d.endswith("-resources-start") for d in defines):
-            defines.append("low-resources-start")
+        resources = [d.lower() for d in defines if d.lower().endswith("-resources-start")]
+        if resource_tag and any(d != resource_tag for d in resources):
+            raise ValueError(f"脚本预设资源等级与导入地图 {resource_tag} 不符")
+        if not resources:
+            defines.append(resource_tag or "low-resources-start")
         return load_for_match(self.source, self.entry, cfg, owner, defines=defines,
                               per_root=self.per_root, xs_root=self.xs_root, civ=civ)
 
-    def bind(self, cfg, owner, difficulty, rules, **settings):
-        script = self.load(cfg, owner, difficulty)
+    def bind(self, cfg, owner, difficulty, rules, *, public=None, map_tags=None, resource_tag=None, **settings):
+        script = self.load(cfg, owner, difficulty, map_tags=map_tags, resource_tag=resource_tag)
         civ = cfg.civs[owner-1] if cfg.civs else ""
-        ai = for_match(script, cfg, owner, catalog=self.catalog or Catalog(rules=rules),
-                       allow_approximate=self.approximate, auto_gather=self.labor,
-                       civ=civ, **settings)
+        options = dict(catalog=self.catalog or Catalog(rules=rules),
+                       allow_approximate=self.approximate, auto_gather=self.labor)
+        if public is None:
+            ai = for_match(script, cfg, owner, civ=civ, **settings, **options)
+        else:
+            if public.owner != owner or public.civ != civ:
+                raise ValueError("脚本与固定地图席位不一致")
+            ai = HostController(script, public, rules=rules, book=settings["book"],
+                                seed=settings["seed"], **options)
+            # Seat and its helper share only this controller's explored grid.
+            ai.support.grid = public.grid
         identity = dict(label=self.label, civ=civ, digest=script.digest, defines=sorted(script.defines),
                         rules=len(script.rules), approximate=self.approximate, gather=self.gather,
                         labor=self.labor)

@@ -1,0 +1,214 @@
+// Opt-in browser test against a disposable Studio with a local, legal DE recording.
+// The default expectations use aoc-mgz's de-62.0 opening and a registered Immortal.
+import assert from 'node:assert/strict'
+import {existsSync,mkdirSync} from 'node:fs'
+import {basename,join} from 'node:path'
+import {chromium} from 'playwright-core'
+
+const url=process.env.STUDIO_TEST_URL, sample=process.env.AOE2_MAP_SAMPLE
+const dir=process.env.AOE2_MAP_SHOTS, ai=process.env.AOE2_MAP_AI||'immortal'
+if(!/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(url||'')||!sample)throw Error('Set STUDIO_TEST_URL and AOE2_MAP_SAMPLE')
+const executablePath=process.env.STUDIO_BROWSER||[
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  '/usr/bin/chromium','/usr/bin/google-chrome'
+].find(existsSync)
+const browser=await chromium.launch({headless:true,executablePath})
+const p=await browser.newPage({viewport:{width:1480,height:970},locale:'zh-CN'})
+p.setDefaultTimeout(22000)
+const errors=[]
+let msg,meta
+p.on('pageerror',e=>errors.push(e.message))
+p.on('websocket',socket=>socket.on('framereceived',({payload})=>{
+  const data=JSON.parse(payload)
+  if(data.type==='error')errors.push(data.message)
+  msg=data
+  if(data.meta)meta=data.meta
+}))
+const label=name=>p.getByLabel(name,{exact:true})
+const button=name=>p.getByRole('button',{name,exact:true}).first()
+const hit=name=>button(name).click()
+async function wait(test){
+  const start=Date.now()
+  while(!test()){
+    if(errors.length||Date.now()-start>42000)throw Error('Check failed '+test.toString()+' '+errors.join(', '))
+    await p.waitForTimeout(75)
+  }
+}
+async function shot(name){
+  if(!dir)return
+  mkdirSync(dir,{recursive:true})
+  await p.screenshot({path:join(dir,'map-'+name+'.png')})
+}
+async function importFile(file,{generated=true,seed=null,dependency=null}={}){
+  await label('选择地图文件').setInputFiles(file)
+  if(seed!==null)await label('地图种子').fill(String(seed))
+  if(dependency){
+    await label('生成人数').selectOption('4')
+    await label('生成队伍').fill('2,2,4,4')
+    await label('脚本依赖').setInputFiles(dependency)
+  }
+  const imported=p.waitForResponse(r=>r.url().includes('/api/maps/import?'))
+  await hit('导入并预览')
+  const res=await imported
+  assert.ok(res.ok(),'Import failed with '+res.status())
+  await p.getByRole('heading',{name:basename(file),exact:true}).waitFor()
+  if(generated)await label('本机地图预览').waitFor()
+  else await p.getByText(/未生成地图。/).waitFor()
+  const key=await label('本机地图').inputValue()
+  return await (await p.request.get(url+'api/maps/'+key)).json()
+}
+try{
+  assert.deepEqual(await (await p.request.get(url+'api/replays')).json(),[],'Use an empty test directory')
+  await p.goto(url)
+  await p.getByText('本机已连接',{exact:true}).waitFor()
+  await hit('常规对局')
+  await hit('本机地图库')
+  await p.keyboard.press('Space')
+  assert.equal(await p.getByRole('dialog').count(),1)
+  const rms=process.env.AOE2_MAP_RMS
+  if(rms){
+    const doc=await importFile(rms,{seed:-2083294466})
+    assert.equal(doc.source.seed,-2083294466)
+    assert.equal(doc.source.generated,true)
+    assert.ok(doc.issues.some(i=>i.code==='no_workers'))
+    assert.equal(await button('使用这张地图').isDisabled(),true)
+    await shot('rms')
+  }
+  const unsupported=process.env.AOE2_MAP_UNSUPPORTED
+  if(unsupported){
+    const doc=await importFile(unsupported,{generated:false})
+    assert.ok(doc.blocked)
+    assert.equal(doc.preview,null)
+    assert.equal(await label('本机地图预览').count(),0)
+    assert.ok(await button('使用这张地图').isDisabled())
+    await shot('unsupported')
+  }
+  const blocked=process.env.AOE2_MAP_BLOCKED
+  if(blocked){
+    const doc=await importFile(blocked)
+    assert.ok(doc.blocked)
+    assert.ok(await button('使用这张地图').isDisabled())
+    await shot('blocked')
+  }
+  if(process.env.AOE2_MAP_SOURCES){
+    await label('扫描地图目录').setInputFiles(process.env.AOE2_MAP_SOURCES)
+    await label('候选地图').waitFor()
+    const count=await label('候选地图').locator('option').count()
+    assert.ok(count>=2)
+    await hit('取消')
+  }
+  const doc=await importFile(sample)
+  assert.equal(doc.blocked,false)
+  assert.equal(doc.trainingEligible,false)
+  const resize=await label('本机地图预览').boundingBox()
+  assert.ok(Math.abs(resize.width/resize.height-doc.width/doc.height)<.005)
+  assert.ok(await button('使用这张地图').isDisabled())
+  await p.locator('.mapIssues summary').click()
+  await p.locator('.mapFoot input').check()
+  await shot('library')
+  await hit('使用这张地图')
+  await label('控制器 1').selectOption(ai)
+  await label('出生位置预览').waitFor()
+  assert.equal(await label('文明 1').isDisabled(),true)
+  assert.equal(await label('文明 1').inputValue(),doc.slots[0].civ)
+  assert.equal(await label('队伍 1').isDisabled(),true)
+  assert.equal(await label('地图类型').count(),0)
+  await shot('lobby')
+  await hit('开始对局')
+  await wait(()=>msg?.status?.running&&msg.status.tick>=2)
+  const start=meta.initial
+  assert.equal(meta.config.mapKey,doc.id)
+  assert.equal(meta.trainingEligible,false)
+  assert.equal(meta.rows.length,doc.height)
+  assert.equal(meta.heights.length,doc.height)
+  assert.ok(meta.scripts['1'])
+  await hit('8×')
+  await wait(()=>msg.status.tick>=36)
+  await p.locator('.play').click()
+  await wait(()=>!msg.status.running)
+  await shot('match')
+  const all=msg.frame.nodes.length
+  const totalTrees=msg.frame.forest.length
+  await label('观察视角').selectOption('1')
+  await wait(()=>msg.seat===1)
+  assert.ok(msg.frame.nodes.length<all)
+  assert.ok(totalTrees>0&&msg.frame.forest.length<totalTrees)
+  const seenTrees=msg.frame.forest.length
+  assert.equal(msg.frame.explored.length,doc.height)
+  assert.ok(msg.frame.explored.every(row=>row.length===doc.width))
+  const discovered=msg.frame.explored.join('').split('1').length-1
+  assert.ok(discovered>0&&discovered<doc.width*doc.height)
+  assert.ok(!msg.frame.units.some(u=>u.owner==='2'))
+  const seen=msg.frame.nodes.length
+  const hidden=await p.request.get(url+'api/maps/'+doc.id)
+  assert.equal(hidden.status(),400)
+  await shot('fog')
+  await label('观察视角').selectOption('all')
+  await wait(()=>msg.seat===null)
+  await hit('暂停并保存')
+  await wait(()=>!!msg.saved)
+  const name=msg.saved,tick=msg.status.tick
+  await hit('返回配置')
+  await wait(()=>msg.type==='ready')
+  await hit('回放库')
+  await p.locator('.replayList button').first().click()
+  await button('载入配置').waitFor()
+  await label('时间轴').press('End')
+  await hit('从此处分支')
+  await p.getByRole('dialog').waitFor()
+  await shot('replay')
+  await p.locator('.examples .example').filter({hasText:'当前画面'}).click()
+  await wait(()=>meta?.run?.parent?.replay===name&&msg.status.tick===tick)
+  assert.equal(meta.config.mapKey,doc.id)
+  await p.locator('.play').click()
+  await wait(()=>msg.status.tick>=tick+4)
+  await hit('返回配置')
+  await wait(()=>msg.type==='ready')
+  await hit('交换 AI')
+  assert.equal(await label('控制器 2').inputValue(),ai)
+  assert.equal(await label('控制器 1').inputValue(),'builtin')
+  assert.equal(await label('文明 1').inputValue(),doc.slots[0].civ)
+  assert.equal(await label('文明 2').inputValue(),doc.slots[1].civ)
+  await label('出生位置预览').waitFor()
+  await shot('swap')
+  await hit('开始对局')
+  await wait(()=>msg?.status?.running&&msg.status.tick>=4)
+  assert.equal(meta.initial,start)
+  assert.equal(meta.config.mapKey,doc.id)
+  assert.ok(meta.scripts['2'])
+  await hit('返回配置')
+  await wait(()=>msg.type==='ready')
+  const template=process.env.AOE2_MAP_TEMPLATE
+  if(template){
+    await hit('本机地图库')
+    const record=await importFile(join(template,'groves.rms'),{seed:771,dependency:join(template,'grove.inc')})
+    assert.equal(record.blocked,false)
+    assert.deepEqual(record.slots.map(p=>p.team),[2,2,4,4])
+    await p.locator('.mapFoot input').check()
+    await hit('使用这张地图')
+    assert.ok(await button('开始对局').isDisabled())
+    assert.ok(await button('开始演练').isDisabled())
+    await p.keyboard.press('Space')
+    assert.ok(await button('开始对局').isVisible())
+    for(let i=1;i<=4;i++){
+      await label('控制器 '+i).selectOption('builtin')
+      await label('文明 '+i).selectOption(i%2?'celts':'ethiopians')
+    }
+    await label('出生位置预览').waitFor()
+    await shot('teams')
+    await hit('开始对局')
+    await wait(()=>meta?.config?.mapKey===record.id&&msg?.status?.tick>=2)
+    assert.deepEqual(meta.config.seats.map(s=>s.team),[2,2,4,4])
+    await hit('返回配置')
+    await wait(()=>msg.type==='ready')
+  }
+  assert.deepEqual(errors,[])
+  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,name,tick,swapped:true,branch:true,errors}))
+}catch(e){
+  await shot('failure')
+  console.error('errors',errors,'page',(await p.locator('body').innerText()).slice(-850))
+  throw e
+}finally{
+  await browser.close()
+}

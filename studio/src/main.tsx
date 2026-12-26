@@ -12,7 +12,8 @@ import {BranchDialog,Diagnostics,Lineage} from './History'
 import {Setup, Catalog, Frame, Piece, Soldier, Mode, Point, preset, uid, valid, snap, paint, teamMap, parseSetup, rates, fmtSpeed, time, Replay, Meta} from './model'
 import {Palette, draftFrame} from './Palette'
 import {Gallery} from './Gallery'
-import {Lobby,Modal,ArmySettings,FieldSettings,Pick} from './forms'
+import {Lobby,Modal,ArmySettings,FieldSettings,Pick,useMapGate} from './forms'
+import {requestConfig} from './mapModel'
 import {Rail,SeatStats} from './Rail'
 import Trends from './Trends'
 import {Scripts} from './Scripts'
@@ -56,6 +57,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   const isDraft=editing&&!standard
   // Rules and modules of the match on screen, or of the mode that is being set up.
   const catalog=profiles[cfg.mode]
+  const gate=useMapGate(cfg,catalog,editing)
   const types=standard?matchTypes:arenaTypes
   const ghost=useMemo(()=>draftFrame(arena,arenaTypes),[arena,arenaTypes])
   const frames=record?.frames||history.current
@@ -103,6 +105,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   }
   async function begin(config:Setup=cfg){
     if(busy||!ready)return
+    if(editing&&config.mapKey&&gate.why)return toast(gate.why)
     if(config.mode==='arena'){
       const invalid=valid(config.units,[],config.rows,types)
       if(invalid)return toast(invalid)
@@ -112,7 +115,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     setBusy(true)
     try{
       if(live&&!live.saved&&(live.frame.tick>0||live.status.edits)&&await req('save')===undefined)return
-      const state=await req('load',{config,speed:pace})
+      const state=await req('load',{config:requestConfig(config),speed:pace})
       if(!state)return
       clear();show(null);open(null);edit(false);setOwner(1)
       await req('play')
@@ -227,7 +230,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
       const profile=profiles[data.meta.config.mode]
       if(!profile||data.meta.rules!==profile.rules||data.meta.mechanics!==profile.mechanics)
         throw Error('此回放没有使用当前核验的转换档和配套机制')
-      parseSetup(data.meta.config,profiles,true)
+      data.meta.config=parseSetup(data.meta.config,profiles,true)
       clear();setOwner(1);edit(false);show(null);open({...data,...exact,name,reel:wind(data.actions)})
     }catch(e){toast((e as Error).message)}finally{setBusy(false)}
   }
@@ -240,7 +243,8 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     function key(e:KeyboardEvent){
       const el=e.target as HTMLElement
       // The timeline keeps focus after a drag. Space must still start playback there.
-      if(dialog||e.repeat||el?.matches?.('input:not([type=range]),textarea,select'))return
+      if(dialog||document.querySelector('[aria-modal="true"]')||e.repeat||
+         el?.matches?.('input:not([type=range]),textarea,select'))return
       if(e.key==='Escape'){clear();edit(false);if(!record)line.leave()}
       else if(e.code==='Space'){e.preventDefault();if(el?.tagName==='BUTTON')el.blur();toggle()}
       else if(e.key==='Delete'||e.key==='Backspace')remove()
@@ -272,6 +276,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         </button>)}
         <h3 className="subhead">演练信息</h3>
         <div className="infoRow"><span>规则包</span><b>{meta.provenance||meta.label}</b></div>
+        {cfg.mapKey&&<div className="infoRow"><span>固定地图 · 仅诊断</span><b title={cfg.mapKey}>{cfg.mapKey.slice(0,12)}</b></div>}
         <div className="infoRow"><span>随机种子</span><b>{cfg.seed}</b></div>
         <div className="infoRow"><span>物理频率</span><b>{meta.hz} Hz</b></div>
         <div className="infoRow"><span>干预记录</span><b>{record?.summary.interventions.length??state?.edits??0} 次</b></div>
@@ -303,10 +308,10 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         <input type="file" hidden accept=".json,application/json" ref={importRef} onChange={e=>{if(e.target.files?.length)void loadFile(e.target.files[0]);e.target.value=''}}/>
         {editing&&<button className="outline openFile" onClick={()=>importRef.current?.click()}><FolderOpen/>载入</button>}
         <button className="outline" title="保存场景" onClick={()=>saveFile(cfg,'aoe2-'+cfg.mode+'-'+cfg.seed+'.json')}><Download/><span>保存场景</span></button>
-        {editing&&<button className="primary launch" disabled={busy||!ready} onClick={()=>void begin()}><Play fill="currentColor"/>{busy?'正在加载…':'开始演练'}</button>}
+        {editing&&<button className="primary launch" disabled={busy||!ready||!!gate.why} title={gate.why||undefined} onClick={()=>void begin()}><Play fill="currentColor"/>{busy?'正在加载…':'开始演练'}</button>}
       </div>
     </header>
-    {standard&&editing?<Lobby cfg={lobby} catalog={profiles.match} change={change} start={()=>void begin()} ready={ready&&!busy} manage={()=>show('scripts')}/>:<>
+    {standard&&editing?<Lobby cfg={lobby} catalog={profiles.match} gate={gate} change={change} start={()=>void begin()} ready={ready&&!busy} manage={()=>show('scripts')}/>:<>
       <div className="content">
         {bodyLeft}
         <main className="central">
@@ -328,7 +333,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
                {live&&<button disabled={busy} onClick={()=>void begin()}><RotateCcw/>重新演练</button>}</>}
             </div>
           </div>
-          <Board rows={meta?.rows||cfg.rows} seed={cfg.seed} types={types} colors={colors} frame={frame} selection={selection} select={setKeys}
+          <Board rows={meta?.rows||cfg.rows} heights={meta?.heights} seed={cfg.seed} types={types} colors={colors} frame={frame} selection={selection} select={setKeys}
             brush={allowed?brush:null} mark={mark} interactive={allowed} inEditor={isDraft} count={count} owner={owner}
             cancel={clear} place={deploy} move={move} paint={paintCells} error={toast} playing={playing} exact={replaying} seen={seen} reel={reel} clock={line.clock} speed={pace} hz={hz}
             calm={live?.display==='fast'&&!pace&&!replaying} fog={!!live?.seat} names={names} label={title} status={badge} resetId={meta?.run?.id||meta?.initial||'draft'} follow={follow}

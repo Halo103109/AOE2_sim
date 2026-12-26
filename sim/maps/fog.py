@@ -1,0 +1,77 @@
+"""Terrain memory for fixed-map controllers. The referee alone has unobserved cells.
+
+Use the same sight sources as World._visibility, sampled at cell centres. Unknown
+ground is an optimistic level plain for exploration, not a terrain observation.
+The mask, observations and known forest all live on a branchable policy Grid.
+"""
+from __future__ import annotations
+
+from math import ceil, floor, sqrt
+
+from ..map import Grid
+from ..settlement import _detect_shore
+
+
+def empty(w):
+    grid = Grid.plain(w.grid.width, w.grid.height)
+    grid.explored = ("0"*grid.width,) * grid.height
+    return grid
+
+
+def _observe(grid, actual, sources):
+    # Scan only the rows under a sight circle. Slice tests run in C and skip
+    # stationary units on most ticks, without iterating over the whole map.
+    known = list(grid.explored)
+    changes = {}
+    for px, py, r in sources:
+        left, top = px-.5, py-.5
+        for y in range(max(0, ceil(top-r)), min(grid.height, floor(top+r)+1)):
+            half = sqrt(max(0., r*r-(top-y)**2))
+            a, b = max(0, ceil(left-half)), min(grid.width, floor(left+half)+1)
+            if a < b and "0" in known[y][a:b]:
+                known[y] = known[y][:a] + "1"*(b-a) + known[y][b:]
+                changes.setdefault(y, []).append((a, b))
+    if not changes:
+        return False
+    rows, heights = list(grid.rows), list(grid.heights)
+    for y, spans in changes.items():
+        row, z = rows[y], heights[y]
+        for a, b in spans:
+            row = row[:a] + actual.rows[y][a:b] + row[b:]
+            z = z[:a] + actual.heights[y][a:b] + z[b:]
+        rows[y], heights[y] = row, z
+    grid.rows, grid.heights, grid.explored = tuple(rows), tuple(heights), tuple(known)
+    grid.revision += 1
+    return True
+
+
+def terrain(controller):
+    return controller.seat.grid if hasattr(controller, "seat") else controller.grid
+
+
+def refresh(w, controllers):
+    """Called even between two decisions, so a scout cannot miss a strip of ground."""
+    w._refresh()
+    groups = {k: [] for k in w.players}
+    for unit in w.units.values():
+        if not unit.inside:
+            r = 2. if unit.builders_needed else w.spec(unit).sight
+            groups[unit.owner].append((unit.x, unit.y, r))
+    for k, policy in controllers.items():
+        grid = terrain(policy)
+        viewers = w.systems.vision(w, k) if w.systems else (k,)
+        sources = (disk for owner in viewers for disk in groups[owner])
+        changed = _observe(grid, w.grid, sources)
+        # Routes know only seen trees and remember them until a witnessed change.
+        forest = w.routes[k].forest
+        if forest != grid.forest:
+            grid.set_forest(forest)
+        helper = getattr(policy, "support", policy)
+        if grid is not helper.grid:
+            helper.grid.rows, helper.grid.heights = grid.rows, grid.heights
+            helper.grid.explored = grid.explored
+            helper.grid.forest, helper.grid.revision = grid.forest, grid.revision
+        if changed:
+            # A coast may first come into view many decisions after spawn.
+            helper.shore = _detect_shore(grid.rows, "coast", helper.home)
+            helper.terrain_kind = "coast" if helper.shore is not None else "open"

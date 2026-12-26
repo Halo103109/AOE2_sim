@@ -314,9 +314,10 @@ def extent(cfg, book):
     return size, size
 
 
-def build(config, profile: Converted, *, scripts=None, preview=False):
+def build(config, profile: Converted, *, scripts=None, preview=False, maps=None):
     """Create a complete candidate before replacing the current local battle."""
-    fields(config, "version mode seed reverse limit_s seats rows units victory terrain spacing cap stock wildlife")
+    fields(config, "version mode seed reverse limit_s seats rows units victory terrain spacing cap stock wildlife "
+                   "mapKey mapReview")
     cfg = deepcopy(config)
     integer(cfg.get("version", 1), 1, 1, "版本")
     mode = choice(cfg.get("mode"), ("match", "arena"), "模式")
@@ -329,38 +330,54 @@ def build(config, profile: Converted, *, scripts=None, preview=False):
     verified(mode, rules, profile.options)
     scripts = scripts or {}
     book = profile.options if mode == "match" else None
+    fixed = None
+    if "mapKey" in cfg or "mapReview" in cfg:
+        if mode != "match" or maps is None or type(cfg.get("mapReview", False)) is not bool:
+            raise ValueError("固定地图只可用于本机地图库的诊断对局")
+        fixed = maps.get(cfg.get("mapKey"))
     seats = _seats(cfg, rules, book, scripts)
     if mode == "arena":
         if preview:
             raise ValueError("只能预览常规对局地图")
         return _arena(cfg, seats, rules, seed, reverse, duration, profile.options)
-    book = wildlife_book(cfg.get("wildlife", False), profile)
     if cfg.get("victory", "conquest") != "conquest":
         raise ValueError("常规对局使用征服胜利")
-    terrain = choice(cfg.get("terrain", "open"), match.TERRAINS, "地图")
-    stock = cfg.get("stock")
-    if stock is not None and (not isinstance(stock, list) or len(stock) != 4 or
-                              any(type(n) is not int or not 0 <= n <= 99999 for n in stock)):
-        raise ValueError("初始资源应包含食物、木材、黄金、石料")
-    settings = match.Match(teams=tuple(s["team"] for s in seats),
-                           strategies=tuple(s["strategy"] for s in seats),
-                           civs=tuple(s["civ"] for s in seats),
-                           ages=tuple(s["age"] for s in seats),
-                           terrain=terrain, limit_s=duration, stock=stock,
-                           spacing=integer(cfg.get("spacing", 36), 25, 80, "出生间距"),
-                           cap=integer(cfg.get("cap", 100), 5, 500, "人口上限"),
-                           interval=3, hz=2)
-    width, height = extent(settings, book)
-    if width * height > BUDGET.cells:
-        raise ValueError(f"地图 {width}×{height} 共 {width * height} 格，超过上限 {BUDGET.cells} 格。"
-                         "请减少席位或缩小出生间距")
-    world, controllers = match.setup(settings, seed=seed, rules=rules, book=book, reverse=reverse)
+    if fixed is not None:
+        from ..maps import setup
+        setup.check(fixed, cfg, preview)
+        settings = setup.settings(fixed, seats, duration)
+        world = setup.create(fixed, profile, seed=seed, duration=duration, reverse=reverse, civs=settings.civs)
+        controllers, public, book = setup.policies(fixed, world, settings, profile, reverse)
+    else:
+        book = wildlife_book(cfg.get("wildlife", False), profile)
+        terrain = choice(cfg.get("terrain", "open"), match.TERRAINS, "地图")
+        stock = cfg.get("stock")
+        if stock is not None and (not isinstance(stock, list) or len(stock) != 4 or
+                                  any(type(n) is not int or not 0 <= n <= 99999 for n in stock)):
+            raise ValueError("初始资源应包含食物、木材、黄金、石料")
+        settings = match.Match(teams=tuple(s["team"] for s in seats),
+                               strategies=tuple(s["strategy"] for s in seats),
+                               civs=tuple(s["civ"] for s in seats),
+                               ages=tuple(s["age"] for s in seats),
+                               terrain=terrain, limit_s=duration, stock=stock,
+                               spacing=integer(cfg.get("spacing", 36), 25, 80, "出生间距"),
+                               cap=integer(cfg.get("cap", 100), 5, 500, "人口上限"),
+                               interval=3, hz=2)
+        width, height = extent(settings, book)
+        if width * height > BUDGET.cells:
+            raise ValueError(f"地图 {width}×{height} 共 {width * height} 格，超过上限 {BUDGET.cells} 格。"
+                             "请减少席位或缩小出生间距")
+        world, controllers = match.setup(settings, seed=seed, rules=rules, book=book, reverse=reverse)
     BUDGET.grid(world.grid.width, world.grid.height)
     if preview:
         # Use the exact starting world. Never bind or run a local script during configuration.
         from ..viewer import frame
         view = frame(world, None)["views"]["ref"]
-        return dict(rows=list(world.grid.rows), forest=view.get("forest", []),
+        detail = {}
+        if fixed is not None:
+            from ..maps.library import features
+            detail = features(fixed, reverse)
+        return dict(rows=list(world.grid.rows), forest=view.get("forest", []), **detail,
                     resources=[(n["kind"], n["pos"]) for n in view["nodes"] if "species" not in n],
                     **({"wildlife": [(a["species"], a["behavior"], a["pos"]) for a in view["wildlife"]]}
                        if "wildlife" in view else {}),
@@ -372,8 +389,15 @@ def build(config, profile: Converted, *, scripts=None, preview=False):
         if seat["ai"] == "builtin":
             periods[k] = int(DIFFICULTIES[seat["difficulty"]][1] * world.hz)
         else:
+            layout = {}
+            if fixed is not None:
+                layout = dict(public=public[k], map_tags=setup.tag_map(fixed),
+                              resource_tag=setup.resource_tag(fixed))
             loaded = scripts[seat["ai"]].bind(settings, k, seat["difficulty"], rules,
-                                               seed=seed, reverse=reverse, book=book)
+                                               seed=seed, reverse=reverse, book=book, **layout)
             controllers[k], periods[k], identities[k] = loaded
+    if fixed is not None:
+        from ..maps import fog
+        fog.refresh(world, controllers)
     return Scenario(cfg, mode, seats, seed, reverse, world, controllers,
                     periods, identities, settings)

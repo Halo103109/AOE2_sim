@@ -1,0 +1,534 @@
+"""Deterministic, bounded approximation for the explicitly supported RMS subset.
+
+No DE RNG, archive, XS or mod code is loaded. Every successful run keeps the
+source digest, selected branches and normalized opening for later comparison.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from hashlib import sha256
+import heapq
+import math
+import random
+
+from .. import converted
+from ..map import Grid
+from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, SOURCE_IDS, SOURCES,
+                         Issues, assemble, project, terrain_symbol)
+from .rms_parser import Reader
+from .setup import create
+
+VERSION = "sim.rms.subset.v1"
+FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
+           110, 112, 113, 128, 131, 132, 133}
+CARDINAL = ((0, -1), (-1, 0), (1, 0), (0, 1))
+
+
+def limited(n, low, high, name):
+    if type(n) is not int or not low <= n <= high:
+        raise ValueError(f"{name} 超出支持范围 {low} 至 {high}")
+    return n
+
+
+def terrain(value):
+    if terrain_symbol(value) is None:
+        raise ValueError(f"不支持地形编号 {value}")
+    return value
+
+
+def around(x, y, radius, size):
+    for j in range(max(0, y-radius), min(size, y+radius+1)):
+        for i in range(max(0, x-radius), min(size, x+radius+1)):
+            if (i-x)**2 + (j-y)**2 <= radius**2:
+                yield i, j
+
+
+def roster(teams, count):
+    """An explicit lobby choice, independent of a script's land zones."""
+    if teams is None:
+        return [None]*count
+    if isinstance(teams, str):
+        try:
+            teams = [int(value) for value in teams.split(",")]
+        except ValueError:
+            raise ValueError("队伍用逗号分隔，0 代表独立席位") from None
+    if not isinstance(teams, (tuple, list)) or len(teams) != count:
+        raise ValueError(f"需要为 {count} 个席位指定队伍")
+    result = [None if k is None else limited(k, 0, 32, "队伍编号") or None for k in teams]
+    if len({t or -i for i, t in enumerate(result, 1)}) < 2:
+        raise ValueError("地图需要两个或更多敌对阵营")
+    return result
+
+
+class Builder:
+    def __init__(self, program, size, count, seed, profile, issues, teams):
+        self.program, self.size, self.count = program, size, count
+        self.teams = teams
+        self.profile, self.issues = profile, issues
+        self.rng = random.Random((seed & 0xffffffff) ^ 0xA2D3)
+        self.tiles = [[terrain(program.base)] * size for _ in range(size)]
+        self.levels = [[0] * size for _ in range(size)]
+        self.homes = {}
+        self.land_ids = {}
+        self.zones = {}
+        self.masks = {}
+        self.occupied = set()
+        self.objects = []
+        self.catalog = converted.script_catalog(profile)[0]
+        self.budget = 14_000_000
+        self.at = "RMS"
+
+    def charge(self, n):
+        self.budget -= n
+        if self.budget < 0:
+            raise ValueError("RMS 生成操作超过预算")
+
+    def neighbours(self, x, y):
+        for dx, dy in CARDINAL:
+            a, b = x+dx, y+dy
+            if 0 <= a < self.size and 0 <= b < self.size:
+                yield a, b
+
+    def grow(self, centres, eligible, target, clump):
+        """Grow connected patches from deterministic, ordered frontiers."""
+        limited(clump, 0, 100, "clumping_factor")
+        surface, seen, queue = set(), set(), []
+        noise = (101-clump)/9
+        for p in centres:
+            heapq.heappush(queue, (0., 0, p))
+            seen.add(p)
+        while queue and len(surface) < target:
+            self.charge(5)
+            _, depth, pos = heapq.heappop(queue)
+            if not eligible(*pos):
+                continue
+            surface.add(pos)
+            for cell in self.neighbours(*pos):
+                if cell not in seen:
+                    seen.add(cell)
+                    heapq.heappush(queue, (depth+1+self.rng.random()*noise, depth+1, cell))
+        return surface
+
+    def quota(self, a, default, divisor=1):
+        n = self.size**2
+        if "land_percent" in a and "number_of_tiles" in a:
+            raise ValueError("不能同时指定 land_percent 与 number_of_tiles")
+        if "land_percent" in a:
+            return n * limited(a["land_percent"], 0, 100, "land_percent") // (100*divisor)
+        tiles = limited(a.get("number_of_tiles", default), 0, 1_000_000, "number_of_tiles")
+        return min(n, tiles*n//10000 if a.get("set_scale_by_size") or a.get("set_scale_by_groups") else tiles)
+
+    def bounds(self, a):
+        n = self.size
+        left, top, right, bottom = [n*limited(a.get(k+"_border", 0), 0, 100, k+"_border")//100
+                                    for k in ("left", "top", "right", "bottom")]
+        if left+right >= n or top+bottom >= n:
+            raise ValueError("陆地区域边界相交")
+        return left, top, n-right, n-bottom
+
+    def land(self, block):
+        a, size = block.attributes, self.size
+        player_lands = block.name == "create_player_lands"
+        if player_lands and a.keys() & {"assign_to_player", "land_position", "land_id"}:
+            raise ValueError("不支持为 create_player_lands 指定单独坐标或所属玩家")
+        if "set_zone_by_team" in a and ("zone" in a or not player_lands):
+            raise ValueError("set_zone_by_team 只适用于未指定 zone 的 create_player_lands")
+        left, top, right, bottom = self.bounds(a)
+        adherence = limited(a.get("border_fuzziness", 20), -(2**31), 100, "border_fuzziness")
+        fuzz = 0 if adherence < 0 else 100-adherence
+        ground = terrain(a.get("terrain_type", 0))
+        radius = limited(a.get("base_size", 3), 0, size//2, "base_size")
+        gap = limited(a.get("other_zone_avoidance_distance", 0), 0, size, "other_zone_avoidance_distance")
+        count = self.count if player_lands else 1
+        start = self.rng.random()*math.tau
+        for index in range(count):
+            owner = index+1 if player_lands else a.get("assign_to_player")
+            if player_lands:
+                angle = start + index*math.tau/count
+                radius_x, radius_y = (right-left)*.31, (bottom-top)*.31
+                x = round((left+right)/2 + math.cos(angle)*radius_x)
+                y = round((top+bottom)/2 + math.sin(angle)*radius_y)
+            elif "land_position" in a:
+                x, y = (min(size-1, round(size*limited(v, 0, 100, "land_position")/100))
+                        for v in a["land_position"])
+            else:
+                if self.program.placement == "direct_placement":
+                    raise ValueError("direct_placement 需要显式 land_position")
+                x, y = self.rng.randrange(left, right), self.rng.randrange(top, bottom)
+            if not (left <= x < right and top <= y < bottom):
+                raise ValueError("陆地中心越界，未改放到地图中央")
+            if owner is not None:
+                limited(owner, 1, self.count, "assign_to_player")
+                if owner in self.homes:
+                    raise ValueError(f"玩家 {owner} 的分区重复")
+                if any(math.dist((x, y), p) < max(4, gap) for p in self.homes.values()):
+                    raise ValueError("玩家分区重叠")
+                self.homes[owner] = (x, y)
+            if "land_id" in a:
+                if a["land_id"] in self.land_ids:
+                    raise ValueError("重复 land_id")
+                self.land_ids[a["land_id"]] = (x, y)
+
+            zone = a.get("zone", owner-10 if player_lands else -10)
+            if a.get("set_zone_by_team"):
+                team = self.teams[owner-1]
+                zone = team-9 if team else ("independent", owner)
+            forbidden = set()
+            if gap and self.zones:
+                frontier = [(i, j) for (i, j), other in self.zones.items() if zone != other]
+                forbidden.update(frontier)
+                for _ in range(gap):
+                    if not frontier:
+                        break
+                    self.charge(len(frontier)*4)
+                    ring = {q for cell in frontier for q in self.neighbours(*cell)} - forbidden
+                    forbidden.update(ring)
+                    frontier = ring
+
+            def eligible(i, j):
+                if not (0 <= i < size and 0 <= j < size) or (i, j) in forbidden:
+                    return False
+                if left <= i < right and top <= j < bottom:
+                    return True
+                return bool(fuzz and self.rng.randrange(100) < fuzz)
+
+            self.charge((2*radius+1)**2)
+            bases = [(i, j) for j in range(y-radius, y+radius+1)
+                     for i in range(x-radius, x+radius+1) if eligible(i, j)
+                     and (not a.get("set_circular_base") or (i-x)**2+(j-y)**2 <= radius**2)]
+            quota = max(len(bases), self.quota(a, 0, count))
+            for i, j in self.grow(bases, eligible, quota, a.get("clumping_factor", 42)):
+                self.tiles[j][i] = ground
+                self.zones[i, j] = zone
+
+    def patches(self, block, hills=False):
+        a, target, n = block.attributes, block.number, self.size
+        if hills:
+            limited(target, 1, 16, "create_elevation")
+        else:
+            terrain(target)
+        if "base_terrain" in a:
+            terrain(a["base_terrain"])
+        count = limited(a.get("number_of_clumps", 1), 1, 4096, "number_of_clumps")
+        if a.get("set_scale_by_groups"):
+            count = min(4096, max(1, round(count*n*n/10000)))
+        quota = self.quota(a, count*30)
+        low, high = a.get("height_limits", (0, 255))
+        if not 0 <= low <= high <= 255:
+            raise ValueError("无效的 height_limits")
+        gap = limited(a.get("spacing_to_other_terrain", 0), 0, 12, "spacing_to_other_terrain")
+        spacing = limited(a.get("spacing", 0), 0, n, "spacing")
+        avoid = 12 if a.get("set_avoid_player_start_areas") else 0
+        self.charge(n*n*(1+4*gap*gap))
+        mask = limited(a.get("terrain_mask", 0), 0, 2, "terrain_mask")
+        choices = []
+        for y in range(n):
+            for x in range(n):
+                cell = self.tiles[y][x]
+                if "base_terrain" in a and cell != a["base_terrain"]:
+                    continue
+                if hills and terrain_symbol(cell) != "." or not low <= self.levels[y][x] <= high:
+                    continue
+                if avoid and any(math.dist((x, y), p) < avoid for p in self.homes.values()):
+                    continue
+                if gap and any(self.tiles[j][i] not in (cell, target) for i, j in around(x, y, gap, n)):
+                    continue
+                choices.append((x, y))
+        if not quota:
+            return
+        eligible = set(choices)
+        self.rng.shuffle(choices)
+        centres = []
+        for p in choices:
+            if len(centres) >= count:
+                break
+            if spacing:
+                self.charge(len(centres))
+                if any(math.dist(p, other) < spacing for other in centres):
+                    continue
+            centres.append(p)
+        cells = self.grow(centres, lambda x, y: (x, y) in eligible, quota, a.get("clumping_factor", 25))
+        if len(cells) < quota:
+            self.issues.add("review", "patch_shortfall", f"地形目标 {quota} 格，实际放置 {len(cells)} 格", block.where)
+        if not hills:
+            for x, y in cells:
+                if mask:
+                    self.masks[x, y] = [mask, self.tiles[y][x], target]
+                else:
+                    self.masks.pop((x, y), None)
+                if mask != 1:
+                    self.tiles[y][x] = target
+            if mask:
+                self.issues.add("review", "terrain_mask", "保留遮罩图层，按属性层判断通行，未混合原版纹理", block.where)
+            return
+        # Discrete bands from the edge avoid a vertical jump at the patch border.
+        for height in range(1, target+1):
+            self.charge(len(cells)*5)
+            for x, y in cells:
+                self.levels[y][x] = max(self.levels[y][x], height)
+            cells = {(x, y) for x, y in cells if all(q in cells for q in self.neighbours(x, y))}
+
+    def connect(self, block):
+        a = block.attributes
+        allied = block.name == "create_connect_teams_lands"
+        if allied and not any(t and self.teams.count(t) > 1 for t in self.teams):
+            self.issues.add("info", "no_allies", "当前无同队席位，未连接队友", block.where)
+        costs, paint, widths = {}, {}, {}
+        default = limited(a.get("default_terrain_cost", 1), 1, 1_000_000, "default_terrain_cost")
+        width = a.get("default_terrain_size", (1, 0))
+        for op, v in block.repeat:
+            k = terrain(v[0])
+            if op == "terrain_cost":
+                costs[k] = limited(v[1], 1, 1_000_000, "terrain_cost")
+            elif op == "replace_terrain":
+                paint[k] = terrain(v[1])
+            elif op == "terrain_size":
+                widths[k] = v[1:]
+        for base, variation in [width, *widths.values()]:
+            limited(base, 1, 30, "terrain_size")
+            limited(variation, 0, 12, "terrain_size")
+        if not paint:
+            raise ValueError("连接缺少 replace_terrain，未擅自铺路")
+        # Connect each additional player to the nearest linked player. The
+        # path cost uses the terrain at this stage, before placing any trees.
+        networks = defaultdict(list)
+        for owner, start in self.homes.items():
+            team = self.teams[owner-1]
+            linked = networks[(team or -owner) if allied else 0]
+            if not linked:
+                linked.append(start)
+                continue
+            goal = min(linked, key=lambda p: math.dist(start, p))
+            linked.append(start)
+            queue, cost, prev = [(0, start)], {start: 0}, {start: None}
+            while queue:
+                self.charge(5)
+                distance, cell = heapq.heappop(queue)
+                if cell == goal:
+                    break
+                if distance != cost[cell]:
+                    continue
+                for other in self.neighbours(*cell):
+                    x, y = other
+                    step = distance + costs.get(self.tiles[y][x], default)
+                    if step < cost.get(other, math.inf):
+                        cost[other], prev[other] = step, cell
+                        heapq.heappush(queue, (step, other))
+            cells, p = set(), goal
+            while p is not None:
+                x, y = p
+                main, variation = widths.get(self.tiles[y][x], width)
+                r = max(0, (main + self.rng.randint(-variation, variation))//2)
+                self.charge((r*2+1)**2)
+                cells.update(around(x, y, r, self.size))
+                p = prev[p]
+            for x, y in cells:
+                self.tiles[y][x] = paint.get(self.tiles[y][x], self.tiles[y][x])
+
+    def place(self, oid, owner, pos, cells):
+        if len(self.objects) >= MAX_ENTITIES:
+            raise ValueError(f"对象总量超过 {MAX_ENTITIES}，未截断")
+        self.occupied.update(cells)
+        self.objects.append(dict(id=oid, owner=owner, pos=list(pos), ref=len(self.objects)+1))
+
+    def populate_forest(self):
+        # A terrain tree is made exactly once, after connection replacement.
+        for y, row in enumerate(self.tiles):
+            for x, kind in enumerate(row):
+                if kind in FORESTS:
+                    if kind != 10:
+                        self.issues.add("review", f"tree_{kind}", f"森林地形 {kind} 按通用阻挡树近似", [x, y])
+                    self.place(349, 0, (x+.5, y+.5), [(x, y)])
+
+    def actors(self, block):
+        oid, a, n = block.number, block.attributes, self.size
+        name = "villager" if oid == 293 else self.catalog.objects.get(oid)
+        spec = self.profile.rules.types.get(name)
+        neutral = oid in SOURCE_IDS or oid in ANIMALS or oid == 285 or oid in DECORATION
+        if not neutral and spec is None:
+            raise ValueError(f"未识别对象编号 {oid}")
+        if a.get("set_gaia_object_only") and not neutral:
+            raise ValueError(f"未支持 Gaia 单位 {oid}")
+        if "terrain_to_place_on" in a:
+            terrain(a["terrain_to_place_on"])
+        if a.get("set_place_for_every_player"):
+            if "place_on_specific_land_id" in a:
+                raise ValueError("对象具有互相冲突的玩家与分区目标")
+            origins = list(self.homes.items())
+        elif "place_on_specific_land_id" in a:
+            target = a["place_on_specific_land_id"]
+            if target not in self.land_ids:
+                raise ValueError(f"未定义分区 {target}")
+            origins = [(0, self.land_ids[target])]
+        else:
+            origins = [(0, None)]
+        if not neutral and origins[0][0] == 0:
+            raise ValueError(f"对象 {oid} 未指定所属玩家")
+        if oid in HERDS and origins[0][0] and not a.get("set_gaia_object_only"):
+            self.issues.add("review", "herd_owner", "家畜按原玩家放置，运行时按附近单位重新认领", block.where)
+        number = limited(a.get("number_of_objects", 1), 0, MAX_ENTITIES, "number_of_objects")
+        groups = limited(a.get("number_of_groups", 1), 0, MAX_ENTITIES, "number_of_groups")
+        if a.get("set_scaling_to_map_size"):
+            groups = round(groups*n*n/120**2)
+        if a.get("set_scaling_to_player_number"):
+            groups = round(groups*self.count/2)
+        if not number or not groups:
+            return
+        if number*groups*len(origins)+len(self.objects) > MAX_ENTITIES:
+            raise ValueError(f"对象总量超过 {MAX_ENTITIES}，未截断")
+        if a.get("set_loose_grouping") and a.get("set_tight_grouping"):
+            raise ValueError("对象分组模式相互冲突")
+        radius = limited(a.get("group_placement_radius", max(3, math.ceil(math.sqrt(number)))), 0, n,
+                         "group_placement_radius")
+        margin = limited(a.get("min_distance_to_map_edge", 0), 0, n//2, "min_distance_to_map_edge")
+        low = limited(a.get("min_distance_to_players", 0), 0, 2*n, "min_distance_to_players")
+        high = limited(a.get("max_distance_to_players", 0 if oid == 109 else 2*n), low, 2*n,
+                       "max_distance_to_players")
+        gap = limited(a.get("min_distance_group_placement", 0), 0, 2*n, "min_distance_group_placement")
+        medium = (SOURCES[SOURCE_IDS[oid]][1] if oid in SOURCE_IDS else
+                  spec.medium if spec is not None else "land")
+        passable = (".", "=") if medium == "land" else ("~", "=")
+        dims = spec.dimensions if spec and spec.footprint and not neutral else (1, 1)
+        self.charge(n*n*len(origins))
+
+        def valid(x, y):
+            if not (margin <= x < n-margin and margin <= y < n-margin):
+                return False
+            tile = self.tiles[y][x]
+            if "terrain_to_place_on" in a and tile != a["terrain_to_place_on"]:
+                return False
+            return (x, y) not in self.occupied and terrain_symbol(tile) in passable
+
+        def footprint(p):
+            x, y = p
+            pos = (x+(dims[0]%2)*.5, y+(dims[1]%2)*.5)
+            cells = Grid.footprint(pos, dims)
+            if not all(valid(i, j) for i, j in cells):
+                return None
+            if dims != (1, 1) and any(terrain_symbol(self.tiles[j][i]) == "=" for i, j in cells):
+                return None
+            return pos, cells
+
+        anchors = []
+        for owner, origin in origins:
+            destinations = [origin] if origin else self.homes.values()
+            choices = [(x, y) for y in range(n) for x in range(n) if valid(x, y)
+                       and low <= min(math.dist((x, y), p) for p in destinations) <= high]
+            self.rng.shuffle(choices)
+            for _ in range(groups):
+                while choices:
+                    self.charge(1+(len(anchors) if gap else 0))
+                    candidate = choices.pop()
+                    if gap and any(math.dist(candidate, p) < gap for p in anchors):
+                        continue
+                    if footprint(candidate):
+                        break
+                else:
+                    raise ValueError(f"找不到对象 {oid} 的合法位置，未向其他位置补放")
+                anchors.append(candidate)
+                self.charge((radius*2+1)**2)
+                nearby = list(around(*candidate, radius, n))
+                self.rng.shuffle(nearby)
+                if not a.get("set_loose_grouping"):
+                    nearby.sort(key=lambda p: math.dist(p, candidate))
+                else:
+                    nearby.remove(candidate)
+                    nearby.insert(0, candidate)
+                left = number
+                for p in nearby:
+                    placed = footprint(p)
+                    if not placed:
+                        continue
+                    player = owner if not neutral or oid in HERDS and not a.get("set_gaia_object_only") else 0
+                    self.place(oid, player, *placed)
+                    left -= 1
+                    if not left:
+                        break
+                if left:
+                    raise ValueError(f"对象 {oid} 的组内空间不足，仍有 {left} 个未能投放")
+
+    def build(self, source):
+        phases = defaultdict(list)
+        for block in self.program.blocks:
+            phases[block.name].append(block)
+        for b in self.program.blocks:
+            if b.name in ("create_land", "create_player_lands"):
+                self.at = b.where
+                self.land(b)
+        if len(self.homes) != self.count:
+            raise ValueError("缺少玩家分区，未自动生成出生点")
+        for key in ("create_elevation", "create_terrain"):
+            for b in phases[key]:
+                self.at = b.where
+                self.patches(b, key == "create_elevation")
+        for b in self.program.blocks:
+            if b.name.startswith("create_connect_"):
+                self.at = b.where
+                self.connect(b)
+        self.populate_forest()
+        for b in phases["create_object"]:
+            self.at = b.where
+            self.actors(b)
+        players = [dict(id=i, team=t, age=1, cap=200, civ="", stock=list(self.profile.options["stock"]),
+                        diplomacy=[0 if i == j or (t and t == other) else 3
+                                   for j, other in enumerate(self.teams, 1)])
+                   for i, t in enumerate(self.teams, 1)]
+        tiles = [(terrain, z) for row, heights in zip(self.tiles, self.levels) for terrain, z in zip(row, heights)]
+        doc = project(dict(source=source, width=self.size, height=self.size, tiles=tiles,
+                           players=players, objects=self.objects), self.profile)
+        if self.masks:
+            doc["terrainMasks"] = [[x, y, *m] for (x, y), m in sorted(self.masks.items())]
+        for i in self.homes:
+            if not any(u["owner"] == i and u["kind"] == self.profile.options["worker"]
+                       for u in doc["scenario"]["units"]):
+                self.issues.add("review", "no_workers", "脚本未放置开局村民，保留原脚本，请观察城镇中心生产", i)
+        return doc
+
+
+def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies=None, teams=None):
+    """Parse, generate, then project. Report the three outcomes independently."""
+    limited(players, 2, 8, "players")
+    teams = roster(teams, players)
+    limited(size, 40, 480, "size")
+    limited(seed, -(2**31), 2**31-1, "seed")
+    issues = Issues()
+    reader = Reader(name, data, dependencies or {}, seed & 0xffffffff, players, size, issues)
+    source = dict(format="rms", version=VERSION, sha256=sha256(data).hexdigest(),
+                  seed=seed, size=size, players=players, teams=teams, deSeedParity="not_verified",
+                  parsed=False, generated=False)
+    try:
+        program = reader.parse()
+    except ValueError as exc:
+        issues.add("block", "rms_syntax", str(exc))
+        program = reader.program
+    source.update(sections=program.sections, statements=program.statements, blocks=len(program.blocks),
+                  dependencies=program.dependencies, branches=program.branches)
+    for unused in sorted(reader.sources.keys()-program.dependencies.keys()-{reader.name}):
+        issues.add("info", "unused", "本次未用到该依赖", unused)
+    source["parsed"] = not any(i["level"] == "block" for i in issues.output())
+    # Check known object IDs even when another directive blocked the script.
+    catalog, _ = converted.script_catalog(profile)
+    for b in program.blocks:
+        if (b.name == "create_object" and b.number not in {285, 293}
+                and b.number not in SOURCE_IDS and b.number not in ANIMALS and b.number not in DECORATION
+                and catalog.objects.get(b.number) not in profile.rules.types):
+            issues.add("block", f"object_{b.number}", f"无法映射 RMS 对象 {b.number}", b.where)
+    issues.add("review", "rms_algorithm", "使用模拟器的分区、聚类、连通和投放算法，尚未验证原版同种子一致性")
+    issues.add("review", "rms_settings", "按所选队伍、黑暗时代、200 人口及转换档初始库存开局，须手动指定文明")
+    if not any(i["level"] == "block" for i in issues.output()):
+        builder = None
+        try:
+            builder = Builder(program, size, players, seed, profile, issues, teams)
+            doc = builder.build(source)
+            if not any(i["level"] == "block" for i in doc["issues"]):
+                create(doc, profile, seed=0, duration=1)
+            source["generated"] = True
+            doc["issues"] = issues.output()+doc["issues"]
+            return doc
+        except ValueError as exc:
+            issues.add("block", "rms_generation", str(exc), builder.at if builder else None)
+    # A diagnostic envelope can be selected to inspect errors. Never display
+    # or launch a fabricated alternative when the actual layout was not built.
+    cfg = dict(schema="sim.scenario.v1", map=dict(rows=["#"*size]*size, heights=[[0]*size]*size),
+               slots=[], units=[], nodes=[])
+    return assemble(profile, source, cfg, issues, markers=dict(animals=[], relics=[]))

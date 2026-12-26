@@ -71,6 +71,7 @@ export type Setup = {
   version: 1; mode: Mode; seats: Seat[]; seed: number; reverse: boolean; limit_s: number
   victory: string; rows: string[]; units: Piece[]; terrain: string; spacing: number
   cap: number; stock: number[] | null
+  mapKey?:string; mapReview?:boolean
   wildlife?: WildlifeMode // separate animals. Absent in every older file and in the default opening.
 }
 export type Fighter = {
@@ -105,6 +106,7 @@ export type Frame = {
   tick: number; units: Fighter[]; stats: Stats[]
   // species is set on the food site of an animal, which is drawn from wildlife instead.
   nodes: {pos: Point; kind:string; amount:number; species?:string}[]; forest?: Point[]
+  explored?:string[]
   wildlife?: Beast[]
   // aim is where the shot itself ends. source, kind and start are missing in older recordings.
   flights?: {pos:Point; aim:Point; owner:string|number; mode?:string; estimated?:boolean
@@ -121,6 +123,7 @@ export type Status = {tick:number; speed:number; running:boolean; result:Outcome
 export type Run = {id:string; parent:null|{run:string;replay:string;tick:number;state:string;checksum:string}}
 export type Meta = {
   run?:Run
+  heights?:number[][]; trainingEligible?:false
   config:Setup; rows:string[]; limit:number; hz:number; initial:string; periods:Record<string,number>
   scripts:Record<string,{label:string;digest:string;rules:number;approximate:boolean;gather:boolean}>
   rules:string; label:string; provenance:string; mechanics:string
@@ -227,8 +230,15 @@ export function preset(mode:Mode='arena',kind='pass',types?:Map<string,Soldier>)
 }
 
 export function parseSetup(input:unknown, profiles:Record<Mode,Catalog>,replay=false):Setup {
-  const s=input as Setup
+  let s=input as Setup
   const no=()=>{throw new Error('文件不符合场景格式，请选择 Studio 导出的场景 JSON')}
+  if(s?.mapKey!==undefined||s?.mapReview!==undefined){
+    if(s.mode!=='match'||typeof s.mapKey!=='string'||!/^[a-f0-9]{64}$/.test(s.mapKey)
+      ||typeof s.mapReview!=='boolean'||s.wildlife!==undefined||!Array.isArray(s.seats))no()
+    // Fixed-map replay and CLI configurations carry only policy inputs.
+    s={...preset('match'),...s,mapReview:replay&&s.mapReview,
+      seats:s.seats.map((item,i)=>({...seat(i),...item}))}
+  }
   if(!s||s.version!==1||!['match','arena'].includes(s.mode)||!Array.isArray(s.seats)
      ||s.seats.length<2||s.seats.length>32||!Array.isArray(s.units)||s.units.length>1500
      ||!Array.isArray(s.rows)||s.rows.length<8||s.rows.length>128

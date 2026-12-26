@@ -1,0 +1,273 @@
+"""Public contract tests. Real recording and AI checks live in test_maps_local.py."""
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from sim import converted
+from sim.maps import fog
+from sim.maps.binary import _local_only, dimensions, read_binary
+from sim.maps.library import Library, filename, preview, scan
+from sim.maps.metrics import _difference, measure
+from sim.maps.projection import Issues, _diplomacy, terrain_symbol
+from sim.maps.rms import generate
+from sim.maps.rms_parser import Reader
+from sim.maps.setup import create, lobby, policies, resource_tag, settings
+from sim.studio.scenes import build
+from sim.tests import studio_standin
+
+
+ROOT = Path(__file__).resolve().parents[2] / "examples" / "maps"
+SAMPLE = (ROOT / "groves.rms").read_bytes()
+DEPENDENCY = {"grove.inc": (ROOT / "grove.inc").read_bytes()}
+
+
+def parse(data, deps=None, seed=1):
+    issues = Issues()
+    result = Reader("test.rms", data, deps or {}, seed, 2, 120, issues).parse()
+    return result, issues.output()
+
+
+class ReaderTest(unittest.TestCase):
+    def test_definitions_includes_and_nested_selection(self):
+        program, issues = parse(b"""
+          /* hidden #include "missing" */ #include "shared/size.inc"
+          <LAND_GENERATION>
+          if NEVER #include "../absent"
+          elseif ENABLED
+              start_random
+                percent_chance 0 create_land { number_of_tiles 19 }
+                percent_chance 100 create_player_lands { base_size N land_percent rnd(20, 20) }
+              end_random
+          else create_land { base_size 7 } endif
+        """, {"shared/size.inc": b'#include "names.inc" #define ENABLED',
+              "shared/names.inc": b"#const N 6"})
+        self.assertEqual(len(program.dependencies), 2)
+        self.assertEqual(len(program.blocks), 1)
+        self.assertEqual(program.blocks[0].attributes, dict(base_size=6, land_percent=20))
+        self.assertEqual(program.branches[0]["chance"], 100)
+        self.assertFalse(any(i["level"] == "block" for i in issues))
+
+    def test_random_arms_and_untaken_tail(self):
+        script = (b"<LAND_GENERATION> start_random percent_chance 40 create_land { base_size 4 } "
+                  b"percent_chance 30 create_land { base_size 5 } end_random create_player_lands {}")
+        self.assertEqual({tuple(x.attributes.get("base_size") for x in parse(script, seed=i)[0].blocks)
+                          for i in range(32)}, {(4, None), (5, None), (None,)})
+        _, issues = parse(b"start_random percent_chance 80 #define X percent_chance 30 #define Y end_random")
+        self.assertTrue(any(i["code"] == "rms_percent_chance" for i in issues))
+
+    def test_missing_dependency_and_input_never_becomes_code(self):
+        program, rows = parse(b"#include_drs random_map.def 54000\n<PLAYER_SETUP>\nrun_xs 4\nrun_xs 5")
+        self.assertFalse(program.dependencies)
+        self.assertEqual(next(i["count"] for i in rows if i["code"] == "unsupported"), 2)
+        self.assertIn("54000", rows[0]["message"])
+        self.assertIn("L1", rows[0]["examples"][0])
+        with patch("builtins.eval", side_effect=AssertionError("must never evaluate text")):
+            _, issues = parse(b"#const BAD (1 + 2) <OBJECTS_GENERATION> create_object BAD {}")
+            self.assertEqual(issues[0]["code"], "rms_value")
+
+    def test_no_filesystem_includes_or_recursion(self):
+        for name in ('../outside', 'C:\\local', '/absolute', 'nested/../../escape', '\\\\server\\share'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parse(('#include "' + name + '"').encode())
+        with self.assertRaisesRegex(ValueError, "循环"):
+            parse(b"#include x.inc", {"x.inc": b"#include test.rms"})
+        with self.assertRaises(ValueError):
+            parse(b"if UNKNOWN end_random")
+        with self.assertRaises(ValueError):
+            parse(b"/* unterminated")
+        with self.assertRaises(ValueError):
+            parse(b"#include foo", {"foo": b"\x00"})
+        with self.assertRaises(ValueError):
+            parse(b"#include foo", {"foo": b"", "Foo": b""})
+        with self.assertRaisesRegex(ValueError, "依赖展开"):
+            parse(b"#include foo\n"*512, {"foo": b"/* No tokens */"})
+        with patch("sim.maps.rms_parser.MAX_BYTES", 180):
+            with self.assertRaisesRegex(ValueError, "依赖展开"):
+                parse(b"#include f\n"*9, {"f": b" "*80})
+
+    def test_formats_and_scan(self):
+        for event in ("subprocess.Popen", "socket.connect", "os.system"):
+            with self.assertRaises(PermissionError):
+                _local_only(event, ())
+        for name in ("../foo.rms", "C:\\temp\\foo.rms", "file.xs", "file.aoe2scenario.zip", "x.rms:alt"):
+            with self.assertRaises(ValueError):
+                filename(name)
+        with self.assertRaises(ValueError):
+            dimensions(501, 501)
+        with self.assertRaises(ValueError):
+            read_binary(b"", ".aoe2scenario")
+        with TemporaryDirectory() as d:
+            for name in ("test.RMS", "a.aoe2scenario", "b.aoe2record", "c.xs", "ignored.exe"):
+                Path(d, name).touch()
+            self.assertEqual(len(list(scan(d))), 3)
+
+    def test_team_codes_and_terrain(self):
+        raw = dict(source={"format": "aoe2record"}, players=[
+            dict(id=1, team=2, diplomacy=[0, 1, 4, 2, 4]),
+            dict(id=2, team=3, diplomacy=[0, 4, 1, 4, 2]),
+            dict(id=3, team=2, diplomacy=[0, 2, 4, 1, 4]),
+            dict(id=4, team=3, diplomacy=[0, 4, 2, 4, 1])])
+        issues = Issues()
+        self.assertEqual(_diplomacy(raw, issues), {1: 1, 2: 2, 3: 1, 4: 2})
+        self.assertFalse(issues.output())
+        raw["players"][0]["diplomacy"][3] = 4
+        _diplomacy(raw, issues)
+        self.assertIn("asymmetric_teams", {i["code"] for i in issues.output()})
+        self.assertEqual([terrain_symbol(i) for i in (0, 1, 4, 47, 65000)], [".", "~", "=", "#", None])
+        for tier, name in enumerate(("low", "low", "medium", "high")):
+            self.assertEqual(resource_tag({"source": {"startingResources": tier}}), name+"-resources-start")
+
+
+class OpeningTest(unittest.TestCase):
+    """Public stand-in, for invariants only. No claims about the private profile."""
+
+    def setUp(self):
+        d = TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.enterContext(studio_standin.pinned())
+        self.profile = studio_standin.profiles()["match"]
+        self.library = Library(self.profile, d.name)
+        self.opts = self.profile.options
+        self.catalog = SimpleNamespace(objects={109: self.opts["base"], 83: self.opts["worker"],
+                                               448: "scout"}, rules=self.profile.rules, civilizations={})
+        self.enterContext(patch.object(converted, "script_catalog", return_value=(self.catalog, ())))
+
+    def opening(self, seed=1):
+        return generate("groves.rms", SAMPLE, self.profile, dependencies=DEPENDENCY, seed=seed, size=80)
+
+    def test_fixed_and_mirror_no_top_up(self):
+        original = self.opening()
+        self.assertFalse([i for i in original["issues"] if i["level"] == "block"])
+        self.assertEqual(self.opening(), original)
+        self.assertNotEqual(self.opening(2)["scenario"]["map"], original["scenario"]["map"])
+        self.assertFalse(original["trainingEligible"])
+        self.assertEqual(len(original["scenario"]["units"]), 10)
+        self.assertEqual(len(original["markers"]["relics"]), 5)
+        world = create(original, self.profile, seed=1, duration=120)
+        mirror = create(original, self.profile, seed=1, duration=120, reverse=True)
+        self.assertEqual(len(world.units), 10)
+        self.assertEqual(len(world.nodes), len(original["scenario"]["nodes"]))
+        self.assertGreater(len(world.grid.forest), 0)
+        self.assertEqual(world.grid.forest, {(79-x, y) for x, y in mirror.grid.forest})
+        self.assertEqual(world.grid.heights, tuple(r[::-1] for r in mirror.grid.heights))
+        doc = deepcopy(original)
+        for unit in doc["scenario"]["units"]:
+            if unit["kind"] == self.opts["base"]:
+                unit["pos"][0] = 0
+                break
+        with self.assertRaises(ValueError):
+            create(doc, self.profile, seed=1, duration=120)
+
+    def test_fixed_controllers_only_see_public_grid(self):
+        doc = self.opening()
+        cfg = lobby(doc, "a"*64, acknowledge=True)
+        for seat in cfg["seats"]:
+            seat.update(strategy=self.opts["default"])
+        w = create(doc, self.profile, seed=2, duration=120)
+        bots, public, _ = policies(doc, w, settings(doc, cfg["seats"], 120), self.profile, False)
+        grid = bots[1].grid
+        self.assertIs(grid, public[1].grid)
+        self.assertNotEqual(grid.heights, w.grid.heights)
+        self.assertIn("0", "".join(grid.explored))
+        self.assertIn("1", "".join(grid.explored))
+        seen = w._visibility()
+        for y in range(grid.height):
+            for x in range(grid.width):
+                visible = seen(1, (x+.5, y+.5))
+                self.assertEqual(grid.explored[y][x], "1" if visible else "0")
+                self.assertEqual(grid.rows[y][x], w.grid.rows[y][x] if visible else ".")
+                self.assertEqual(grid.heights[y][x], w.grid.heights[y][x] if visible else 0)
+        self.assertEqual(public[1].starts[2], (40, 40))
+        self.assertNotEqual(tuple(doc["starts"]["2"]), public[1].starts[2])
+        self.assertEqual(grid.forest, w.routes[1].forest)
+        self.assertLess(len(grid.forest), len(w.grid.forest))
+        self.assertFalse(w.observe(1).visible)
+        self.assertLess(len(w.players[1].resources), len(w.nodes))
+        metrics = measure(doc, doc, profile=self.profile)
+        self.assertTrue(metrics["paths"][0]["reachable"])
+        self.assertEqual(metrics["comparison"]["heightChanged"], 0)
+        self.assertEqual(metrics["deSeedParity"], "not_verified")
+        self.assertGreater(metrics["geometry"]["woodlineEdges"], 0)
+        self.assertGreaterEqual(metrics["geometry"]["stands"], 1)
+        self.assertEqual(_difference(metrics, metrics)["geometry"]["slopeFraction"], 0)
+        self.assertIsNone(_difference(dict(metrics, blocked=True), metrics))
+
+    def test_hidden_height_and_shore_reveal_only_after_scouting(self):
+        from sim.map import Grid
+        actual = Grid(["....", "..~.", "#==."], heights=[[0]*4, [3]*4, [2]*4])
+        blank = fog.empty(SimpleNamespace(grid=actual))
+        self.assertTrue(fog._observe(blank, actual, [(0.5, 0.5, .6)]))
+        self.assertEqual(blank.rows, ("....",)*3)
+        self.assertEqual(blank.elevation((2.5, 1.5)), 0)
+        self.assertTrue(fog._observe(blank, actual, [(2.5, 1.5, .75)]))
+        self.assertFalse(fog._observe(blank, actual, [(0.5, 0.5, .6)]))
+        self.assertEqual(blank.rows, ("....", "..~.", "...."))
+        self.assertEqual(blank.elevation((2.5, 1.5)), 3)
+        self.assertEqual(blank.explored, ("1000", "0010", "0000"))
+
+    def test_team_lands_and_grouped_connections(self):
+        data = SAMPLE.replace(b"land_percent 24", b"land_percent 24 set_zone_by_team")
+        data = data.replace(b"create_connect_all_players_land", b"create_connect_teams_lands")
+        args = dict(players=4, size=120, seed=771, dependencies=DEPENDENCY)
+        doc = generate("groves.rms", data, self.profile, teams="2,2,4,4", **args)
+        self.assertFalse([i for i in doc["issues"] if i["level"] == "block"])
+        self.assertEqual(doc["source"]["teams"], [2, 2, 4, 4])
+        w = create(doc, self.profile, seed=3, duration=60)
+        self.assertEqual([p.slot.team for p in w.players.values()], [2, 2, 4, 4])
+        self.assertTrue(w.allied(1, 2))
+        self.assertFalse(w.allied(2, 3))
+        self.assertTrue(w.allied(3, 4))
+        for invalid in ("1,1,1,1", "1,2", "-1,2,3,4", "x,2,0,0"):
+            with self.subTest(teams=invalid), self.assertRaises(ValueError):
+                generate("groves.rms", data, self.profile, teams=invalid, **args)
+
+    def test_unavailable_never_runs(self):
+        result = self.library.add("bad.rms", SAMPLE)
+        self.assertTrue(result["blocked"])
+        self.assertFalse(result["source"]["generated"])
+        self.assertIsNone(preview(self.library.get(result["id"])))
+        cfg = lobby(self.library.get(result["id"]), result["id"], acknowledge=True)
+        cfg["seats"] = [{}, {}]
+        with self.assertRaises(ValueError):
+            build(cfg, self.profile, maps=self.library)
+        for script in (b"<OBJECTS_GENERATION> create_object 62000 { }", b"<PLAYER_SETUP> run_xs danger"):
+            self.assertTrue(self.library.add("unsupported.rms", script)["blocked"])
+
+    def test_storage_and_integrity(self):
+        doc = self.opening()
+        card = self.library.store("sample.rms", doc)
+        self.assertEqual(self.library.store("copy.rms", deepcopy(doc))["id"], card["id"])
+        self.assertEqual(len(self.library.listing()["maps"]), 1)
+        self.assertFalse(self.library.describe(card["id"], detail=True)["trainingEligible"])
+        with self.assertRaises(ValueError):
+            self.library.get("../external")
+        path = self.library.root / (card["id"]+".json")
+        body = json.loads(path.read_bytes())
+        body["document"]["scenario"]["nodes"][0]["amount"] += 1
+        path.write_text(json.dumps(body), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "指纹"):
+            self.library.get(card["id"])
+        self.assertEqual(len(self.library.listing()["errors"]), 1)
+
+    def test_missing_start_never_synthesized(self):
+        source = SAMPLE.replace(b"create_object TOWN_CENTER { set_place_for_every_player max_distance_to_players 0 }", b"")
+        result = self.library.add("missing.rms", source, dependencies=DEPENDENCY, size=80)
+        self.assertTrue(result["blocked"])
+        self.assertIn("missing_start", {i["code"] for i in result["issues"]})
+
+    def test_unknown_wood_and_external_scenario_script_block(self):
+        from sim.maps.projection import project
+        doc = self.opening()
+        raw = dict(source=dict(format="aoe2scenario", externalXS=True), width=80, height=80,
+                   players=doc["original"]["players"], tiles=[[0, 0]]*6400,
+                   objects=[dict(id=60001, owner=0, resource=1, amount=300, ref=1, pos=[10, 10])])
+        result = project(raw, self.profile)
+        reasons = {i["code"] for i in result["issues"] if i["level"] == "block"}
+        self.assertTrue({"external_xs", "object_60001"} <= reasons)
+        self.assertEqual(result["scenario"]["nodes"], [])

@@ -1,0 +1,75 @@
+/* Original simulator test map. Deterministic experiments only. */
+#include "grove.inc"
+<PLAYER_SETUP>
+random_placement
+<LAND_GENERATION>
+base_terrain GRASS
+create_player_lands {
+  terrain_type GRASS2
+  land_percent 24
+  base_size 8
+}
+<ELEVATION_GENERATION>
+create_elevation 3 {
+  base_terrain GRASS
+  land_percent 14
+  number_of_clumps 8
+  spacing 10
+}
+<TERRAIN_GENERATION>
+create_terrain FOREST {
+  base_terrain GRASS
+  land_percent 10
+  number_of_clumps WOODS
+  set_avoid_player_start_areas
+  clumping_factor 40
+}
+<CONNECTION_GENERATION>
+create_connect_all_players_land {
+  replace_terrain FOREST GRASS
+  terrain_cost FOREST 3
+  default_terrain_size 3 0
+}
+<OBJECTS_GENERATION>
+create_object TOWN_CENTER { set_place_for_every_player max_distance_to_players 0 }
+create_object VILLAGER {
+  set_place_for_every_player
+  number_of_objects 3
+  min_distance_to_players 3
+  max_distance_to_players 5
+}
+create_object SCOUT { set_place_for_every_player min_distance_to_players 3 max_distance_to_players 6 }
+create_object SHEEP {
+  set_place_for_every_player
+  set_gaia_object_only
+  number_of_objects 4
+  min_distance_to_players 4
+  max_distance_to_players 6
+}
+create_object GOLD {
+  set_place_for_every_player
+  number_of_objects 5
+  set_tight_grouping
+  min_distance_to_players 7
+  max_distance_to_players 10
+}
+create_object STONE {
+  set_place_for_every_player
+  number_of_objects 3
+  min_distance_to_players 7
+  max_distance_to_players 11
+}
+create_object FORAGE {
+  set_place_for_every_player
+  number_of_objects 6
+  min_distance_to_players 6
+  max_distance_to_players 9
+}
+create_object DEER {
+  set_place_for_every_player
+  number_of_objects 3
+  set_gaia_object_only
+  min_distance_to_players 10
+  max_distance_to_players 16
+}
+create_object RELIC { number_of_groups 5 min_distance_to_players 13 min_distance_group_placement 8 }

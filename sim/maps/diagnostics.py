@@ -1,0 +1,133 @@
+"""Drive exactly the Studio room from the local command line, including paired saves."""
+from __future__ import annotations
+
+from collections import Counter
+from hashlib import sha256
+from math import dist
+
+from ..economy import audit
+from ..studio.archive import Store
+from ..studio.branch import freeze
+from ..studio.room import Room
+from .fog import terrain
+from .projection import canonical
+from .setup import lobby
+
+
+def controls(doc, args):
+    cfg = lobby(doc, args.identity, seed=args.seed, limit_s=args.limit_s, reverse=args.reverse,
+                acknowledge=args.ack_diagnostic)
+    seats = cfg["seats"]
+    for option, field in ((args.ai, "ai"), (args.strategy, "strategy"), (args.civs, "civ")):
+        if option is None:
+            continue
+        values = option.split(",")
+        if len(values) != len(seats):
+            raise ValueError(f"需要 {len(seats)} 个以逗号分隔的席位值")
+        for s, v in zip(seats, values):
+            if v:
+                s[field] = v
+    if args.swap:
+        pair = tuple(int(k)-1 for k in args.swap.split(","))
+        if len(pair) != 2 or len(set(pair)) != 2 or not all(0 <= i < len(seats) for i in pair):
+            raise ValueError("换边应指定两个不同的席位")
+        left, right = pair
+        a, b = seats[left], seats[right]
+        for k in ("ai", "strategy", "difficulty"):
+            x, y = a.pop(k, None), b.pop(k, None)
+            if x is not None:
+                b[k] = x
+            if y is not None:
+                a[k] = y
+    return cfg
+
+
+def run(maps, scripts, args):
+    if not args.ack_diagnostic:
+        raise ValueError("仅用于未标定的本机诊断，请查看差异后添加 --ack-diagnostic")
+    room = Room({"match": maps.profile}, Store(args.data_dir), scripts, maps=maps)
+    if args.command == "play":
+        cfg = controls(maps.get(args.identity), args)
+        room.command(dict(id=1, op="load", config=cfg))
+    else:
+        with room.store.points(args.replay) as (_, body):
+            if "mapKey" not in body["config"]:
+                raise ValueError("这不是地图库诊断局")
+        room.command(dict(id=1, op="branch", replay=args.replay, tick=args.from_tick))
+    battle = room.battle
+    w = battle.world
+    if not 1 <= args.ticks <= w.limit-w.tick:
+        raise ValueError(f"请求拍数应在 1 到 {w.limit-w.tick} 之间")
+    at = w.tick
+    if args.checkpoint is not None and not at < args.checkpoint < at+args.ticks:
+        raise ValueError("恢复点必须在此次运行的起止拍之间")
+    positions = {k: u.pos for k, u in w.units.items()}
+    moved, distance = set(), Counter()
+    interval = sha256()
+    # Hash the exact ordered events *after* the optional checkpoint. A separate
+    # process resuming there can verify the same suffix without storing a trace.
+    after = args.checkpoint or at
+    event_log = sha256()
+    traced, prefix = w.trace, len(w.events)
+    checked = 0
+    def explored(k):
+        return sum(row.count("1") for row in terrain(battle.s.controllers[k]).explored)
+
+    contact = {k: dict(resources=len(w.players[k].resources), enemies=len(w.observe(k).visible),
+                       explored=explored(k), trees=len(terrain(battle.s.controllers[k]).forest))
+               for k in w.players}
+
+    def sample(b):
+        nonlocal checked
+        if w.tick > after:
+            batch = w.events[prefix:]
+            checked += len(batch)
+            event_log.update(canonical([w.tick, batch]))
+        # No diagnostic events/flags may enter a restore point or change a
+        # Studio replay. Keep memory bounded by one tick, even for long games.
+        del w.events[prefix:]
+        w.trace = traced
+        for uid, unit in w.units.items():
+            step = dist(unit.pos, positions.get(uid, unit.pos))
+            if step > 0 and not unit.inside:
+                moved.add((unit.owner, uid))
+                distance[unit.owner] += step
+            positions[uid] = unit.pos
+        interval.update(canonical([w.tick, dict(w.counts)]))
+        room.sample(b)
+        if w.tick == args.checkpoint:
+            room.points.capture(b, True)
+        w.trace = True
+
+    w.trace = True
+    try:
+        battle.advance(args.ticks, sampled=sample)
+    finally:
+        w.trace = traced
+        del w.events[prefix:]
+    if battle.error:
+        raise ValueError(f"第 {w.tick} 拍对局中断 · {battle.error}")
+    audit(w)
+    if args.save:
+        room.save()
+        if room.save_error:
+            raise ValueError(room.save_error)
+    rows = {}
+    for k, p in w.players.items():
+        seat = battle.s.seats[k-1]
+        rows[k] = dict(ai=seat["ai"], strategy=seat["strategy"], civ=seat["civ"], team=seat["team"],
+                       age=p.age, units=dict(Counter(u.kind for u in w.units.values() if u.owner == k)),
+                       script=battle.s.scripts.get(k),
+                       initialView=contact[k], moved=sum(1 for owner, _ in moved if owner == k),
+                       distance=round(distance[k], 3), stock=p.stock, totals=p.totals,
+                       explored=explored(k), knownTrees=len(terrain(battle.s.controllers[k]).forest),
+                       orders=battle.orders[k], rejected=battle.failed[k],
+                       approximateCalls=battle.approximations[k], decisions=battle.decisions[k])
+    return dict(trainingEligible=False, calibrated=False, mapKey=battle.s.source["mapKey"],
+                rules=w.rules.fingerprint, simulationSeed=battle.s.seed, reverse=battle.s.reverse,
+                initial=battle._initial, fromTick=at, tick=w.tick, seconds=w.time,
+                outcome=w.outcome, events=dict(w.counts), eventCountsByTick=interval.hexdigest(),
+                eventsAfterTick=after, eventsChecked=checked, orderedEvents=event_log.hexdigest(),
+                checksum=w.checksum(), state=freeze(battle).state, players=rows,
+                resourceOrder=["food", "wood", "gold", "stone"], replay=room.saved,
+                points=room.points.ticks, parent=battle.run["parent"])
