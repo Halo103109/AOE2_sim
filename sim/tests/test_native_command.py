@@ -18,6 +18,7 @@ from sim.native import command
 from sim.native.command import CommandAPI, PartialBatch, current, use_commands
 
 LIBRARY = os.environ.get("SIM_NATIVE_LIBRARY", "")
+FAKE_LIBRARY = os.path.abspath("lib.so")
 SOURCE = Path(command.__file__).with_name("src") / "command.rs"
 
 
@@ -52,7 +53,7 @@ class LoadingTests(unittest.TestCase):
 
     def test_context_restores_the_previous_engine_after_an_error(self):
         with loaded(library()):
-            with self.assertRaisesRegex(KeyError, "stop"), use_commands("/lib.so") as api:
+            with self.assertRaisesRegex(KeyError, "stop"), use_commands(FAKE_LIBRARY) as api:
                 self.assertIs(current(), api)
                 raise KeyError("stop")
         self.assertIsNone(current())
@@ -61,7 +62,7 @@ class LoadingTests(unittest.TestCase):
         for lib, message in ((library(commands=None), "no aoes_command_version"),
                              (library(commands=2), "unsupported"), (library(crate=2), "unsupported")):
             with self.subTest(message=message), loaded(lib):
-                with self.assertRaisesRegex(RuntimeError, message), use_commands("/lib.so"):
+                with self.assertRaisesRegex(RuntimeError, message), use_commands(FAKE_LIBRARY):
                     self.fail("loaded")
                 self.assertIsNone(current())
 
@@ -97,7 +98,7 @@ class FailureTests(unittest.TestCase):
 
         before, events = self.world.checksum(), len(self.world.events)
         for functions, name in (({}, "schedule"), ({"schedule": schedule}, "execute")):
-            with self.subTest(name), loaded(library(**functions)), use_commands("/lib.so") as api:
+            with self.subTest(name), loaded(library(**functions)), use_commands(FAKE_LIBRARY) as api:
                 with self.assertRaisesRegex(RuntimeError, f"aoes_command_{name} failed"):
                     self.world.issue(self.batch)
                 self.assertEqual(api.calls[name], 1)
@@ -132,7 +133,7 @@ class FailureTests(unittest.TestCase):
         outside = Order(self.names["v1"], "unload", point=(8.5, 8.5))   # Python's, so it splits the runs
         guard = Order(self.names["v2"], "guard")
         stock, saved = order.stock[0], self.world.snapshot()
-        with loaded(library(schedule=schedule, execute=execute)), use_commands("/lib.so") as api:
+        with loaded(library(schedule=schedule, execute=execute)), use_commands(FAKE_LIBRARY) as api:
             with self.assertRaisesRegex(PartialBatch, "2 orders of this batch are already settled, 1 are not") as caught:
                 self.world.issue({1: [train, outside, guard]})
         error = caught.exception
@@ -168,7 +169,7 @@ class FailureTests(unittest.TestCase):
         before = self.world.checksum()
         for functions, message in (({"schedule": missing}, "incomplete order"),
                                    ({"schedule": schedule, "execute": verdict}, "unknown verdict")):
-            with self.subTest(message), loaded(library(**functions)), use_commands("/lib.so"):
+            with self.subTest(message), loaded(library(**functions)), use_commands(FAKE_LIBRARY):
                 with self.assertRaisesRegex(RuntimeError, message) as caught:
                     self.world.issue(self.batch)
                 self.assertNotIsInstance(caught.exception, PartialBatch)
@@ -180,7 +181,7 @@ class FailureTests(unittest.TestCase):
                 return "custom"
 
         self.world.__class__ = Custom
-        with loaded(library()), use_commands("/lib.so") as api:
+        with loaded(library()), use_commands(FAKE_LIBRARY) as api:
             self.assertEqual(self.world.issue(self.batch)[0][2], "custom")
         self.assertEqual(api.calls, {"schedule": 0, "execute": 0})
         self.assertEqual(api.report()["python"], {"override": {"train": {"custom": 1}}})
