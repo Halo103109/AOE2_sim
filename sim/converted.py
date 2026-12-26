@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
+from types import MappingProxyType
 
 from .output import setting
 from .rules import Rules, digest
@@ -24,6 +26,52 @@ RMS_AUDIT_MODES = ("table_only", "source_verified", "report_only")
 
 def _hex64(value):
     return type(value) is str and len(value) == 64 and all(c in _HEX for c in value)
+
+
+DEFAULT_BUILD = 188329
+
+
+@dataclass(frozen=True, slots=True)
+class ProfilePin:
+    """The audited content of one Build's joint conversion. The label is only for display."""
+    build: int
+    rules_sha256: str
+    opening_sha256: str
+    systems_sha256: str
+    index_sha256: str
+    civilizations_sha256: str
+    relative_path: str      # one folder below the profiles directory
+    label: str
+
+    def __post_init__(self):
+        if type(self.build) is not int or self.build <= 0:
+            raise ValueError("ProfilePin.build must be a positive integer")
+        for field in ("rules_sha256", "opening_sha256", "systems_sha256", "index_sha256", "civilizations_sha256"):
+            if not _hex64(getattr(self, field)):
+                raise ValueError(f"ProfilePin.{field} must be 64 lowercase hex chars")
+        if type(self.relative_path) is not str or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", self.relative_path):
+            raise ValueError("ProfilePin.relative_path must be one plain lowercase folder name")
+        if (self.relative_path == "live-v1") != (self.build == DEFAULT_BUILD):
+            raise ValueError(f"live-v1 belongs to Build {DEFAULT_BUILD} only")
+        if type(self.label) is not str or not self.label.strip():
+            raise ValueError("ProfilePin.label must be a non-empty string")
+
+
+def _registry(*pins):
+    """A read-only table by Build. Replays name their rules, so two Builds cannot share them."""
+    for field in ("build", "relative_path", "rules_sha256"):
+        if len({getattr(pin, field) for pin in pins}) != len(pins):
+            raise ValueError(f"duplicate ProfilePin.{field}")
+    return MappingProxyType({pin.build: pin for pin in pins})
+
+
+# Audited conversions. Add a row after an independent audit, and never change an existing one.
+# A new row does not move the default: ``load`` and everything built on it (Studio, commands,
+# restore) keep to the LIVE group above, which is Build 188329, and refuse any other Build.
+PROFILE_PINS = _registry(
+    ProfilePin(188329, rules_sha256=LIVE, opening_sha256=BOOK, systems_sha256=WEAPONS, index_sha256=INDEX,
+               civilizations_sha256=CIVS, relative_path="live-v1", label=TITLES[LIVE]),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +157,25 @@ class Converted:
     rules_path: Path
     options_path: Path
     wildlife_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class VerifiedProfile:
+    """All five documents of one registered Build, checked together by ``load_build``."""
+    pin: ProfilePin
+    folder: Path
+    rules: Rules
+    opening: dict
+    systems: dict
+    index: dict
+    civilizations: dict
+
+    def pair(self, mode):
+        """The input of Studio and the commands. They still refuse any Build but the default."""
+        if mode not in ("match", "arena"):
+            raise ValueError("unknown conversion mode")
+        name, options = ("openings.json", self.opening) if mode == "match" else ("systems.json", self.systems)
+        return Converted(self.rules, options, self.folder / "rules.json", self.folder / name)
 
 
 def directory(root=None):
@@ -230,11 +297,62 @@ def verified(mode, rules, options):
         raise ValueError(f"{mode} 的配套机制配置指纹不符")
 
 
-def load(mode, folder=None, *, wildlife_dir=None):
+def _profiles_root(folder):
     folder = directory() if folder is None else Path(folder)
-    if folder is None:
-        folder = Path.cwd() / "data" / "profiles"
-    base = folder / "live-v1"
+    return Path.cwd() / "data" / "profiles" if folder is None else folder
+
+
+def profile_pin(build) -> ProfilePin:
+    """The registered row of a numeric Build. There is no fallback to another Build."""
+    if type(build) is not int:
+        raise ValueError("Build 必须是整数")
+    pin = PROFILE_PINS.get(build)
+    if pin is None:
+        known = "、".join(map(str, sorted(PROFILE_PINS)))
+        raise ValueError(f"Build {build} 没有已核验的转换档（已登记：{known}），不会改用其他版本")
+    return pin
+
+
+def verify_build(build, *, rules, opening, systems, index, civilizations) -> ProfilePin:
+    """Accept five documents only if every one is the audited content of this Build."""
+    pin = profile_pin(build)
+    if not isinstance(rules, Rules) or rules.fingerprint != pin.rules_sha256:
+        raise ValueError(f"规则与已核验的 Build {build} 不符")
+    for name, data, expected in (("开局", opening, pin.opening_sha256), ("机制", systems, pin.systems_sha256),
+                                 ("对象索引", index, pin.index_sha256),
+                                 ("文明编号", civilizations, pin.civilizations_sha256)):
+        if not isinstance(data, dict) or digest(data) != expected:
+            raise ValueError(f"{name}与已核验的 Build {build} 不符")
+    if index.get("rules_sha256") != pin.rules_sha256:
+        raise ValueError(f"对象索引没有绑定 Build {build} 的规则")
+    return pin
+
+
+def load_build(build, folder=None) -> VerifiedProfile:
+    """Read and verify the complete conversion of one explicitly chosen Build.
+
+    ``folder`` is the profiles directory, as for ``load``. Unlike ``load``, which can work
+    without ``civilizations.json``, this requires all five files.
+    """
+    pin = profile_pin(build)
+    base = _profiles_root(folder) / pin.relative_path
+    data = {}
+    for key, name in (("rules", "rules.json"), ("opening", "openings.json"), ("systems", "systems.json"),
+                      ("index", "lookup.json"), ("civilizations", "civilizations.json")):
+        path = base / name
+        if not path.is_file():
+            raise ValueError(f"缺少 Build {build} 的转换档 {path}，不会改用其他版本")
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            data[key] = Rules.from_dict(raw) if key == "rules" else raw
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            raise ValueError(f"Build {build} 的转换档 {path} 无法读取：{exc}") from exc
+    verify_build(build, **data)
+    return VerifiedProfile(pin, base, **data)
+
+
+def load(mode, folder=None, *, wildlife_dir=None):
+    base = _profiles_root(folder) / "live-v1"
     a, b = base / "rules.json", base / ("openings.json" if mode == "match" else "systems.json")
     for path in (a, b):
         if not path.is_file():
