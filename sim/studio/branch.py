@@ -18,6 +18,7 @@ import json
 import zlib
 
 from .. import armies, formations
+from ..harvest import tc_deposit_binding
 from ..per.host_controller import HostController
 from ..per.host_restart import _tree
 from ..per.host_snapshot import CLASSES, DERIVED, engine_digest, named_content, named_inputs
@@ -106,6 +107,8 @@ def restore(point, battle):
         world = state["world"]
         require(world.tick == point.tick and world.outcome is None
                 and state["controllers"].keys() == battle.s.controllers.keys(), "内容不完整")
+        require(tc_deposit_binding(world) == tc_deposit_binding(battle.world),
+                "恢复点的 tc_deposit 设置与当前开局不一致")
         fresh_w = battle.world.systems.wildlife if battle.world.systems is not None else None
         restored_w = world.systems.wildlife if world.systems is not None else None
         require((fresh_w is None) == (restored_w is None), "恢复点与当前对局的野生动物启用状态不一致")
