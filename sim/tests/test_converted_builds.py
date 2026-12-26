@@ -8,7 +8,7 @@ from __future__ import annotations
 from argparse import Namespace
 from contextlib import chdir, redirect_stderr
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, fields, replace
 from io import StringIO
 import json
 import os
@@ -23,6 +23,7 @@ from sim.studio.archive import Store
 from sim.studio.room import Room
 from sim.studio.scenes import build
 from sim.tests import studio_standin as standin
+from sim.tests.test_host_civs import toy
 
 REAL = converted.ProfilePin(
     build=188329,
@@ -328,15 +329,65 @@ class DefaultPath(unittest.TestCase):
         self.assertEqual(send(room, "branch", replay=first, tick=4)["status"]["tick"], 4)
 
 
-@unittest.skipUnless(os.environ.get("AOE2_TEST_PROFILES"), "set AOE2_TEST_PROFILES to local live-v1 parent")
-class Local(unittest.TestCase):
-    def test_explicit_and_default_selection_agree(self):
-        root = Path(os.environ["AOE2_TEST_PROFILES"]).resolve()
+class Agreement(unittest.TestCase):
+    """Explicit and default selection of one folder give the same content."""
+
+    def assert_same_pair(self, first, second):
+        # Rules has no equality of its own, and two loads give two objects. Compare what they hold.
+        self.assertEqual(first.rules.fingerprint, second.rules.fingerprint)
+        self.assertEqual(digest(first.rules.export()), digest(second.rules.export()))
+        for field in fields(converted.Converted):
+            if field.name != "rules":
+                self.assertEqual(getattr(first, field.name), getattr(second, field.name), field.name)
+
+    def assert_selection_agrees(self, root):
         found = converted.load_build(188329, root)
         for mode in ("match", "arena"):
-            self.assertEqual(found.pair(mode), converted.load(mode, root))
-        self.assertEqual(found.index, converted.load_index(found.pair("match")))
-        self.assertEqual(converted.script_catalog(found.pair("match"))[1], tuple(found.civilizations["labels"]))
+            with self.subTest(mode=mode):
+                self.assert_same_pair(found.pair(mode), converted.load(mode, root))
+        pair = found.pair("match")
+        self.assertEqual(found.index, converted.load_index(pair))
+        catalog, labels = converted.script_catalog(pair)
+        self.assertEqual(labels, tuple(found.civilizations["labels"]))
+        self.assertEqual(catalog.digest, converted.script_catalog(converted.load("match", root))[0].digest)
+        return found
+
+
+class PublicAgreement(Agreement):
+    """The checks of ``Local`` on a small public folder. Its digests stand in for the real ones here only."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        table = toy()
+        self.data = dict(DOCS[OLD], index=dict(table["index"], rules_sha256=standin.RULES.fingerprint),
+                         civilizations=dict(table["civilizations"], labels=table["labels"]))
+        write(self.root / "live-v1", self.data)
+        row = replace(pin(OLD), build=188329, relative_path="live-v1", label=standin.TITLE,
+                      index_sha256=digest(self.data["index"]),
+                      civilizations_sha256=digest(self.data["civilizations"]))
+        self.enterContext(standin.pinned())
+        self.enterContext(patch.multiple(converted, PROFILE_PINS=converted._registry(row),
+                                         INDEX=row.index_sha256, CIVS=row.civilizations_sha256))
+
+    def test_explicit_and_default_selection_agree(self):
+        found = self.assert_selection_agrees(self.root)
+        self.assertEqual(found.civilizations["labels"], ["britons", "byzantines", "example"])
+        self.assertIsNot(found.rules, converted.load("match", self.root).rules)
+
+    def test_comparison_notices_every_field(self):
+        pair = converted.load("match", self.root)
+        changed = dict(rules=Rules.from_dict(DOCS[NEW]["rules"]), options=DOCS[NEW]["opening"],
+                       rules_path=Path("x"), options_path=Path("x"), wildlife_path=Path("x"))
+        self.assertEqual(set(changed), {field.name for field in fields(converted.Converted)})
+        for name, value in changed.items():
+            with self.subTest(name=name), self.assertRaises(AssertionError):
+                self.assert_same_pair(pair, replace(pair, **{name: value}))
+
+
+@unittest.skipUnless(os.environ.get("AOE2_TEST_PROFILES"), "set AOE2_TEST_PROFILES to local live-v1 parent")
+class Local(Agreement):
+    def test_explicit_and_default_selection_agree(self):
+        self.assert_selection_agrees(Path(os.environ["AOE2_TEST_PROFILES"]).resolve())
 
 
 if __name__ == "__main__":
