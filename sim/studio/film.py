@@ -33,6 +33,7 @@ the referee only, like the pictures of them.
 from __future__ import annotations
 
 from collections import deque
+from itertools import islice
 import json
 
 from .activity import BEATS, MOMENTS, rows
@@ -227,39 +228,58 @@ class _Recent:
     """One view's bounded live rows, resume state and delivery cursor."""
 
     def __init__(self, start, streams):
-        self.streams = streams
-        self.base = {}          # uid -> last row that has left ``recent``
+        self.rows = {name: deque() for name in streams}
+        self.sent = dict.fromkeys(streams, 0)  # number of rows already delivered in each queue
+        self.base = {}          # uid -> last row that has left the queues
         self.tasks = {key: {} for key in streams if key in ("loads", "orders", "aims")}
-        self.recent, self.held, self.first = deque(), 0, start
-        self.seq = self.sent = self.lost = 0
+        self.batches = deque()
+        self.held = self.lost = 0
+        self.first = start
 
     def add(self, tick, parts):
-        n = sum(map(len, parts.values()))
-        if n:
-            self.seq += 1
-            self.recent.append((self.seq, tick, parts))
-            self.held += n
-        while self.held > RECENT and len(self.recent) > 1:
-            self.lost, tick, gone = self.recent.popleft()
-            self.held -= sum(map(len, gone.values()))
-            self.first = tick
-            for row in gone["acts"]:
-                if row[3] in CUT:
-                    for table in (self.base, *self.tasks.values()):
-                        table.pop(row[1], None)
-                else:
-                    self.base[row[1]] = row
-                    self.tasks["loads"].pop(row[1], None)       # the row itself names a newer load
-            for name, table in self.tasks.items():
-                table.update((row[1], row) for row in gone[name])
+        # A sparse view can span 8000 batches. Keep just the boundary and
+        # stream lengths for each, never a dictionary of lists per seat per tick.
+        counts = tuple(len(parts[name]) for name in self.rows)
+        n = sum(counts)
+        if not n:
+            return
+        self.batches.append((tick, *counts))
+        self.held += n
+        for name, rows in self.rows.items():
+            rows.extend(parts[name])
+        while self.held > RECENT and len(self.batches) > 1:
+            self.first, *gone = self.batches.popleft()
+            self.lost += 1
+            for (name, rows), count in zip(self.rows.items(), gone):
+                self.held -= count
+                self.sent[name] -= count
+                for _ in range(count):
+                    row = rows.popleft()
+                    if name == "acts":
+                        self._remember(row)
+                    elif name in self.tasks:
+                        self.tasks[name][row[1]] = row
+
+    def _remember(self, row):
+        if row[3] in CUT:
+            for table in (self.base, *self.tasks.values()):
+                table.pop(row[1], None)
+        else:
+            self.base[row[1]] = row
+            self.tasks["loads"].pop(row[1], None)  # the row itself names a newer load
 
     def news(self, tick, whole):
-        whole = whole or self.sent < self.lost
-        batch = [row for row in self.recent if whole or row[0] > self.sent]
-        self.sent = self.seq
+        # A negative cursor means that at least one unsent row was evicted.
+        whole = whole or min(self.sent.values()) < 0
         out = dict(to=tick)
-        for name in self.streams:
-            out[name] = [row for *_, parts in batch for row in parts[name]]
+        for name, rows in self.rows.items():
+            if whole:
+                out[name] = list(rows)
+            else:
+                # A normal poll reads only a short tail of a long queue.
+                out[name] = list(islice(reversed(rows), len(rows) - self.sent[name]))
+                out[name].reverse()
+            self.sent[name] = len(rows)
         if whole:
             out["from"] = self.first
             out["base"] = [_moved(row, self.first) for row in self.base.values()]
