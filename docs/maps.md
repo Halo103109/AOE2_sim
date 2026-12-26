@@ -79,6 +79,19 @@ $first.players | ConvertTo-Json -Depth 8
 
 `initialView` 表示这次命令开始时的可见信息。恢复时取恢复点的视野。`allied` 仅计入可见的其他友军对象，`enemies` 仅计入敌方。每位玩家的 `interval` 只统计本次运行区间。它分开报告脚本近似调用、在脚本控制器内被拦下的尝试、提交到世界后被拒绝的指令，以及各自首次出现的拍数和原因。缺少预算、尚未到达时代等普通策略条件也可导致控制器拦截，不能都归为未实现指令。外层的 `orders`、`rejected`、`approximateCalls` 和资源账本仍从对局原始起点累加。
 
+### 一条命令完成两局和恢复校验
+
+在源码根目录运行 [compare_map_seats.py](../tools/compare_map_seats.py)。指定真实脚本前，先把 `AOE2_STUDIO_AI` 设为本机已信任登记文件的路径。下面第一条只清点，不加载外部 AI。看完 `card.json` 中的阻塞和近似项，再决定是否启动。第二条只读前文地图库中已选的布局，另存到本次对照目录。
+
+```powershell
+& $py -B -X utf8 -m tools.compare_map_seats --file 'D:\Private\start.aoe2record' --ai immortal,builtin
+& $py -B -X utf8 -m tools.compare_map_seats --library $env:AOE2_DATA_DIR --map-id $m.id --seats 1,2 --ai immortal,builtin --ack-diagnostic
+```
+
+也可以直接在第一条按文件运行的命令上加 `--ack-diagnostic`。只有内置控制器时可用 `--ai builtin,builtin --strategies boom,rush`，策略名称以本机配置为准。加 `--reverse` 时，两场均在同一镜像布局上换边。不选该项就保留原布局。RMS 的地图种子用 `--map-seed`，对局种子用 `--seed`。八席只交换第一与第八席可用 `--seats 1,8`，其余席位保持内置控制器。
+
+每次在 `%LOCALAPPDATA%\AOE2Sim\map-duels` 新建目录，也可用 `--output-root` 指定父目录。默认每局跑 240 拍，各起新进程从第 120 拍恢复，检查地图、初始世界、各席文明和队伍、控制器交换、恢复后事件顺序、状态与账本。成功后写出 `verified.json` 和 `seats.csv`。若先于恢复点终局或无法保留指定恢复点，请检查结果，按需选更早的 `--checkpoint`。相同的布局和换边不会消除文明与位置对胜负的影响，短局用于诊断。保留两场回放、同名 `.points` 及原版程序，结果不可用于训练。
+
 ### 固定地图上的寻林实验
 
 内置 AI 有时会用尽视野内的树，保留守卫命令，随后因为缺木而停止发展。固定地图可在内置 AI 所在席位勾选「缺木时派侦察骑兵找树林」，默认关闭。命令行将 `--wood-scout 2` 加在 `play` 后，多个席位用逗号分隔。指定的是换边前的控制器，`--swap` 交换控制器时连同这个选择一起交换。该开关随回放和恢复点保存，外部 AI 与普通随机对局都不使用它。
@@ -187,6 +200,17 @@ $a.orderedEvents -eq $r.orderedEvents
 - 精确路径查询与远处施工先使用本席已见地形、树木和已知建筑。施工候选还要排除当次已预留的占地。查询用的临时开门状态不转给施工。工人途中获知目标格有阻挡时重新选点，保留原工地、截止时间和预留成本。找不到候选位置时记录 `approach_unreachable`，只有执行序号仍属于该次施工的移动才能撤销。每人仍最多尝试八个近处候选点，不能据此断定整片区域不可达。
 - 在真实 Immortal 执行社区 `arabia_extra_gold.rms` 的六席诊断局时，旧版 `cbc0c07` 的五名村民收到指向已知树格的伐木场施工移动。复测时导入地图种子 1、尺寸 120、人数 6，按座次交替选择凯尔特和埃塞俄比亚，使用对局种子 771，首席为 Immortal，其余使用内置 AI。在修复前后的前 512 拍，分别核对 9,471 和 8,959 次探索点查询，与本席格心视野不符的次数分别是 812 和 0。查询数含重复访问。这里比较的是模拟器内部一致性，不能推断与原版的差距。
 - 小场景回归可运行 `python -m unittest sim.tests.test_maps_builders -v`。该项检查可走落脚点、视野变化、途中重选、预算、手动接管与脚本查询。仍要用实际脚本和原图重新开局，旧版的恢复点只能交给原版本处理。
+
+### 固定图上以树木为目标的集结点
+
+[官方 185872 更新说明](https://www.ageofempires.com/news/age-of-empires-ii-definitive-edition-update-185872/)区分集结命令的目标对象和位置。导入地图的 PER 席位把城镇中心集结点设在本席已知的树上时，模拟器现在保留该席的资源编号。新村民按原有经济系统寻路、采集和交付。只给坐标仍然执行移动，其他对象保留原有近似处理。设置改为地面、清空集结点或建筑消失时清除目标。已知耗尽时不向旧树桩自动派人。普通队列仍保留命令冲突规则。这个处理在脚本中记录为 `order:fixed-tree-rally`，未核验其他资源、原版拥堵和耗尽后的自动改派。
+
+复测使用实录 A、对局种子 771、时限 5,400 秒、二号席 Immortal。旧版 `a428e69` 第 446 和 448 拍收到指向同一已知树的命令，却只保存了坐标。第 492 拍出生的村民连续 276 拍停留在出生点。新局中同一村民第 493 拍开始移动，第 529 拍携木，第 578 拍向城镇中心交付 10 木。第二人第 645 拍交付 7 木。第 3 人在采到木材前被脚本改派。只统计改派前的实际入账，不能从这组数推断整局产量差。建议分别用每版原程序回放，检查第 512 拍的状态，并在集结命令和出生之间恢复。
+
+```powershell
+& $py -B -X utf8 -m sim.maps play $m.id --ai immortal,builtin --swap 1,2 --seed 771 --limit-s 5400 --ticks 1100 --checkpoint 470 --save --ack-diagnostic
+& $py -B -m unittest sim.tests.test_maps_rally sim.tests.test_maps_pair sim.tests.test_host_rally
+```
 
 ## 复测入口
 

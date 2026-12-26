@@ -1,0 +1,131 @@
+"""Offline comparison tool. No data or script installation required."""
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from tools import compare_map_seats as duel
+
+
+class MapComparisonTests(TestCase):
+    def test_import_is_a_dry_run_even_without_an_external_ai_registry(self):
+        with TemporaryDirectory() as root, redirect_stdout(io.StringIO()):
+            args = duel.arguments(
+                ["--file", "map.aoe2record", "--ai", "immortal,builtin", "--output-root", root]
+            )
+            with (
+                patch.dict("os.environ", {"AOE2_STUDIO_AI": ""}),
+                patch.object(duel.subprocess, "run") as run,
+            ):
+                run.return_value.returncode = 0
+                run.return_value.stdout = (
+                    b'{"trainingEligible":false,"id":"x","blocked":false,"slots":[1,2],'
+                    b'"name":"map","width":120,"height":120}'
+                )
+                duel.run(args)
+                self.assertEqual(run.call_count, 2)
+                self.assertTrue(all("--builtin-only" in call.args[0] for call in run.call_args_list))
+                self.assertFalse(any("play" in call.args[0] for call in run.call_args_list))
+            (folder,) = Path(root).iterdir()
+            self.assertTrue((folder / "card.json").is_file())
+            self.assertFalse((folder / "verified.json").exists())
+
+    def test_unsupported_layout_stops_before_start(self):
+        with TemporaryDirectory() as root, redirect_stdout(io.StringIO()):
+            args = duel.arguments(
+                ["--file", "map.rms", "--ai", "builtin,builtin", "--ack-diagnostic", "--output-root", root]
+            )
+            with patch.object(duel.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = (
+                    b'{"trainingEligible":false,"id":"x","blocked":true,"slots":[],'
+                    b'"name":"map","width":120,"height":120}'
+                )
+                with self.assertRaisesRegex(ValueError, "未运行"):
+                    duel.run(args)
+                self.assertEqual(run.call_count, 1)
+
+    def test_swap_checks_the_fixed_seats_and_unswapped_controllers(self):
+        a = dict(
+            trainingEligible=False,
+            mapKey="m",
+            initial="w",
+            simulationSeed=77,
+            reverse=False,
+            rules="r",
+            resourceOrder=["food"],
+            players={
+                str(k): dict(
+                    civ=str(k),
+                    team=0,
+                    initialView={"resources": k},
+                    ai=ai,
+                    strategy="default",
+                    woodScout=False,
+                )
+                for k, ai in enumerate(("a", "b", "c"), 1)
+            },
+        )
+        b = deepcopy(a)
+        b["players"]["2"]["ai"], b["players"]["3"]["ai"] = "c", "b"
+        duel.verify_swap(a, b, "m", "a,b,c", 3, 2, 3)
+        for field in ("team", "initialView", "civ", "ai", "woodScout", "strategy"):
+            other = deepcopy(b)
+            other["players"]["1"][field] = "changed"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                duel.verify_swap(a, other, "m", "a,b,c", 3, 2, 3)
+
+    def test_recovery_is_checked_beyond_the_world_hash(self):
+        actor = dict(
+            ai="a",
+            strategy="b",
+            civ="c",
+            team=0,
+            script="",
+            age=1,
+            orders=3,
+            decisions=5,
+            units=4,
+            woodScout=False,
+            stock=[30],
+            totals={"delivered": [50]},
+            explored=21,
+            knownTrees=3,
+            rejected=0,
+            approximateCalls=0,
+        )
+        a = dict(
+            initial="i",
+            mapKey="m",
+            rules="r",
+            simulationSeed=4,
+            tick=128,
+            outcome=None,
+            checksum="w",
+            orderedEvents="o",
+            events={},
+            eventsAfterTick=64,
+            eventsChecked=4,
+            state="full",
+            resourceOrder=["food"],
+            trainingEligible=False,
+            players={"1": actor},
+        )
+        b = deepcopy(a)
+        b.update(fromTick=64)
+        duel.verify_recovery(a, b, "forward")
+        for key in ("fromTick", "orderedEvents", "state", "trainingEligible", "simulationSeed"):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                duel.verify_recovery(a, {**b, key: "different"}, "forward")
+        for key in ("rejected", "orders", "stock", "totals", "woodScout"):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                duel.verify_recovery(a, {**b, "players": {"1": {**actor, key: "different"}}}, "forward")
+
+    def test_untrusted_display_fields_are_escaped_in_csv(self):
+        for v in ("=1+2", " +1", "@Sheet", "\t-formula"):
+            self.assertEqual(duel.spreadsheet(v), "'" + v)
+        self.assertEqual(duel.spreadsheet(-3), -3)

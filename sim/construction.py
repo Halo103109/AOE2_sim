@@ -10,7 +10,7 @@ from fractions import Fraction
 from math import ceil, floor
 
 from .combat import contact_goal, separation, travel
-from .economy import _can_build, _credit, _pay, accelerator
+from .economy import _can_build, _credit, _pay, accelerator, command as economy_command
 from .map import SYMBOL
 from .model import Order
 from .rules import FREE, RESOURCES, cost, number, producers
@@ -86,6 +86,9 @@ class _RepairLedger:
 
 class Construction:
     """Optional construction, repair, cancellation, and rally point subsystem."""
+
+    # Fixed maps opt in with a fresh dictionary. Keep ordinary snapshots intact.
+    wood_rallies: dict[int, tuple[int, int]] | None = None
 
     def __init__(self, config: dict | None = None):
         raw = {} if config is None else config
@@ -374,7 +377,7 @@ class Construction:
             u.renewing = False
         else:
             self._repair.pop(u.id, None)
-            self._rally.pop(u.id, None)
+            self._forget_rally(u.id)
             w.grid.remove(u.pos, spec)
             del w.units[u.id]
 
@@ -389,6 +392,11 @@ class Construction:
         )
         return ""
 
+    def _forget_rally(self, uid):
+        self._rally.pop(uid, None)
+        if self.wood_rallies is not None:
+            self.wood_rallies.pop(uid, None)
+
     def _cmd_rally(self, w, u, order: Order) -> str:
         spec = w.spec(u)
         if not spec.footprint:
@@ -398,8 +406,22 @@ class Construction:
         mediums = self._produced_mediums(w, u)
         if not mediums:
             return "not_producer"
+        wood = None
+        if self.wood_rallies is not None and order.target:
+            # Like an ordinary gather order, resolve against only this seat's
+            # append-only resource handles. Never look up a hidden map cell.
+            known = w.players[u.owner].resources
+            if (u.kind != "town_center" or type(order.target) is not int
+                    or not -len(known) <= order.target < 0):
+                return "unknown_resource"
+            node = tuple(known.values())[-order.target-1]
+            if node[1] != "wood" or node[2] != order.point or node[4] != "land":
+                return "unknown_resource"
+            if not node[3]:
+                return "spent_site"
+            wood = u.owner, node[0]
         if order.point is None:
-            self._rally.pop(u.id, None)
+            self._forget_rally(u.id)
             w.event("rally", u.id, owner=u.owner, point=None)
             return ""
         if not w.grid.contains(order.point):
@@ -408,6 +430,11 @@ class Construction:
         tile = w.grid.rows[floor(point[1])][floor(point[0])]
         if not any(tile == SYMBOL[m] for m in mediums):
             return "incompatible_terrain"
+        if self.wood_rallies is not None:
+            if wood:
+                self.wood_rallies[u.id] = wood
+            else:
+                self.wood_rallies.pop(u.id, None)
         self._rally[u.id] = point
         w.event("rally", u.id, owner=u.owner, point=point)
         return ""
@@ -566,6 +593,20 @@ class Construction:
         tile = w.grid.rows[floor(point[1])][floor(point[0])]
         if tile != SYMBOL[spec.medium]:
             return
+        wood = self.wood_rallies and self.wood_rallies.get(prod_id)
+        if wood and "wood" in spec.gathers:
+            owner, target = wood
+            current = w.players[u.owner].resources.get(target)
+            if owner != u.owner or not current or current[2] != point or not current[3]:
+                self._forget_rally(prod_id)
+                w.event("rally_unavailable", u.id, owner=u.owner, producer=prod_id)
+                return
+            reason = economy_command(w, u, Order(u.id, "gather", target))
+            if reason:
+                w.event("rally_unavailable", u.id, owner=u.owner, producer=prod_id, reason=reason)
+                return
+            w.event("rallied", u.id, owner=u.owner, producer=prod_id, point=point, verb="gather", target=target)
+            return
         u.assign(Order(u.id, self._rally_verb, point=point))
         w.event("rallied", u.id, owner=u.owner, producer=prod_id, point=point, verb=self._rally_verb)
 
@@ -575,7 +616,7 @@ class Construction:
         self._sites.pop(uid, None)
         self._progress.pop(uid, None)
         self._repair.pop(uid, None)
-        self._rally.pop(uid, None)
+        self._forget_rally(uid)
         for other in w.units.values():
             if other.order.verb == "repair" and other.order.target == uid:
                 other.assign(Order(other.id, "idle"))
@@ -652,6 +693,8 @@ class Construction:
                 }
                 for uid, ledger in sorted(self._repair.items())
             },
+            **({"wood_rallies": {str(k): list(v) for k, v in sorted(self.wood_rallies.items())}}
+               if self.wood_rallies else {}),
             "rally": {
                 str(uid): [point[0], point[1]]
                 for uid, point in sorted(self._rally.items())

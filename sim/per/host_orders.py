@@ -206,20 +206,26 @@ class Orders:
             if not any(not s.footprint and s.name not in b.disabled
                        and u.kind in producers(s, b.aliases) for s in b.types.values()):
                 return False
+            resource = 0
             if target is not None:
-                # The construction system stores a point, not a resource or
-                # object follow order, so never imply that it auto-harvests.
-                f.approximate("order:rally-object-position")
+                # Preserve an explicit public tree handle. A click on the
+                # same ground coordinates is still a point-only setting.
+                if (getattr(self.grid, "wood_rally", False)
+                        and u.kind == "town_center" and isinstance(target, Node) and target.kind == "wood"):
+                    resource = target.id
+                    f.approximate("order:fixed-tree-rally")
+                else:
+                    f.approximate("order:rally-object-position")
                 point = target.pos
             if point == (-1, -1) and not f.sn.get(292, 0):
                 point = None
             if point is not None and not self.grid.contains(point):
                 return False
             if not self.independent_rally:
-                return b.send(u, "rally", point=point)
+                return b.send(u, "rally", resource, point=point)
             # A producer can change its rally point and still train or
             # release an occupant. The last setting survives this scan.
-            self.rally_updates[u.id] = Order(u.id, "rally", point=point)
+            self.rally_updates[u.id] = Order(u.id, "rally", resource, point)
             self.rally_targets[u.id] = target
             return True
         if action == 13:

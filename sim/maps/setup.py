@@ -132,6 +132,9 @@ def create(doc, profile, *, seed, duration, reverse=False, civs=()):
                        town_center_core=core)
     if len(w.units) != len(cfg["units"]) or len(w.nodes) != len(cfg["nodes"]):
         raise ValueError("创建的对象数与地图不一致")
+    if w.construction:
+        # Only imported matches advertise resource-aware TC settings.
+        w.construction.wood_rallies = {}
     _opening_herds(w, cfg["nodes"], doc["markers"].get("herdOwners"))
     return w
 

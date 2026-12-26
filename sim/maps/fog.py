@@ -16,6 +16,8 @@ def empty(w):
     grid = Grid.plain(w.grid.width, w.grid.height)
     if w.grid.town_center_core:
         grid.town_center_core = w.grid.town_center_core
+    if getattr(w, "construction", None) and w.construction.wood_rallies is not None:
+        grid.wood_rally = True
     grid.explored = ("0"*grid.width,) * grid.height
     return grid
 
