@@ -6,7 +6,7 @@
 
 下文保留早期研究用例。已配置转换档的工作区会拒绝混用历史示例的不同规则和机制。用单独的旧版检出目录复现实验。
 
-[精细战斗和弹道对照](sim/combat.md) · [模拟器改进清单与验收条件](docs/improvements.md) · [复现与版本](docs/package.md)
+[开发路线图](ROADMAP.md) · [精细战斗和弹道对照](sim/combat.md) · [模拟器改进清单与验收条件](docs/improvements.md) · [复现与版本](docs/package.md)
 
 [原版 PER 与 XS 脚本的离线加载、扫描和兼容性边界](docs/script-host.md)
 
@@ -45,6 +45,7 @@ python -E -S -B -m sim.viewer scenario sim/examples/shore.json --output data/vie
 | 导出可重放核验的学习证据 | [证据与拒绝原因](docs/rl-training-eligibility.md) |
 | 区分长局的真实终局、未决、超时和脚本错误 | [常规陆图长窗口诊断](docs/host-long-window-diagnostics.md) |
 | 了解决定版数据的解析库、版本支持和导入建议 | [Genieutils 源码核对](docs/genieutils-research.md) |
+| 了解 FreeAoE 的任务、采集与视野设计 | [FreeAoE 源码核对](docs/freeaoe-research.md) |
 | 了解 openage 引擎哪些设计值得借鉴 | [Openage 源码核对](docs/openage-research.md) |
 | 回归测试和离线打包 | [发布检查与 Python 安装包](docs/verification.md) · [版本与子模块](docs/package.md) |
 
