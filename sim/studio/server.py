@@ -316,7 +316,7 @@ def map_routes(app, room, lock):
         rms = name.lower().endswith(".rms")
         allowed = {"name", "players", "size", "seed", "bundle", "teams"} if rms else {"name"}
         if name.lower().endswith(".aoe2scenario"):
-            allowed.add("baseTerrain")
+            allowed.update(("baseTerrain", "amountsFrom"))
         if set(req.query) - allowed:
             raise ValueError("不支持的地图参数")
         if "baseTerrain" in req.query and req.query.getall("baseTerrain") != ["1"]:
@@ -330,6 +330,11 @@ def map_routes(app, room, lock):
         opts = {}
         if "baseTerrain" in req.query:
             opts["base_terrain"] = True
+        if "amountsFrom" in req.query:
+            from ..maps.library import IDENTITY
+            if len(req.query.getall("amountsFrom")) != 1 or not IDENTITY.fullmatch(req.query["amountsFrom"]):
+                raise ValueError("请选择一份地图库录像作为储量来源")
+            opts["amounts_from"] = req.query["amountsFrom"]
         if rms:
             opts = {k: int(req.query[k]) for k in ("players", "size", "seed") if k in req.query}
             if "teams" in req.query:

@@ -40,9 +40,13 @@ async function shot(name){
   mkdirSync(dir,{recursive:true})
   await p.screenshot({path:join(dir,'map-'+name+'.png')})
 }
-async function importFile(file,{generated=true,seed=null,dependency=null,baseTerrain=false}={}){
+async function importFile(file,{generated=true,seed=null,dependency=null,baseTerrain=false,amounts=null}={}){
   await label('选择地图文件').setInputFiles(file)
   if(baseTerrain)await label('可定制地形').selectOption('base')
+  if(amounts){
+    assert.equal(await label('场景储量').inputValue(),'')
+    await label('场景储量').selectOption(amounts)
+  }
   if(seed!==null)await label('地图种子').fill(String(seed))
   if(dependency){
     await label('生成人数').selectOption('4')
@@ -61,6 +65,35 @@ async function importFile(file,{generated=true,seed=null,dependency=null,baseTer
   else await p.getByText(/未生成地图。/).waitFor()
   const key=await label('本机地图').inputValue()
   return await (await p.request.get(url+'api/maps/'+key)).json()
+}
+async function checkSupplies(scene,source){
+  const plain=await importFile(scene)
+  assert.equal(plain.source.resourceRecord,undefined)
+  assert.equal(plain.supply.wood,171100)
+  await p.getByText('储量为估计值',{exact:true}).waitFor()
+  const fixed=await importFile(scene,{amounts:source.id})
+  assert.notEqual(fixed.id,plain.id)
+  assert.equal(fixed.blocked,false)
+  assert.equal(fixed.trainingEligible,false)
+  assert.equal(fixed.source.sha256,plain.source.sha256)
+  const match=fixed.source.resourceRecord
+  assert.equal(match.mapKey,source.id)
+  assert.equal(match.sha256,source.source.sha256)
+  assert.equal(match.matched,1817)
+  assert.equal(match.different,10)
+  assert.deepEqual(fixed.supply,source.supply)
+  assert.ok(!fixed.issues.some(i=>i.code.startsWith('assume_')))
+  assert.ok(fixed.issues.some(i=>i.code==='resource_record'))
+  assert.equal(await p.getByText('储量为估计值',{exact:true}).count(),0)
+  const note=p.getByTestId('paired-amounts')
+  await note.waitFor()
+  assert.equal(await note.getAttribute('title'),source.id)
+  assert.match(await note.innerText(),/1,817 处，10 处/)
+  await p.getByText('木材 171,110',{exact:true}).waitFor()
+  await p.getByText('查看储量差异与录像摘要',{exact:true}).click()
+  await p.getByText(/对象 351 × 10\s+100 → 101/).waitFor()
+  await shot('paired')
+  return fixed
 }
 try{
   assert.deepEqual(await (await p.request.get(url+'api/replays')).json(),[],'Use an empty test directory')
@@ -113,6 +146,13 @@ try{
   const doc=await importFile(sample)
   assert.equal(doc.blocked,false)
   assert.equal(doc.trainingEligible,false)
+  if(process.env.AOE2_MAP_EDITOR_PAIR){
+    // The optional file is a paired export of the default de-62.0 opening.
+    await checkSupplies(process.env.AOE2_MAP_EDITOR_PAIR,doc)
+    await label('本机地图').selectOption(doc.id)
+    await p.getByRole('heading',{name:basename(sample),exact:true}).waitFor()
+    await label('本机地图预览').waitFor()
+  }
   const resize=await label('本机地图预览').boundingBox()
   assert.ok(Math.abs(resize.width/resize.height-doc.width/doc.height)<.005)
   assert.ok(await button('使用这张地图').isDisabled())

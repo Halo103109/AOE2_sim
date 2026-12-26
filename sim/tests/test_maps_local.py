@@ -205,6 +205,40 @@ class RealOpening(unittest.TestCase):
             self.assertLess(len(w.players[i].resources), len(w.nodes))
         self.assertEqual([w.players[i].slot.civ for i in (1, 2)], ["celts", "ethiopians"])
 
+    @unittest.skipUnless(os.getenv("AOE2_MAP_EDITOR_PAIR"), "needs a matching 62.0 editor export")
+    def test_paired_quantity_source_is_exact_and_stays_in_the_map(self):
+        from sim.economy import audit
+        from sim.maps.setup import create
+
+        editor = Path(os.environ["AOE2_MAP_EDITOR_PAIR"])
+        blob = editor.read_bytes()
+        plain = self.library.add(editor.name, blob)
+        result = self.library.add(editor.name, blob, amounts_from=self.identity)
+        self.assertEqual(self.library.add(editor.name, blob, amounts_from=self.identity), result)
+        self.assertNotEqual(result["id"], plain["id"])
+        self.assertFalse(result["trainingEligible"] or result["blocked"])
+        evidence = result["source"]["resourceRecord"]
+        self.assertEqual(evidence["mapKey"], self.identity)
+        self.assertEqual(evidence["sha256"], CHECKSUM)
+        self.assertEqual((evidence["matched"], evidence["different"]), (1817, 10))
+        self.assertEqual(evidence["changes"], [dict(id=351, estimate=100, measured=101, count=10)])
+        self.assertEqual(result["supply"], self.card["supply"])
+        self.assertEqual(result["supply"]["wood"], plain["supply"]["wood"]+10)
+        self.assertNotIn("resourceRecord", self.library.describe(plain["id"])["source"])
+        self.assertEqual(self.library.get(self.identity), self.doc)
+        paired = self.library.get(result["id"])
+        self.assertEqual(paired["original"], self.library.get(plain["id"])["original"])
+        comparison = measure(paired, self.doc, profile=self.profile)["comparison"]
+        self.assertEqual(comparison["resourcesWithAmounts"], dict(extra=0, missing=0))
+        w = create(paired, self.profile, seed=771, duration=240)
+        audit(w)
+        self.assertEqual(Counter((n.kind, *n.pos, n.amount) for n in w.nodes.values()),
+                         Counter((n["kind"], *n["pos"], n["amount"]) for n in self.doc["scenario"]["nodes"]))
+        with self.assertRaisesRegex(ValueError, "可开局"):
+            self.library.add(editor.name, blob, amounts_from=plain["id"])
+        with self.assertRaisesRegex(ValueError, "固定场景"):
+            self.library.add(FIXTURE, b"unused", amounts_from=self.identity)
+
     def test_no_top_up_normalization_or_review_bypass(self):
         cfg = lobby(self.doc, self.identity)
         with self.assertRaisesRegex(ValueError, "诊断"):

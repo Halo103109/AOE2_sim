@@ -312,6 +312,63 @@ class OpeningTest(unittest.TestCase):
         self.assertTrue(result["blocked"])
         self.assertIn("missing_start", {i["code"] for i in result["issues"]})
 
+    def test_match_editor_amounts_without_reusing_instance_ids_or_mutating_data(self):
+        from sim.maps.projection import project
+        from sim.maps.quantities import project_with_amounts
+
+        # Deliberately model an editor save that reordered and renumbered objects.
+        seed = self.opening()["original"]
+        actors = [o for o in seed["objects"] if o["id"] in (109, 83, 448)]
+        tree = dict(owner=0, id=351, ref=91001, pos=[1.5, 2.5])
+        berry = dict(owner=0, id=59, ref=91002, pos=[2.5, 2.5])
+        scene = dict(source=dict(format="aoe2scenario", sha256="a"*64), width=80, height=80,
+                     players=seed["players"], tiles=[[0, 0]]*6400, objects=[*actors, tree, berry])
+        baseline = project(scene, self.profile)
+        raw_objects = [dict(berry, ref=91012, amount=73, resource=0),
+                       dict(tree, ref=91011, amount=81, resource=1), *actors]
+        src = dict(format="aoe2record", headerOnly=True, sha256="a"*64, version="test", build=123)
+        nodes = baseline["scenario"]["nodes"]
+        ledger = [dict(nodes[1], label="o91012", amount=73), dict(nodes[0], label="o91011", amount=81)]
+        donor = dict(baseline, source=src, issues=[], scenario=dict(baseline["scenario"], nodes=ledger),
+                     original=dict(objects=raw_objects, players=seed["players"]))
+        saved = deepcopy((scene, donor))
+        doc = project_with_amounts(scene, self.profile, "e"*64, donor)
+        self.assertEqual(doc["scenario"]["slots"], baseline["scenario"]["slots"])
+        self.assertEqual(doc["scenario"]["units"], baseline["scenario"]["units"])
+        self.assertEqual(doc["original"]["objects"], scene["objects"])
+        self.assertEqual([(n["label"], n["amount"]) for n in doc["scenario"]["nodes"]],
+                         [("o91001", 81), ("o91002", 73)])
+        self.assertEqual(doc["source"]["resourceRecord"]["different"], 2)
+        self.assertNotIn("resourceRecord", baseline["source"])
+        self.assertEqual((scene, donor), saved)
+        self.assertFalse(doc["trainingEligible"])
+        self.assertFalse(any(i["code"].startswith("assume_") for i in doc["issues"]))
+        for bad in (dict(source=dict(src, format="rms")), dict(issues=[dict(level="block")])):
+            with self.assertRaisesRegex(ValueError, "可开局"):
+                project_with_amounts(scene, self.profile, "e"*64, dict(donor, **bad))
+        for bad in (dict(tiles=[[1, 0], *scene["tiles"][1:]]), dict(tiles=[[0, 1], *scene["tiles"][1:]]),
+                    dict(width=81), dict(players=seed["players"][:1]), dict(source=dict(scene["source"], triggers=2)),
+                    dict(objects=[tree, berry]), dict(objects=[*actors, tree]),
+                    dict(objects=[*actors, tree, berry, dict(berry, ref=91003)]),
+                    dict(objects=[*actors, tree, dict(berry, ref=91001)]),
+                    dict(objects=[*actors, tree, dict(berry, owner=2)]),
+                    dict(objects=[*actors, tree, dict(berry, pos=[2.50001, 2.5])]),
+                    dict(objects=[*actors, tree, dict(berry, id=1059)])):
+            with self.assertRaises(ValueError):
+                project_with_amounts(dict(scene, **bad), self.profile, "e"*64, donor)
+        for bad in (ledger[1:], ledger[:1]*2, [dict(ledger[0], pos=[4, 5]), ledger[1]],
+                    [dict(ledger[0], amount=150), ledger[1]], [dict(ledger[0], source="forest"), ledger[1]]):
+            other = dict(donor, scenario=dict(donor["scenario"], nodes=bad))
+            with self.assertRaisesRegex(ValueError, "开局投影"):
+                project_with_amounts(scene, self.profile, "e"*64, other)
+        for change in (dict(amount=0), dict(amount=None), dict(amount=0.1), dict(amount=True), dict(status=7),
+                       dict(garrison=1), dict(resource=2)):
+            other = dict(donor, original=dict(donor["original"],
+                         objects=[dict(raw_objects[0], **change), *raw_objects[1:]]))
+            with self.assertRaises(ValueError):
+                project_with_amounts(scene, self.profile, "e"*64, other)
+        self.assertEqual((scene, donor), saved)
+
     def test_editor_layers_are_diagnostic_and_mirror_as_cells(self):
         from sim.maps.library import features
         from sim.maps.projection import project

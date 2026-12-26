@@ -39,6 +39,19 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
       <div className="mapSize">{card.width} × {card.height}　{card.players} 席　高程 {card.levels.join('–')}</div>
       <p>{names}</p>
       {source.baseTerrain&&<p className="mapCaution">可定制地形按基础通行解释，未加载地形模组。</p>}
+      {source.resourceRecord&&<div className="mapAmountDiff">
+        <p data-testid="paired-amounts" title={source.resourceRecord.mapKey}>
+          储量取自录像 {source.resourceRecord.mapKey.slice(0,8)} · Build {source.resourceRecord.build}<br/>
+          逐点配对 {source.resourceRecord.matched.toLocaleString('zh-CN')} 处，{source.resourceRecord.different} 处与估值不同或原先未知
+        </p>
+        <details>
+          <summary>查看储量差异与录像摘要</summary>
+          {source.resourceRecord.changes.map((line,i)=><p key={i}>
+            对象 {line.id} × {line.count}　{line.estimate??'未知'} → {line.measured}
+          </p>)}
+          <p>录像 SHA-256　{source.resourceRecord.sha256}</p>
+        </details>
+      </div>}
       {source.format==='rms'&&<p>已解析 {source.blocks} 个代码块 · 同种子原版一致性未验证</p>}
       {card.issues.some(i=>i.code==='no_workers')&&<p className="mapCaution">脚本未放置开局村民，部分 AI 可能无法启动经济。</p>}
       <div className="mapNumbers">
@@ -94,6 +107,9 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
   const [size,resize]=useState(120),[players,slots]=useState(2),[seed,roll]=useState(cfg.seed)
   const [teams,arrange]=useState('')
   const [baseTerrain,setBaseTerrain]=useState(false)
+  const [amounts,setAmounts]=useState('')
+  const recordings=list.maps.filter(m=>m.source.format==='aoe2record'&&!m.blocked)
+  const donor=recordings.find(m=>m.id===amounts)
   const [accepted,ack]=useState(false)
   const folder=useRef<HTMLInputElement>(null)
   useEffect(()=>{
@@ -119,14 +135,14 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
   const scenario=file&&/\.aoe2scenario$/i.test(file.name)
   const options=React.useMemo(()=>rms?nearbyIncludes(file,candidates):[],[rms,file,candidates])
   function clearFiles(){
-    scan([]);include([]);remember([]);setBaseTerrain(false)
+    scan([]);include([]);remember([]);setBaseTerrain(false);setAmounts('')
   }
   function stage(input:HTMLInputElement){
     const all=Array.from(input.files||[])
     const found=all.filter(f=>supported.test(f.name))
     remember(found.length?all.filter(f=>/\.(inc|def)$/i.test(f.name)):[])
     warn(found.length?'':'没有找到可识别的地图文件')
-    scan(found);pick(0);include([]);setBaseTerrain(false);input.value='';ack(false)
+    scan(found);pick(0);include([]);setBaseTerrain(false);setAmounts('');input.value='';ack(false)
   }
   async function add(){
     warn('');setBusy(true);ack(false)
@@ -134,6 +150,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
       if(file.size>64*1024**2)throw Error('所选文件超过 64 MiB')
       const q=new URLSearchParams({name:file.name})
       if(scenario&&baseTerrain)q.set('baseTerrain','1')
+      if(scenario&&amounts)q.set('amountsFrom',amounts)
       let body:BodyInit=file
       if(rms){
         q.set('players',String(players));q.set('size',String(size));q.set('seed',String(seed))
@@ -166,13 +183,21 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
       <small>只读取选中的文件，数据留在本机。</small>
     </div>
     {file&&<div className="mapImport">
-      <label>候选文件 · {files.length}<select aria-label="候选地图" value={index} disabled={busy}
-        onChange={e=>{pick(+e.target.value);include([]);setBaseTerrain(false)}}>
+      <label>候选文件 · {files.length}<select aria-label="候选地图" value={index} disabled={busy} title={file.webkitRelativePath||file.name}
+        onChange={e=>{pick(+e.target.value);include([]);setBaseTerrain(false);setAmounts('')}}>
         {files.map((f,i)=><option key={i} value={i}>{f.webkitRelativePath||f.name}</option>)}</select></label>
       {scenario&&<label>可定制地形<select aria-label="可定制地形" value={baseTerrain?'base':'strict'}
         disabled={busy} onChange={e=>setBaseTerrain(e.target.value==='base')}>
         <option value="strict">遇到时只预览</option>
         <option value="base">按基础通行解释（无地形模组）</option>
+      </select></label>}
+      {scenario&&<label className="mapQuantitySource">场景储量<select aria-label="场景储量" value={amounts}
+        title={donor?.name} disabled={busy} onChange={e=>{setAmounts(e.target.value);warn('')}}>
+        <option value="">使用估值，缺失时提示</option>
+        {!recordings.length&&<option value="none" disabled>先导入同图开局录像才能配对</option>}
+        {recordings.map(m=><option key={m.id} value={m.id}>
+          {m.id.slice(0,8)} · {m.name} · {m.width}×{m.height} · {m.source.build}
+        </option>)}
       </select></label>}
       {rms&&<>
         <label>尺寸<select aria-label="生成尺寸" value={size} onChange={e=>resize(+e.target.value)}>
@@ -196,15 +221,21 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
             onChange={e=>include(e.target.checked?[...deps,f]:deps.filter(x=>x!==f))}/>{name}
         </label>)}</div>
       </details>}
+      {scenario&&<small className="mapDepsHint">{donor?<><strong className="mapSourceName">
+        {donor.name} · {donor.width}×{donor.height} · Build {donor.source.build}</strong>
+        按主地形、高程、活动席位、城镇中心和全部资源位置配对。仅替换储量，匹配失败会中止导入。</>:
+        '场景通常未记录储量。可先导入同一场景的开局录像，在此选择对应录像。'}</small>}
       {rms&&!options.length&&<small className="mapDepsHint">带子目录的依赖请用「扫描目录」，再勾选文件。</small>}
     </div>}
     {!!list.maps.length&&<div className="mapSelect"><label>本机收藏 · {list.maps.length}</label>
       <select value={selected} aria-label="本机地图" disabled={busy} onChange={e=>{choose(e.target.value);warn('')}}>
         {list.maps.map(m=><option key={m.id} value={m.id}>{m.name}　{m.width}×{m.height} · {m.players} 席
           {m.source.seed!=null?' · 种子 '+m.source.seed:''}{m.source.baseTerrain?' · 基础通行':''}
+          {m.source.resourceRecord?' · 录像储量':''}
           {m.source.generated===false?' · 未生成':m.blocked?' · 仅预览':''}　{m.id.slice(0,7)}</option>)}
       </select></div>}
-    {error&&<p className="warn" role="alert">{error}</p>}
+    {error&&<p className="mapError" role="alert">{error}
+      {file&&card&&card.id===selected&&<>。未导入，预览仍为「{card.name}」。</>}</p>}
     {list.errors.map(e=><p className="warn" key={e.id}>{e.id.slice(0,8)} · {e.message}</p>)}
     {card&&card.id===selected?<>
       <Details key={card.id} card={card} cfg={cfg} catalog={catalog}/>

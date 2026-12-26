@@ -15,6 +15,8 @@ export type MapCard = {
   issues:Issue[];blocked:boolean;tags:[string,string|null];rules:string
   counts:Record<string,number>;supply:Record<string,number>;trainingEligible:false
   source:{format:string;version:string;build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
+    resourceRecord?:{mapKey:string;sha256:string;version:string;build:number;matched:number;different:number
+      changes:{id:number;count:number;estimate:number|null;measured:number}[]}
     parsed?:boolean;generated?:boolean;statements?:number;blocks?:number;baseTerrain?:boolean}
 }
 export type MapDetail = MapCard & {preview:Terrain|null}

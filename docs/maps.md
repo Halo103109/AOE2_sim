@@ -50,6 +50,28 @@ $env:AOE2_DATA_DIR = Join-Path $lab 'diagnostic'
 
 编辑器文件中的附加地形和主地形分开记录。清点中的 `terrainLayerCounts` 按附加层编号计格，`terrainLayersChanged` 比较同尺寸场景的附加层。录像读取器不提供这个字段，缺少任一侧或尺寸不同会返回 `null`。只有同尺寸、双方都有记录且逐格相同，差异才为 0。
 
+## 为固定场景配对录像储量
+
+`.aoe2scenario` 常不记录资源数量。单独导入时，地图库会标记默认估量的类型和次数，未知量会阻止开局。若持有同一场景新开的、可供诊断的原版录像，可让它只提供初始储量。
+
+1. 先导入 `.aoe2record`，核对构建号、来源和差异。被拦截的录像不能用作储量来源。
+2. 再选择 `.aoe2scenario`，在「场景储量」中选定匹配的录像，点击「导入并预览」。每次选择文件默认都不配对。
+3. 查看「储量取自录像」的录像指纹前缀、逐点配对总数和差异数。新条目和原场景分开保留。选用新条目后仍须检查开局限制并确认仅供诊断。
+
+```powershell
+$record = & $py -B -X utf8 -m sim.maps import 'D:\Private\start.aoe2record' | ConvertFrom-Json
+if (!$record -or $record.blocked) { throw '录像未导入或开局被拦截' }
+$paired = & $py -B -X utf8 -m sim.maps import 'D:\Private\fixed.aoe2scenario' --amounts-from $record.id | ConvertFrom-Json
+if (!$paired -or !$paired.source.resourceRecord) { throw '没有成功配对' }
+$paired.source.resourceRecord | ConvertTo-Json -Depth 6
+$paired.issues | Format-Table level,code,count,message
+& $py -B -X utf8 -m sim.maps metrics $paired.id --reference $record.id
+```
+
+[配对实现](../sim/maps/quantities.py)核对宽高、每格主地形编号和高程、活动席位编号、城镇中心的位置和归属、所有已识别资源的位置、对象类别及归属。不同文件中的实例编号可以不同。配对存在歧义、仅一侧有资源、原始录像和投影储量不同、类型不符、无有效正整数储量或主地形不符时，中止导入。含触发器或外部 XS 的场景不配对。不会用估量补足失败的部分。
+
+`source.resourceRecord` 记录来源地图指纹、录像文件 SHA-256、版本、构建号、匹配点数和按对象类型分组的估量差异。配对后的地图自含储量，仅沿用场景的单位、席位、文明、库存、地形和其他设置。录像不提供编辑器附加层信息，配对成功也不能证明模组效果、文明规则或版本相同。其他阻塞项仍生效。只有 `blocked=false` 的条目可用于后续诊断。
+
 ## 命令行
 
 `--profiles`、`--data-dir`、`--ai-config` 和 `--builtin-only` 写在子命令之前。以下命令沿用前文环境变量。用本机路径和 AI 注册键替换示例。

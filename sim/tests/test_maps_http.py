@@ -73,6 +73,20 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
             await self.upload("b.aoe2scenario", b"b", 200)
             add.assert_called_with("b.aoe2scenario", b"b")
 
+    async def test_quantity_pair_only_accepts_one_content_key_on_editor_inputs(self):
+        key = "d"*64
+        for name, value in (("test.rms", key), ("test.aoe2record", key), ("test.aoe2scenario", "../local"),
+                            ("test.aoe2scenario", "")):
+            answer = await self.upload(name, b"x", amountsFrom=value)
+            self.assertRegex(answer["message"], "参数|储量")
+        with patch("sim.maps.library.Library.add", return_value=dict(blocked=False)) as add:
+            async with self.client.post(self.url+"/api/maps/import", headers=self.headers, data=b"x",
+                    params=[("name", "map.aoe2scenario"), ("amountsFrom", key), ("amountsFrom", key)]) as r:
+                self.assertEqual(r.status, 400)
+            add.assert_not_called()
+            await self.upload("map.aoe2scenario", b"scene", 200, amountsFrom=key, baseTerrain="1")
+            add.assert_called_once_with("map.aoe2scenario", b"scene", amounts_from=key, base_terrain=True)
+
     async def test_explicit_bundle_and_real_preview_path(self):
         files = {"groves.rms": SAMPLE, **DEPENDENCY}
         bundle = json.dumps({k: base64.b64encode(v).decode("ascii") for k, v in files.items()})
