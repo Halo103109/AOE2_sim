@@ -1,0 +1,24 @@
+{
+  "build": "188329",
+  "game_version": "DE 188329 (unverified synthetic note)",
+  "source": "synthetic-example",
+  "ai": "example-ai",
+  "map": "example-map",
+  "files": [
+    {
+      "path": "logs/per_sample.txt",
+      "size": 66,
+      "sha256": "74d10cb0e335ce292063c65e5fff393f5bed293d3e3c55ce3197bbe7eadaea37"
+    },
+    {
+      "path": "replays/replay_sample.txt",
+      "size": 66,
+      "sha256": "768838af22ea5ef2f0e7c4024e566336917a95c06848061c11480e285689ff1a"
+    },
+    {
+      "path": "shots/ui_sample.txt",
+      "size": 67,
+      "sha256": "ef59e8b86bdb59d25874997b0db8f1723432fe4dad7077e8a1eff2d37b4197af"
+    }
+  ]
+}
