@@ -271,6 +271,12 @@ def main(argv=None):
     p.add_argument("--difficulty", default="extreme")
     p.add_argument("--variant", choices=VARIANTS, default="baseline")
     p.add_argument("--independent-rally", action="store_true")
+    p.add_argument("--passenger-exits", action="store_true",
+                   help="allow distinct named occupants of one building to exit in the same scan")
+    p.add_argument("--script-water-move", action="store_true",
+                   help="test shore targeting for explicit land worker moves to water")
+    p.add_argument("--script-farm-counts", action="store_true",
+                   help="test direct farm counts excluding visibly spent fields")
     p.add_argument("--seconds", type=int, default=180)
     p.add_argument("--limit", type=int, default=5400, help="world time limit, independent of observation")
     p.add_argument("--window", type=int, default=30)
@@ -292,7 +298,10 @@ def main(argv=None):
         config = dict(mode="match", seed=options.seed, limit_s=options.limit,
                       seats=[dict(seat), dict(seat)])
         b = build_research(config, pair, scripts=library.scripts(), variant=options.variant,
-                           independent_rally=options.independent_rally, trace=True)
+                           independent_rally=options.independent_rally, trace=True,
+                           script_water_move=options.script_water_move,
+                           script_farm_counts=options.script_farm_counts,
+                           script_release_intent=options.passenger_exits)
         result = observe(b, seconds=options.seconds, window_s=options.window)
         raw = json.dumps(result, ensure_ascii=False, allow_nan=False, indent=1)
         if options.output:

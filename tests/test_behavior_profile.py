@@ -13,6 +13,7 @@ from sim import Grid, converted
 from sim.accounting import summarize
 from sim.per.host_catalog import Catalog
 from sim.per.host_restart import machine_digest
+from sim.per.host_services import Services
 from sim.per.sources import MappingSource
 from sim.rules import digest
 from sim.studio import archive, branch, scenes
@@ -169,6 +170,71 @@ class BehaviorProfile(unittest.TestCase):
         battle.s.controllers[2].gather_access = None
         with self.assertRaisesRegex(ValueError, "controller"):
             freeze_research(battle)
+
+    def test_worker_switches_need_a_real_implementation_and_exact_boolean(self):
+        for key, method in (("script_water_move", "_worker_water_move"),
+                            ("script_release_intent", "release_selected"),
+                            ("script_farm_counts", "visible_spent_farms")):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, "boolean"):
+                    self.make(**{key: 1})
+                with patch.object(Services, method, None, create=True):
+                    with self.assertRaisesRegex(ValueError, "does not implement"):
+                        self.make(**{key: True})
+                self.assertNotIn(key, self.profile.options)
+                self.assertNotIn(key, self.make().identity)
+
+    @unittest.skipUnless(hasattr(Services, "release_selected"), "building exit experiment required")
+    def test_named_exit_world_and_policy_cannot_cross_restore(self):
+        b = self.make(script_release_intent=True)
+        self.assertIs(b.identity["script_release_intent"], True)
+        self.assertTrue(b.world.construction.passenger_exits)
+        self.assertIs(b.s.controllers[1].support.book["systems"]["construction"]["passenger_exits"], True)
+        b.advance(8)
+        point = freeze_research(b)
+        with self.assertRaisesRegex(ValueError, "do not agree"):
+            restore_research(point, self.make())
+        other = restore_research(point, self.make(script_release_intent=True))
+        other.advance(6)
+        b.advance(6)
+        self.assertEqual(freeze_research(b), freeze_research(other))
+        other.world.construction.passenger_exits = False
+        with self.assertRaisesRegex(ValueError, "world settings"):
+            freeze_research(other)
+
+    @unittest.skipUnless(hasattr(Services, "_worker_water_move") and hasattr(Services, "visible_spent_farms"),
+                         "both host experiments required")
+    def test_worker_variants_are_bound_per_seat_and_cannot_cross_restore(self):
+        kwargs = dict(independent_rally=True, script_water_move=True, script_farm_counts=True)
+        original = deepcopy(self.profile.options)
+        b = self.make(**kwargs)
+        for key in ("script_water_move", "script_farm_counts"):
+            self.assertIs(b.identity[key], True)
+            self.assertIs(b.book[key], True)
+            self.assertIs(b.s.controllers[1].support.book[key], True)
+        self.assertEqual(digest(b.book), b.identity["opening"])
+        self.assertFalse(b.identity["training_eligible"])
+        self.assertFalse(b.identity["calibrated"])
+        self.assertEqual(original, self.profile.options)
+        b.advance(20)
+        point = freeze_research(b)
+        for key in kwargs:
+            bad = self.make(**{**kwargs, key: False})
+            with self.assertRaisesRegex(ValueError, "do not agree"):
+                restore_research(point, bad)
+            self.assertEqual(bad.world.tick, 0)
+        restored = restore_research(point, self.make(**kwargs))
+        restored.advance(12)
+        b.advance(12)
+        self.assertEqual(_snapshot(b), _snapshot(restored))
+        self.assertEqual(freeze_research(b), freeze_research(restored))
+        restored.s.controllers[1].support.book["script_water_move"] = False
+        with self.assertRaisesRegex(ValueError, "controller|inputs"):
+            freeze_research(restored)
+        self.assertIs(b.s.controllers[1].support.book["script_water_move"], True)
+        with self.assertRaisesRegex(ValueError, "at least one script"):
+            build_research(dict(self.cfg, seats=[{}, {}]), self.profile,
+                           variant="baseline", **kwargs)
 
     def test_matrix_measures_both_axes(self):
         original = Grid.route

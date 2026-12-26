@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from sim import converted, match
+from sim.per.host_services import Services
 from sim.reach import settings as access_settings
 from sim.rules import digest
 from sim.session import codec
@@ -18,6 +19,7 @@ from sim.studio.battle import Battle
 
 VARIANTS = ("baseline", "navigation", "gather_access", "combined")
 SCHEMA = "sim.research.behavior.v1"
+_SCRIPT_FEATURES = {"script_water_move": "_worker_water_move", "script_farm_counts": "visible_spent_farms"}
 
 
 def _opening(pair, variant):
@@ -79,8 +81,9 @@ class _ResearchBattle(Battle):
         return dict(super().summary(), research=self.identity, training_eligible=False)
 
 
-def build_research(config, pair, *, variant, scripts=None, trace=True, independent_rally=False):
-    """Return a fresh diagnostic Battle, optionally testing separate rally orders.
+def build_research(config, pair, *, variant, scripts=None, trace=True, independent_rally=False,
+                   script_water_move=False, script_farm_counts=False, script_release_intent=False):
+    """Return a fresh diagnostic Battle, optionally testing worker and rally behavior.
 
     Validate the original config and original pair through Studio. Bind each
     external script once, to the derived opening. Rebuild the physical world
@@ -91,6 +94,16 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
     if type(trace) is not bool:
         raise ValueError("trace must be boolean")
     book, identity = _opening(pair, variant)
+    for name, enabled in (("script_water_move", script_water_move), ("script_farm_counts", script_farm_counts)):
+        if type(enabled) is not bool:
+            raise ValueError(f"{name} must be boolean")
+        if name in book:
+            raise ValueError(f"expected a profile without {name}")
+        if enabled:
+            # A checkout missing a host change must not label a control as treated.
+            if not callable(getattr(Services, _SCRIPT_FEATURES[name], None)):
+                raise ValueError(f"this host does not implement {name}")
+            book[name] = identity[name] = True
     if type(independent_rally) is not bool:
         raise ValueError("independent_rally must be boolean")
     if independent_rally:
@@ -98,9 +111,22 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
         if "independent_rally" in construction:
             raise ValueError("expected the unmodified rally behavior")
         construction["independent_rally"] = True
-        identity.update(independent_rally=True, opening=digest(book))
+        identity.update(independent_rally=True)
+    if type(script_release_intent) is not bool:
+        raise ValueError("script_release_intent must be boolean")
+    if script_release_intent:
+        if not callable(getattr(Services, "release_selected", None)):
+            raise ValueError("this host does not implement script_release_intent")
+        construction = book["systems"]["construction"]
+        if "passenger_exits" in construction:
+            raise ValueError("expected the unmodified passenger exit behavior")
+        construction["passenger_exits"] = True
+        identity["script_release_intent"] = True
+    identity.update(opening=digest(book))
     packages = {key: _Package(package, book) for key, package in (scripts or {}).items()}
     scenario = scenes.build(config, pair, scripts=packages)
+    if (script_water_move or script_farm_counts or script_release_intent) and not scenario.scripts:
+        raise ValueError("worker script options require at least one script seat")
     world, policies = match.setup(scenario.configuration, seed=scenario.seed, rules=pair.rules,
                                   book=book, reverse=scenario.reverse, trace=trace)
     scenes.BUDGET.grid(world.grid.width, world.grid.height)
@@ -149,10 +175,16 @@ def validate_research(battle):
     # A raw world checksum cannot distinguish the two gather policies. Verify
     # that snapshots also carry the controller switches claimed in the identity.
     expected = access_settings(book["economy"])
+    exits = name.get("script_release_intent", False)
+    if getattr(battle.world.construction, "passenger_exits", False) is not exits:
+        raise ValueError("research world settings changed")
     for seat, policy in battle.s.controllers.items():
         scripted = seat in battle.s.scripts
         governor = policy.support if scripted else policy
         if (governor.gather_access != expected
+                or scripted and governor.book["systems"]["construction"].get("passenger_exits", False) is not exits
+                or scripted and any(governor.book.get(key, False) is not name.get(key, False)
+                                    for key in _SCRIPT_FEATURES)
                 or scripted and policy.independent_rally is not name.get("independent_rally", False)):
             raise ValueError("research controller settings changed")
     return name
