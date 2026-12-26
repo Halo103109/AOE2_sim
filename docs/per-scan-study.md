@@ -33,14 +33,28 @@ python3 -E -S -B -m tools.per_scan_study --case services --seconds 4 --window 2 
 
 仅供持有合法转换档和授权脚本的本机复核者使用。示例中的变量由本机设置，`PROFILES` 指向 `live-v1` 的父目录，`AI_KEY` 是登记代号。手写清单使用 `--ai-config`，页面导入的包使用 `--data-dir` 指向 Studio 数据根目录。两者同时指定时手写登记优先。
 
+首轮脚本使用极限（`extreme`）。复查时请显式指定难度，省略该参数会使用 CLI 默认的极难（`hardest`）。
+
 ```sh
-python3 -E -S -B -m tools.per_scan_study --profiles "$PROFILES" --ai-config "$REGISTRY" --ai "$AI_KEY" --civ franks --difficulty hardest --seed 771 --seconds 60 --window 15 --repeats 2
-python3 -E -S -B -m tools.per_scan_study --profiles "$PROFILES" --data-dir "$STUDIO_DATA" --ai "$AI_KEY" --civ franks --difficulty hardest --seed 771 --seconds 60 --window 15 --repeats 2 --native "$LIB"
+python3 -E -S -B -m tools.per_scan_study --profiles "$PROFILES" --ai-config "$REGISTRY" --ai "$AI_KEY" --civ franks --difficulty extreme --seed 771 --seconds 60 --window 15 --repeats 2
+python3 -E -S -B -m tools.per_scan_study --profiles "$PROFILES" --data-dir "$STUDIO_DATA" --ai "$AI_KEY" --civ franks --difficulty extreme --seed 771 --seconds 60 --window 15 --repeats 2 --native "$LIB" --minimum 8
 ```
 
 两席用同一登记，分别展开。沿用 `converted.load`、脚本目录核验、Studio 建局、清单中的近似与派工设置，常规局 2 Hz，每 2 拍决策一次。做原生对照时，两次运行应选同一份登记。先核对规则、开局、目录、对局与每席脚本指纹、决策周期和难度。缺输入或登记失败会停止。工具不会自动读取本地配置来替换公开场景。
 
 登记模式只输出输入指纹、固定类别、时段计数和耗时。世界和解释器摘要、逐拍摘要、具体规则、指令、近似原因原文、单位、命令参数、回执内容、文件名、登记代号和异常原文不出现在该模式的报告中。命令行本身含有本地信息，请勿分享命令历史。工具不保存对局，不启动服务或训练，`training_eligible` 恒为假。
+
+### 只改变原生扫描门槛
+
+以上面使用 `--data-dir` 的原生组为基准，固定同一份登记和动态库，只把 `--minimum` 从默认值 8 改为 1。
+
+```sh
+python3 -E -S -B -m tools.per_scan_study --profiles "$PROFILES" --data-dir "$STUDIO_DATA" --ai "$AI_KEY" --civ franks --difficulty extreme --seed 771 --seconds 60 --window 15 --repeats 2 --native "$LIB" --minimum 1
+```
+
+1. 先核对两组输入指纹和库摘要一致，均为 `status=matched`、`checked_ticks=120`。逐窗核对 `execution.calls.scan` 和 `execution.rules_native`，两者都大于 0 才能确认该窗有原生规则覆盖。VM 合计步数包含重复访问和跳过，`steps_outside_rust` 也不能当作未执行的规则条数。
+2. 两组都先看同窗的纯 Python 无探针对照（`timing.python.plain_ns`）。第一轮在原生组之前，第二轮在其后。若前后波动与门槛组间的 `timing.native.plain_ns` 差值相当，先增加两组重复次数再判断。
+3. 用 `time.get_clock_info("process_time").resolution` 查看进程 CPU 时钟的标称分辨率（秒）。`plain_cpu_ns` 以纳秒记录，若样本频繁为零或呈明显阶梯，避免据此判断微小差异。回退次数只说明频度，交还后的 Python 独占耗时看 `timing.native.exclusive_ns.python_resume`，不能按次数估算。
 
 ## 先核验，再计时
 
@@ -98,7 +112,7 @@ python3 -E -S -B -m tools.per_scan_study --profiles "$PROFILES" --data-dir "$STU
 
 **扫描占比高，仍有明显的复制与服务成本。** 按四轮带探针的全部窗口合计，每个后端有 160 次扫描、120 次条件服务、32 次动作服务和 480 次世界推进。以各自带探针墙钟总和为分母，Python 扫描含子调用占 82.59%，拆开为扫描其余工作 51.05%、帧初始化 17.72%、宿主服务 13.82%。世界推进另占 6.39%。这一样本支持优先复测扫描内部的 Python 工作。若换用本机脚本后帧初始化或服务独占时间超过扫描其余工作，就应改变优化优先级。
 
-**调用次数无法推断规则覆盖。** 原生组每局 160 次扫描入库、18,518 个原生规则访问步、40 次原生 XS 调用。18,600 步中余下的 82 步对应本例 26 次指令交还与 56 次短段，脚本近似为 0。另有 40 次配额、6 次选址调用。四轮带探针的原生组里，交还后 Python 区间共 328 次，独占 15.37 毫秒，占 0.35%。原生扫描调用占 5.55%，原生运行封装的其余工作占 10.33%，宿主服务占 18.93%。因此仅计跨语言入口会遗漏大量封装和服务成本。
+**调用次数无法推断规则覆盖。** 原生组每局 160 次扫描入库、18,518 个原生规则访问步、40 次原生 XS 调用。两席 VM 合计 18,600 个预算步，与原生访问数相差 82 步。绑定另记 26 次指令交还与 56 次短段，脚本近似为 0。另有 40 次配额、6 次选址调用。四轮带探针的原生组里，交还后 Python 区间共 328 次，独占 15.37 毫秒，占 0.35%。原生扫描调用占 5.55%，原生运行封装的其余工作占 10.33%，宿主服务占 18.93%。因此仅计跨语言入口会遗漏大量封装和服务成本。
 
 **速度证据只适用于这组输入。** 每轮先合计四窗，无探针 Python 墙钟为 1,464、2,369、2,199、2,014 毫秒，原生组为 920、850、1,163、1,752 毫秒。进程 CPU 时间的中位数分别为 610 和 376 毫秒。四对无探针中原生组用时均较短，包含了配额和选址的变化。共享机器同时有其他任务，Python 每轮探针墙钟差从 −449 到 +681 毫秒，不能给出稳定的探针成本或通用提速倍率。复测若无探针对照方向反转，应如实报告。
 
