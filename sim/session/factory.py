@@ -187,6 +187,32 @@ def _budget_match(cfg, book, limits):
     elif cfg.terrain == "open":
         size = 2 * (ceil(cfg.spacing / (2 * sin(pi / n))) + 16)
         limits.grid(size, size)
+    raw_wild = book.get("wildlife")
+    if isinstance(raw_wild, dict) and isinstance(raw_wild.get("groups"), list):
+        wild_count = 0
+        for row in raw_wild["groups"]:
+            if not isinstance(row, dict):
+                continue
+            g_cnt = row.get("count", 1)
+            g_rep = row.get("repeats", 1)
+            max_cnt = g_cnt if type(g_cnt) is int and g_cnt > 0 else 1
+            max_rep = g_rep if type(g_rep) is int and g_rep > 0 else 1
+            scale = row.get("scale")
+            if isinstance(scale, dict):
+                vals = []
+                if isinstance(scale.get("by_seats"), dict):
+                    vals = [v for v in scale["by_seats"].values() if type(v) is int and v > 0]
+                elif isinstance(scale.get("by_area"), list):
+                    vals = [b["value"] for b in scale["by_area"]
+                            if isinstance(b, dict) and type(b.get("value")) is int and b["value"] > 0]
+                if vals:
+                    if scale.get("target") == "count":
+                        max_cnt = max(max_cnt, max(vals))
+                    elif scale.get("target") == "repeats":
+                        max_rep = max(max_rep, max(vals))
+            wild_count += n * max_cnt * max_rep
+        count += wild_count
+        require(count <= limits.entities, "wildlife exceeds entity budget")
     economy = book.get("economy", {})
     require(isinstance(economy, dict), "expected economy settings")
     require(integer(economy.get("siege_site_extra", 0)) <= limits.radius,
@@ -255,7 +281,8 @@ def construct(spec, factories, limits):
     if w.systems is not None and w.systems.bursts is not None:
         _check_bursts(w.systems.bursts, limits)
     limits.grid(w.grid.width, w.grid.height)
-    require(len(w.units) + len(w.nodes) + len(w.players) <= limits.entities, "too many entities")
+    predators = len(w.systems.wildlife.predators) if (w.systems is not None and w.systems.wildlife is not None) else 0
+    require(len(w.units) + len(w.nodes) + len(w.players) + predators <= limits.entities, "too many entities")
     seat_list(native, w.players)
     seconds = number(spec["interval"], .000001)
     interval = w.ticks(seconds)

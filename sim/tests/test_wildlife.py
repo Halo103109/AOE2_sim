@@ -404,18 +404,38 @@ class Profiles(TestCase):
         self.assertEqual(result["checksum"] if "checksum" in result else None, None)
         self.assertEqual(play(Match(limit_s=6), rules=RULES, book=BOOK), result)
         with standin.pinned(), TemporaryDirectory() as folder:
-            standin.write(folder)
-            pair = converted.load("match", Path(folder))
+            root = Path(folder)
+            standin.write(root)
+            pair = converted.load("match", root)
             self.assertEqual(digest(converted.wildlife_opening(pair)), digest(BOOK))
-            path = pair.rules_path.with_name("wildlife.json")
-            local = wildlife.load()
-            path.write_text(json.dumps(local), encoding="utf8")
-            with self.assertRaisesRegex(ValueError, "规则指纹"):
+            # Unpinned candidate release outside live-v1 is NEVER silently enabled.
+            rel_dir, pin = standin.write_wildlife_release(root)
+            self.assertEqual(digest(converted.wildlife_opening(pair)), digest(BOOK))
+            with self.assertRaisesRegex(ValueError, "未核验|已核验"):
+                converted.wildlife_opening(pair, source=rel_dir, mode="converted")
+            # Loose live-v1/wildlife.json overwrite is rejected rather than silently accepted.
+            stray = pair.rules_path.with_name("wildlife.json")
+            stray.write_text(json.dumps(wildlife.load()), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "live-v1"):
                 converted.wildlife_opening(pair)
-            local["provenance"] = dict(kind="converted", rules_sha256=RULES.fingerprint, build="stand-in")
-            path.write_text(json.dumps(local), encoding="utf8")
-            book = converted.wildlife_opening(pair)
-            self.assertEqual(book["systems"]["wildlife"]["provenance"]["kind"], "converted")
+            # Explicit demonstration mode still works cleanly without touching live-v1.
+            self.assertEqual(digest(converted.wildlife_opening(pair, mode="illustrative")), digest(BOOK))
+            stray.unlink()
+        # With the public stand-in release pinned in-process, verified selection succeeds.
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            standin.write(root)
+            rel_dir, pin = standin.write_wildlife_release(root)
+            with standin.pinned(wildlife_pin=pin):
+                pair = converted.load("match", root)
+                book = converted.wildlife_opening(pair, mode="converted")
+                self.assertEqual(book["systems"]["wildlife"]["provenance"]["kind"], "converted")
+                self.assertIn("release", book["systems"]["wildlife"]["provenance"])
+                w, _ = setup(Match(limit_s=6), seed=1, rules=pair.rules, book=book)
+                card = w.systems.wildlife.card()
+                self.assertTrue(card["verified"])
+                self.assertFalse(card["calibrated"])
+                self.assertFalse(card["training_eligible"])
 
 
 def herd_book():

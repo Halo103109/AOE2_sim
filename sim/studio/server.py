@@ -11,13 +11,13 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from ..converted import verified, wildlife_opening, TITLES, load_index, BOOK, WEAPONS
+from ..converted import verified, TITLES, load_index, BOOK, WEAPONS
 from .archive import Store, encoded, packed
 from .catalog import catalog, local_names
 from .imports import MAX_HEAD, MAX_UPLOAD, Conflict
 from .repertoire import deeds
 from .room import Room
-from .scenes import DIFFICULTIES, build
+from .scenes import DIFFICULTIES, build, wildlife_choice
 from .weapons import describe
 
 LOG = logging.getLogger(__name__)
@@ -175,15 +175,6 @@ def script_rows(scripts, rules):
                  playable=ai.choices(rules)) for k, ai in scripts.items()]
 
 
-def wildlife_choice(pair):
-    """Whether separate animals can be chosen, and where their numbers come from."""
-    try:
-        config = wildlife_opening(pair)["systems"]["wildlife"]
-    except (OSError, ValueError) as exc:
-        return dict(available=False, reason=str(exc)[:300])
-    return dict(available=True, label=config["label"], provenance=config["provenance"])
-
-
 def metadata_for(mode, pair, scripts):
     rules = pair.rules
     verified(mode, rules, pair.options)
@@ -318,7 +309,7 @@ def application(profiles, data_dir=None, scripts=None, library=None):
                 data = await asyncio.to_thread(build, config, profiles["match"],
                                                scripts=room.scripts, preview=True)
             return response(data)
-        except (KeyError, ValueError, TypeError, ArithmeticError, RecursionError) as exc:
+        except (KeyError, ValueError, TypeError, ArithmeticError, OSError, RecursionError) as exc:
             return web.json_response({"message": str(exc)[:300]}, status=400, headers=HEADERS)
 
     async def archives(req):

@@ -1,7 +1,7 @@
 import React,{ReactNode,useEffect,useState} from 'react'
 import { Plus, Minus, X, ChevronDown, Trash2, Shuffle, Dices, RotateCcw, Check, Swords, Hourglass, UsersRound, Settings2, PackagePlus } from 'lucide-react'
 import {MapPreview} from './MapPreview'
-import {originText} from './animals'
+import {originText,wildlifeChoiceValue} from './animals'
 import {ages,tactics,formations,Mode,Seat,Setup,Catalog,colors,seat,preset} from './model'
 
 export function Modal({title,close,children,wide=false}:{title:string;close:()=>void;children:ReactNode;wide?:boolean}){
@@ -107,6 +107,18 @@ export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog
   const civs={'':'通用',...options(catalog.civs)}
   function add(){change({...cfg,seats:[...cfg.seats,{...seat(cfg.seats.length),age:1}]})}
   const fields=['食物','木材','黄金','石料']
+  const wInfo=catalog.wildlife,wConv=wInfo?.converted,wRelOnly=wInfo?.release_only,wIllus=wInfo?.illustrative
+  const wMode=wildlifeChoiceValue(cfg.wildlife,wInfo)
+  const canConv=!!(wConv?.available&&wConv?.verified)
+  const canRelOnly=!!(wRelOnly?.available&&wRelOnly?.release_verified&&!wRelOnly?.opening_verified)
+  const canDemo=wIllus?.available??wInfo?.available??false
+  const canEnable=canConv||canRelOnly||canDemo
+  const wOptions:Record<string,string>={}
+  if(canConv)wOptions.converted='已核验版本化转换档（未标定）'
+  else if(wMode==='converted')wOptions.converted='未核验 · 不可用'
+  if(canRelOnly)wOptions.release_only='仅发布档已核验（开局未核验 · 研究模式）'
+  else if(wMode==='release_only')wOptions.release_only='仅发布档研究模式 · 不可用'
+  if(canDemo||wMode==='illustrative')wOptions.illustrative='公开演示模式（非原版数值）'
   return <section className="lobby">
     <div className="hall">
       <div className="welcome"><div><div className="kicker">SKIRMISH</div><h1>常规对局</h1>
@@ -155,10 +167,18 @@ export function Lobby({cfg,catalog,change,start,ready,manage}:{cfg:Setup;catalog
       <label>随机种子<Seed cfg={cfg} change={change}/></label>
       <label>对局时限 · 秒<Numeric label="对局时限" min={1} max={14400} value={cfg.limit_s} onChange={limit_s=>change({...cfg,limit_s})}/></label>
       <label className="check"><input type="checkbox" checked={cfg.reverse} onChange={e=>change({...cfg,reverse:e.target.checked})}/>镜像换边</label>
-      <label className="check"><input type="checkbox" data-testid="wildlife" checked={!!cfg.wildlife} disabled={!cfg.wildlife&&!catalog.wildlife?.available}
-        onChange={e=>{const {wildlife,...rest}=cfg;change(e.target.checked?{...rest,wildlife:true}:rest)}}/>野生动物（独立开局）</label>
-      {cfg.wildlife&&catalog.wildlife?.provenance&&<div className="hint">羊、鹿、野猪、狼分别放置，替代通用动物食物点。{originText(catalog.wildlife.provenance)}。行为为有界近似。</div>}
-      {catalog.wildlife&&!catalog.wildlife.available&&<div className="hint">野生动物不可用：{catalog.wildlife.reason}</div>}
+      <label className="check"><input type="checkbox" data-testid="wildlife" checked={wMode!=='off'} disabled={wMode==='off'&&!canEnable}
+        onChange={e=>{const {wildlife,...rest}=cfg;change(e.target.checked?{...rest,wildlife:canConv?'converted':'illustrative'}:rest)}}/>野生动物（独立开局）</label>
+      {wMode!=='off'&&<label>野生动物来源<Pick label="野生动物来源" value={wMode} options={wOptions} disabled={Object.keys(wOptions).length<=1}
+        onChange={v=>change({...cfg,wildlife:v as 'converted'|'release_only'|'illustrative'})}/></label>}
+      {wMode==='converted'&&wConv?.verified&&wConv.provenance&&<div className="hint" data-testid="wildlifeHint">羊、鹿、野猪、狼分别放置，替代通用动物食物点。{originText(wConv.provenance,true,true,true)}。Build {wConv.build} · 规则 {wConv.rules_sha256?.slice(0,12)} · 发布 {wConv.release_sha256?.slice(0,12)}。行为为有界近似。</div>}
+      {wMode==='converted'&&!canConv&&wConv?.reason&&<div className="hint" data-testid="wildlifeConvertedReason">完整已核验转换档不可用：{wConv.reason}</div>}
+      {wMode==='release_only'&&wRelOnly?.available&&wRelOnly.provenance&&<div className="hint" data-testid="wildlifeHint">羊、鹿、野猪、狼分别放置，替代通用动物食物点。{originText(wRelOnly.provenance,false,true,false)}。Build {wRelOnly.build} · 开局未核验 · 规则 {wRelOnly.rules_sha256?.slice(0,12)} · 发布 {wRelOnly.release_sha256?.slice(0,12)}。行为为有界近似。</div>}
+      {wMode==='release_only'&&!canRelOnly&&wRelOnly?.reason&&<div className="hint" data-testid="wildlifeConvertedReason">仅发布档研究模式不可用：{wRelOnly.reason}</div>}
+      {wMode==='illustrative'&&<div className="hint" data-testid="wildlifeHint">羊、鹿、野猪、狼分别放置，替代通用动物食物点。{originText(wIllus?.provenance||{kind:'illustrative'},false,false,false)}。行为为有界近似，不具备训练资格。</div>}
+      {wMode==='illustrative'&&wConv&&!wConv.verified&&wConv.reason&&<div className="hint" data-testid="wildlifeConvertedReason">完整已核验转换档未启用：{wConv.reason}{canRelOnly?'（可在上方显式选择「仅发布档已核验」研究模式）':''}</div>}
+      {wMode==='off'&&wInfo&&!canEnable&&<div className="hint">野生动物不可用：{wInfo.reason}</div>}
+      {wMode==='off'&&wInfo&&!wInfo.available&&canDemo&&wInfo.reason&&<div className="hint" data-testid="wildlifeConvertedReason">版本化转换档未启用：{wInfo.reason}（仅可选公开演示模式）</div>}
       <label className="check"><input type="checkbox" checked={cfg.stock!=null} onChange={e=>change({...cfg,stock:e.target.checked?[200,200,100,150]:null})}/>自定义初始资源</label>
       {cfg.stock&&<div className="pairs">{cfg.stock.map((v,i)=><label key={i}>{fields[i]}<Numeric label={fields[i]} value={v} onChange={n=>change({...cfg,stock:cfg.stock!.map((a,j)=>i===j?n:a)})}/></label>)}</div>}
       <div className="hint">{catalog.provenance}<br/>征服胜利 · 超时记为未决</div>

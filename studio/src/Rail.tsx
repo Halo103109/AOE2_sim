@@ -6,7 +6,7 @@ import {Numeric, Pick, options} from './forms'
 import {CombatPanel} from './CombatPanel'
 import {effective, target as bonusName} from './combat'
 import {dated, describe, Seen} from './activity'
-import {behaviors, census, originText} from './animals'
+import {behaviors, census, originText, wildlifeDigestText} from './animals'
 import {beastName} from './art/animals'
 
 type Props={
@@ -111,7 +111,8 @@ export function Rail(p:Props){
           value={[r.alive?'存活 '+r.alive:'',r.down?'倒下 '+r.down:'',r.food?'食物 '+r.food:''].filter(Boolean).join(' · ')}/>)}
         {!frame.wildlife?.length&&<small>{p.seatView?'视野内没有动物':'没有剩余动物'}</small>}
         {p.meta.wildlife.unplaced.length>0&&<small>地图放不下 {p.meta.wildlife.unplaced.length} 组动物，已对所有席位略去。</small>}
-        <small>{originText(p.meta.wildlife.provenance)}。</small>
+        <small>{originText(p.meta.wildlife.provenance,p.meta.wildlife.verified,p.meta.wildlife.release_verified,p.meta.wildlife.opening_verified)}。</small>
+        {wildlifeDigestText(p.meta.wildlife)&&<small data-testid="wildlifeDigest">{wildlifeDigestText(p.meta.wildlife)}</small>}
       </section>}
       <div className="infoCard">选择战场上的单位，可查看生命、射程与当前行动。</div>
     </div>}

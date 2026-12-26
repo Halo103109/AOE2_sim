@@ -1,6 +1,6 @@
 // What a map animal is and does, from the recorded rows only. Pure functions of the shown frames.
 import {beastName} from './art/animals'
-import type {Beast, Frame, Origin, Point} from './model'
+import type {Animals, Beast, Catalog, Frame, Origin, Point, Setup} from './model'
 
 const acts:Record<string,string>={idle:'停留',walk:'走动',flee:'逃跑',chase:'追击',attack:'攻击',return:'返回原地',carcass:'已倒下，可采集'}
 export const behaviors:Record<string,string>={herd:'可驯养',prey:'狩猎',defensive:'受击反抗',predator:'主动攻击'}
@@ -13,8 +13,39 @@ export function describeBeast(b:Beast,owners:Record<string,string>={}){
 }
 
 /** Where the numbers come from. Demonstration values must never look like converted ones. */
-export function originText(o:Origin){
-  return o.kind==='converted'?'物种参数来自本机转换资料，指纹未经仓库核验':'物种参数为公开演示值，不是原版数值'
+export function originText(o:Origin,verified=false,releaseVerified?:boolean,openingVerified?:boolean){
+  if(o.kind==='converted'){
+    const relOk=releaseVerified??verified
+    const openOk=openingVerified??verified
+    if(verified&&relOk&&openOk&&o.release)
+      return '物种参数来自已核验版本化转换档（未标定，不具备训练资格）'
+    if(relOk&&!openOk&&o.release)
+      return '物种参数来自已核验版本化发布档，但当前开局未核验（研究模式，未标定，不具备训练资格）'
+    return '物种参数来自本机转换资料，指纹未经仓库核验'
+  }
+  return '物种参数为公开演示值，不是原版数值'
+}
+
+export function wildlifeDigestText(a:Pick<Animals,'provenance'|'config'|'verified'|'release_verified'|'opening_verified'>){
+  const relOk=a.release_verified??a.verified
+  const openOk=a.opening_verified??a.verified
+  if(relOk&&a.provenance.kind==='converted'&&a.provenance.release){
+    const rel=a.provenance.release
+    const openTag=openOk?'开局已核验':'开局未核验'
+    return 'Build '+rel.build+' · '+openTag+' · 规则 '+(a.provenance.rules_sha256||'').slice(0,12)
+      +' · 发布 '+rel.release_sha256.slice(0,12)+' · 配置 '+a.config.slice(0,12)
+  }
+  if(a.provenance.kind==='converted'&&a.provenance.rules_sha256){
+    return '规则 '+a.provenance.rules_sha256.slice(0,12)+' · 配置 '+a.config.slice(0,12)
+  }
+  return ''
+}
+
+export function wildlifeChoiceValue(value:Setup['wildlife'],info?:Catalog['wildlife']):'off'|'converted'|'release_only'|'illustrative'{
+  if(!value)return 'off'
+  if(value==='converted'||value==='release_only'||value==='illustrative')return value
+  if(info?.mode==='converted'||(info?.converted?.available&&info?.converted?.verified))return 'converted'
+  return 'illustrative'
 }
 
 /**

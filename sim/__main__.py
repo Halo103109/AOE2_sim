@@ -6,6 +6,7 @@ from pathlib import Path
 
 from . import output as cli_output
 from . import system_options
+from . import wildlife as wildlife_mod
 from .arena import Arena, Army, TACTICS, TERRAINS, play, series
 from . import match
 from .rules import Rules
@@ -54,9 +55,11 @@ def parser():
     game.add_argument("--spacing", type=int, default=36)
     game.add_argument("--rotation", type=int, default=0, help="cyclically move seats along the map")
     game.add_argument("--reverse", action="store_true", help="mirror initial map and armies")
-    game.add_argument("--wildlife", nargs="?", const="", metavar="PROFILE",
-                      help="replace generic animal sites by separate animals, from a sim.wildlife.v1 "
-                           "file or the bundled demonstration values")
+    game.add_argument("--wildlife", nargs="?", const=wildlife_mod.DEMO_FLAG, metavar="PROFILE",
+                      help="replace generic animal sites by separate animals: omit value or use "
+                           "'demo'/'illustrative' for bundled demo, 'converted' for a fully verified "
+                           "versioned release + opening, 'release_only' for an explicit verified-release "
+                           "unverified-opening research run, or pass a versioned release directory / sim.wildlife.v1 file")
     for cmd in (arena, game):
         cmd.add_argument("--systems", type=Path, help="JSON mapping of optional sim.systems modules")
     for cmd in (catalog, arena, scenario, game):
@@ -78,7 +81,22 @@ def _army(args, name):
     )
 
 
-def execute(args):
+def _apply_wildlife(book, rules, spec, pair=None):
+    if spec is None:
+        return book
+    if pair is not None:
+        from . import converted
+        if spec is wildlife_mod.DEMO_FLAG or (isinstance(spec, str) and spec in wildlife_mod.DEMO_NAMES):
+            return converted.wildlife_opening(pair, mode="illustrative")
+        if spec == "converted":
+            return converted.wildlife_opening(pair, mode="converted")
+        if spec == "release_only":
+            return converted.wildlife_opening(pair, mode="release_only")
+        return converted.wildlife_opening(pair, source=spec, mode="converted")
+    return wildlife_mod.opening(match.openings(book), spec, rules=rules)
+
+
+def execute(args, *, pair=None):
     rules = Rules.load(args.rules)
     if args.command == "match":
         teams = tuple(None if t.strip() == "-" else int(t) for t in args.teams.split(","))
@@ -102,9 +120,7 @@ def execute(args):
         book = system_options.merge_openings(
             args.openings, system_options.load(getattr(args, "systems", None))
         )
-        if args.wildlife is not None:
-            from . import wildlife
-            book = wildlife.opening(match.openings(book), args.wildlife or None, rules=rules)
+        book = _apply_wildlife(book, rules, args.wildlife, pair=pair)
         return match.play(
             config,
             seed=args.seed,
@@ -155,8 +171,8 @@ def main(argv=None):
         if args.output and args.output.exists():
             raise FileExistsError(args.output)
         from .converted import configured
-        configured("match" if args.command == "list" else args.command, args)
-        result = execute(args)
+        pair = configured("match" if args.command == "list" else args.command, args)
+        result = execute(args, pair=pair if args.command == "match" else None)
         out = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
         if args.command == "list" and not args.output and args.data_dir is None:
             print(out)

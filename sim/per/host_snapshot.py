@@ -149,9 +149,26 @@ def _restore(template, envelope, expected):
         where = "result"
         # Recompute digests from the rebuilt objects. The recorded log is not executed.
         world = game._world
-        if world.systems is not None and world.systems.wildlife is not None:
-            world.systems.wildlife.verify_rules(world.rules)
-            world.systems.wildlife.audit(world)
+        fresh_w = template._game._world.systems.wildlife if template._game._world.systems is not None else None
+        restored_w = world.systems.wildlife if world.systems is not None else None
+        require((fresh_w is None) == (restored_w is None), "snapshot wildlife presence differs from template")
+        if restored_w is not None:
+            require(
+                restored_w.config == fresh_w.config
+                and restored_w.provenance == fresh_w.provenance
+                and restored_w.release_verified == fresh_w.release_verified
+                and restored_w.opening_verified == fresh_w.opening_verified
+                and restored_w.verified == fresh_w.verified,
+                "snapshot wildlife configuration differs from template",
+            )
+            restored_w.verify_rules(world.rules)
+            restored_w.audit(world)
+            require(
+                restored_w.release_verified == fresh_w.release_verified
+                and restored_w.opening_verified == fresh_w.opening_verified
+                and restored_w.verified == fresh_w.verified,
+                "snapshot wildlife verification state differs from template",
+            )
         recorded = game._log[-1]["checkpoint"] if game._log else game._initial
         current = _checkpoint(world, game._views, world.events)
         # A recorded frame only covers its own events. The snapshot has a digest of all.

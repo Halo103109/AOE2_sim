@@ -106,9 +106,26 @@ def restore(point, battle):
         world = state["world"]
         require(world.tick == point.tick and world.outcome is None
                 and state["controllers"].keys() == battle.s.controllers.keys(), "内容不完整")
-        if world.systems is not None and world.systems.wildlife is not None:
-            world.systems.wildlife.verify_rules(world.rules)
-            world.systems.wildlife.audit(world)
+        fresh_w = battle.world.systems.wildlife if battle.world.systems is not None else None
+        restored_w = world.systems.wildlife if world.systems is not None else None
+        require((fresh_w is None) == (restored_w is None), "恢复点与当前对局的野生动物启用状态不一致")
+        if restored_w is not None:
+            require(
+                restored_w.config == fresh_w.config
+                and restored_w.provenance == fresh_w.provenance
+                and restored_w.release_verified == fresh_w.release_verified
+                and restored_w.opening_verified == fresh_w.opening_verified
+                and restored_w.verified == fresh_w.verified,
+                "恢复点的野生动物配置与当前开局绑定不符",
+            )
+            restored_w.verify_rules(world.rules)
+            restored_w.audit(world)
+            require(
+                restored_w.release_verified == fresh_w.release_verified
+                and restored_w.opening_verified == fresh_w.opening_verified
+                and restored_w.verified == fresh_w.verified,
+                "恢复点的野生动物核验状态与当前开局绑定不符",
+            )
         battle.world = battle.s.world = world
         battle.s.controllers = state["controllers"]
         battle.flight = {id(row[0]): row for row in state["flight"]}

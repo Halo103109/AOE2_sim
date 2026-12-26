@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 from .. import output as cli_output
-from .. import Rules, arena, match, scenario, system_options
+from .. import Rules, arena, match, scenario, system_options, wildlife as wildlife_mod
 from . import capture, highlights, save
 
 
@@ -54,6 +54,9 @@ def parser():
     game.add_argument('--cap', type=int, default=100)
     game.add_argument('--stock', type=str)
     game.add_argument('--rotation', type=int, default=0)
+    game.add_argument('--wildlife', nargs='?', const=wildlife_mod.DEMO_FLAG, metavar='PROFILE',
+                      help="replace generic animal sites by separate animals ('demo'/'illustrative', "
+                           "'converted', 'release_only', or a versioned release directory / sim.wildlife.v1 file)")
     duel = commands.add_parser('arena', help='choose both armies and tactics')
     for name in ('left', 'right'):
         duel.add_argument('--'+name, required=True)
@@ -85,7 +88,7 @@ def parser():
     return cli
 
 
-def generate(args):
+def generate(args, *, pair=None):
     if args.highlights and args.seat is not None:
         raise ValueError('highlights require a referee recording')
     rules = Rules.load(args.rules)
@@ -105,6 +108,20 @@ def generate(args):
                              hz=args.hz, interval=args.interval, civs=civs(args.civs), ages=ages(args.ages))
         book = system_options.merge_openings(
             args.openings, system_options.load(getattr(args, 'systems', None)))
+        wspec = getattr(args, 'wildlife', None)
+        if wspec is not None:
+            if pair is not None:
+                from .. import converted
+                if wspec is wildlife_mod.DEMO_FLAG or (isinstance(wspec, str) and wspec in wildlife_mod.DEMO_NAMES):
+                    book = converted.wildlife_opening(pair, mode='illustrative')
+                elif wspec == 'converted':
+                    book = converted.wildlife_opening(pair, mode='converted')
+                elif wspec == 'release_only':
+                    book = converted.wildlife_opening(pair, mode='release_only')
+                else:
+                    book = converted.wildlife_opening(pair, source=wspec, mode='converted')
+            else:
+                book = wildlife_mod.opening(match.openings(book), wspec, rules=rules)
         world, controllers = match.setup(config, seed=args.seed or 0, reverse=args.reverse,
                                          book=book, rules=rules, trace=False)
     else:
@@ -136,8 +153,8 @@ def main(argv=None):
         if path.suffix.lower() != '.html':
             raise ValueError('output must end in .html')
         from ..converted import configured
-        configured(args.mode, args)
-        record = generate(args)
+        pair = configured(args.mode, args)
+        record = generate(args, pair=pair if args.mode == 'match' else None)
         save(record, path)
         cli_output.saved(args, path)
         print(path.name, len(record['frames']), 'frames', record['stop'])

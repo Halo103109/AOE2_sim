@@ -57,6 +57,11 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True):
     else:
         grid = Grid(layout) if isinstance(layout, list) else Grid.plain(**layout)
     slot_list = [Slot(**s) for s in scenario["slots"]] if slots is None else list(slots)
+    raw_sys = scenario.get("systems")
+    if isinstance(raw_sys, dict) and isinstance(raw_sys.get("wildlife"), dict):
+        prov = raw_sys["wildlife"].get("provenance")
+        if isinstance(prov, dict) and ("release" in prov or "opening" in prov):
+            raise ValueError("scenario cannot claim verified wildlife opening release provenance")
     w = World(grid, slot_list, rules=rules, trace=trace,
               seed=scenario.get("seed", 0) if seed is None else seed, hz=scenario.get("hz", 4),
               victory=scenario.get("victory", "sandbox"), limit_s=scenario.get("limit_s", 300),

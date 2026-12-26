@@ -8,7 +8,7 @@ from math import isfinite
 import os
 from pathlib import Path
 
-from . import match
+from . import match, wildlife as wildlife_mod
 from .economy import audit
 from .model import Order
 from .progression import progression_enabled
@@ -439,6 +439,26 @@ def _validate_cross_refs(rules: Rules, book: dict) -> list[str]:
 
     errors.extend(_check_fallbacks(rules, book.get("fallbacks")))
     errors.extend(_check_systems_refs(rules, book.get("systems")))
+    raw_sys = book.get("systems")
+    if isinstance(raw_sys, dict) and "wildlife" in raw_sys:
+        try:
+            wildlife_mod.verify_opening(book, rules)
+        except (ValueError, KeyError, TypeError) as exc:
+            msg = str(exc)
+            if msg not in errors:
+                errors.append(msg)
+    if "wildlife" in book and book["wildlife"] is not None:
+        if not isinstance(raw_sys, dict) or "wildlife" not in raw_sys:
+            errors.append("openings.wildlife requires systems.wildlife")
+        else:
+            try:
+                attached = Systems.create(raw_sys)
+                if attached is not None and attached.wildlife is not None:
+                    wildlife_mod._groups(book["wildlife"], attached.wildlife.species)
+            except (ValueError, KeyError, TypeError) as exc:
+                msg = str(exc)
+                if msg not in errors:
+                    errors.append(msg)
     return errors
 
 
@@ -686,25 +706,203 @@ def _run_check(
     return entry
 
 
-def preflight(rules, openings, *, seed: int = 0, limits: Limits | None = None) -> dict:
+def preflight(
+    rules,
+    openings,
+    *,
+    wildlife=None,
+    require_verified_wildlife: bool = False,
+    seed: int = 0,
+    limits: Limits | None = None,
+) -> dict:
     """Validate a rules profile against an opening book via bounded real match startup."""
     seed = integer(seed, 0)
+    if type(require_verified_wildlife) is not bool:
+        raise TypeError("require_verified_wildlife must be a boolean")
     limits = limits or Limits()
     if not isinstance(limits, Limits):
         raise TypeError("limits must be a Limits instance")
     loaded_rules, r_paths = _load_rules(rules, limits)
     loaded_book, b_paths = _load_openings(openings, limits)
-    paths = (*r_paths, *b_paths)
+    w_paths: tuple[Path, ...] = ()
+    wildlife_meta: dict | None = None
+    wildlife_error: str | None = None
+    wildlife_mode_names = (*wildlife_mod.DEMO_NAMES, "converted", "release_only")
+
+    if wildlife is not None:
+        if isinstance(wildlife, str):
+            if not wildlife.strip():
+                raise ValueError("wildlife path must be a non-empty file or directory path")
+            if wildlife not in wildlife_mode_names:
+                w_path = Path(wildlife)
+                w_paths = (w_path,)
+                if not w_path.exists():
+                    raise FileNotFoundError("wildlife source not found")
+        elif isinstance(wildlife, Path):
+            if not str(wildlife).strip():
+                raise ValueError("wildlife path must be a non-empty file or directory path")
+            w_paths = (wildlife,)
+            if not wildlife.exists():
+                raise FileNotFoundError("wildlife source not found")
+
+    paths = (*r_paths, *b_paths, *w_paths)
+    if wildlife is not None:
+        try:
+            resolved = wildlife_mod.resolve(wildlife, rules=loaded_rules)
+            derived_book = wildlife_mod.opening(loaded_book, resolved, rules=loaded_rules)
+            wcfg = derived_book["systems"]["wildlife"]
+            prov = wcfg["provenance"]
+            ob = prov.get("opening") if isinstance(prov, dict) else None
+            release_ver = bool(resolved.verified)
+            opening_ver = bool(release_ver and isinstance(ob, dict) and ob.get("verified") is True)
+            actual_mode = (
+                "converted"
+                if opening_ver
+                else ("release_only" if release_ver else ("illustrative" if prov["kind"] == "illustrative" else "file"))
+            )
+            wildlife_meta = {
+                "ok": True,
+                "mode": actual_mode,
+                "label": wcfg["label"],
+                "kind": prov["kind"],
+                "source_kind": resolved.source_kind,
+                "verified": opening_ver,
+                "release_verified": release_ver,
+                "opening_verified": opening_ver,
+                "calibrated": False,
+                "training_eligible": False,
+                "config": digest(wcfg),
+                "opening_digest": digest(derived_book),
+                "rules_sha256": prov.get("rules_sha256"),
+            }
+            if resolved.release is not None:
+                wildlife_meta["build"] = resolved.release.build
+                wildlife_meta["release_sha256"] = resolved.release.release_sha256
+                wildlife_meta["wildlife_sha256"] = resolved.release.wildlife_sha256
+                wildlife_meta["coverage_sha256"] = resolved.release.coverage_sha256
+                wildlife_meta["rms_reference_audit"] = resolved.release.rms_reference_audit
+            elif isinstance(prov.get("release"), dict):
+                rel_bind = prov["release"]
+                wildlife_meta["build"] = rel_bind["build"]
+                wildlife_meta["release_sha256"] = rel_bind["release_sha256"]
+                wildlife_meta["wildlife_sha256"] = rel_bind["wildlife_sha256"]
+                wildlife_meta["coverage_sha256"] = rel_bind["coverage_sha256"]
+                wildlife_meta["rms_reference_audit"] = rel_bind["rms_reference_audit"]
+            if wildlife == "release_only" and require_verified_wildlife:
+                raise ValueError("需要完整已核验的野生动物开局，拒绝部分认证的 release_only 模式 (开局未核验)")
+            if wildlife == "release_only" and opening_ver:
+                raise ValueError("当前野生动物发布档已与当前开局完整核验，请使用 'converted' 模式而非 'release_only' 模式")
+            if (wildlife == "converted" or require_verified_wildlife) and not opening_ver:
+                if release_ver:
+                    raise ValueError(
+                        "当前野生动物开局未核验：仅发布档已核验，当前开局未绑定已核验固定开局摘要；"
+                        "如需研究运行请显式使用 'release_only' 模式 (开局未核验)"
+                    )
+                raise ValueError("需要完整已核验的野生动物开局，当前配置未经核验 (开局未核验)")
+            loaded_book = derived_book
+        except (ValueError, KeyError, TypeError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            wildlife_error = _sanitize(str(exc), paths)
+            if wildlife_meta is None:
+                wildlife_meta = {
+                    "ok": False,
+                    "verified": False,
+                    "release_verified": False,
+                    "opening_verified": False,
+                    "calibrated": False,
+                    "training_eligible": False,
+                    "reason": wildlife_error,
+                }
+            else:
+                wildlife_meta["ok"] = False
+                wildlife_meta["reason"] = wildlife_error
 
     openings_fp = digest(loaded_book)
     _budget_rules(loaded_rules, limits)
 
-    errors = [_sanitize(msg, paths) for msg in _validate_cross_refs(loaded_rules, loaded_book)]
+    if wildlife_error is not None:
+        errors = [wildlife_error]
+    else:
+        errors = [_sanitize(msg, paths) for msg in _validate_cross_refs(loaded_rules, loaded_book)]
+        if (
+            wildlife_meta is None
+            and isinstance(loaded_book.get("systems"), dict)
+            and "wildlife" in loaded_book["systems"]
+        ):
+            if errors:
+                wildlife_meta = {
+                    "ok": False,
+                    "verified": False,
+                    "release_verified": False,
+                    "opening_verified": False,
+                    "calibrated": False,
+                    "training_eligible": False,
+                    "reason": errors[0],
+                }
+            else:
+                wcfg = loaded_book["systems"]["wildlife"]
+                prov = wcfg["provenance"]
+                ob = prov.get("opening") if isinstance(prov, dict) else None
+                rel_bind = prov.get("release") if isinstance(prov, dict) else None
+                release_ver = bool(
+                    prov.get("kind") == "converted" and isinstance(rel_bind, dict) and isinstance(ob, dict)
+                )
+                opening_ver = bool(release_ver and ob.get("verified") is True)
+                actual_mode = (
+                    "converted"
+                    if opening_ver
+                    else ("release_only" if release_ver else ("illustrative" if prov["kind"] == "illustrative" else "file"))
+                )
+                wildlife_meta = {
+                    "ok": True,
+                    "mode": actual_mode,
+                    "label": wcfg["label"],
+                    "kind": prov["kind"],
+                    "source_kind": (
+                        "release"
+                        if release_ver
+                        else ("illustrative" if prov["kind"] == "illustrative" else "file")
+                    ),
+                    "verified": opening_ver,
+                    "release_verified": release_ver,
+                    "opening_verified": opening_ver,
+                    "calibrated": False,
+                    "training_eligible": False,
+                    "config": digest(wcfg),
+                    "opening_digest": openings_fp,
+                    "rules_sha256": prov.get("rules_sha256"),
+                }
+                if release_ver:
+                    wildlife_meta["build"] = rel_bind["build"]
+                    wildlife_meta["release_sha256"] = rel_bind["release_sha256"]
+                    wildlife_meta["wildlife_sha256"] = rel_bind["wildlife_sha256"]
+                    wildlife_meta["coverage_sha256"] = rel_bind["coverage_sha256"]
+                    wildlife_meta["rms_reference_audit"] = rel_bind["rms_reference_audit"]
+                if require_verified_wildlife and not opening_ver:
+                    reason = (
+                        "需要完整已核验的野生动物开局，拒绝仅发布档已核验的部分认证开局 (开局未核验)"
+                        if release_ver
+                        else "需要完整已核验的野生动物开局，当前开局未经核验 (开局未核验)"
+                    )
+                    errors.append(reason)
+                    wildlife_meta["ok"] = False
+                    wildlife_meta["reason"] = reason
+        elif require_verified_wildlife and wildlife_meta is None:
+            reason = "需要完整已核验的野生动物开局，但当前开局未启用野生动物 (开局未核验)"
+            errors.append(reason)
+            wildlife_meta = {
+                "ok": False,
+                "verified": False,
+                "release_verified": False,
+                "opening_verified": False,
+                "calibrated": False,
+                "training_eligible": False,
+                "reason": reason,
+            }
     civs = sorted(loaded_rules.civilizations) if loaded_rules.civilizations else [""]
     plans: list[str] = []
     checks: list[dict] = []
 
-    if _structurally_runnable(loaded_book):
+    if wildlife_error is None and _structurally_runnable(loaded_book):
         civs, plans, schedule = _plan_checks(loaded_rules, loaded_book)
         for civ, terrain, strategies in schedule:
             checks.append(
@@ -723,7 +921,7 @@ def preflight(rules, openings, *, seed: int = 0, limits: Limits | None = None) -
     passed = sum(1 for row in checks if row["ok"])
     failed = len(checks) - passed
     ok = (not errors) and bool(checks) and failed == 0
-    return {
+    report = {
         "schema": SCHEMA,
         "ok": ok,
         "rules_label": loaded_rules.label,
@@ -741,12 +939,27 @@ def preflight(rules, openings, *, seed: int = 0, limits: Limits | None = None) -
             "errors": len(errors),
         },
     }
+    if wildlife_meta is not None:
+        report["wildlife"] = wildlife_meta
+    return report
 
 
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(prog="python -m sim.preflight", description=__doc__)
     cli.add_argument("--rules", required=True, help="local sim.rules.v1 JSON file")
     cli.add_argument("--openings", required=True, help="local sim.openings.v1 JSON file")
+    cli.add_argument(
+        "--wildlife",
+        nargs="?",
+        const=wildlife_mod.DEMO_FLAG,
+        metavar="PROFILE",
+        help="optional wildlife profile ('demo'/'illustrative', 'converted', 'release_only', versioned release dir, or JSON)",
+    )
+    cli.add_argument(
+        "--require-verified-wildlife",
+        action="store_true",
+        help="fail preflight unless wildlife is enabled with both release_verified=true and opening_verified=true",
+    )
     cli.add_argument("--output", help="new JSON file for the preflight report")
     return cli
 
@@ -762,13 +975,29 @@ def _cli_path(raw: str | None, label: str) -> Path | None:
 def main(argv=None) -> None:
     cli = parser()
     args = cli.parse_args(argv)
-    raw_paths = tuple(Path(p) for p in (args.rules, args.openings, args.output) if p)
+    w_raw = args.wildlife
+    w_path_for_sanitize = (
+        Path(w_raw)
+        if isinstance(w_raw, str) and w_raw.strip() and w_raw not in (*wildlife_mod.DEMO_NAMES, "converted", "release_only")
+        else None
+    )
+    raw_paths = tuple(p for p in (
+        Path(args.rules) if args.rules else None,
+        Path(args.openings) if args.openings else None,
+        Path(args.output) if args.output else None,
+        w_path_for_sanitize,
+    ) if p is not None)
     try:
         rules_path = _cli_path(args.rules, "rules file")
         openings_path = _cli_path(args.openings, "openings file")
         output_path = _cli_path(args.output, "output file")
         _check_new_output(output_path)
-        report = preflight(rules_path, openings_path)
+        report = preflight(
+            rules_path,
+            openings_path,
+            wildlife=w_raw,
+            require_verified_wildlife=args.require_verified_wildlife,
+        )
         if output_path is not None:
             _write_new_json(output_path, report)
         print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))

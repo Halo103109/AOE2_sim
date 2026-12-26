@@ -19,7 +19,6 @@ from math import dist
 from pathlib import Path
 import sys
 
-from ..converted import wildlife_opening
 from ..per.host_accept import failure, public_reason
 from ..per.host_catalog import LABOR
 from ..per.host_vm import Frame
@@ -29,7 +28,7 @@ from ..per.language import ScriptError, public_operation
 from .battle import Battle
 from .branch import freeze, restore
 from .inspection import details
-from .scenes import build
+from .scenes import build, wildlife_book
 
 SCHEMA = "sim.studio.diagnose.v1"
 SHARES = tuple(k for k, name in LABOR.items() if name.endswith("-gatherer-percentage"))
@@ -401,7 +400,7 @@ def diagnose(config, profile, scripts, *, seconds=180, window_s=30, verify=False
         checks = interrupted(make, ticks, max(1, ticks // 2))
         others = [checks["paused"], checks["restored"]]
         if len(battle.s.scripts) == len(battle.s.seats):
-            book = wildlife_opening(profile) if battle.s.source.get("wildlife") else profile.options
+            book = wildlife_book(battle.s.source.get("wildlife", False), profile)
             checks["headless"] = headless(make(), ticks, scripts, book)
             others.append(checks["headless"])
         checks["identical"] = checks["pause_holds_time"] and all(x == result["state"] for x in others)
@@ -438,6 +437,7 @@ def main(argv=None):
     p.add_argument("--verify", action="store_true",
                    help="also compare with a paused, a restored and a headless run (four runs in all)")
     p.add_argument("--profiles", type=Path, help="parent directory of the verified live-v1 conversion")
+    p.add_argument("--wildlife", help="versioned wildlife release directory matching the verified rules")
     p.add_argument("--ai-config", type=Path, help="trusted local script registry")
     p.add_argument("--data-dir", type=Path, help="data directory of the page, only read")
     options = p.parse_args(argv)
@@ -446,7 +446,9 @@ def main(argv=None):
     try:
         if options.ai_config is None and (local := setting(Path.cwd(), "AOE2_STUDIO_AI")):
             options.ai_config = Path(local)
-        profile = converted.load("match", options.profiles)
+        profile = converted.load("match", options.profiles, wildlife_dir=options.wildlife)
+        if options.wildlife is not None:
+            converted.resolve_wildlife(profile, source=options.wildlife, mode="converted")
         manual = registry(options.ai_config, *converted.script_catalog(profile)) if options.ai_config else {}
         library = Library(base_directory(options.data_dir), profile, manual)
         if library.error:
