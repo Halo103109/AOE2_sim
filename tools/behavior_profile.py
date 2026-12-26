@@ -1,0 +1,194 @@
+"""Offline-only navigation and gathering experiments on a pinned Studio match.
+
+Run from a source checkout. No production loader, HTTP route or replay format
+accepts these experiments. Even the unmodified control is a diagnostic run.
+"""
+from __future__ import annotations
+
+from copy import copy, deepcopy
+from dataclasses import dataclass, replace
+from hashlib import sha256
+
+from sim import converted, match
+from sim.reach import settings as access_settings
+from sim.rules import digest
+from sim.session import codec
+from sim.studio import branch, scenes
+from sim.studio.battle import Battle
+
+VARIANTS = ("baseline", "navigation", "gather_access", "combined")
+SCHEMA = "sim.research.behavior.v1"
+
+
+def _opening(pair, variant):
+    if type(variant) is not str or variant not in VARIANTS:
+        raise ValueError(f"unknown behavior variant, choose one of {VARIANTS}")
+    converted.verified("match", pair.rules, pair.options)
+    if digest(pair.rules.export()) != pair.rules.fingerprint:
+        raise ValueError("modified rules")
+    book = deepcopy(pair.options)
+    if "navigation" in book["systems"] or "gather_access" in book["economy"]:
+        raise ValueError("this experiment needs the unmodified legacy switches")
+    if variant in ("navigation", "combined"):
+        book["systems"]["navigation"] = {}
+    if variant in ("gather_access", "combined"):
+        book["economy"]["gather_access"] = {}
+    identity = dict(schema=SCHEMA, training_eligible=False, calibrated=False,
+                    variant=variant, rules=pair.rules.fingerprint,
+                    base_opening=digest(pair.options), opening=digest(book),
+                    version=branch.version())
+    return book, identity
+
+
+@dataclass(frozen=True)
+class _Package:
+    """Use the normal Studio seat validation, difficulty, timing and package loader."""
+
+    package: object
+    opening: dict
+
+    def check_civ(self, civ):
+        self.package.check_civ(civ)
+
+    def bind(self, cfg, seat, difficulty, rules, *, book, **kw):
+        catalog = self.package.catalog
+        if catalog is not None and catalog.rules is not rules and (
+                catalog.rules.fingerprint != rules.fingerprint or digest(catalog.rules.export()) != rules.fingerprint):
+            raise ValueError("script catalog and match rules differ")
+        return self.package.bind(cfg, seat, difficulty, rules, book=self.opening, **kw)
+
+
+class _ResearchControllers(dict):
+    """Deliberately outside the Studio state registry. Use freeze_research."""
+
+
+class _ResearchBattle(Battle):
+    @property
+    def identity(self):
+        return deepcopy(self._identity)
+
+    @property
+    def book(self):
+        return deepcopy(self._book)
+
+    def info(self):
+        # A Studio replay would otherwise always claim the frozen BOOK digest.
+        raise ValueError("research matches cannot be saved as Studio replays")
+
+    def summary(self):
+        return dict(super().summary(), research=self.identity, training_eligible=False)
+
+
+def build_research(config, pair, *, variant, scripts=None, trace=True, independent_rally=False):
+    """Return a fresh diagnostic Battle, optionally testing separate rally orders.
+
+    Validate the original config and original pair through Studio. Bind each
+    external script once, to the derived opening. Rebuild the physical world
+    and built-in policies from that same opening, with trace active from setup.
+    """
+    if type(config) is not dict or config.get("mode") != "match" or config.get("wildlife", False) is not False:
+        raise ValueError("only regular matches without wildlife are supported")
+    if type(trace) is not bool:
+        raise ValueError("trace must be boolean")
+    book, identity = _opening(pair, variant)
+    if type(independent_rally) is not bool:
+        raise ValueError("independent_rally must be boolean")
+    if independent_rally:
+        construction = book["systems"]["construction"]
+        if "independent_rally" in construction:
+            raise ValueError("expected the unmodified rally behavior")
+        construction["independent_rally"] = True
+        identity.update(independent_rally=True, opening=digest(book))
+    packages = {key: _Package(package, book) for key, package in (scripts or {}).items()}
+    scenario = scenes.build(config, pair, scripts=packages)
+    world, policies = match.setup(scenario.configuration, seed=scenario.seed, rules=pair.rules,
+                                  book=book, reverse=scenario.reverse, trace=trace)
+    scenes.BUDGET.grid(world.grid.width, world.grid.height)
+    policies.update({k: scenario.controllers[k] for k in scenario.scripts})
+    if digest(book) != identity["opening"]:
+        raise ValueError("opening changed during setup")
+    scenario.world = world
+    scenario.controllers = _ResearchControllers(policies)
+    battle = _ResearchBattle(scenario)
+    identity.update(trace=trace, config=digest(scenario.source), inputs=_inputs(battle, book))
+    scenario.source["research"] = deepcopy(identity)
+    battle._identity, battle._book = identity, book
+    return battle
+
+
+def _inputs(battle, book):
+    # Production fingerprints sort JSON keys. Preserve actual iteration order
+    # too, and bind the script settings (including labor and approximation).
+    return codec.digest([battle.world.rules.export(), book, battle.s.scripts, branch.bindings(battle)])
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchPoint:
+    """A trusted diagnostic point. Deliberately incompatible with Studio Point."""
+
+    tick: int
+    state: str
+    packed: bytes
+    binding: str
+
+
+def validate_research(battle):
+    """Validate the runtime inputs before using their identity in a diagnostic."""
+    if not isinstance(battle, _ResearchBattle) or type(battle.s.controllers) is not _ResearchControllers:
+        raise ValueError("expected a research battle")
+    name = battle.identity
+    config = dict(battle.s.source)
+    book = battle.book
+    if (name.get("schema") != SCHEMA or name.get("training_eligible") is not False
+            or name.get("calibrated") is not False or config.pop("research", None) != name
+            or name["version"] != branch.version()
+            or name["config"] != digest(config) or name["opening"] != digest(book)
+            or battle.world.systems.settings != book["systems"] or name["trace"] is not battle.world.trace
+            or name["inputs"] != _inputs(battle, book)):
+        raise ValueError("research match inputs changed")
+    # A raw world checksum cannot distinguish the two gather policies. Verify
+    # that snapshots also carry the controller switches claimed in the identity.
+    expected = access_settings(book["economy"])
+    for seat, policy in battle.s.controllers.items():
+        scripted = seat in battle.s.scripts
+        governor = policy.support if scripted else policy
+        if (governor.gather_access != expected
+                or scripted and policy.independent_rally is not name.get("independent_rally", False)):
+            raise ValueError("research controller settings changed")
+    return name
+
+
+def _point_binding(battle, tick, state, packed):
+    name = validate_research(battle)
+    return digest([name, tick, state, sha256(packed).hexdigest()])
+
+
+def _adapter(battle):
+    # Pass an ordinary, private copy of the controller map to the state codec.
+    # The copy lets restore validate its graph before changing the caller.
+    raw = copy(battle)
+    raw.s = replace(battle.s, controllers=dict(battle.s.controllers))
+    return raw
+
+
+def freeze_research(battle):
+    """Record complete state and bind this point to this exact research case."""
+    if battle.closed:
+        raise ValueError("a finished or failed battle cannot be continued")
+    point = branch.freeze(_adapter(battle))
+    binding = _point_binding(battle, point.tick, point.state, point.blob)
+    return ResearchPoint(point.tick, point.state, point.blob, binding)
+
+
+def restore_research(point, fresh_battle):
+    """Restore a trusted point from this experiment into a fresh matching battle."""
+    if (type(point) is not ResearchPoint or type(point.tick) is not int or type(point.packed) is not bytes
+            or fresh_battle.running or fresh_battle.closed
+            or point.binding != _point_binding(fresh_battle, point.tick, point.state, point.packed)):
+        raise ValueError("research point and match do not agree")
+    raw = branch.restore(branch.Point(point.tick, point.state, point.packed), _adapter(fresh_battle))
+    raw.s.controllers = _ResearchControllers(raw.s.controllers)
+    if _point_binding(raw, point.tick, point.state, point.packed) != point.binding:
+        raise ValueError("restored research inputs do not agree")
+    fresh_battle.__dict__.update(vars(raw))
+    return fresh_battle
