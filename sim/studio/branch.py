@@ -17,10 +17,11 @@ from importlib.resources import files
 import json
 import zlib
 
-from .. import armies, arrival, formations
+from .. import armies, formations
 from ..per.host_controller import HostController
 from ..per.host_restart import _tree
 from ..per.host_snapshot import CLASSES, DERIVED, engine_digest, named_content, named_inputs
+from ..arrival import shore_binding
 from ..session import codec, graph
 from ..session.codec import ReplayError, keys, require
 
@@ -104,7 +105,7 @@ def restore(point, battle):
         state = graph.load(json.loads(raw), classes=_CLASSES, inputs=_inputs(battle), derived=DERIVED)
         keys(state, *_PARTS)
         world = state["world"]
-        require(arrival.shore_binding(world) == arrival.shore_binding(battle.world),
+        require(shore_binding(world) == shore_binding(battle.world),
                 "恢复点的 worker_shore 设置与当前开局不一致")
         require(world.tick == point.tick and world.outcome is None
                 and state["controllers"].keys() == battle.s.controllers.keys(), "内容不完整")
