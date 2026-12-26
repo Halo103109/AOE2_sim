@@ -61,8 +61,8 @@ def opening(args):
             scripts = library.scripts()
         if args.ai not in scripts:
             raise ValueError("unregistered script")
-        seat = dict(ai=args.ai, civ=args.civ, difficulty=args.difficulty)
-        scene = build(dict(mode="match", seed=args.seed, seats=[seat, seat.copy()]),
+        seat = {"ai": args.ai, "civ": args.civ, "difficulty": args.difficulty}
+        scene = build({"mode": "match", "seed": args.seed, "seats": [seat, seat.copy()]},
                       profile, scripts=scripts)
         return scene, digest(profile.options)
 
@@ -152,7 +152,9 @@ class Meter:
     def verify(self, stats, ticks, execution):
         scans = sum(s["scans"] for s in stats.values())
         approximations = sum(s["approximations"] for s in stats.values())
+        handoffs = sum(n for k, n in execution.get("fallback", {}).items() if k != "non_per")
         if (self.calls["scan"] != scans or self.calls["step"] != ticks
+                or self.calls["python_resume"] != handoffs
                 or self.calls["approximation"] + self.calls["fact_approximation"] != approximations
                 or self.calls["native_scan_call"] != execution.get("calls", {}).get("scan", 0)):
             raise ValueError("incomplete timing")
@@ -168,23 +170,28 @@ def _fallback(reason):
 
 def _native(before, after, steps):
     if after is None:
-        return dict(status="not_loaded", rules_native=0, steps_outside_rust=steps)
-    calls = {k: n - before["calls"][k] for k, n in after["calls"].items()}
-    rules = after["rules_native"] - before["rules_native"]
-    if not 0 <= rules <= steps or (rules and not calls["scan"]):
+        return {"status": "not_loaded", "rules_native": 0, "steps_outside_rust": steps}
+    # Counter subtraction would silently drop a regression or a disappeared reason.
+    deltas = {k: after[k] - before[k] for k in ("rules_native", "xs_calls_native", "units_native")}
+    rules = deltas["rules_native"]
+    calls = Counter(after["calls"])
+    calls.subtract(before["calls"])
+    fallback = Counter(after["python"])
+    fallback.subtract(before["python"])
+    if (min(*deltas.values(), *calls.values(), *fallback.values()) < 0
+            or rules > steps or (rules and not calls["scan"])):
         raise ValueError("inconsistent rule counters")
     reasons = Counter()
-    for key, n in (Counter(after["python"]) - Counter(before["python"])).items():
-        reasons[_fallback(key)] += n
-    return dict(status="executed" if rules else "no_rules", calls=calls,
-                rules_native=rules, steps_outside_rust=steps-rules,
-                xs_calls_native=after["xs_calls_native"]-before["xs_calls_native"],
-                units_native=after["units_native"]-before["units_native"], fallback=dict(reasons))
+    for key, n in fallback.items():
+        if n:
+            reasons[_fallback(key)] += n
+    return {"status": "executed" if rules else "no_rules", "calls": dict(calls), **deltas,
+            "steps_outside_rust": steps - rules, "fallback": dict(reasons)}
 
 
 def _state(scene):
-    return dict(world=scene.world.checksum(), commanded=digest(scene.world.commanded),
-                machines=digest([machine_digest(c) for c in scene.controllers.values()]))
+    return {"world": scene.world.checksum(), "commanded": digest(scene.world.commanded),
+            "machines": digest([machine_digest(c) for c in scene.controllers.values()])}
 
 
 def _stats():
@@ -209,7 +216,7 @@ def _decision(taps, tick, stats):
         for reason, n in tap.approximation_counts.items():
             if reason.startswith(("unavailable:", "resource:unavailable:", "private:unknown:")):
                 row["unavailable_or_unknown"] += n
-    return dict(orders=digest(orders), receipts=digest(receipts), scans=digest(scans))
+    return {"orders": digest(orders), "receipts": digest(receipts), "scans": digest(scans)}
 
 
 class Difference(Exception):
@@ -309,14 +316,14 @@ def _run(template, args, backend, probed, check, reference, baseline, progress):
                          {"native_counters": after})
             if meter:
                 meter.verify(stats, world.tick-start, execution)
-            segments.append(dict(evidence=evidence, stats=stats, after=after, native=execution,
-                                 start=start, events=len(events), elapsed=elapsed, cpu=cpu,
-                                 meter=meter))
+            segments.append({"evidence": evidence, "stats": stats, "after": after, "native": execution,
+                             "start": start, "events": len(events), "elapsed": elapsed, "cpu": cpu,
+                             "meter": meter})
     if reference and len(segments) != len(reference["segments"]):
         raise Difference(world.tick, ["length"])
     result = "window" if not world.outcome else (
         "clock" if world.outcome["status"] == "timeout" else "natural")
-    return dict(initial=initial, ticks=ticks, segments=segments, stop=result)
+    return {"initial": initial, "ticks": ticks, "segments": segments, "stop": result}
 
 
 def _timing(pairs, index):
@@ -331,17 +338,18 @@ def _timing(pairs, index):
         calls.update(meter.calls)
         exclusive.update(meter.exclusive)
         inclusive.update(meter.inclusive)
-    delta = [b-a for a, b in zip(plain, probed)]
-    return dict(pairs=len(pairs), plain_ns=plain, probed_ns=probed, probe_delta_ns=delta,
-                plain_cpu_ns=[p[False]["segments"][index]["cpu"] for p in pairs],
-                probed_cpu_ns=[s["cpu"] for s in instrumented],
-                median_plain_ns=median(plain), median_probe_delta_ns=median(delta),
-                samples=dict(calls), exclusive_ns=dict(exclusive),
-                inclusive_ns={k: inclusive[k] for k in ("controller", "scan", "native_run")})
+    delta = [b-a for a, b in zip(plain, probed, strict=True)]
+    return {"pairs": len(pairs), "plain_ns": plain, "probed_ns": probed, "probe_delta_ns": delta,
+            "plain_cpu_ns": [p[False]["segments"][index]["cpu"] for p in pairs],
+            "probed_cpu_ns": [s["cpu"] for s in instrumented],
+            "median_plain_ns": median(plain), "median_probe_delta_ns": median(delta),
+            "samples": dict(calls), "exclusive_ns": dict(exclusive),
+            "inclusive_ns": {k: inclusive[k] for k in ("controller", "scan", "native_run")}}
 
 
 def _version():
     path = Path(__file__).resolve()
+
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=path.parents[1], timeout=10,
                                        stderr=subprocess.DEVNULL).strip()
@@ -351,8 +359,8 @@ def _version():
         changed = bool(git("status", "--porcelain", "--untracked-files=no"))
     except (OSError, subprocess.SubprocessError):
         head = changed = None
-    return dict(commit=head, tracked_changes=changed, tool_sha256=sha256(path.read_bytes()).hexdigest(),
-                python=platform.python_version(), system=platform.system(), machine=platform.machine())
+    return {"commit": head, "tracked_changes": changed, "tool_sha256": sha256(path.read_bytes()).hexdigest(),
+            "python": platform.python_version(), "system": platform.system(), "machine": platform.machine()}
 
 
 def _experiment(scene, args, report, progress):
@@ -394,18 +402,18 @@ def _experiment(scene, args, report, progress):
 
 def study(args):
     private = args.ai is not None
-    progress = dict(phase="opening")
-    report = dict(schema=SCHEMA, training_eligible=False, version=_version(),
-                  case="registered" if private else args.case, seed=args.seed, seconds=args.seconds,
-                  window_s=args.window, repeats=args.repeats, native="not_loaded")
+    progress = {"phase": "opening"}
+    report = {"schema": SCHEMA, "training_eligible": False, "version": _version(),
+              "case": "registered" if private else args.case, "seed": args.seed, "seconds": args.seconds,
+              "window_s": args.window, "repeats": args.repeats, "native": "not_loaded"}
     try:
         if ai.current_ai() is not None:
             raise ValueError("already inside native AI context")
         scene, book = opening(args)
         w = scene.world
-        seats = {str(k): dict(period=scene.periods[k], script_sha256=c.script.digest,
-                              rules=len(c.script.rules), approximate=c.allow_approximate,
-                              labor="shares" if c.shares_only else c.auto_gather)
+        seats = {str(k): {"period": scene.periods[k], "script_sha256": c.script.digest,
+                          "rules": len(c.script.rules), "approximate": c.allow_approximate,
+                          "labor": "shares" if c.shares_only else c.auto_gather}
                  for k, c in scene.controllers.items()}
         report.update(hz=w.hz, terrain=scene.configuration.terrain, limit_ticks=w.limit,
                       rules_sha256=w.rules.fingerprint, opening_sha256=book, seats=seats,
@@ -420,10 +428,10 @@ def study(args):
         windows = []
         for i, base in enumerate(reference["segments"]):
             stop = base["evidence"]["tick"]
-            row = dict(start_tick=base["start"], end_tick=stop, ticks=stop-base["start"],
-                       events=base["events"], seats=base["stats"],
-                       execution=baselines.get("native", reference)["segments"][i]["native"],
-                       timing={b: _timing(pairs, i) for b, pairs in timings.items()})
+            row = {"start_tick": base["start"], "end_tick": stop, "ticks": stop-base["start"],
+                   "events": base["events"], "seats": base["stats"],
+                   "execution": baselines.get("native", reference)["segments"][i]["native"],
+                   "timing": {b: _timing(pairs, i) for b, pairs in timings.items()}}
             if not private:
                 row["end"] = base["evidence"]
             windows.append(row)
@@ -436,7 +444,7 @@ def study(args):
         if not private:
             report.update(initial=reference["initial"], trace_sha256=digest(reference["ticks"]))
     except Difference as exc:
-        report.update(status="different", first_difference=dict(tick=exc.tick, parts=exc.parts),
+        report.update(status="different", first_difference={"tick": exc.tick, "parts": exc.parts},
                       failed_run=progress)
     except Exception:
         # Exceptions, package names, registry keys and paths can all contain private text.

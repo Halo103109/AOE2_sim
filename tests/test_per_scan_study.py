@@ -35,7 +35,7 @@ class Study(unittest.TestCase):
         self.assertEqual(len(timing["plain_cpu_ns"]), count)
         self.assertEqual(len(timing["probed_cpu_ns"]), count)
         self.assertEqual(timing["probe_delta_ns"], [
-            b-a for a, b in zip(timing["plain_ns"], timing["probed_ns"])])
+            b-a for a, b in zip(timing["plain_ns"], timing["probed_ns"], strict=True)])
         self.assertEqual(sum(timing["probed_ns"]), sum(timing["exclusive_ns"].values()))
         self.assertTrue(all(n >= 0 for n in timing["exclusive_ns"].values()))
         inside = timing["inclusive_ns"]
@@ -99,7 +99,7 @@ class Study(unittest.TestCase):
 
         with patch.object(study._Tap, "acknowledge", perturb):
             result = self.invoke("--case", "services", status=1)
-        self.assertEqual(result["first_difference"], dict(tick=0, parts=["receipts"]))
+        self.assertEqual(result["first_difference"], {"tick": 0, "parts": ["receipts"]})
         self.assertNotIn("windows", result)
         self.assertIs(study.Machine.scan, scan)
         self.assertIs(study.Services.invoke, original)
@@ -115,15 +115,15 @@ class Study(unittest.TestCase):
 
         with patch.object(study.Battle, "advance", perturb):
             result = self.invoke("--case", "services", status=1)
-        self.assertEqual(result["first_difference"], dict(tick=2, parts=["commanded"]))
+        self.assertEqual(result["first_difference"], {"tick": 2, "parts": ["commanded"]})
         self.assertFalse(result["failed_run"]["probed"])
         self.assertEqual(result["failed_run"]["round"], 1)
 
     def test_native_stats_use_deltas_and_fixed_categories_only(self):
-        before = dict(calls=dict(scan=2), python={"command:private-op": 2}, rules_native=10,
-                      units_native=3, xs_calls_native=1)
-        after = dict(before, calls=dict(scan=3), python={"command:private-op": 5, "private": 2,
-                                                        "sites:custom-grid": 1})
+        before = {"calls": {"scan": 2}, "python": {"command:private-op": 2}, "rules_native": 10,
+                  "units_native": 3, "xs_calls_native": 1}
+        after = dict(before, calls={"scan": 3},
+                     python={"command:private-op": 5, "private": 2, "sites:custom-grid": 1})
         row = study._native(before, after, 9)
         self.assertEqual(row["calls"]["scan"], 1)
         self.assertEqual(row["status"], "no_rules")
@@ -133,6 +133,16 @@ class Study(unittest.TestCase):
             study._native(before, dict(after, rules_native=20), 9)
         with self.assertRaises(ValueError):
             study._native(before, dict(before, rules_native=12), 9)
+        with self.assertRaises(ValueError):
+            study._native(before, dict(after, python={}), 9)
+
+    def test_handoffs_count_resumptions_excluding_non_per_queries(self):
+        meter = study.Meter()
+        execution = {"fallback": {"short-stretch": 1, "non_per": 7}}
+        with self.assertRaises(ValueError):
+            meter.verify({}, 0, execution)
+        meter.calls["python_resume"] = 1
+        meter.verify({}, 0, execution)
 
     def test_no_silent_fallback_or_echo_of_invalid_arguments(self):
         with TemporaryDirectory() as tmp:
@@ -155,8 +165,8 @@ class Study(unittest.TestCase):
             studio_standin.write(base)
             manifest = base / "secret-registry"
             script = base / "secret-name.per"
-            manifest.write_text(json.dumps({"secret-key": dict(
-                label="secret-label", root=".", entry=script.name, approximate=True)}), encoding="utf8")
+            manifest.write_text(json.dumps({"secret-key": {
+                "label": "secret-label", "root": ".", "entry": script.name, "approximate": True}}), encoding="utf8")
             options = ["--ai", "secret-key", "--profiles", tmp, "--ai-config", str(manifest)]
             # The unmodified production loader must reject this stand-in.
             refused = self.invoke(*options, status=2)
