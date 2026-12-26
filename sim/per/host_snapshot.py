@@ -153,8 +153,6 @@ def _restore(template, envelope, expected):
         restored_w = world.systems.wildlife if world.systems is not None else None
         require((fresh_w is None) == (restored_w is None), "snapshot wildlife presence differs from template")
         if restored_w is not None:
-            restored_w.verify_rules(world.rules)
-            restored_w.audit(world)
             require(
                 restored_w.config == fresh_w.config
                 and restored_w.provenance == fresh_w.provenance
@@ -162,6 +160,14 @@ def _restore(template, envelope, expected):
                 and restored_w.opening_verified == fresh_w.opening_verified
                 and restored_w.verified == fresh_w.verified,
                 "snapshot wildlife configuration differs from template",
+            )
+            restored_w.verify_rules(world.rules)
+            restored_w.audit(world)
+            require(
+                restored_w.release_verified == fresh_w.release_verified
+                and restored_w.opening_verified == fresh_w.opening_verified
+                and restored_w.verified == fresh_w.verified,
+                "snapshot wildlife verification state differs from template",
             )
         recorded = game._log[-1]["checkpoint"] if game._log else game._initial
         current = _checkpoint(world, game._views, world.events)

@@ -17,23 +17,35 @@ export type WildlifeRelease = {
   schema: string; build: number; release_sha256: string; wildlife_sha256: string
   wildlife_file_sha256?: string; coverage_sha256: string; coverage_file_sha256?: string
   summary_file_sha256?: string; dat_sha256?: string; source_sha256?: string
+  groups_sha256?: string; sources_sha256?: string; replaces_sha256?: string
+  rms_reference_audit?: string
   calibrated: boolean; training_eligible: boolean
 }
+export type WildlifeOpening = {
+  schema: string; rule: string; verified: boolean
+  base_opening_sha256: string; wildlife_sha256: string
+  groups_sha256: string; sources_sha256: string; replaces_sha256: string
+  derived_opening_sha256: string
+}
 export type WildlifeSource = {
-  available: boolean; verified: boolean; calibrated: boolean; training_eligible: boolean
+  available: boolean; verified: boolean; release_verified?: boolean; opening_verified?: boolean
+  calibrated: boolean; training_eligible: boolean
   reason?: string; label?: string; build?: string; rules_sha256?: string
   release_sha256?: string; wildlife_sha256?: string; coverage_sha256?: string
-  config?: string; provenance?: Origin
+  rms_reference_audit?: string
+  config?: string; opening_digest?: string; provenance?: Origin
 }
-export type WildlifeMode = boolean | 'converted' | 'illustrative'
+export type WildlifeMode = boolean | 'converted' | 'release_only' | 'illustrative'
 export type Catalog = {
   units: Soldier[]; techs: (Named & { age: number })[]; civs: Named[]; strategies: Named[]
   scripts: (Named & {approximate: boolean;gather:boolean;playable:string[]})[]; levels: (Named & {seconds: number})[]
   label: string; rules: string; provenance:string; mechanics:string; combat:CombatInfo
   wildlife?: {
-    available:boolean; verified?:boolean; calibrated?:boolean; training_eligible?:boolean
-    mode?:'converted'|'illustrative'; reason?:string; label?:string; provenance?:Origin; config?:string
-    converted?:WildlifeSource; illustrative?:WildlifeSource
+    available:boolean; verified?:boolean; release_verified?:boolean; opening_verified?:boolean
+    calibrated?:boolean; training_eligible?:boolean
+    mode?:'converted'|'illustrative'; reason?:string; label?:string; provenance?:Origin
+    config?:string; opening_digest?:string
+    converted?:WildlifeSource; release_only?:WildlifeSource; illustrative?:WildlifeSource
   }
 }
 export type Seat = {
@@ -44,11 +56,12 @@ export type Mode = 'match' | 'arena'
 /** Where species values come from. illustrative: public demonstration values. */
 export type Origin = {
   kind:'illustrative'|'converted'; note?:string; build?:string; rules_sha256?:string
-  release?:WildlifeRelease
+  release?:WildlifeRelease; opening?:WildlifeOpening
 }
 export type Animals = {
   label:string; provenance:Origin; config:string; species:Record<string,string>; unplaced:string[]
-  verified?:boolean; calibrated?:boolean; training_eligible?:boolean
+  verified?:boolean; release_verified?:boolean; opening_verified?:boolean
+  calibrated?:boolean; training_eligible?:boolean; rms_reference_audit?:string
 }
 /** One animal in sight. id is missing for predators seen by a seat, owner for unowned animals. */
 export type Beast = {id?:string; species:string; behavior:string; act:string; pos:Point
@@ -224,13 +237,15 @@ export function parseSetup(input:unknown, profiles:Record<Mode,Catalog>,replay=f
   const integer=(n:unknown,lo:number,hi:number)=>typeof n==='number'&&Number.isInteger(n)&&lo<=n&&n<=hi
   const known=(k:unknown,all:Named[])=>typeof k==='string'&&all.some(n=>n.kind===k)
   if(!integer(s.limit_s,1,14400)||!integer(s.seed,0,2147483647)||typeof s.reverse!=='boolean'
-    ||s.wildlife!==undefined&&typeof s.wildlife!=='boolean'&&s.wildlife!=='converted'&&s.wildlife!=='illustrative'
+    ||s.wildlife!==undefined&&typeof s.wildlife!=='boolean'&&s.wildlife!=='converted'&&s.wildlife!=='release_only'&&s.wildlife!=='illustrative'
     ||!integer(s.spacing,25,80)||!integer(s.cap,5,500)||!['open','coast','islands'].includes(s.terrain)
     ||!(s.mode==='arena'?['last_standing','sandbox','conquest']:['conquest']).includes(s.victory)
     ||s.stock!==null&&(!Array.isArray(s.stock)||s.stock.length!==4||s.stock.some(n=>!integer(n,0,99999))))no()
   if(!replay&&s.mode==='match'){
-    if(s.wildlife==='converted'&&!catalog.wildlife?.converted?.verified)
-      throw Error(catalog.wildlife?.converted?.reason||'该场景需要已核验的版本化野生动物发布档，当前未挂载')
+    if(s.wildlife==='converted'&&!(catalog.wildlife?.converted?.available&&catalog.wildlife?.converted?.verified))
+      throw Error(catalog.wildlife?.converted?.reason||'该场景需要已完整核验的版本化野生动物发布档，当前未挂载或开局未核验')
+    if(s.wildlife==='release_only'&&!catalog.wildlife?.release_only?.available)
+      throw Error(catalog.wildlife?.release_only?.reason||'该场景需要仅发布档已核验的研究模式，当前配置不可用')
     if(s.wildlife===true&&catalog.wildlife&&!catalog.wildlife.available)
       throw Error(catalog.wildlife.reason||'当前配置无法启用野生动物')
     if(s.wildlife==='illustrative'&&catalog.wildlife?.illustrative&&!catalog.wildlife.illustrative.available)

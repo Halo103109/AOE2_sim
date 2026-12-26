@@ -110,8 +110,6 @@ def restore(point, battle):
         restored_w = world.systems.wildlife if world.systems is not None else None
         require((fresh_w is None) == (restored_w is None), "恢复点与当前对局的野生动物启用状态不一致")
         if restored_w is not None:
-            restored_w.verify_rules(world.rules)
-            restored_w.audit(world)
             require(
                 restored_w.config == fresh_w.config
                 and restored_w.provenance == fresh_w.provenance
@@ -119,6 +117,14 @@ def restore(point, battle):
                 and restored_w.opening_verified == fresh_w.opening_verified
                 and restored_w.verified == fresh_w.verified,
                 "恢复点的野生动物配置与当前开局绑定不符",
+            )
+            restored_w.verify_rules(world.rules)
+            restored_w.audit(world)
+            require(
+                restored_w.release_verified == fresh_w.release_verified
+                and restored_w.opening_verified == fresh_w.opening_verified
+                and restored_w.verified == fresh_w.verified,
+                "恢复点的野生动物核验状态与当前开局绑定不符",
             )
         battle.world = battle.s.world = world
         battle.s.controllers = state["controllers"]

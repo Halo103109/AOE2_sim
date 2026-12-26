@@ -50,7 +50,12 @@ test('text states species, behavior, action and owner',()=>{
   assert.match(a.originText(verifiedOrigin,true),/已核验版本化转换档/)
   assert.match(a.originText(verifiedOrigin,true),/不具备训练资格/)
   assert.match(a.originText(verifiedOrigin,false),/未经仓库核验/)
-  assert.match(a.wildlifeDigestText({provenance:verifiedOrigin,config:'e'.repeat(64),verified:true}),/Build 999113/)
+  assert.match(a.originText(verifiedOrigin,false,true,false),/发布档/)
+  assert.match(a.originText(verifiedOrigin,false,true,false),/当前开局未核验/)
+  assert.doesNotMatch(a.originText(verifiedOrigin,false,true,false),/不是原版数值/)
+  assert.match(a.originText(verifiedOrigin,true,true,false),/当前开局未核验/)
+  assert.match(a.wildlifeDigestText({provenance:verifiedOrigin,config:'e'.repeat(64),verified:true,release_verified:true,opening_verified:true}),/Build 999113 · 开局已核验/)
+  assert.match(a.wildlifeDigestText({provenance:verifiedOrigin,config:'e'.repeat(64),verified:false,release_verified:true,opening_verified:false}),/Build 999113 · 开局未核验/)
   assert.equal(a.wildlifeDigestText({provenance:{kind:'illustrative'},config:'e'.repeat(64),verified:false}),'')
 })
 test('motion follows the number, or the closest of the same species, and never jumps',()=>{
@@ -69,15 +74,22 @@ test('counts and picking use only the shown frame',()=>{
 })
 test('the option survives files, is off by default and enforces verified mode on import',()=>{
   const baseCat={units:[],techs:[],levels:[{kind:'moderate'}],strategies:[{kind:'balanced'}],scripts:[]}
-  const demoOnly={...baseCat,wildlife:{available:true,verified:false,mode:'illustrative',
-    converted:{available:false,verified:false,calibrated:false,training_eligible:false,reason:'当前规则没有已核验的版本化野生动物发布档'},
-    illustrative:{available:true,verified:false,calibrated:false,training_eligible:false}}}
-  const withVerified={...baseCat,wildlife:{available:true,verified:true,mode:'converted',
-    converted:{available:true,verified:true,calibrated:false,training_eligible:false,reason:'',build:'999113'},
-    illustrative:{available:true,verified:false,calibrated:false,training_eligible:false}}}
-  const rejectedConverted={...baseCat,wildlife:{available:false,verified:false,reason:'未核验发布档',
-    converted:{available:false,verified:false,calibrated:false,training_eligible:false,reason:'未核验发布档'},
-    illustrative:{available:true,verified:false,calibrated:false,training_eligible:false}}}
+  const demoOnly={...baseCat,wildlife:{available:true,verified:false,release_verified:false,opening_verified:false,mode:'illustrative',
+    converted:{available:false,verified:false,release_verified:false,opening_verified:false,calibrated:false,training_eligible:false,reason:'当前规则没有已核验的版本化野生动物发布档'},
+    release_only:{available:false,verified:false,release_verified:false,opening_verified:false,calibrated:false,training_eligible:false,reason:'当前规则没有已核验的版本化野生动物发布档'},
+    illustrative:{available:true,verified:false,release_verified:false,opening_verified:false,calibrated:false,training_eligible:false}}}
+  const releaseOnly={...baseCat,wildlife:{available:true,verified:false,release_verified:false,opening_verified:false,mode:'illustrative',
+    converted:{available:false,verified:false,release_verified:true,opening_verified:false,calibrated:false,training_eligible:false,reason:'已核验野生动物发布档尚未绑定当前开局摘要，当前开局未核验',build:'999113'},
+    release_only:{available:true,verified:false,release_verified:true,opening_verified:false,calibrated:false,training_eligible:false,reason:'仅发布档已核验，当前开局未核验（研究模式）',build:'999113'},
+    illustrative:{available:true,verified:false,release_verified:false,opening_verified:false,calibrated:false,training_eligible:false}}}
+  const withVerified={...baseCat,wildlife:{available:true,verified:true,release_verified:true,opening_verified:true,mode:'converted',
+    converted:{available:true,verified:true,release_verified:true,opening_verified:true,calibrated:false,training_eligible:false,reason:'',build:'999113'},
+    release_only:{available:false,verified:false,release_verified:true,opening_verified:true,calibrated:false,training_eligible:false,reason:'当前发布档已与当前开局完整核验，请使用已核验转换档模式 (converted)'},
+    illustrative:{available:true,verified:false,release_verified:false,opening_verified:false,calibrated:false,training_eligible:false}}}
+  const rejectedConverted={...baseCat,wildlife:{available:false,verified:false,release_verified:false,opening_verified:false,reason:'未核验发布档',
+    converted:{available:false,verified:false,release_verified:false,opening_verified:false,calibrated:false,training_eligible:false,reason:'未核验发布档'},
+    release_only:{available:false,verified:false,release_verified:false,opening_verified:false,calibrated:false,training_eligible:false,reason:'未核验发布档'},
+    illustrative:{available:true,verified:false,release_verified:false,opening_verified:false,calibrated:false,training_eligible:false}}}
   const profiles={match:demoOnly,arena:baseCat}
   const cfg=m.preset('match')
   assert.ok(!('wildlife' in cfg))
@@ -85,13 +97,28 @@ test('the option survives files, is off by default and enforces verified mode on
   assert.equal(m.parseSetup({...cfg,wildlife:true},profiles).wildlife,true)
   assert.equal(m.parseSetup({...cfg,wildlife:'illustrative'},profiles).wildlife,'illustrative')
   assert.throws(()=>m.parseSetup({...cfg,wildlife:'converted'},profiles),/已核验/)
+  assert.throws(()=>m.parseSetup({...cfg,wildlife:'release_only'},profiles),/发布档/)
   assert.equal(m.parseSetup({...cfg,wildlife:'converted'},profiles,true).wildlife,'converted')
+  assert.equal(m.parseSetup({...cfg,wildlife:'release_only'},profiles,true).wildlife,'release_only')
+  // Release-only catalog: rejects converted, accepts explicit release_only and illustrative, legacy bool stays illustrative.
+  assert.throws(()=>m.parseSetup({...cfg,wildlife:'converted'},{match:releaseOnly,arena:baseCat}),/开局未核验/)
+  assert.equal(m.parseSetup({...cfg,wildlife:'release_only'},{match:releaseOnly,arena:baseCat}).wildlife,'release_only')
+  assert.equal(m.parseSetup({...cfg,wildlife:true},{match:releaseOnly,arena:baseCat}).wildlife,true)
+  assert.equal(m.parseSetup({...cfg,wildlife:'illustrative'},{match:releaseOnly,arena:baseCat}).wildlife,'illustrative')
+  // Full verified catalog: accepts converted and illustrative, rejects release_only.
   assert.equal(m.parseSetup({...cfg,wildlife:'converted'},{match:withVerified,arena:baseCat}).wildlife,'converted')
+  assert.throws(()=>m.parseSetup({...cfg,wildlife:'release_only'},{match:withVerified,arena:baseCat}),/完整核验/)
+  // Rejected / broken converted: rejects true, converted, and release_only; explicit illustrative still works.
   assert.throws(()=>m.parseSetup({...cfg,wildlife:true},{match:rejectedConverted,arena:baseCat}),/未核验/)
+  assert.throws(()=>m.parseSetup({...cfg,wildlife:'converted'},{match:rejectedConverted,arena:baseCat}),/未核验/)
+  assert.throws(()=>m.parseSetup({...cfg,wildlife:'release_only'},{match:rejectedConverted,arena:baseCat}),/未核验/)
   assert.equal(m.parseSetup({...cfg,wildlife:'illustrative'},{match:rejectedConverted,arena:baseCat}).wildlife,'illustrative')
   for(const bad of [1,'yes','',null,{}])assert.throws(()=>m.parseSetup({...cfg,wildlife:bad},profiles))
   assert.equal(a.wildlifeChoiceValue(undefined,demoOnly.wildlife),'off')
+  assert.equal(a.wildlifeChoiceValue(false,withVerified.wildlife),'off')
   assert.equal(a.wildlifeChoiceValue(true,demoOnly.wildlife),'illustrative')
+  assert.equal(a.wildlifeChoiceValue(true,releaseOnly.wildlife),'illustrative')
+  assert.equal(a.wildlifeChoiceValue('release_only',releaseOnly.wildlife),'release_only')
   assert.equal(a.wildlifeChoiceValue(true,withVerified.wildlife),'converted')
   assert.equal(a.wildlifeChoiceValue('illustrative',withVerified.wildlife),'illustrative')
 })

@@ -8,9 +8,11 @@ from math import ceil, isfinite, sin, tau
 import re
 
 from .. import armies, match, wildlife as wildlife_mod
-from ..converted import Converted, resolve_wildlife, verified, wildlife_opening
+from ..converted import Converted, resolve_wildlife, verified, wildlife_opening, wildlife_pin
 from ..rules import digest
 from ..session import Limits
+
+WILDLIFE_MODES = ("converted", "release_only", "illustrative")
 
 # Only the decision interval changes for built-in economy governors.
 # PER packages instead receive their actual load-time difficulty symbol.
@@ -140,6 +142,15 @@ def _arena(cfg, seats, rules, seed, rev, duration, systems):
                     {i: world.hz for i in world.players}, {}, settings)
 
 
+def wildlife_book(wild, profile: Converted):
+    """Resolve the match opening book for a Studio wildlife setting."""
+    if type(wild) is bool:
+        return wildlife_opening(profile, mode="auto") if wild else profile.options
+    if wild in WILDLIFE_MODES:
+        return wildlife_opening(profile, mode=wild)
+    raise ValueError("野生动物选项无效")
+
+
 def wildlife_choice(pair: Converted):
     """Whether separate animals can be chosen, and where their numbers come from."""
     verified("match", pair.rules, pair.options)
@@ -155,6 +166,7 @@ def wildlife_choice(pair: Converted):
         label=illus_cfg["label"],
         provenance=illus_cfg["provenance"],
         config=digest(illus_cfg),
+        opening_digest=digest(illus_book),
     )
 
     try:
@@ -165,14 +177,23 @@ def wildlife_choice(pair: Converted):
         rel = resolved.release
         release_ver = bool(resolved.verified)
         opening_ver = bool(release_ver and isinstance(conv_ob, dict) and conv_ob.get("verified") is True)
-        conv_info = dict(
-            available=opening_ver,
-            verified=opening_ver,
-            release_verified=release_ver,
-            opening_verified=opening_ver,
-            calibrated=False,
-            training_eligible=False,
-            reason="" if opening_ver else "已核验野生动物发布档尚未绑定当前开局摘要，当前开局未核验",
+        pin = wildlife_pin(pair.rules.fingerprint)
+        is_alt_base = bool(
+            pin is not None
+            and pin.opening_sha256 is not None
+            and pin.opening_sha256 != digest(pair.options)
+        )
+        partial_reason = (
+            "已核验野生动物发布档绑定的是另一份开局摘要，当前开局未核验"
+            if is_alt_base
+            else "已核验野生动物发布档尚未绑定当前开局摘要，当前开局未核验"
+        )
+        rel_only_reason = (
+            "仅发布档已核验，当前替代开局未核验（研究模式）"
+            if is_alt_base
+            else "仅发布档已核验，当前开局未核验（研究模式）"
+        )
+        rel_meta = dict(
             label=conv_cfg["label"],
             build=str(rel.build) if rel is not None else conv_cfg["provenance"].get("build", ""),
             rules_sha256=rel.rules_sha256 if rel is not None else conv_cfg["provenance"].get("rules_sha256", ""),
@@ -185,38 +206,42 @@ def wildlife_choice(pair: Converted):
                 else conv_cfg["provenance"].get("release", {}).get("rms_reference_audit", "")
             ),
             config=digest(conv_cfg),
+            opening_digest=digest(conv_book),
             provenance=conv_cfg["provenance"],
         )
+        conv_info = dict(
+            available=opening_ver,
+            verified=opening_ver,
+            release_verified=release_ver,
+            opening_verified=opening_ver,
+            calibrated=False,
+            training_eligible=False,
+            reason="" if opening_ver else partial_reason,
+            **rel_meta,
+        )
         if opening_ver:
-            return dict(
-                available=True,
-                verified=True,
+            release_only_info = dict(
+                available=False,
+                verified=False,
                 release_verified=True,
                 opening_verified=True,
                 calibrated=False,
                 training_eligible=False,
-                mode="converted",
-                label=conv_cfg["label"],
-                provenance=conv_cfg["provenance"],
-                config=digest(conv_cfg),
-                converted=conv_info,
-                illustrative=illus_info,
+                reason="当前发布档已与当前开局完整核验，请使用已核验转换档模式 (converted)",
             )
-        return dict(
-            available=True,
-            verified=False,
-            release_verified=False,
-            opening_verified=False,
-            calibrated=False,
-            training_eligible=False,
-            mode="illustrative",
-            label=illus_cfg["label"],
-            provenance=illus_cfg["provenance"],
-            config=digest(illus_cfg),
-            converted=conv_info,
-            illustrative=illus_info,
-        )
+        else:
+            release_only_info = dict(
+                available=release_ver,
+                verified=False,
+                release_verified=release_ver,
+                opening_verified=False,
+                calibrated=False,
+                training_eligible=False,
+                reason=rel_only_reason,
+                **rel_meta,
+            )
     except (OSError, ValueError) as exc:
+        err_text = str(exc)[:300]
         conv_info = dict(
             available=False,
             verified=False,
@@ -224,11 +249,20 @@ def wildlife_choice(pair: Converted):
             opening_verified=False,
             calibrated=False,
             training_eligible=False,
-            reason=str(exc)[:300],
+            reason=err_text,
+        )
+        release_only_info = dict(
+            available=False,
+            verified=False,
+            release_verified=False,
+            opening_verified=False,
+            calibrated=False,
+            training_eligible=False,
+            reason=err_text,
         )
 
     try:
-        default_cfg = wildlife_opening(pair)["systems"]["wildlife"]
+        default_book = wildlife_opening(pair, mode="auto")
     except (OSError, ValueError) as exc:
         return dict(
             available=False,
@@ -239,20 +273,30 @@ def wildlife_choice(pair: Converted):
             training_eligible=False,
             reason=str(exc)[:300],
             converted=conv_info,
+            release_only=release_only_info,
             illustrative=illus_info,
         )
+    default_cfg = default_book["systems"]["wildlife"]
+    prov = default_cfg["provenance"]
+    is_conv = prov.get("kind") == "converted"
+    ob = prov.get("opening") if is_conv else None
+    rel_ver = bool(is_conv and "release" in prov and isinstance(ob, dict))
+    open_ver = bool(rel_ver and ob.get("verified") is True)
+    eff_mode = "converted" if open_ver else "illustrative"
     return dict(
         available=True,
-        verified=False,
-        release_verified=False,
-        opening_verified=False,
+        verified=open_ver,
+        release_verified=rel_ver,
+        opening_verified=open_ver,
         calibrated=False,
         training_eligible=False,
-        mode="illustrative",
+        mode=eff_mode,
         label=default_cfg["label"],
-        provenance=default_cfg["provenance"],
+        provenance=prov,
         config=digest(default_cfg),
+        opening_digest=digest(default_book),
         converted=conv_info,
+        release_only=release_only_info,
         illustrative=illus_info,
     )
 
@@ -290,14 +334,7 @@ def build(config, profile: Converted, *, scripts=None, preview=False):
         if preview:
             raise ValueError("只能预览常规对局地图")
         return _arena(cfg, seats, rules, seed, reverse, duration, profile.options)
-    wild = cfg.get("wildlife", False)
-    if type(wild) is bool:
-        if wild:
-            book = wildlife_opening(profile)
-    elif wild in ("converted", "illustrative"):
-        book = wildlife_opening(profile, mode=wild)
-    else:
-        raise ValueError("野生动物选项无效")
+    book = wildlife_book(cfg.get("wildlife", False), profile)
     if cfg.get("victory", "conquest") != "conquest":
         raise ValueError("常规对局使用征服胜利")
     terrain = choice(cfg.get("terrain", "open"), match.TERRAINS, "地图")

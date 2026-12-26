@@ -13,19 +13,26 @@ export function describeBeast(b:Beast,owners:Record<string,string>={}){
 }
 
 /** Where the numbers come from. Demonstration values must never look like converted ones. */
-export function originText(o:Origin,verified=false){
+export function originText(o:Origin,verified=false,releaseVerified?:boolean,openingVerified?:boolean){
   if(o.kind==='converted'){
-    return verified&&o.release
-      ?'物种参数来自已核验版本化转换档（未标定，不具备训练资格）'
-      :'物种参数来自本机转换资料，指纹未经仓库核验'
+    const relOk=releaseVerified??verified
+    const openOk=openingVerified??verified
+    if(verified&&relOk&&openOk&&o.release)
+      return '物种参数来自已核验版本化转换档（未标定，不具备训练资格）'
+    if(relOk&&!openOk&&o.release)
+      return '物种参数来自已核验版本化发布档，但当前开局未核验（研究模式，未标定，不具备训练资格）'
+    return '物种参数来自本机转换资料，指纹未经仓库核验'
   }
   return '物种参数为公开演示值，不是原版数值'
 }
 
-export function wildlifeDigestText(a:Pick<Animals,'provenance'|'config'|'verified'>){
-  if(a.verified&&a.provenance.kind==='converted'&&a.provenance.release){
+export function wildlifeDigestText(a:Pick<Animals,'provenance'|'config'|'verified'|'release_verified'|'opening_verified'>){
+  const relOk=a.release_verified??a.verified
+  const openOk=a.opening_verified??a.verified
+  if(relOk&&a.provenance.kind==='converted'&&a.provenance.release){
     const rel=a.provenance.release
-    return 'Build '+rel.build+' · 规则 '+(a.provenance.rules_sha256||'').slice(0,12)
+    const openTag=openOk?'开局已核验':'开局未核验'
+    return 'Build '+rel.build+' · '+openTag+' · 规则 '+(a.provenance.rules_sha256||'').slice(0,12)
       +' · 发布 '+rel.release_sha256.slice(0,12)+' · 配置 '+a.config.slice(0,12)
   }
   if(a.provenance.kind==='converted'&&a.provenance.rules_sha256){
@@ -34,10 +41,11 @@ export function wildlifeDigestText(a:Pick<Animals,'provenance'|'config'|'verifie
   return ''
 }
 
-export function wildlifeChoiceValue(value:Setup['wildlife'],info?:Catalog['wildlife']):'off'|'converted'|'illustrative'{
+export function wildlifeChoiceValue(value:Setup['wildlife'],info?:Catalog['wildlife']):'off'|'converted'|'release_only'|'illustrative'{
   if(!value)return 'off'
-  if(value==='converted'||value==='illustrative')return value
-  return info?.converted?.verified?'converted':'illustrative'
+  if(value==='converted'||value==='release_only'||value==='illustrative')return value
+  if(info?.mode==='converted'||(info?.converted?.available&&info?.converted?.verified))return 'converted'
+  return 'illustrative'
 }
 
 /**

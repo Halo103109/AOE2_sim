@@ -19,7 +19,6 @@ from math import dist
 from pathlib import Path
 import sys
 
-from ..converted import wildlife_opening
 from ..per.host_accept import failure, public_reason
 from ..per.host_catalog import LABOR
 from ..per.host_vm import Frame
@@ -29,7 +28,7 @@ from ..per.language import ScriptError, public_operation
 from .battle import Battle
 from .branch import freeze, restore
 from .inspection import details
-from .scenes import build
+from .scenes import build, wildlife_book
 
 SCHEMA = "sim.studio.diagnose.v1"
 SHARES = tuple(k for k, name in LABOR.items() if name.endswith("-gatherer-percentage"))
@@ -401,13 +400,7 @@ def diagnose(config, profile, scripts, *, seconds=180, window_s=30, verify=False
         checks = interrupted(make, ticks, max(1, ticks // 2))
         others = [checks["paused"], checks["restored"]]
         if len(battle.s.scripts) == len(battle.s.seats):
-            wild = battle.s.source.get("wildlife", False)
-            if wild in ("converted", "illustrative"):
-                book = wildlife_opening(profile, mode=wild)
-            elif wild:
-                book = wildlife_opening(profile)
-            else:
-                book = profile.options
+            book = wildlife_book(battle.s.source.get("wildlife", False), profile)
             checks["headless"] = headless(make(), ticks, scripts, book)
             others.append(checks["headless"])
         checks["identical"] = checks["pause_holds_time"] and all(x == result["state"] for x in others)

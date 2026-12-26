@@ -17,7 +17,7 @@ from sim.session.codec import ReplayError
 from sim.studio.archive import Tape
 from sim.studio.battle import Battle
 from sim.studio.branch import Point, bindings, freeze, restore
-from sim.studio.scenes import build, wildlife_choice
+from sim.studio.scenes import build, wildlife_book, wildlife_choice
 from sim.tests import studio_standin as standin
 from sim.tests.test_studio_branch import MATCH, Case, signature
 from sim.tests.test_studio_parity import EXTRA, compare_service, server
@@ -288,31 +288,80 @@ class Branches(Case):
                 restore(bad_open_flag, Battle(build(cfg, pair)))
 
         # A release pinned WITHOUT opening_book (derived_opening_sha256=None) separates release_verified=True
-        # from opening_verified=False and NEVER lets Studio claim verified=True!
+        # from opening_verified=False, keeps legacy wildlife=True aligned with catalog (illustrative),
+        # rejects full-verified 'converted', and exposes explicit 'release_only' research mode!
         rel_no_open, pin_no_open = standin.write_wildlife_release(
             self.folder, opening_book=None, relative_path="releases/999113/no-open"
         )
         with standin.pinned(wildlife_pin=pin_no_open):
             pair_no_open = converted.load("match", self.folder, wildlife_dir=rel_no_open)
             choice_no_open = wildlife_choice(pair_no_open)
+            self.assertTrue(choice_no_open["available"])
+            self.assertEqual(choice_no_open["mode"], "illustrative")
+            self.assertFalse(choice_no_open["verified"])
+            self.assertFalse(choice_no_open["release_verified"])
+            self.assertFalse(choice_no_open["opening_verified"])
             self.assertTrue(choice_no_open["converted"]["release_verified"])
             self.assertFalse(choice_no_open["converted"]["opening_verified"])
             self.assertFalse(choice_no_open["converted"]["verified"])
             self.assertFalse(choice_no_open["converted"]["available"])
-            self.assertFalse(choice_no_open["verified"])
-            b_no_open = Battle(build(dict(MATCH, wildlife="converted"), pair_no_open))
+            self.assertTrue(choice_no_open["release_only"]["available"])
+            self.assertTrue(choice_no_open["release_only"]["release_verified"])
+            self.assertFalse(choice_no_open["release_only"]["opening_verified"])
+            self.assertFalse(choice_no_open["release_only"]["verified"])
+
+            # Full-verified 'converted' rejects partial certification!
+            with self.assertRaisesRegex(ValueError, "开局未核验"):
+                build(dict(MATCH, wildlife="converted"), pair_no_open)
+
+            # Legacy wildlife=True matches catalog default ('illustrative'), NOT release_only!
+            b_bool = Battle(build(dict(MATCH, wildlife=True), pair_no_open))
+            b_demo = Battle(build(dict(MATCH, wildlife="illustrative"), pair_no_open))
+            self.assertEqual(b_bool.world.checksum(), b_demo.world.checksum())
+            self.assertEqual(b_bool.info()["wildlife"]["provenance"]["kind"], "illustrative")
+            self.assertEqual(b_bool.info()["wildlife"]["config"], choice_no_open["config"])
+
+            # Explicit 'release_only' runs verified release with unverified opening!
+            b_no_open = Battle(build(dict(MATCH, wildlife="release_only"), pair_no_open))
             c_no_open = b_no_open.info()["wildlife"]
+            self.assertEqual(c_no_open["provenance"]["kind"], "converted")
             self.assertTrue(c_no_open["release_verified"])
             self.assertFalse(c_no_open["opening_verified"])
             self.assertFalse(c_no_open["verified"])
-            # Studio branch restore works on release-only opening and preserves exact separation.
+            self.assertEqual(c_no_open["config"], choice_no_open["release_only"]["config"])
+            self.assertNotEqual(b_no_open.world.checksum(), b_demo.world.checksum())
+
+            # Studio branch restore works on release_only and preserves exact separation.
             b_no_open.advance(24)
             pt_no_open = freeze(b_no_open)
-            b_no_open_copy = restore(pt_no_open, Battle(build(dict(MATCH, wildlife="converted"), pair_no_open)))
+            b_no_open_copy = restore(pt_no_open, Battle(build(dict(MATCH, wildlife="release_only"), pair_no_open)))
             self.assertEqual(signature(b_no_open_copy), signature(b_no_open))
             self.assertTrue(b_no_open_copy.info()["wildlife"]["release_verified"])
             self.assertFalse(b_no_open_copy.info()["wildlife"]["opening_verified"])
             self.assertFalse(b_no_open_copy.info()["wildlife"]["verified"])
+
+            # Cross-mode restore (release_only point into illustrative or vice versa) is refused!
+            with self.assertRaises(ReplayError):
+                restore(pt_no_open, Battle(build(dict(MATCH, wildlife="illustrative"), pair_no_open)))
+            with self.assertRaises(ReplayError):
+                restore(pt_no_open, Battle(build(dict(MATCH, wildlife=True), pair_no_open)))
+
+            # Flipping opening_verified=True in a release_only Point is refused!
+            raw_ro = zlib.decompress(pt_no_open.blob).decode("utf8")
+            doc_ro = json.loads(raw_ro)
+            flipped_ro = False
+            for node in doc_ro["rows"]:
+                if isinstance(node, list) and len(node) == 4 and node[0] == "object" and node[1] == "wildlife.Wildlife":
+                    idx = node[2].index("opening_verified")
+                    self.assertIs(node[3][idx], False)
+                    node[3][idx] = True
+                    flipped_ro = True
+                    break
+            self.assertTrue(flipped_ro)
+            tampered_ro = json.dumps(doc_ro, separators=(",", ":"), ensure_ascii=True).encode("utf8")
+            bad_ro_pt = Point(pt_no_open.tick, sha256(tampered_ro).hexdigest(), zlib.compress(tampered_ro, 1))
+            with self.assertRaises(ReplayError):
+                restore(bad_ro_pt, Battle(build(dict(MATCH, wildlife="release_only"), pair_no_open)))
 
     def test_studio_room_verified_branch_and_release_tampering_refusal(self):
         standin.write(self.folder)
@@ -399,6 +448,336 @@ class Branches(Case):
                         build(dual_per_cfg, pair_match)
                     for fname, raw in orig_files.items():
                         (rel_dir / fname).write_bytes(raw)
+
+
+class CertificationMatrix(Case):
+    """Public synthetic 0-tick & branch regression matrix for Studio catalog / legacy bool / explicit modes."""
+
+    def _assert_world_matches_catalog_slot(self, battle, book, slot):
+        card = battle.info()["wildlife"]
+        rep = battle.world.systems.wildlife.report(battle.world)
+        self.assertEqual(card["config"], slot["config"])
+        self.assertEqual(card["provenance"], slot["provenance"])
+        self.assertEqual(digest(book), slot["opening_digest"])
+        for key in ("verified", "release_verified", "opening_verified", "calibrated", "training_eligible"):
+            self.assertEqual(card[key], slot[key], key)
+            self.assertEqual(rep[key], slot[key], key)
+        self.assertFalse(card["calibrated"])
+        self.assertFalse(card["training_eligible"])
+
+    def _assert_preview_matches_world(self, cfg, pair, battle):
+        land = build(cfg, pair, preview=True)
+        actual = battle.snapshot()["wildlife"]
+        self.assertEqual([(a["species"], a["behavior"], a["pos"]) for a in actual], land["wildlife"])
+
+    def test_synthetic_matrix_catalog_bool_explicit_digests_and_branch_stability(self):
+        from unittest.mock import patch
+        from sim.studio.archive import Store
+        from sim.studio.room import Room
+
+        base_dir = standin.write(self.folder)
+        arena_pair = converted.load("arena", self.folder)
+        plain_pair = converted.load("match", self.folder)
+        zero_cfg = dict(MATCH, limit_s=20)
+        plain_battle = Battle(build(zero_cfg, plain_pair))
+        plain_checksum = plain_battle.world.checksum()
+
+        # 1. Disabled (absent & False) stays untouched across every environment.
+        self.assertEqual(Battle(build(dict(zero_cfg, wildlife=False), plain_pair)).world.checksum(), plain_checksum)
+        self.assertNotIn("wildlife", plain_battle.info())
+        self.assertNotIn("wildlife", build(zero_cfg, plain_pair, preview=True))
+
+        # 2. No pin / illustrative.
+        cat_demo = wildlife_choice(plain_pair)
+        self.assertTrue(cat_demo["available"])
+        self.assertEqual(cat_demo["mode"], "illustrative")
+        self.assertFalse(cat_demo["verified"])
+        self.assertFalse(cat_demo["release_verified"])
+        self.assertFalse(cat_demo["opening_verified"])
+        self.assertFalse(cat_demo["converted"]["available"])
+        self.assertFalse(cat_demo["release_only"]["available"])
+        self.assertTrue(cat_demo["illustrative"]["available"])
+
+        b_demo_bool = Battle(build(dict(zero_cfg, wildlife=True), plain_pair))
+        b_demo_exp = Battle(build(dict(zero_cfg, wildlife="illustrative"), plain_pair))
+        self.assertEqual(b_demo_bool.world.checksum(), b_demo_exp.world.checksum())
+        self._assert_world_matches_catalog_slot(b_demo_bool, wildlife_book(True, plain_pair), cat_demo)
+        self._assert_world_matches_catalog_slot(b_demo_exp, wildlife_book("illustrative", plain_pair), cat_demo["illustrative"])
+        self._assert_preview_matches_world(dict(zero_cfg, wildlife=True), plain_pair, b_demo_bool)
+        with self.assertRaisesRegex(ValueError, "已核验"):
+            build(dict(zero_cfg, wildlife="converted"), plain_pair)
+        with self.assertRaisesRegex(ValueError, "已核验"):
+            build(dict(zero_cfg, wildlife="release_only"), plain_pair)
+
+        # Prepare synthetic releases: release-only pin AND full matched pin.
+        rel_ro_dir, pin_ro = standin.write_wildlife_release(
+            self.folder, opening_book=None, relative_path="releases/999113/matrix-release-only"
+        )
+        rel_full_dir, pin_full = standin.write_wildlife_release(
+            self.folder, opening_book=standin.BOOK, relative_path="releases/999113/matrix-full"
+        )
+
+        # 3. Release-only pin (tested BOTH via pin.relative_path AND explicit wildlife_dir — exact P2 repro!).
+        with standin.pinned(wildlife_pin=pin_ro):
+            for mount_kind, pair_ro in (
+                ("relative_path", converted.load("match", self.folder)),
+                ("explicit_dir", converted.load("match", self.folder, wildlife_dir=rel_ro_dir)),
+            ):
+                with self.subTest(release_only_mount=mount_kind):
+                    cat_ro = wildlife_choice(pair_ro)
+                    self.assertTrue(cat_ro["available"])
+                    self.assertEqual(cat_ro["mode"], "illustrative")
+                    self.assertFalse(cat_ro["verified"])
+                    self.assertFalse(cat_ro["release_verified"])
+                    self.assertFalse(cat_ro["opening_verified"])
+                    self.assertFalse(cat_ro["converted"]["available"])
+                    self.assertFalse(cat_ro["converted"]["verified"])
+                    self.assertTrue(cat_ro["converted"]["release_verified"])
+                    self.assertFalse(cat_ro["converted"]["opening_verified"])
+                    self.assertTrue(cat_ro["release_only"]["available"])
+                    self.assertFalse(cat_ro["release_only"]["verified"])
+                    self.assertTrue(cat_ro["release_only"]["release_verified"])
+                    self.assertFalse(cat_ro["release_only"]["opening_verified"])
+                    self.assertTrue(cat_ro["illustrative"]["available"])
+
+                    # Disabled still matches baseline.
+                    self.assertEqual(Battle(build(dict(zero_cfg, wildlife=False), pair_ro)).world.checksum(), plain_checksum)
+
+                    # Legacy bool wildlife=True MUST match catalog ('illustrative'), NOT 'release_only'!
+                    b_ro_bool = Battle(build(dict(zero_cfg, wildlife=True), pair_ro))
+                    b_ro_demo = Battle(build(dict(zero_cfg, wildlife="illustrative"), pair_ro))
+                    b_ro_exp = Battle(build(dict(zero_cfg, wildlife="release_only"), pair_ro))
+                    self.assertEqual(b_ro_bool.world.checksum(), b_ro_demo.world.checksum())
+                    self.assertNotEqual(b_ro_bool.world.checksum(), b_ro_exp.world.checksum())
+                    self._assert_world_matches_catalog_slot(b_ro_bool, wildlife_book(True, pair_ro), cat_ro)
+                    self._assert_world_matches_catalog_slot(b_ro_demo, wildlife_book("illustrative", pair_ro), cat_ro["illustrative"])
+                    self._assert_world_matches_catalog_slot(b_ro_exp, wildlife_book("release_only", pair_ro), cat_ro["release_only"])
+                    self._assert_preview_matches_world(dict(zero_cfg, wildlife=True), pair_ro, b_ro_bool)
+                    self._assert_preview_matches_world(dict(zero_cfg, wildlife="release_only"), pair_ro, b_ro_exp)
+
+                    # Full verification mode ('converted') MUST reject partial certification!
+                    with self.assertRaisesRegex(ValueError, "开局未核验"):
+                        build(dict(zero_cfg, wildlife="converted"), pair_ro)
+                    with self.assertRaisesRegex(ValueError, "开局未核验"):
+                        build(dict(zero_cfg, wildlife="converted"), pair_ro, preview=True)
+
+            # Save + branch in Room under release-only pin for BOTH wildlife=True and wildlife='release_only'.
+            from sim.studio.diagnose import diagnose as studio_diagnose
+            pair_ro = converted.load("match", self.folder)
+            # Diagnose verify=True (paused/restored/headless) matches exact wildlife_book semantics on BOTH bool and release_only!
+            for diag_wild in (True, "release_only"):
+                diag_res = studio_diagnose(
+                    dict(zero_cfg, wildlife=diag_wild, seats=[dict(ai="p"), dict(ai="p")]),
+                    pair_ro,
+                    self.scripts,
+                    seconds=2,
+                    window_s=2,
+                    verify=True,
+                )
+                self.assertTrue(diag_res["verified"]["identical"], diag_res)
+            store_ro = Store(self.folder / "store_ro")
+            room_ro = Room({"match": pair_ro, "arena": arena_pair}, store_ro, self.scripts)
+            loaded_ro_bool = room_ro.command(dict(id=1, op="load", config=dict(zero_cfg, wildlife=True)))
+            self.assertEqual(loaded_ro_bool["meta"]["wildlife"]["provenance"]["kind"], "illustrative")
+            saved_ro_bool = room_ro.command(dict(id=2, op="save"))["saved"]
+            sig_ro_bool = signature(room_ro.battle)
+            room_ro.command(dict(id=3, op="clear"))
+            br_ro_bool = room_ro.command(dict(id=4, op="branch", replay=saved_ro_bool, tick=0))
+            self.assertEqual(br_ro_bool["meta"]["wildlife"]["provenance"]["kind"], "illustrative")
+            self.assertEqual(signature(room_ro.battle), sig_ro_bool)
+            room_ro.command(dict(id=5, op="clear"))
+
+            loaded_ro_exp = room_ro.command(dict(id=6, op="load", config=dict(zero_cfg, wildlife="release_only")))
+            self.assertEqual(loaded_ro_exp["meta"]["wildlife"]["provenance"]["kind"], "converted")
+            self.assertTrue(loaded_ro_exp["meta"]["wildlife"]["release_verified"])
+            self.assertFalse(loaded_ro_exp["meta"]["wildlife"]["opening_verified"])
+            self.assertFalse(loaded_ro_exp["meta"]["wildlife"]["verified"])
+            saved_ro_exp = room_ro.command(dict(id=7, op="save"))["saved"]
+            sig_ro_exp = signature(room_ro.battle)
+            room_ro.command(dict(id=8, op="clear"))
+            br_ro_exp = room_ro.command(dict(id=9, op="branch", replay=saved_ro_exp, tick=0))
+            self.assertTrue(br_ro_exp["meta"]["wildlife"]["release_verified"])
+            self.assertFalse(br_ro_exp["meta"]["wildlife"]["opening_verified"])
+            self.assertFalse(br_ro_exp["meta"]["wildlife"]["verified"])
+            self.assertEqual(signature(room_ro.battle), sig_ro_exp)
+            room_ro.command(dict(id=10, op="clear"))
+
+        # 4. Full matched pin: legacy bool -> converted (verified=True), release_only -> REJECTED!
+        with standin.pinned(wildlife_pin=pin_full):
+            pair_full = converted.load("match", self.folder)
+            cat_full = wildlife_choice(pair_full)
+            self.assertTrue(cat_full["available"])
+            self.assertEqual(cat_full["mode"], "converted")
+            self.assertTrue(cat_full["verified"])
+            self.assertTrue(cat_full["release_verified"])
+            self.assertTrue(cat_full["opening_verified"])
+            self.assertTrue(cat_full["converted"]["available"])
+            self.assertTrue(cat_full["converted"]["verified"])
+            self.assertFalse(cat_full["release_only"]["available"])
+            self.assertTrue(cat_full["illustrative"]["available"])
+
+            b_full_bool = Battle(build(dict(zero_cfg, wildlife=True), pair_full))
+            b_full_conv = Battle(build(dict(zero_cfg, wildlife="converted"), pair_full))
+            b_full_demo = Battle(build(dict(zero_cfg, wildlife="illustrative"), pair_full))
+            self.assertEqual(b_full_bool.world.checksum(), b_full_conv.world.checksum())
+            self.assertNotEqual(b_full_bool.world.checksum(), b_full_demo.world.checksum())
+            self._assert_world_matches_catalog_slot(b_full_bool, wildlife_book(True, pair_full), cat_full)
+            self._assert_world_matches_catalog_slot(b_full_conv, wildlife_book("converted", pair_full), cat_full["converted"])
+            self._assert_world_matches_catalog_slot(b_full_demo, wildlife_book("illustrative", pair_full), cat_full["illustrative"])
+            self._assert_preview_matches_world(dict(zero_cfg, wildlife=True), pair_full, b_full_bool)
+            with self.assertRaisesRegex(ValueError, "完整核验"):
+                build(dict(zero_cfg, wildlife="release_only"), pair_full)
+
+            # Replays saved under release-only pin CANNOT silently switch mode when upgraded to full pin!
+            room_full_check = Room({"match": pair_full, "arena": arena_pair}, store_ro, self.scripts)
+            with self.assertRaises(ValueError):
+                room_full_check.command(dict(id=20, op="branch", replay=saved_ro_bool, tick=0))
+            with self.assertRaises(ValueError):
+                room_full_check.command(dict(id=21, op="branch", replay=saved_ro_exp, tick=0))
+
+            # Save full-verified replay and verify it cannot silently downgrade under release-only pin!
+            store_full = Store(self.folder / "store_full")
+            room_full = Room({"match": pair_full, "arena": arena_pair}, store_full, self.scripts)
+            room_full.command(dict(id=22, op="load", config=dict(zero_cfg, wildlife=True)))
+            saved_full_bool = room_full.command(dict(id=23, op="save"))["saved"]
+            room_full.command(dict(id=24, op="clear"))
+
+        with standin.pinned(wildlife_pin=pin_ro):
+            pair_ro_again = converted.load("match", self.folder)
+            room_downgrade = Room({"match": pair_ro_again, "arena": arena_pair}, store_full, self.scripts)
+            with self.assertRaises(ValueError):
+                room_downgrade.command(dict(id=25, op="branch", replay=saved_full_bool, tick=0))
+
+        # 5. Valid alternate base opening (full pin exists for canonical BOOK, current pair uses alternate base!).
+        alt_book = deepcopy(standin.BOOK)
+        alt_book["stock"] = [250, 250, 120, 180]
+        alt_folder = self.folder / "alt_profiles"
+        alt_base = standin.write(alt_folder)
+        (alt_base / "openings.json").write_text(json.dumps(alt_book), encoding="utf8")
+        # Copy the pinned full release into alt_folder so pin_full.relative_path resolves on disk.
+        alt_rel_dir, alt_pin_canonical = standin.write_wildlife_release(
+            alt_folder, opening_book=standin.BOOK, relative_path="releases/999113/matrix-full"
+        )
+        self.assertEqual(alt_pin_canonical, pin_full)
+        with standin.pinned(wildlife_pin=pin_full), patch.object(converted, "BOOK", digest(alt_book)):
+            pair_alt = converted.load("match", alt_folder)
+            cat_alt = wildlife_choice(pair_alt)
+            self.assertTrue(cat_alt["available"])
+            self.assertEqual(cat_alt["mode"], "illustrative")
+            self.assertFalse(cat_alt["verified"])
+            self.assertFalse(cat_alt["release_verified"])
+            self.assertFalse(cat_alt["opening_verified"])
+            self.assertFalse(cat_alt["converted"]["available"])
+            self.assertTrue(cat_alt["converted"]["release_verified"])
+            self.assertFalse(cat_alt["converted"]["opening_verified"])
+            self.assertIn("另一份开局", cat_alt["converted"]["reason"])
+            self.assertTrue(cat_alt["release_only"]["available"])
+            self.assertTrue(cat_alt["release_only"]["release_verified"])
+            self.assertFalse(cat_alt["release_only"]["opening_verified"])
+            self.assertFalse(cat_alt["release_only"]["verified"])
+
+            b_alt_bool = Battle(build(dict(zero_cfg, wildlife=True), pair_alt))
+            b_alt_demo = Battle(build(dict(zero_cfg, wildlife="illustrative"), pair_alt))
+            b_alt_ro = Battle(build(dict(zero_cfg, wildlife="release_only"), pair_alt))
+            self.assertEqual(b_alt_bool.world.checksum(), b_alt_demo.world.checksum())
+            self.assertNotEqual(b_alt_bool.world.checksum(), b_alt_ro.world.checksum())
+            self._assert_world_matches_catalog_slot(b_alt_bool, wildlife_book(True, pair_alt), cat_alt)
+            self._assert_world_matches_catalog_slot(b_alt_ro, wildlife_book("release_only", pair_alt), cat_alt["release_only"])
+            with self.assertRaisesRegex(ValueError, "开局未核验"):
+                build(dict(zero_cfg, wildlife="converted"), pair_alt)
+
+            # Save + branch alternate-base release_only in Room preserves exact state.
+            store_alt = Store(self.folder / "store_alt")
+            room_alt = Room({"match": pair_alt, "arena": arena_pair}, store_alt, self.scripts)
+            room_alt.command(dict(id=30, op="load", config=dict(zero_cfg, wildlife="release_only")))
+            saved_alt = room_alt.command(dict(id=31, op="save"))["saved"]
+            sig_alt = signature(room_alt.battle)
+            room_alt.command(dict(id=32, op="clear"))
+            br_alt = room_alt.command(dict(id=33, op="branch", replay=saved_alt, tick=0))
+            self.assertTrue(br_alt["meta"]["wildlife"]["release_verified"])
+            self.assertFalse(br_alt["meta"]["wildlife"]["opening_verified"])
+            self.assertFalse(br_alt["meta"]["wildlife"]["verified"])
+            self.assertEqual(signature(room_alt.battle), sig_alt)
+
+        # 6. Unavailable converted / missing materials / report_only / stray live-v1.
+        # 6a. Pin points to missing relative_path on disk (no explicit wildlife_dir): falls back to illustrative.
+        missing_pin = converted.WildlifePin(
+            **{
+                **{f: getattr(pin_full, f) for f in pin_full.__dataclass_fields__},
+                "relative_path": "releases/999113/does-not-exist",
+            }
+        )
+        with standin.pinned(wildlife_pin=missing_pin):
+            pair_miss = converted.load("match", self.folder)
+            cat_miss = wildlife_choice(pair_miss)
+            self.assertTrue(cat_miss["available"])
+            self.assertEqual(cat_miss["mode"], "illustrative")
+            self.assertFalse(cat_miss["converted"]["available"])
+            self.assertFalse(cat_miss["release_only"]["available"])
+            self.assertTrue(cat_miss["illustrative"]["available"])
+            b_miss_bool = Battle(build(dict(zero_cfg, wildlife=True), pair_miss))
+            self._assert_world_matches_catalog_slot(b_miss_bool, wildlife_book(True, pair_miss), cat_miss)
+            with self.assertRaisesRegex(ValueError, "缺少"):
+                build(dict(zero_cfg, wildlife="converted"), pair_miss)
+            with self.assertRaisesRegex(ValueError, "缺少"):
+                build(dict(zero_cfg, wildlife="release_only"), pair_miss)
+
+        # 6b. Explicit wildlife_dir pointing to missing path OR unpinned dir: top-level available=False, bool rejected, demo ok.
+        for bad_label, bad_dir in (
+            ("explicit_missing", self.folder / "no_such_release"),
+            ("explicit_unpinned", rel_full_dir),
+        ):
+            with self.subTest(unavailable_case=bad_label):
+                pair_bad = converted.load("match", self.folder, wildlife_dir=bad_dir)
+                cat_bad = wildlife_choice(pair_bad)
+                self.assertFalse(cat_bad["available"])
+                self.assertFalse(cat_bad["converted"]["available"])
+                self.assertFalse(cat_bad["release_only"]["available"])
+                self.assertTrue(cat_bad["illustrative"]["available"])
+                for bad_mode in (True, "converted", "release_only"):
+                    with self.assertRaises((OSError, ValueError)):
+                        build(dict(zero_cfg, wildlife=bad_mode), pair_bad)
+                b_bad_demo = Battle(build(dict(zero_cfg, wildlife="illustrative"), pair_bad))
+                self._assert_world_matches_catalog_slot(b_bad_demo, wildlife_book("illustrative", pair_bad), cat_bad["illustrative"])
+
+        # 6c. report_only RMS pin NEVER gains release_only or converted eligibility!
+        from sim.tests.test_wildlife_w1_w7 import _write_synthetic_bot_release
+        bot_dir, _ = _write_synthetic_bot_release(self.folder / "bot_report_only", rules=standin.RULES, opening_book=standin.BOOK)
+        report_only_pin = converted.pin_for_release(
+            bot_dir, standin.RULES, opening_book=standin.BOOK, require_rms_source_check=False
+        )
+        self.assertEqual(report_only_pin.rms_reference_audit, "report_only")
+        with standin.pinned(wildlife_pin=report_only_pin):
+            pair_rep_only = converted.load("match", self.folder, wildlife_dir=bot_dir)
+            cat_rep = wildlife_choice(pair_rep_only)
+            self.assertFalse(cat_rep["available"])
+            self.assertFalse(cat_rep["converted"]["available"])
+            self.assertFalse(cat_rep["converted"]["release_verified"])
+            self.assertFalse(cat_rep["release_only"]["available"])
+            self.assertFalse(cat_rep["release_only"]["release_verified"])
+            self.assertTrue(cat_rep["illustrative"]["available"])
+            for bad_mode in (True, "converted", "release_only"):
+                with self.assertRaisesRegex(ValueError, "report_only|RMS"):
+                    build(dict(zero_cfg, wildlife=bad_mode), pair_rep_only)
+            b_rep_demo = Battle(build(dict(zero_cfg, wildlife="illustrative"), pair_rep_only))
+            self._assert_world_matches_catalog_slot(b_rep_demo, wildlife_book("illustrative", pair_rep_only), cat_rep["illustrative"])
+
+        # 6d. Stray live-v1/wildlife.json rejects bool, converted, and release_only; explicit illustrative still works.
+        stray = base_dir / "wildlife.json"
+        stray.write_text(json.dumps(wildlife.load()), encoding="utf8")
+        try:
+            cat_stray = wildlife_choice(plain_pair)
+            self.assertFalse(cat_stray["available"])
+            self.assertFalse(cat_stray["converted"]["available"])
+            self.assertFalse(cat_stray["release_only"]["available"])
+            self.assertTrue(cat_stray["illustrative"]["available"])
+            for bad_mode in (True, "converted", "release_only"):
+                with self.assertRaisesRegex(ValueError, "live-v1"):
+                    build(dict(zero_cfg, wildlife=bad_mode), plain_pair)
+            b_stray_demo = Battle(build(dict(zero_cfg, wildlife="illustrative"), plain_pair))
+            self._assert_world_matches_catalog_slot(b_stray_demo, wildlife_book("illustrative", plain_pair), cat_stray["illustrative"])
+        finally:
+            stray.unlink()
 
 
 @unittest.skipUnless(EXTRA, "Studio requires aiohttp")

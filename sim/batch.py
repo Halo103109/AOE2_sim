@@ -441,7 +441,7 @@ def main(argv=None):
             for item in doc["jobs"]:
                 if isinstance(item, dict) and isinstance(item.get("wildlife"), str):
                     wval = item["wildlife"]
-                    if wval.strip() and wval not in (*wildlife_mod.DEMO_NAMES, "converted"):
+                    if wval.strip() and wval not in (*wildlife_mod.DEMO_NAMES, "converted", "release_only"):
                         wpath = Path(wval)
                         if not wpath.is_absolute():
                             item = dict(item, wildlife=str(args.file.parent / wpath))

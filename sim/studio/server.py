@@ -309,7 +309,7 @@ def application(profiles, data_dir=None, scripts=None, library=None):
                 data = await asyncio.to_thread(build, config, profiles["match"],
                                                scripts=room.scripts, preview=True)
             return response(data)
-        except (KeyError, ValueError, TypeError, ArithmeticError, RecursionError) as exc:
+        except (KeyError, ValueError, TypeError, ArithmeticError, OSError, RecursionError) as exc:
             return web.json_response({"message": str(exc)[:300]}, status=400, headers=HEADERS)
 
     async def archives(req):

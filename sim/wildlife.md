@@ -12,9 +12,9 @@
 py -3.11 -E -S -B -m sim match --rules sim/standard.json --openings sim/combined.json --wildlife --seed 17 --seconds 900
 ```
 
-`--wildlife`（不带参数）或 `--wildlife demo` / `--wildlife illustrative` 明确启用仓库自带的公开演示参数（`verified=false`）。`--wildlife converted` 或 `--wildlife <版本化发布目录>` 选择绑定当前规则指纹且摘要已核验的版本化转换发布档；未配置联合转换档的独立研究命令行也接受显式独立的 `sim.wildlife.v1` 文件（仅校验规则指纹，`verified=false`）。空路径、缺文件、其他规则版本、损坏或未核验的版本化发布目录在 `sim match`、`sim.viewer`、`sim.session new`、`sim.preflight`、`sim.batch`、Studio 和恢复入口统一拒绝。
+`--wildlife`（不带参数）或 `--wildlife demo` / `--wildlife illustrative` 明确启用仓库自带的公开演示参数（`verified=false`）。`--wildlife converted` 要求绑定当前规则指纹、发布档与当前开局摘要均完整核验（`release_verified=true` 且 `opening_verified=true`），拒绝仅发布档核验的部分认证；`--wildlife release_only` 为显式研究模式（要求 `release_verified=true` 且 `opening_verified=false`，明确标示开局未核验，既不冒充 `illustrative` 也不冒充完整 `verified`）；`--wildlife <版本化发布目录>` 在联合转换档入口要求完整核验，在未配置联合转换档的独立研究命令行仍可用于合法替代基础开局（并明确分离 `release_verified=true` 与 `opening_verified=false`），独立研究命令行也接受显式独立的 `sim.wildlife.v1` 文件（仅校验规则指纹，`verified=false`）。`sim.preflight --require-verified-wildlife`（或 `preflight(..., require_verified_wildlife=True)`）要求完整核验，拒绝部分认证与演示模式。空路径、缺文件、其他规则版本、损坏或未核验的版本化发布目录在 `sim match`、`sim.viewer`、`sim.session new`、`sim.preflight`、`sim.batch`、Studio 和恢复入口统一拒绝。
 
-Studio 在「常规对局」勾选「野生动物」后可按挂载状态选择已核验版本化转换档（`converted`）或公开演示模式（`illustrative`），默认不勾选。代码中使用 `wildlife.opening(book, profile, rules=rules)`，它返回一份新开局，摘要与原开局不同，原开局不被修改。开局必须已有 `harvest` 系统。来源为 `herd`、`hunt` 的通用食物点会被独立动物替代，浆果、鱼和农田不变。因此食物总量与原开局不同，两者的胜率和经济结果不能直接相比。
+Studio 在「常规对局」勾选「野生动物」后，默认有效模式（以及旧兼容参数 `wildlife: true`）与 catalog 展示完全一致：仅当发布档与当前开局均通过完整核验时默认为 `converted`，其余可用情形（无 pin、缺少目录、仅发布档核验或替代基础开局）一律默认 `illustrative`；当发布档已核验但当前开局未核验时，大厅和场景 JSON 显式提供 `release_only`（「仅发布档已核验（开局未核验 · 研究模式）」）选项，并明确拒绝 `converted`。默认不勾选。代码中使用 `wildlife.opening(book, profile, rules=rules)`，它返回一份新开局，摘要与原开局不同，原开局不被修改；传入 `require_verified=True` 或 `require_opening_verified=True` 时同样拒绝部分认证。开局必须已有 `harvest` 系统。来源为 `herd`、`hunt` 的通用食物点会被独立动物替代，浆果、鱼和农田不变。因此食物总量与原开局不同，两者的胜率和经济结果不能直接相比。
 
 > **范围与资格边界**　W1（版本化配置选择与摘要核验）和 W7（可选权重、可证规模与放置约束）不改变未启用或旧档行为，也不包含 W2–W6 的进阶动物战斗/腐败/弹道行为或 W8 子模块升级。任何野生动物对局的 `calibrated` 与 `training_eligible` 均保持 `false`。
 

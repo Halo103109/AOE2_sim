@@ -2568,7 +2568,7 @@ def resolve(source=None, *, rules=None, require_verified=False, allow_demo=True,
     if isinstance(source, str):
         if not source.strip():
             raise ValueError("野生动物配置路径不能为空")
-        if source == "converted":
+        if source in ("converted", "release_only"):
             if not isinstance(rules, Rules):
                 raise ValueError("选择版本化转换野生动物必须提供 Rules")
             wdir = converted.wildlife_directory(root=root)
@@ -2725,7 +2725,7 @@ def _pinned_derived_opening_digest(opening_book, release_obj: WildlifeRelease, *
     return derived_sha
 
 
-def opening(book, profile=None, *, rules=None, require_verified=False):
+def opening(book, profile=None, *, rules=None, require_verified=False, require_opening_verified=False):
     """A new opening with separate animals in place of the generic animal sites.
 
     ``book`` is not modified. The result has its own digest, so no result, archive or
@@ -2734,13 +2734,25 @@ def opening(book, profile=None, *, rules=None, require_verified=False):
     derivation match the independently pinned ``opening_sha256`` and
     ``derived_opening_sha256``; different legitimate base openings remain usable with
     ``provenance.opening.verified=False`` (separating release verification from opening
-    verification).
+    verification). Passing ``require_verified=True``, ``require_opening_verified=True``,
+    or ``profile="converted"`` requires full verification and rejects partial certification.
     """
     from . import converted
 
     if not isinstance(book, dict):
         raise ValueError("opening book must be an object")
-    resolved = resolve(profile, rules=rules, require_verified=require_verified, allow_demo=not require_verified)
+    strict_full = bool(require_verified or require_opening_verified)
+    want_converted = profile == "converted"
+    want_release_only = profile == "release_only"
+    if want_release_only and strict_full:
+        raise ValueError("需要完整已核验的野生动物开局，拒绝部分认证的 release_only 模式 (开局未核验)")
+    must_verify_release = strict_full or want_converted or want_release_only
+    resolved = resolve(
+        profile,
+        rules=rules,
+        require_verified=must_verify_release,
+        allow_demo=not must_verify_release,
+    )
     new, ob_core, derived_sha = _derive_opening_core(book, resolved.profile, rules=rules, check_pin=True)
     if resolved.verified:
         pin = converted.wildlife_pin(rules.fingerprint)
@@ -2756,7 +2768,16 @@ def opening(book, profile=None, *, rules=None, require_verified=False):
             verified=is_pinned_opening,
             derived_opening_sha256=derived_sha,
         )
-        verify_opening(new, rules, base_opening=book)
+        verify_opening(
+            new,
+            rules,
+            base_opening=book,
+            require_opening_verified=(strict_full or want_converted),
+        )
+        if want_release_only and is_pinned_opening:
+            raise ValueError("当前发布档已与当前开局完整核验，请使用 'converted' 模式而非 'release_only' 模式")
+    elif must_verify_release:
+        raise ValueError("当前野生动物开局未经完整核验 (开局未核验)")
     return new
 
 

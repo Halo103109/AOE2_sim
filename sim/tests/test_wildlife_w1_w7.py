@@ -2135,6 +2135,211 @@ class W1VersionedRelease(unittest.TestCase):
                     },
                 )
 
+    def test_partial_certification_rejected_when_full_verification_required(self):
+        """Partial certification (release-only pin or valid alternate base) is rejected whenever full verification is requested."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            standin.write(root)
+            rel_ro, pin_ro = standin.write_wildlife_release(
+                root, opening_book=None, relative_path="releases/999113/ro-strict"
+            )
+            rel_full, pin_full = standin.write_wildlife_release(
+                root, opening_book=BASE, relative_path="releases/999113/full-strict"
+            )
+            alt_base = deepcopy(BASE)
+            alt_base["stock"] = [250, 250, 120, 180]
+            alt_base_path = root / "alt_base.json"
+            alt_base_path.write_text(json.dumps(alt_base), encoding="utf8")
+            base_path = root / "base.json"
+            base_path.write_text(json.dumps(BASE), encoding="utf8")
+
+            # 1. Release-only pin: full verification APIs / converted mode / preflight strict reject; release_only succeeds explicitly.
+            with standin.pinned(wildlife_pin=pin_ro):
+                pair_ro = converted.load("match", root)
+                arena_pair = converted.load("arena", root)
+                # Direct wildlife.opening strict flags reject partial certification.
+                with self.assertRaisesRegex(ValueError, "开局未核验"):
+                    wildlife.opening(BASE, rel_ro, rules=RULES, require_verified=True)
+                with self.assertRaisesRegex(ValueError, "开局未核验"):
+                    wildlife.opening(BASE, rel_ro, rules=RULES, require_opening_verified=True)
+                with patch.dict(os.environ, {converted.WILDLIFE_KEY: str(rel_ro)}):
+                    with self.assertRaisesRegex(ValueError, "开局未核验"):
+                        wildlife.opening(BASE, "converted", rules=RULES)
+                    with self.assertRaisesRegex(ValueError, "开局未核验"):
+                        wildlife.opening(BASE, "release_only", rules=RULES, require_verified=True)
+                    ro_direct = wildlife.opening(BASE, "release_only", rules=RULES)
+                    self.assertFalse(ro_direct["systems"]["wildlife"]["provenance"]["opening"]["verified"])
+
+                    # Preflight with wildlife="converted" rejects partial certification, while wildlife="release_only" passes!
+                    pf_conv = preflight.preflight(RULES, BASE, wildlife="converted")
+                    self.assertFalse(pf_conv["ok"])
+                    self.assertFalse(pf_conv["wildlife"]["ok"])
+                    self.assertTrue(pf_conv["wildlife"]["release_verified"])
+                    self.assertFalse(pf_conv["wildlife"]["opening_verified"])
+                    self.assertFalse(pf_conv["wildlife"]["verified"])
+
+                    pf_ro = preflight.preflight(RULES, BASE, wildlife="release_only")
+                    self.assertTrue(pf_ro["ok"], pf_ro)
+                    self.assertEqual(pf_ro["wildlife"]["mode"], "release_only")
+                    self.assertTrue(pf_ro["wildlife"]["release_verified"])
+                    self.assertFalse(pf_ro["wildlife"]["opening_verified"])
+                    self.assertFalse(pf_ro["wildlife"]["verified"])
+
+                    pf_ro_strict = preflight.preflight(RULES, BASE, wildlife="release_only", require_verified_wildlife=True)
+                    self.assertFalse(pf_ro_strict["ok"])
+                    self.assertFalse(pf_ro_strict["wildlife"]["ok"])
+
+                # Preflight with explicit release path + require_verified_wildlife=True rejects partial certification!
+                pf_path_strict = preflight.preflight(RULES, BASE, wildlife=rel_ro, require_verified_wildlife=True)
+                self.assertFalse(pf_path_strict["ok"])
+                self.assertTrue(pf_path_strict["wildlife"]["release_verified"])
+                self.assertFalse(pf_path_strict["wildlife"]["opening_verified"])
+                self.assertFalse(pf_path_strict["wildlife"]["verified"])
+
+                # Preflight on pre-derived partial book with require_verified_wildlife=True rejects!
+                ro_book = wildlife.opening(BASE, rel_ro, rules=RULES)
+                pf_book_strict = preflight.preflight(RULES, ro_book, require_verified_wildlife=True)
+                self.assertFalse(pf_book_strict["ok"])
+                self.assertTrue(pf_book_strict["wildlife"]["release_verified"])
+                self.assertFalse(pf_book_strict["wildlife"]["opening_verified"])
+                self.assertFalse(pf_book_strict["wildlife"]["verified"])
+
+                # Preflight with disabled / illustrative + require_verified_wildlife=True rejects!
+                self.assertFalse(preflight.preflight(RULES, BASE, require_verified_wildlife=True)["ok"])
+                self.assertFalse(preflight.preflight(RULES, BASE, wildlife="illustrative", require_verified_wildlife=True)["ok"])
+
+                # converted.wildlife_opening & bind_jobs: mode="auto" -> illustrative; mode="converted" -> reject; mode="release_only" -> ok.
+                auto_book = converted.wildlife_opening(pair_ro)
+                self.assertEqual(auto_book["systems"]["wildlife"]["provenance"]["kind"], "illustrative")
+                self.assertEqual(digest(auto_book), digest(converted.wildlife_opening(pair_ro, mode="illustrative")))
+                with self.assertRaisesRegex(ValueError, "开局未核验"):
+                    converted.wildlife_opening(pair_ro, mode="converted")
+                with self.assertRaisesRegex(ValueError, "开局未核验"):
+                    converted.wildlife_opening(pair_ro, source=rel_ro)
+                ro_pair_book = converted.wildlife_opening(pair_ro, mode="release_only")
+                self.assertEqual(ro_pair_book["systems"]["wildlife"]["provenance"]["kind"], "converted")
+                self.assertFalse(ro_pair_book["systems"]["wildlife"]["provenance"]["opening"]["verified"])
+
+                cfg_b = dict(limit_s=4, hz=2, interval=2)
+                with self.assertRaisesRegex(ValueError, "开局未核验"):
+                    converted.bind_jobs([dict(id="b1", mode="match", seed=1, config=cfg_b, wildlife="converted")], pair_ro, arena_pair)
+                bound_ro = converted.bind_jobs(
+                    [dict(id="b2", mode="match", seed=1, config=cfg_b, wildlife="release_only")],
+                    pair_ro,
+                    arena_pair,
+                )
+                self.assertEqual(digest(bound_ro[0]["book"]), digest(ro_pair_book))
+
+                # CLI match / viewer / session new under configured pair: 'converted' rejected, 'release_only' succeeds!
+                with self.assertRaisesRegex(ValueError, "开局未核验"):
+                    cli_execute(
+                        cli_parser().parse_args([
+                            "match", "--rules", str(pair_ro.rules_path), "--openings", str(pair_ro.options_path),
+                            "--seconds", "4", "--seed", "2", "--wildlife", "converted",
+                        ]),
+                        pair=pair_ro,
+                    )
+                cli_ro = cli_execute(
+                    cli_parser().parse_args([
+                        "match", "--rules", str(pair_ro.rules_path), "--openings", str(pair_ro.options_path),
+                        "--seconds", "4", "--seed", "2", "--wildlife", "release_only",
+                    ]),
+                    pair=pair_ro,
+                )
+                self.assertTrue(cli_ro["systems"]["wildlife"]["release_verified"])
+                self.assertFalse(cli_ro["systems"]["wildlife"]["opening_verified"])
+                self.assertFalse(cli_ro["systems"]["wildlife"]["verified"])
+
+                v_ro = viewer_generate(
+                    viewer_parser().parse_args([
+                        "match", "--rules", str(pair_ro.rules_path), "--openings", str(pair_ro.options_path),
+                        "--seconds", "4", "--seed", "2", "--wildlife", "release_only",
+                    ]),
+                    pair=pair_ro,
+                )
+                self.assertTrue(v_ro["frames"][0]["views"]["ref"]["wildlife"])
+
+                # Session created from release_only preserves exact mode across save/load/fork,
+                # and refuses silent upgrade if pin later becomes full-verified!
+                sess_ro = Session.match(Match(limit_s=12), seed=3, rules=RULES, book=ro_pair_book, manual=(1, 2))
+                sess_ro.step({1: [], 2: []})
+                blob_ro = sess_ro.dumps()
+                reloaded_ro = Session.loads(blob_ro).fork()
+                sess_ro.step({1: [], 2: []})
+                reloaded_ro.step({1: [], 2: []})
+                self.assertEqual(reloaded_ro.checksum, sess_ro.checksum)
+                s_ro_w = reloaded_ro.referee_report()["systems"]["wildlife"]
+                self.assertTrue(s_ro_w["release_verified"])
+                self.assertFalse(s_ro_w["opening_verified"])
+                self.assertFalse(s_ro_w["verified"])
+
+            # Loading the release_only session archive when pin is removed or replaced with full pin -> ReplayError!
+            with self.assertRaises(ReplayError):
+                Session.loads(blob_ro)
+
+            # 2. Full matched pin: full verification passes; alternate base still rejects full verification; release_only rejects full match!
+            with standin.pinned(wildlife_pin=pin_full):
+                with self.assertRaises(ReplayError):
+                    Session.loads(blob_ro)
+
+                pair_full = converted.load("match", root)
+                with self.assertRaisesRegex(ValueError, "完整核验"):
+                    converted.wildlife_opening(pair_full, mode="release_only")
+
+                # Full match passes strict preflight & CLI --require-verified-wildlife.
+                with patch.dict(os.environ, {converted.WILDLIFE_KEY: str(rel_full)}):
+                    pf_full_conv = preflight.preflight(RULES, BASE, wildlife="converted", require_verified_wildlife=True)
+                    self.assertTrue(pf_full_conv["ok"], pf_full_conv)
+                    self.assertEqual(pf_full_conv["wildlife"]["mode"], "converted")
+                    self.assertTrue(pf_full_conv["wildlife"]["verified"])
+
+                    pf_full_ro = preflight.preflight(RULES, BASE, wildlife="release_only")
+                    self.assertFalse(pf_full_ro["ok"])
+
+                    # Alternate base under full pin: wildlife="converted" & require_verified_wildlife=True REJECT,
+                    # while wildlife="release_only" and wildlife=rel_full (non-strict) SUCCEED with explicit partial status!
+                    pf_alt_conv = preflight.preflight(RULES, alt_base, wildlife="converted")
+                    self.assertFalse(pf_alt_conv["ok"])
+                    self.assertTrue(pf_alt_conv["wildlife"]["release_verified"])
+                    self.assertFalse(pf_alt_conv["wildlife"]["opening_verified"])
+                    self.assertFalse(pf_alt_conv["wildlife"]["verified"])
+
+                    pf_alt_ro = preflight.preflight(RULES, alt_base, wildlife="release_only")
+                    self.assertTrue(pf_alt_ro["ok"], pf_alt_ro)
+                    self.assertEqual(pf_alt_ro["wildlife"]["mode"], "release_only")
+                    self.assertTrue(pf_alt_ro["wildlife"]["release_verified"])
+                    self.assertFalse(pf_alt_ro["wildlife"]["opening_verified"])
+                    self.assertFalse(pf_alt_ro["wildlife"]["verified"])
+
+                    pf_alt_strict = preflight.preflight(RULES, alt_base, wildlife=rel_full, require_verified_wildlife=True)
+                    self.assertFalse(pf_alt_strict["ok"])
+                    self.assertTrue(pf_alt_strict["wildlife"]["release_verified"])
+                    self.assertFalse(pf_alt_strict["wildlife"]["opening_verified"])
+
+                with self.assertRaisesRegex(ValueError, "开局未核验"):
+                    wildlife.opening(alt_base, rel_full, rules=RULES, require_verified=True)
+
+                # Preflight CLI --require-verified-wildlife exits 0 on full match and 1 on alternate base!
+                buf_ok = StringIO()
+                with redirect_stdout(buf_ok):
+                    preflight.main([
+                        "--rules", str(SIM / "standard.json"), "--openings", str(base_path),
+                        "--wildlife", str(rel_full), "--require-verified-wildlife",
+                    ])
+                self.assertTrue(json.loads(buf_ok.getvalue())["ok"])
+
+                buf_bad = StringIO()
+                with redirect_stdout(buf_bad), self.assertRaises(SystemExit) as ctx_pf:
+                    preflight.main([
+                        "--rules", str(SIM / "standard.json"), "--openings", str(alt_base_path),
+                        "--wildlife", str(rel_full), "--require-verified-wildlife",
+                    ])
+                self.assertEqual(ctx_pf.exception.code, 1)
+                pf_cli_bad = json.loads(buf_bad.getvalue())
+                self.assertFalse(pf_cli_bad["ok"])
+                self.assertTrue(pf_cli_bad["wildlife"]["release_verified"])
+                self.assertFalse(pf_cli_bad["wildlife"]["opening_verified"])
+
     def test_studio_cli_refuses_empty_or_unverified_wildlife_before_listening(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -76,6 +76,8 @@ def _init(args):
                 book = wildlife_opening(pair, mode="illustrative")
             elif wspec == "converted":
                 book = wildlife_opening(pair, mode="converted")
+            elif wspec == "release_only":
+                book = wildlife_opening(pair, mode="release_only")
             else:
                 book = wildlife_opening(pair, source=wspec, mode="converted")
         else:
@@ -107,7 +109,7 @@ def main(argv=None):
     new.add_argument("--rules", type=Path)
     new.add_argument("--book", type=Path)
     new.add_argument("--wildlife", nargs="?", const=wildlife_mod.DEMO_FLAG, metavar="PROFILE",
-                     help="match mode only: 'demo'/'illustrative', 'converted', or a versioned release / profile")
+                     help="match mode only: 'demo'/'illustrative', 'converted', 'release_only', or a versioned release / profile")
     step = commands.add_parser("step", help="resume or branch into a NEW recording")
     show = commands.add_parser("show", help="one verified seat frame")
     replay = commands.add_parser("replay", help="verified seat frames as JSON lines")

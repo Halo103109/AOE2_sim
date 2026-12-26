@@ -57,8 +57,9 @@ def parser():
     game.add_argument("--reverse", action="store_true", help="mirror initial map and armies")
     game.add_argument("--wildlife", nargs="?", const=wildlife_mod.DEMO_FLAG, metavar="PROFILE",
                       help="replace generic animal sites by separate animals: omit value or use "
-                           "'demo'/'illustrative' for bundled demo, 'converted' for a verified "
-                           "versioned release, or pass a versioned release directory / sim.wildlife.v1 file")
+                           "'demo'/'illustrative' for bundled demo, 'converted' for a fully verified "
+                           "versioned release + opening, 'release_only' for an explicit verified-release "
+                           "unverified-opening research run, or pass a versioned release directory / sim.wildlife.v1 file")
     for cmd in (arena, game):
         cmd.add_argument("--systems", type=Path, help="JSON mapping of optional sim.systems modules")
     for cmd in (catalog, arena, scenario, game):
@@ -89,6 +90,8 @@ def _apply_wildlife(book, rules, spec, pair=None):
             return converted.wildlife_opening(pair, mode="illustrative")
         if spec == "converted":
             return converted.wildlife_opening(pair, mode="converted")
+        if spec == "release_only":
+            return converted.wildlife_opening(pair, mode="release_only")
         return converted.wildlife_opening(pair, source=spec, mode="converted")
     return wildlife_mod.opening(match.openings(book), spec, rules=rules)
 

@@ -273,7 +273,7 @@ def resolve_wildlife(pair, *, source=None, mode=None, root=None):
     from . import wildlife
 
     verified("match", pair.rules, pair.options)
-    if mode is not None and mode not in ("auto", "converted", "illustrative"):
+    if mode is not None and mode not in ("auto", "converted", "release_only", "illustrative"):
         raise ValueError(f"不支持的野生动物模式 {mode!r}")
 
     if mode == "illustrative":
@@ -291,14 +291,21 @@ def resolve_wildlife(pair, *, source=None, mode=None, root=None):
             if not explicit.strip():
                 raise ValueError("野生动物配置路径不能为空")
             if explicit in wildlife.DEMO_NAMES:
-                if mode == "converted":
+                if mode in ("converted", "release_only"):
                     raise ValueError("已要求使用已核验的转换野生动物档，拒绝演示模式")
                 return wildlife.resolve(wildlife.DEMO_FLAG, rules=pair.rules, allow_demo=True)
             if explicit == "converted":
+                if mode == "release_only":
+                    raise ValueError("野生动物来源 'converted' 与模式 'release_only' 冲突")
                 explicit = None
                 mode = "converted"
+            elif explicit == "release_only":
+                if mode == "converted":
+                    raise ValueError("野生动物来源 'release_only' 与模式 'converted' 冲突")
+                explicit = None
+                mode = "release_only"
         elif explicit is wildlife.DEMO_FLAG:
-            if mode == "converted":
+            if mode in ("converted", "release_only"):
                 raise ValueError("已要求使用已核验的转换野生动物档，拒绝演示模式")
             return wildlife.resolve(wildlife.DEMO_FLAG, rules=pair.rules, allow_demo=True)
 
@@ -322,7 +329,7 @@ def resolve_wildlife(pair, *, source=None, mode=None, root=None):
                 verified=rel.verified,
                 release=rel,
             )
-        if mode == "converted":
+        if mode in ("converted", "release_only"):
             detail = f"（期望位置：{pin.relative_path}）" if pin.relative_path else ""
             raise ValueError(f"缺少当前规则对应的已核验版本化野生动物发布档{detail}；请设置 {WILDLIFE_KEY} 或指定 --wildlife")
 
@@ -332,7 +339,7 @@ def resolve_wildlife(pair, *, source=None, mode=None, root=None):
             f"请使用独立版本化发布目录并核验固定摘要，或显式选择演示模式（illustrative）"
         )
 
-    if mode == "converted":
+    if mode in ("converted", "release_only"):
         raise ValueError("当前规则没有已核验的版本化野生动物发布档（候选版本不会静默启用）")
 
     return wildlife.resolve(wildlife.DEMO_FLAG, rules=pair.rules, allow_demo=True)
@@ -343,13 +350,79 @@ def wildlife_opening(pair, *, source=None, mode=None, root=None):
 
     Versioned converted wildlife is selected strictly by rule fingerprint, explicit versioned
     source/directory, and pinned verifiable release digests (never by overwriting ``live-v1``).
-    Unverified candidates are never silently enabled. Without a configured converted release
-    (and when ``mode`` is not ``"converted"``), explicit demonstration values are returned and
-    reported as unverified illustrative data.
+    Unverified candidates are never silently enabled.
+
+    Mode semantics:
+    - ``"converted"`` requires full verification (both ``release_verified`` and ``opening_verified``).
+      Partial certification (release-only pin or unpinned alternate base) is rejected.
+    - ``"release_only"`` is an explicit research mode requiring ``release_verified=True`` and
+      ``opening_verified=False``; it never masquerades as illustrative or fully verified, and is
+      rejected when the opening is already fully verified.
+    - ``"illustrative"`` explicitly returns bundled public demonstration values.
+    - ``None`` / ``"auto"`` (backward-compatible legacy default) selects ``"converted"`` only when
+      both release and opening are verified; otherwise it falls back to ``"illustrative"`` (unless
+      a broken/forbidden configuration or an explicit unverified source path is supplied, which fails
+      closed).
     """
     from . import wildlife
-    resolved = resolve_wildlife(pair, source=source, mode=mode, root=root)
-    return wildlife.opening(pair.options, resolved, rules=pair.rules)
+
+    verified("match", pair.rules, pair.options)
+    if mode is not None and mode not in ("auto", "converted", "release_only", "illustrative"):
+        raise ValueError(f"不支持的野生动物模式 {mode!r}")
+
+    eff_source, eff_mode = source, mode
+    if isinstance(eff_source, str):
+        if not eff_source.strip():
+            raise ValueError("野生动物配置路径不能为空")
+        if eff_source == "converted":
+            if eff_mode in ("illustrative", "release_only"):
+                raise ValueError(f"野生动物来源 'converted' 与模式 {eff_mode!r} 冲突")
+            eff_source, eff_mode = None, "converted"
+        elif eff_source == "release_only":
+            if eff_mode in ("illustrative", "converted"):
+                raise ValueError(f"野生动物来源 'release_only' 与模式 {eff_mode!r} 冲突")
+            eff_source, eff_mode = None, "release_only"
+        elif eff_source in wildlife.DEMO_NAMES:
+            if eff_mode in ("converted", "release_only"):
+                raise ValueError("已要求使用已核验的转换野生动物档，拒绝演示模式")
+            eff_source, eff_mode = None, "illustrative"
+    elif eff_source is wildlife.DEMO_FLAG:
+        if eff_mode in ("converted", "release_only"):
+            raise ValueError("已要求使用已核验的转换野生动物档，拒绝演示模式")
+        eff_source, eff_mode = None, "illustrative"
+
+    if eff_mode == "illustrative":
+        resolved = resolve_wildlife(pair, mode="illustrative", root=root)
+        return wildlife.opening(pair.options, resolved, rules=pair.rules)
+
+    if eff_mode == "converted":
+        resolved = resolve_wildlife(pair, source=eff_source, mode="converted", root=root)
+        return wildlife.opening(pair.options, resolved, rules=pair.rules, require_verified=True)
+
+    if eff_mode == "release_only":
+        resolved = resolve_wildlife(pair, source=eff_source, mode="release_only", root=root)
+        book = wildlife.opening(pair.options, resolved, rules=pair.rules)
+        ob = book["systems"]["wildlife"]["provenance"]["opening"]
+        if ob["verified"] is True:
+            raise ValueError(
+                "当前野生动物发布档已与当前开局完整核验，请使用 'converted' 模式而非 'release_only' 模式"
+            )
+        return book
+
+    resolved = resolve_wildlife(pair, source=eff_source, mode="auto", root=root)
+    if resolved.source_kind == "illustrative":
+        return wildlife.opening(pair.options, resolved, rules=pair.rules)
+    book = wildlife.opening(pair.options, resolved, rules=pair.rules)
+    ob = book["systems"]["wildlife"]["provenance"].get("opening")
+    if isinstance(ob, dict) and ob.get("verified") is True:
+        return book
+    if eff_source is not None:
+        raise ValueError(
+            "显式指定的野生动物发布档尚未绑定当前开局摘要，当前开局未核验；"
+            "如需研究运行请显式使用 mode='release_only' (开局未核验)"
+        )
+    demo = wildlife.resolve(wildlife.DEMO_FLAG, rules=pair.rules, allow_demo=True)
+    return wildlife.opening(pair.options, demo, rules=pair.rules)
 
 
 def load_index(pair):
@@ -440,6 +513,8 @@ def bind_jobs(jobs, match, arena):
                     book = wildlife_opening(match, mode="illustrative")
                 elif wspec == "converted":
                     book = wildlife_opening(match, mode="converted")
+                elif wspec == "release_only":
+                    book = wildlife_opening(match, mode="release_only")
                 elif isinstance(wspec, (str, Path)):
                     book = wildlife_opening(match, source=wspec, mode="converted")
                 else:

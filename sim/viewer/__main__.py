@@ -56,7 +56,7 @@ def parser():
     game.add_argument('--rotation', type=int, default=0)
     game.add_argument('--wildlife', nargs='?', const=wildlife_mod.DEMO_FLAG, metavar='PROFILE',
                       help="replace generic animal sites by separate animals ('demo'/'illustrative', "
-                           "'converted', or a versioned release directory / sim.wildlife.v1 file)")
+                           "'converted', 'release_only', or a versioned release directory / sim.wildlife.v1 file)")
     duel = commands.add_parser('arena', help='choose both armies and tactics')
     for name in ('left', 'right'):
         duel.add_argument('--'+name, required=True)
@@ -116,6 +116,8 @@ def generate(args, *, pair=None):
                     book = converted.wildlife_opening(pair, mode='illustrative')
                 elif wspec == 'converted':
                     book = converted.wildlife_opening(pair, mode='converted')
+                elif wspec == 'release_only':
+                    book = converted.wildlife_opening(pair, mode='release_only')
                 else:
                     book = converted.wildlife_opening(pair, source=wspec, mode='converted')
             else:
