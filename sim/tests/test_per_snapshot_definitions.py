@@ -59,7 +59,7 @@ class DefinitionTests(TestCase):
             return Rules(label, [Spec("post", 50)], [tech])
 
         def options(book):
-            return dict(classes=host_snapshot.CLASSES, inputs=host_snapshot.rule_inputs(book))
+            return dict(classes=host_snapshot.CLASSES, inputs=dict(book.snapshot_items()))
 
         first = rules("A")
         fresh = rules("A")

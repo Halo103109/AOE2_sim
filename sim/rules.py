@@ -402,8 +402,15 @@ class Rules:
                 out[name] = replace(spec, **changes)
         return out
 
-    def definition_items(self):
-        """Immutable inputs that can also occur in a player's active profile."""
+    def snapshot_items(self):
+        """Trusted immutable inputs, including definitions used by active profiles.
+
+        Research can rebuild a player's profile using unchanged base definitions.
+        Reference them by identity on both paths so restoring first does not split
+        that sharing. Player tables and changed definitions stay in the snapshot,
+        even if some of their values happen to equal these inputs.
+        """
+        yield f"rules/{self.fingerprint}", self
         for name, spec in self.types.items():
             yield f"type/{name}", spec
         for name, tech in self.techs.items():
@@ -415,7 +422,6 @@ class Rules:
     def __deepcopy__(self, memo):
         # Rebuilding one player's profile after research reuses unchanged
         # definitions. Preserve those same references on an in-process fork.
-        memo[id(self)] = self
-        for _, item in self.definition_items():
+        for _, item in self.snapshot_items():
             memo.setdefault(id(item), item)
         return self
