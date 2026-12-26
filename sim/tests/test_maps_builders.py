@@ -171,6 +171,38 @@ class BuilderRouteTest(unittest.TestCase):
                 self.assertEqual(grid.visible_rows[y][x] == "1", visible(1, (x+.5, y+.5)))
                 self.assertEqual(grid.explored[y][x] == "1", (x, y) in observed)
 
+    def test_tangent_cells_match_world_even_just_off_a_cell_centre(self):
+        # The first two coordinates come from a real DE 188329 opening with
+        # Immortal in seat 2 at ticks 1890 and 2148. Test both signs of the
+        # rounding error and positions far enough away to remain hidden.
+        for x, y in [(113.49999998509884, 109.5), (65.50000000745058, 111.5),
+                     (113.49999, 109.5), (65.50001, 111.5), (3.5, .5), (119.5, 119.5)]:
+            with self.subTest(position=(x, y)):
+                w = World(Grid.plain(120, 120), [Slot(1), Slot(2)], hz=2, limit_s=100)
+                uid = w.spawn(2, "villager", (x, y))
+                radius = w.spec(w.units[uid]).sight
+                seen = w._visibility()
+                grid = fog.empty(w)
+                fog._observe(grid, w.grid, [(x, y, radius)], current=True)
+                for j in range(120):
+                    row = "".join("1" if seen(2, (i+.5, j+.5)) else "0" for i in range(120))
+                    self.assertEqual(grid.visible_rows[j], row)
+                    self.assertEqual(grid.explored[j], row)
+
+    def test_visibility_boundary_never_grants_extra_terrain(self):
+        actual = Grid.plain(12, 12)
+        for dx in (-2**-48, 0., 2**-48):
+            for dy in (-2**-48, 0., 2**-48):
+                x, y, r = 5.5+dx, 5.5+dy, 5.
+                grid = Grid.plain(12, 12)
+                grid.explored = ("0"*12,)*12
+                fog._observe(grid, actual, [(x, y, r)])
+                for j in range(12):
+                    for i in range(12):
+                        a, b = i+.5-x, j+.5-y
+                        self.assertEqual(grid.explored[j][i] == "1", a*a+b*b <= r*r,
+                                         (i, j, dx, dy))
+
     def test_staging_avoids_buildings_and_does_not_persist_query_overlays(self):
         goal = self.original_goal()
         cell = tuple(map(int, goal))

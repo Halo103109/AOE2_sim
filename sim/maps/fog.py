@@ -27,10 +27,24 @@ def _observe(grid, actual, sources, *, current=False):
     visible = ["0"*grid.width]*grid.height if current else None
     changes = {}
     for px, py, r in sources:
-        left, top = px-.5, py-.5
-        for y in range(max(0, ceil(top-r)), min(grid.height, floor(top+r)+1)):
-            half = sqrt(max(0., r*r-(top-y)**2))
-            a, b = max(0, ceil(left-half)), min(grid.width, floor(left+half)+1)
+        left, top, radius2 = px-.5, py-.5, r*r
+        for y in range(max(0, floor(top-r)), min(grid.height, ceil(top+r)+1)):
+            dy = y+.5-py
+            dy2 = dy*dy
+            if dy2 > radius2:
+                continue
+            half = sqrt(radius2-dy2)
+            # Round outwards, then test both ends with World._visibility's
+            # exact distance predicate. At a tangent, subtraction followed by
+            # sqrt can otherwise lose a cell or reveal one through the fog.
+            a, b = floor(left-half), ceil(left+half)
+            dx = a+.5-px
+            if dx*dx+dy2 > radius2:
+                a += 1
+            dx = b+.5-px
+            if dx*dx+dy2 > radius2:
+                b -= 1
+            a, b = max(0, a), min(grid.width, b+1)
             if a < b and visible is not None:
                 visible[y] = visible[y][:a] + "1"*(b-a) + visible[y][b:]
             if a < b and "0" in known[y][a:b]:
