@@ -44,6 +44,7 @@ class WindowTests(unittest.TestCase):
         result = windows.observe(b, seconds=90, window_s=40, on_window=rows.append)
         self.assertEqual([r["to_tick"] for r in rows], [80, 160, 180])
         self.assertEqual(result["status"], "observation_limit")
+        self.assertEqual((result["termination"], result["reason"]), ("observation_limit", None))
         self.assertEqual(result["windows"], rows)
         self.assertTrue(result["reconciliation"]["ok"])
         self.assertEqual(result["seed"], 91)
@@ -122,13 +123,90 @@ class WindowTests(unittest.TestCase):
         b = self.make(limit=5)
         r = windows.observe(b, seconds=70, window_s=3)
         self.assertEqual((r["tick"], r["status"], r["winners"]), (10, "timeout", []))
+        self.assertEqual((r["termination"], r["reason"]), ("clock_expired", "timeout"))
         self.assertTrue(r["reconciliation"]["ok"])
+
+    def test_clock_draw_and_scoring_do_not_become_natural_results(self):
+        for tie, reason in (("draw", "time"), ("score", "score")):
+            book = deepcopy(self.profile.options)
+            book["systems"]["endgame"] = {"time": {"tiebreak": tie}, "detail": False}
+            with self.subTest(tie=tie), patch.object(converted, "BOOK", digest(book)), \
+                    patch.object(self, "profile", replace(self.profile, options=book)):
+                b = self.make(limit=5)
+                r = windows.observe(b, seconds=10)
+                self.assertNotIn("reason", b.world.outcome)
+                self.assertEqual((r["status"], r["termination"], r["reason"]),
+                                 ("draw", "clock_expired", reason))
+                self.assertFalse(r["training_eligible"])
+
+    def test_winning_on_score_keeps_the_winner_but_is_not_a_natural_win(self):
+        book = deepcopy(self.profile.options)
+        book["systems"]["endgame"] = {"time": {"tiebreak": "score"}, "detail": False}
+        self.profile = replace(self.profile, options=book)
+        code = b"(defrule (player-number 1) => (train villager) (disable-self))"
+        self.scripts["test"] = LocalAI("test", MappingSource({"script": code}), "script",
+                                       approximate=True, gather=True)
+        with patch.object(converted, "BOOK", digest(book)):
+            r = windows.observe(self.make(limit=40), seconds=50)
+        self.assertEqual((r["status"], r["termination"], r["reason"], r["winners"]),
+                         ("win", "clock_expired", "score", [1]))
+        self.assertTrue(r["reconciliation"]["ok"])
+        self.assertFalse(r["training_eligible"])
+
+    def test_actual_resignation_and_missing_cause_are_distinct(self):
+        book = deepcopy(self.profile.options)
+        book["systems"]["endgame"] = {"detail": False}
+        self.profile = replace(self.profile, options=book)
+        code = b"(defrule (player-number 1) => (resign) (disable-self))"
+        self.scripts["test"] = LocalAI("test", MappingSource({"script": code}), "script",
+                                       approximate=True, gather=True)
+        with patch.object(converted, "BOOK", digest(book)):
+            b = self.make(limit=5)
+            r = windows.observe(b, seconds=10)
+        self.assertEqual((r["status"], r["termination"], r["reason"], r["winners"]),
+                         ("win", "natural", "resign", [2]))
+        self.assertTrue(r["reconciliation"]["ok"])
+        self.assertFalse(r["training_eligible"])
+        with patch.object(b.world.systems.endgame, "reason", None):
+            self.assertEqual(windows._ending(b.world, "win"), ("unverified", None))
+
+    def test_water_orders_use_the_pre_step_actor_and_distinguish_a_blocked_worker(self):
+        w = World(Grid.plain(32, 32, water_y=16), [Slot(1), Slot(2)], hz=2,
+                  rules=self.profile.rules, trace=True)
+        worker = w.spawn(1, "villager", (5.5, 7.5))
+        boat = w.spawn(1, "fishing_ship", (8.5, 20.5))
+        other = w.spawn(1, "villager", (3.5, 3.5))
+        w.spawn(2, "villager", (24.5, 3.5))
+        ai = SimpleNamespace(last_view=w.observe(1), strategic={})
+        b = SimpleNamespace(world=w, s=SimpleNamespace(controllers={1: ai}), decisions=Counter())
+        win = windows._Window(b, 1)
+        before = len(w.events)
+        wet = (7.5, 22.5)
+        w.step({1: [Order(worker, "move", point=wet), Order(boat, "move", point=wet),
+                    Order(other, "move", point=(5.5, 4.5))]})
+        moves = [e for e in w.events[before:] if e["event"] == "accepted"]
+        self.assertEqual(len(moves), 3)
+        for order in moves:
+            win.receipt(b, order)
+        one = next(e for e in moves if e["actor"] == worker)
+        win.receipt(b, dict(one, event="rejected"))
+        result = win.close(b)
+        self.assertEqual(result["accepted"], {"move": 3})
+        self.assertEqual(result["rejected"], {"move": 1})
+        self.assertEqual(result["accepted_worker_water_moves"], 1)
+        self.assertEqual(result["workforce"]["blocked_water_moves"], 1)
+        self.assertFalse(windows._water(Grid([".="]), (1.5, 0.5)))
+        ai.last_view = w.observe(1)
+        win.receipt(b, one)
+        self.assertEqual(win.water_moves, 1)
+        self.assertEqual(windows._Window(b, 1).close(b)["accepted_worker_water_moves"], 0)
 
     def test_execution_error_has_no_false_clean_ledger_or_script_body(self):
         b = self.make()
         with patch.object(type(b.s.controllers[1]), "__call__", side_effect=ValueError("sensitive path")):
             r = windows.observe(b, seconds=30)
         self.assertEqual((r["tick"], r["status"]), (0, "execution_error"))
+        self.assertEqual((r["termination"], r["reason"]), ("execution_error", None))
         self.assertIsNone(r["reconciliation"])
         self.assertNotIn("sensitive path", json.dumps(r))
 

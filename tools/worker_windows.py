@@ -15,6 +15,7 @@ import sys
 from sim import converted
 from sim.accounting import summarize
 from sim.economy import audit
+from sim.map import SYMBOL
 from sim.output import base_directory, setting
 from sim.per.host_catalog import LABOR
 from sim.per.host_restart import machine_digest
@@ -22,6 +23,7 @@ from sim.rules import RESOURCES, digest
 from sim.studio.imports import Library
 from sim.studio.packages import registry
 from tools.behavior_profile import VARIANTS, build_research, validate_research
+from tools.rl_training_eligibility import CLOCK_REASONS, SETTLED_REASONS
 
 SCHEMA = "sim.research.worker_windows.v1"
 FLOWS = ("collected", "delivered", "spent", "refund", "lost", "trade_in", "trade_out")
@@ -33,11 +35,16 @@ def _accounts(player):
     return {key: tuple(player.totals.get(key, (0,) * len(RESOURCES))) for key in FLOWS}
 
 
+def _water(grid, point):
+    # Terrain only. A shared crossing or an obstacle on land is not open water.
+    return grid.contains(point) and grid.rows[int(point[1])][int(point[0])] == SYMBOL["water"]
+
+
 def _workforce(world, seat):
     """Classify current workers once. A boarded worker often has an idle order."""
     player = world.players[seat]
     groups, cargo, assignments = Counter(), Counter(), Counter()
-    empty_fields = active_fields = spent_targets = 0
+    empty_fields = active_fields = spent_targets = blocked_water = 0
     for u in world.units.values():
         if u.owner != seat:
             continue
@@ -46,7 +53,8 @@ def _workforce(world, seat):
             if node:
                 active_fields += int(node.amount > 0)
                 empty_fields += int(node.amount == 0)
-        if not player.types[u.kind].gathers or u.builders_needed:
+        spec = player.types[u.kind]
+        if not spec.gathers or u.builders_needed:
             continue
         if u.cargo:
             cargo[u.cargo_kind] += u.cargo
@@ -54,6 +62,9 @@ def _workforce(world, seat):
             groups["inside"] += 1
             continue
         groups[u.order.verb] += 1
+        if (u.order.verb == "move" and u.blocked and spec.medium == "land"
+                and _water(world.grid, u.order.point)):
+            blocked_water += 1
         if u.order.verb == "gather":
             node = world.nodes.get(u.order.target)
             if node:
@@ -62,7 +73,7 @@ def _workforce(world, seat):
     return dict(workers=sum(groups.values()), inside=groups.pop("inside", 0),
                 idle_outside=groups.pop("idle", 0), other_orders=dict(groups),
                 carrying=dict(cargo), gather_orders=dict(assignments),
-                empty_target_without_load=spent_targets,
+                empty_target_without_load=spent_targets, blocked_water_moves=blocked_water,
                 nonempty_farms=active_fields, depleted_farms=empty_fields)
 
 
@@ -89,6 +100,7 @@ class _Window:
         self.carrier_conflicts = self.rally_conflict_scans = 0
         self.attempts = self.approximations = 0
         self.approach_interruptions = self.farm_interruptions = 0
+        self.water_moves = 0
         self.delivered = self.start["delivered"]
         self.last_delivery = {}
 
@@ -119,12 +131,22 @@ class _Window:
                     self.last_delivery[r] = world.tick
             self.delivered = live
 
-    def receipt(self, event):
+    def receipt(self, battle, event):
         verb = event["verb"]
-        if event["event"] == "accepted":
-            self.accepted[verb] += 1
-        else:
+        if event["event"] != "accepted":
             self.rejected[verb] += 1
+            return
+        self.accepted[verb] += 1
+        if verb != "move" or not _water(battle.world.grid, event["point"]):
+            return
+        # The worker may have died during this step. Only look up its identity
+        # in the issuing seat's pre-step scan, never a stale or foreign view.
+        view = battle.s.controllers[self.seat].last_view
+        if view is not None and view.tick == event["tick"]:
+            actor = next((u for u in view.own if u.id == event["actor"]), None)
+            if actor is not None:
+                spec = battle.world.players[self.seat].types[actor.kind]
+                self.water_moves += int(spec.medium == "land" and bool(spec.gathers))
 
     def close(self, battle):
         w = battle.world
@@ -138,6 +160,7 @@ class _Window:
                     scans=battle.decisions[self.seat] - self.scans, approximation_calls=self.approximations,
                     build_approach_interruptions=self.approach_interruptions,
                     farm_approach_interruptions=self.farm_interruptions,
+                    accepted_worker_water_moves=self.water_moves,
                     helper_gather_proposals=self.attempts, accepted=dict(self.accepted),
                     rejected=dict(self.rejected), carrier_reservation_failures=self.carrier_conflicts,
                     scans_with_rally_and_carrier_failure=self.rally_conflict_scans)
@@ -155,6 +178,22 @@ def _status(battle):
         return "execution_error"
     outcome = battle.world.outcome
     return outcome["status"] if outcome else "observation_limit"
+
+
+def _ending(world, status):
+    """A displayed win or draw may have been decided by the clock."""
+    if status in ("execution_error", "observation_limit"):
+        return status, None
+    settlement = world.systems.endgame if world.systems else None
+    if settlement is not None:
+        reason = settlement.reason  # public outcome.detail can be off
+    else:
+        reason = "timeout" if status == "timeout" else world.victory
+    if status == "timeout" or reason in CLOCK_REASONS:
+        return "clock_expired", reason
+    if status in ("win", "draw") and reason in SETTLED_REASONS:
+        return "natural", reason
+    return "unverified", reason
 
 
 def _hash_events(events):
@@ -194,7 +233,7 @@ def observe(battle, *, seconds, window_s=30, on_window=None):
                     seat.after_step(w)
             for event in w.events[offset:]:
                 if event["event"] in ("accepted", "rejected"):
-                    seats[event["owner"]].receipt(event)
+                    seats[event["owner"]].receipt(battle, event)
         _check_trace(w)
         if not battle.error:
             audit(w)
@@ -208,11 +247,13 @@ def observe(battle, *, seconds, window_s=30, on_window=None):
         raise ValueError("research inputs changed during observation")
     # Never turn a truncated or failed run into a clean ledger.
     ledger = None if battle.error else summarize(w)["reconciliation"]
+    status = _status(battle)
+    termination, reason = _ending(w, status)
     scripts = {str(k): {name: package[name] for name in ("digest", "civ", "approximate", "labor")}
                for k, package in battle.s.scripts.items()}
     return dict(schema=SCHEMA, training_eligible=False, role="referee", hz=w.hz,
                 seed=battle.s.seed, from_tick=start, requested_seconds=seconds, limit_tick=w.limit, tick=w.tick,
-                status=_status(battle), identity=case, scripts=scripts,
+                status=status, termination=termination, reason=reason, identity=case, scripts=scripts,
                 age_ticks={str(k): {str(n): t for n, t in ages.items()} for k, ages in w.ages.items()},
                 winners=list(w.outcome["winners"]) if w.outcome else [],
                 controllers={str(k): machine_digest(ai) for k, ai in battle.s.controllers.items()},
