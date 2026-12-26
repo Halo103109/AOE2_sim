@@ -131,6 +131,24 @@ class Scatter(unittest.TestCase):
 @unittest.skipUnless(os.getenv("AOE2_MAP_RMS_CASES") and os.getenv("AOE2_TEST_PROFILES"),
                      "needs a local public RMS sample and the live-v1 conversion")
 class Community(unittest.TestCase):
+    def test_visible_teammates_are_not_enemies(self):
+        from sim.maps.__main__ import parser
+        from sim.maps.diagnostics import run
+        path = Path(os.environ["AOE2_MAP_RMS_CASES"]) / "arabia_extra_gold.rms"
+        root = Path(self.enterContext(TemporaryDirectory()))
+        profile = converted.load("match", Path(os.environ["AOE2_TEST_PROFILES"]))
+        maps = Library(profile, root)
+        card = maps.add(path.name, path.read_bytes(), seed=771, players=4, size=168, teams="1,1,2,2")
+        self.assertFalse(card["blocked"], card["issues"])
+        args = parser().parse_args(["--data-dir", str(root), "--builtin-only", "play", card["id"],
+                                    "--civs", "britons,vikings,byzantines,celts", "--ticks", "1",
+                                    "--ack-diagnostic"])
+        result = run(maps, {}, args)
+        self.assertEqual(len(result["players"]), 4)
+        for row in result["players"].values():
+            self.assertEqual(row["initialView"]["enemies"], 0)
+            self.assertEqual(row["initialView"]["allied"], 5)
+
     def test_community_script_with_hills_cliffs_villagers(self):
         path = Path(os.environ["AOE2_MAP_RMS_CASES"]) / "arabia_extra_gold.rms"
         raw = path.read_bytes()

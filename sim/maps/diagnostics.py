@@ -51,6 +51,26 @@ def controls(doc, args):
     return cfg
 
 
+def _contacts(view):
+    """A visible ally is a contact, not a sighting of the enemy."""
+    allied = sum(u.owner in view.allies for u in view.visible)
+    return dict(resources=len(view.resources), allied=allied, enemies=len(view.visible) - allied)
+
+
+def _record_policy(row, policy, tick):
+    """Read the just completed PER scan. Neither fields nor script text enter the replay."""
+    if policy.blocked:
+        row["policyBlocks"] += len(policy.blocked)
+        if row["firstPolicyBlock"] is None:
+            op, item, reason = policy.blocked[0]
+            row["firstPolicyBlock"] = dict(tick=tick, op=op, item=item, reason=reason)
+    if policy.approximation_counts:
+        row["approximateCalls"] += sum(policy.approximation_counts.values())
+        if row["firstApproximation"] is None:
+            code = next(iter(policy.approximation_counts))
+            row["firstApproximation"] = dict(tick=tick, code=code, rule=policy.first_approximation[code])
+
+
 def run(maps, scripts, args):
     if not args.ack_diagnostic:
         raise ValueError("仅用于未标定的本机诊断，请查看差异后添加 --ack-diagnostic")
@@ -82,14 +102,29 @@ def run(maps, scripts, args):
     def explored(k):
         return sum(row.count("1") for row in terrain(battle.s.controllers[k]).explored)
 
-    contact = {k: dict(resources=len(w.players[k].resources), enemies=len(w.observe(k).visible),
-                       explored=explored(k), trees=len(terrain(battle.s.controllers[k]).forest))
+    contact = {k: dict(**_contacts(w.observe(k)), explored=explored(k),
+                       trees=len(terrain(battle.s.controllers[k]).forest))
                for k in w.players}
+    # Only this invocation. Cumulative decisions, orders, rejected commands and
+    # approximations below also include the prefix of a resumed match.
+    scans = {k: dict(approximateCalls=0, policyBlocks=0, firstPolicyBlock=None,
+                     firstApproximation=None, rejected=0, firstRejection=None)
+             for k in w.players}
 
     def sample(b):
         nonlocal checked
+        batch = w.events[prefix:]
+        for k in b.s.scripts:
+            if b.latest.get(k, {}).get("tick") == w.tick-1:
+                _record_policy(scans[k], b.s.controllers[k], w.tick-1)
+        for event in batch:
+            if event["event"] == "rejected":
+                row = scans[event["owner"]]
+                row["rejected"] += 1
+                if row["firstRejection"] is None:
+                    row["firstRejection"] = {k: event.get(k) for k in
+                                             ("tick", "verb", "item", "point", "reason")}
         if w.tick > after:
-            batch = w.events[prefix:]
             checked += len(batch)
             event_log.update(canonical([w.tick, batch]))
         # No diagnostic events/flags may enter a restore point or change a
@@ -127,7 +162,8 @@ def run(maps, scripts, args):
         rows[k] = dict(ai=seat["ai"], strategy=seat["strategy"], civ=seat["civ"], team=seat["team"],
                        age=p.age, units=dict(Counter(u.kind for u in w.units.values() if u.owner == k)),
                        script=battle.s.scripts.get(k), woodScout=seat.get("woodScout", False),
-                       initialView=contact[k], moved=sum(1 for owner, _ in moved if owner == k),
+                       initialView=contact[k], interval=scans[k],
+                       moved=sum(1 for owner, _ in moved if owner == k),
                        distance=round(distance[k], 3), stock=p.stock, totals=p.totals,
                        explored=explored(k), knownTrees=len(terrain(battle.s.controllers[k]).forest),
                        orders=battle.orders[k], rejected=battle.failed[k],

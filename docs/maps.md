@@ -75,6 +75,8 @@ $first.players | ConvertTo-Json -Depth 8
 
 每模拟秒 2 拍。`--ticks` 表示新增拍数，`--checkpoint`、`--from-tick` 是绝对拍。获胜或超时可能提前停止，以 `outcome` 和 `tick` 为准。控制器报错终止运行，未替换策略。`eventsAfterTick` 标出哈希比较的共同起点，`orderedEvents` 覆盖该点后每拍的有序事件和空拍。`state` 还含控制器状态。`eventCountsByTick` 则覆盖本次调用的完整区间，区间不同不可直接比。移动距离以相邻采样坐标累计，含出入驻军等位置变化的可能影响。请同时核对累计 `totals.collected`、`totals.delivered`、`stock`、命令拒绝和 PER 近似调用次数。未指定 AI 时使用内置 AI。多席举例 `--swap 1,3`，未定文明举例 `--civs celts,ethiopians`。
 
+`initialView` 表示这次命令开始时的可见信息。恢复时取恢复点的视野。`allied` 仅计入可见的其他友军对象，`enemies` 仅计入敌方。每位玩家的 `interval` 只统计本次运行区间。它分开报告脚本近似调用、在脚本控制器内被拦下的尝试、提交到世界后被拒绝的指令，以及各自首次出现的拍数和原因。缺少预算、尚未到达时代等普通策略条件也可导致控制器拦截，不能都归为未实现指令。外层的 `orders`、`rejected`、`approximateCalls` 和资源账本仍从对局原始起点累加。
+
 ### 固定地图上的寻林实验
 
 内置 AI 有时会用尽视野内的树，保留守卫命令，随后因为缺木而停止发展。固定地图可在内置 AI 所在席位勾选「缺木时派侦察骑兵找树林」，默认关闭。命令行将 `--wood-scout 2` 加在 `play` 后，多个席位用逗号分隔。指定的是换边前的控制器，`--swap` 交换控制器时连同这个选择一起交换。该开关随回放和恢复点保存，外部 AI 与普通随机对局都不使用它。

@@ -65,6 +65,17 @@ def assert_ai_pair(self, root, card):
             seat = result["players"][str(i)]
             self.assertEqual(seat["ai"], key)
             self.assertEqual(seat["initialView"]["enemies"], 0)
+            self.assertEqual(seat["initialView"]["allied"], 0)
+            scans = seat["interval"]
+            self.assertEqual(scans["approximateCalls"], seat["approximateCalls"])
+            self.assertEqual(scans["rejected"], seat["rejected"])
+            self.assertEqual(bool(scans["firstRejection"]), bool(seat["rejected"]))
+            if key != "builtin" and seat["approximateCalls"]:
+                self.assertTrue(scans["firstApproximation"]["code"])
+                self.assertGreaterEqual(scans["firstApproximation"]["tick"], 0)
+            since = resume["players"][str(i)]["interval"] if result is run else None
+            if since and since["firstApproximation"]:
+                self.assertGreaterEqual(since["firstApproximation"]["tick"], resume["fromTick"])
             self.assertLess(seat["initialView"]["trees"], card["counts"]["trees"])
             self.assertLess(seat["initialView"]["explored"], card["width"]*card["height"])
             self.assertGreaterEqual(seat["explored"], seat["initialView"]["explored"])

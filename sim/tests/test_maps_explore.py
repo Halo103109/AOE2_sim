@@ -7,11 +7,28 @@ import unittest
 from sim.map import Grid
 from sim.maps.__main__ import parser
 from sim.maps.cliffs import connect, known
-from sim.maps.diagnostics import controls
+from sim.maps.diagnostics import _contacts, _record_policy, controls
 from sim.maps.explore import explore
 from sim.maps.projection import Issues
 from sim.model import Order
 from sim.studio.scenes import _seats
+
+
+class ContactsTest(unittest.TestCase):
+    def test_party_size_does_not_inflate_enemy_count(self):
+        view = SimpleNamespace(allies=(1, 2), resources=[1, 2],
+                               visible=[SimpleNamespace(owner=i) for i in (2, 3, 2)])
+        self.assertEqual(_contacts(view), dict(allied=2, enemies=1, resources=2))
+
+    def test_policy_blocks_are_distinct_from_command_receipts(self):
+        policy = SimpleNamespace(blocked=(("train", "knight", "age_required"),),
+                                 approximation_counts={"example": 2}, first_approximation={"example": 8})
+        row = dict(approximateCalls=0, policyBlocks=0, firstPolicyBlock=None, firstApproximation=None)
+        _record_policy(row, policy, 120)
+        _record_policy(row, policy, 122)
+        self.assertEqual(row["firstApproximation"], dict(tick=120, code="example", rule=8))
+        self.assertEqual((row["approximateCalls"], row["policyBlocks"]), (4, 2))
+        self.assertEqual(row["firstPolicyBlock"]["reason"], "age_required")
 
 
 class ScoutTest(unittest.TestCase):
