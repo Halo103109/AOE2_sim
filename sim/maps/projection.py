@@ -364,6 +364,33 @@ def _editor_lots(catalog, actors, cells, ids, issues):
                            [actor["label"], x, y])
 
 
+def _editor_layers(raw, width, height, issues):
+    """Keep the secondary field separate from the base terrain and collision mask."""
+    seen, rows = set(), []
+    for px, py, value in raw["terrainLayers"]:
+        x = exact_int(px, 0, width - 1, "附加地形横坐标")
+        y = exact_int(py, 0, height - 1, "附加地形纵坐标")
+        k = exact_int(value, -32768, 32767, "附加地形层")
+        if k == -1 or (x, y) in seen:
+            raise ValueError("附加地形层为空或坐标重复")
+        seen.add((x, y))
+        rows.append([x, y, k])
+        if k == 32:
+            issues.add("review", "layer_32", "附加层 32 仅在预览标记，通行按主地形，未实机标定", [x, y])
+        else:
+            issues.add("block", f"layer_{k}", f"暂不支持附加地形层 {k}，已保留位置", [x, y])
+    return rows
+
+
+def layer_difference(a, b):
+    """Comparable same-size sparse fields. An absent field is never proof of equality."""
+    if a is None or b is None:
+        return None
+    left = {(x, y): k for x, y, k in a}
+    right = {(x, y): k for x, y, k in b}
+    return sum(left.get(p) != right.get(p) for p in left.keys() | right.keys())
+
+
 def project(raw, profile, *, base_terrain=False):
     """Build a map and a coverage report without dropping unknown entries from the source."""
     w, h = raw["width"], raw["height"]
@@ -440,6 +467,8 @@ def project(raw, profile, *, base_terrain=False):
 
     scenario = dict(schema="sim.scenario.v1", map=dict(rows=[], heights=heights), slots=slots, units=[], nodes=[])
     annotations = dict(animals=[], relics=[])
+    if "terrainLayers" in raw:
+        annotations["terrainLayers"] = _editor_layers(raw, w, h, issues)
     bases = defaultdict(set)
     for obj in raw["objects"]:
         if obj["id"] == 109:
@@ -453,6 +482,13 @@ def project(raw, profile, *, base_terrain=False):
     cliff_parts = []
     for obj in raw["objects"]:
         oid = obj["id"]
+        if obj.get("initialFrame"):
+            issues.add("info", "editor_frame", "已记录非零初始动画帧，未驱动模拟器动作", obj["ref"])
+        if "captureFlag" in obj:
+            flag = obj["captureFlag"]
+            issues.add("block", f"capture_{flag}", f"对象设置了尚未支持的俘获规则 {flag}", obj["ref"])
+        if obj.get("hasCaption"):
+            issues.add("info", "editor_caption", "对象有自定义标题，仅记录存在标记，不读取为界面内容", obj["ref"])
         owner = mapping.get(obj["owner"], 0)
         if obj["owner"] and not owner:
             issues.add("block", "owner", f"对象 {oid} 属于未启用的席位 {obj['owner']}", obj["ref"])

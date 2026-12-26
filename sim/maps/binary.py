@@ -338,6 +338,7 @@ def _scenario(data):
     w, h = grid.map_width, grid.map_height
     dimensions(w, h)
     tiles = [None] * (w * h)
+    layers = []
     for cell in grid.terrain:
         if not (0 <= cell.x < w and 0 <= cell.y < h):
             raise ValueError("场景地形坐标越界")
@@ -345,6 +346,10 @@ def _scenario(data):
         if tiles[index] is not None:
             raise ValueError("重复地形格")
         tiles[index] = [int(cell.terrain_id), cell.elevation]
+        # DE stores a signed secondary layer, separate from base terrain
+        # and height. Preserve the exact cell even for unknown layers.
+        if cell.layer != -1:
+            layers.append([cell.x, cell.y, cell.layer])
     if None in tiles:
         raise ValueError("场景地形不完整")
     slots = []
@@ -356,6 +361,7 @@ def _scenario(data):
                           civ=str(civ).lower(), age=int(p.starting_age)-1,
                           stock=[p.food, p.wood, p.gold, p.stone], cap=p.population_cap,
                           restrictions=bool(p.disabled_buildings or p.disabled_techs or p.disabled_units)))
+    minor = int(data[2:4])
     objects = []
     for obj in scene.unit_manager.get_all_units():
         if len(objects) >= MAX_OBJECTS:
@@ -363,11 +369,20 @@ def _scenario(data):
         objects.append(dict(owner=int(obj.player), id=int(obj.unit_const), ref=obj.reference_id,
                             pos=[obj.x, obj.y], z=obj.z, garrison=obj.garrisoned_in_id,
                             status=obj.status, rotation=obj.rotation))
+        if obj.initial_animation_frame:
+            objects[-1]["initialFrame"] = obj.initial_animation_frame
+        # Reading an unsupported attribute raises even when the parser's
+        # constructor has a default. Follow the pinned reader's field gates.
+        if minor >= 59 and obj.capture_flag != -1:
+            objects[-1]["captureFlag"] = int(obj.capture_flag)
+        if (minor >= 54 and obj.caption_string_id != -1) or (minor >= 55 and obj.caption_string):
+            # Do not retain scenario text or render it as a UI label.
+            objects[-1]["hasCaption"] = True
     # Only read the flag, not the referenced path or external XS file.
-    external = bool(int(data[2:4]) >= 40 and scene.xs_manager.script_name)
+    external = bool(minor >= 40 and scene.xs_manager.script_name)
     return dict(source=dict(format="aoe2scenario", version=str(scene.scenario_version),
                             build=None, triggers=len(scene.trigger_manager.triggers), externalXS=external),
-                width=w, height=h, tiles=tiles, players=slots, objects=objects)
+                width=w, height=h, tiles=tiles, terrainLayers=layers, players=slots, objects=objects)
 
 
 def _local_only(event, args):

@@ -3,6 +3,7 @@ import type {Catalog,Setup,Point} from './model'
 
 export type Terrain = {
   rules:string; rows:string[]; forest:Point[]; heights?:number[][]; terrainIds?:number[][]
+  terrainLayers?:[number,number,number][]
   resources:[string,Point][]; spawns:[string,Point][]; wildlife?:[string,string,Point][]
   sites?:[string,number,Point][]
   animals?:[string,Point][]; relics?:Point[]; units?:[number,string,Point][]

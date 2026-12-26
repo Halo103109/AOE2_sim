@@ -399,6 +399,9 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
 .mapText h3{color:var(--ink);font-size:18px;line-height:1.4;overflow-wrap:anywhere;margin:4px 0}
 .mapText p,.mapIssues p{overflow-wrap:anywhere;font-size:12px;line-height:1.6;margin:8px 0;color:#b6c6cd}
 .mapEyebrow{font-weight:600;color:var(--jade);font-size:12px}
+.mapLayer{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:30px;font-size:12px;color:var(--muted)}
+.mapLayer .check{font-size:12px;color:var(--jade);gap:5px}
+.mapLayer button.outline{min-height:25px;height:25px;padding:0 8px;font-size:17px}
 .mapSize{color:var(--gold);font-size:13px;margin-top:6px}
 .mapNumbers,.mapLegend{display:grid;grid-template-columns:1fr 1fr;gap:9px 22px;padding:11px 0;border-top:1px solid var(--line);margin-top:8px;font-size:12px}
 .mapNumbers span{display:flex;justify-content:space-between;color:var(--muted)}

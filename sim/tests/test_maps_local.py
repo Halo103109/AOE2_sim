@@ -114,6 +114,12 @@ class RealEditorOpening(unittest.TestCase):
         doc = library.get(card["id"])
         self.assertEqual(doc["original"], locked["original"])
         self.assertEqual(doc["terrainIds"], locked["terrainIds"])
+        self.assertEqual(doc["markers"]["terrainLayers"], [[24, 11, 32]])
+        self.assertEqual(preview(doc)["terrainLayers"], preview(locked)["terrainLayers"])
+        self.assertEqual(doc["terrainIds"][11][24], 0)
+        self.assertEqual(sum(bool(o.get("initialFrame")) for o in doc["original"]["objects"]), 8503)
+        self.assertEqual({i["code"]: i["count"] for i in card["issues"]
+                          if i["code"] in {"editor_frame", "layer_32"}}, {"editor_frame": 8503, "layer_32": 1})
         self.assertEqual(doc["scenario"]["map"]["heights"], locked["scenario"]["map"]["heights"])
         self.assertEqual(doc["scenario"]["nodes"], locked["scenario"]["nodes"])
         self.assertEqual(doc["scenario"]["units"], locked["scenario"]["units"])

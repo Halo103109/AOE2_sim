@@ -14,7 +14,7 @@ import sys
 
 from sim.maps.__main__ import read_file
 from sim.maps.binary import MAX_BINARY, PACKAGES, read_binary
-from sim.maps.projection import SCENARIO_AMOUNTS, SOURCES, SOURCE_IDS, canonical
+from sim.maps.projection import SCENARIO_AMOUNTS, SOURCES, SOURCE_IDS, canonical, layer_difference
 
 
 def opening(path):
@@ -45,6 +45,8 @@ def describe(raw):
                                          "mapId", "triggers", "externalXS")},
         width=raw["width"], height=raw["height"], cells=len(raw["tiles"]),
         terrainAndHeightSha256=sha256(canonical(raw["tiles"])).hexdigest(),
+        terrainLayerCounts=(dict(Counter(v for x, y, v in raw["terrainLayers"]))
+                            if "terrainLayers" in raw else None),
         activeSeats=len(raw["players"]), objects=len(raw["objects"]),
         townCentersByOwner=dict(Counter(o["owner"] for o in raw["objects"] if o["id"] == 109)),
         quantities=amounts(raw))
@@ -68,6 +70,8 @@ def differences(a, b):
 
     left, right = placements(a), placements(b)
     result = dict(sameDimensions=same, terrainCellsChanged=changed(0), heightsChanged=changed(1),
+                  terrainLayersChanged=(layer_difference(a.get("terrainLayers"), b.get("terrainLayers"))
+                                        if same else None),
                   sharedExactPlacements=sum((left & right).values()), onlyFirstById=by_id(left - right),
                   onlySecondById=by_id(right - left))
     if a["source"]["format"] == b["source"]["format"]:

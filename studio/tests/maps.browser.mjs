@@ -93,6 +93,14 @@ try{
     const doc=await importFile(blocked)
     assert.ok(doc.blocked)
     assert.ok(await button('使用这张地图').isDisabled())
+    if(doc.preview.terrainLayers?.length>1){
+      assert.equal(await label('定位附加层').isChecked(),false)
+      await label('定位附加层').check()
+      await hit('下一格附加层')
+      await p.locator('.mapLayer').getByText('2 / '+doc.preview.terrainLayers.length).waitFor()
+      await hit('上一格附加层')
+      await label('定位附加层').uncheck()
+    }
     await shot('blocked')
   }
   if(process.env.AOE2_MAP_SOURCES){
@@ -299,6 +307,10 @@ try{
     assert.equal(scene.trainingEligible,false)
     assert.equal(scene.players,8)
     assert.deepEqual(scene.preview.terrainIds,strict.preview.terrainIds)
+    assert.deepEqual(scene.preview.terrainLayers,[[24,11,32]])
+    assert.deepEqual(scene.preview.terrainLayers,strict.preview.terrainLayers)
+    assert.ok(scene.issues.some(i=>i.code==='layer_32'&&i.count===1))
+    await p.getByText('储量为估计值',{exact:true}).waitFor()
     assert.equal(scene.counts.trees,6362)
     assert.equal(scene.counts.nodes,6953)
     assert.equal(scene.counts.units,40)
@@ -311,6 +323,17 @@ try{
     const bounds=await label('本机地图预览').boundingBox()
     assert.ok(Math.abs(bounds.width/bounds.height-scene.width/scene.height)<.005)
     await p.locator('.mapFoot input').check()
+    assert.equal(await label('定位附加层').isChecked(),false)
+    await label('定位附加层').check()
+    await p.locator('.mapLayer').getByText('#32 · (24, 11)',{exact:true}).waitFor()
+    const [tx,ty]=scene.preview.terrainLayers[0]
+    const box=await label('本机地图预览').boundingBox()
+    // At 396px / 240 cells, truncating the cursor by a pixel can select the previous row.
+    const pixel=(start,length,cell,n)=>Math.round(start+length*(cell+.5)/n)-start+.1
+    await label('本机地图预览').hover({position:{
+      x:pixel(box.x,box.width,tx,scene.width),y:pixel(box.y,box.height,ty,scene.height)
+    }})
+    await p.locator('.mapReadout').filter({hasText:'附加层 #32'}).waitFor()
     await shot('coast')
     await hit('使用这张地图')
     for(let i=1;i<=8;i++){
@@ -335,6 +358,10 @@ try{
     await wait(()=>msg.seat===1)
     const known=msg.frame.nodes.length
     assert.ok(known<full&&msg.frame.forest.length<forest)
+    for(const stream of [meta,msg.frame]){
+      assert.equal(stream.terrainLayers,undefined)
+      assert.equal(stream.terrainIds,undefined)
+    }
     let hidden=0
     for(const [y,row] of msg.frame.explored.entries()){
       for(let x=0;x<row.length;x++){

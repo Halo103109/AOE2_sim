@@ -21,14 +21,17 @@ export function Swap({cfg,change}:{cfg:Setup;change:(v:Setup)=>void}){
 }
 
 function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
+  const [index,locate]=useState(-1)
   const {counts:n,supply:s,source}=card
+  const layers=card.preview?.terrainLayers||[],focus=layers[index]
+  const estimates=card.issues.some(i=>i.code.startsWith('assume_'))
   if(!card.preview)return <div className="mapMissing"><h3>{card.name}</h3>
     <p>RMS · {source.parsed?'已解析，生成受阻':'未完全解析'} · {source.blocks} 个代码块 · 种子 {source.seed}</p>
     <p>未生成地图。请核对下列指令和依赖，补齐后重新导入。</p></div>
   const names=card.slots.map(p=>'P'+p.id+' '+(catalog.civs.find(c=>c.kind===p.civ)?.label||p.civ||'待选')).join('　')
   return <div className="mapFocus">
     <div className="mapFigure">
-      <MapCanvas land={card.preview} seats={cfg.seats} inspect/>
+      <MapCanvas land={card.preview} seats={cfg.seats} inspect estimates={estimates} focus={focus}/>
     </div>
     <div className="mapText">
       <div className="mapEyebrow">{labels[source.format]}　{source.build?'Build '+source.build:source.version}</div>
@@ -44,11 +47,23 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
         <span>水域 <b>{n.water}</b></span><span>浅滩与岸线 <b>{n.fords}</b></span>
       </div>
       <div className="mapLegend">
+        {estimates&&<span>储量为估计值</span>}
         {Object.entries({food:'食物',wood:'木材',gold:'黄金',stone:'石料'}).map(([k,t])=>
           <span key={k}><i className={k}/>{t} {(s[k]||0).toLocaleString('zh-CN')}</span>)}
         <span><i className="relic"/>遗迹 {n.relics}</span>
       </div>
       <p>编号代表出生点，菱形代表遗迹。动物图标只标来源，实际行为未标定。</p>
+      {layers.length>0&&<div className="mapLayer">
+        <label className="check"><input type="checkbox" aria-label="定位附加层"
+          checked={!!focus} onChange={e=>locate(e.target.checked?0:-1)}/>定位附加层</label>
+        {focus?<><span>#{focus[2]} · ({focus[0]}, {focus[1]})</span>
+          {layers.length>1&&<><button className="outline" aria-label="上一格附加层"
+            onClick={()=>locate((index+layers.length-1)%layers.length)}>‹</button>
+            <span>{index+1} / {layers.length}</span>
+            <button className="outline" aria-label="下一格附加层"
+              onClick={()=>locate((index+1)%layers.length)}>›</button></>}
+        </>:<span>{layers.length.toLocaleString('zh-CN')} 格 · 悬停可查看编号</span>}
+      </div>}
       <p className="mapId" title={card.id}>地图指纹　{card.id.slice(0,16)}</p>
       {source.seed!=null&&<p>地图种子　{source.seed}</p>}
       <details><summary>版本与开局库存</summary>
@@ -192,7 +207,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
     {error&&<p className="warn" role="alert">{error}</p>}
     {list.errors.map(e=><p className="warn" key={e.id}>{e.id.slice(0,8)} · {e.message}</p>)}
     {card&&card.id===selected?<>
-      <Details card={card} cfg={cfg} catalog={catalog}/>
+      <Details key={card.id} card={card} cfg={cfg} catalog={catalog}/>
       <details className="mapIssues" key={card.id} open={card.blocked}>
         <summary>{card.blocked?'不能开局 · 查看原因':'开局差异与对象清单'}　{card.issues.length} 项</summary>
         {card.issues.slice().sort((a,b)=>order[a.level]-order[b.level]).map((i,k)=>

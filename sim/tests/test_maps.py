@@ -312,6 +312,49 @@ class OpeningTest(unittest.TestCase):
         self.assertTrue(result["blocked"])
         self.assertIn("missing_start", {i["code"] for i in result["issues"]})
 
+    def test_editor_layers_are_diagnostic_and_mirror_as_cells(self):
+        from sim.maps.library import features
+        from sim.maps.projection import project
+        from tools.check_aoe_maps import describe, differences
+
+        source = self.opening()["original"]
+        raw = dict(source=dict(format="aoe2scenario"), width=80, height=80, **source,
+                   tiles=[[0, 3]] * 6400, terrainLayers=[[0, 5, 32], [27, 13, 32]])
+        doc = project(raw, self.profile)
+        self.assertEqual(features(doc)["terrainLayers"], raw["terrainLayers"])
+        self.assertEqual(features(doc, True)["terrainLayers"], [[79, 5, 32], [52, 13, 32]])
+        self.assertEqual(describe(raw)["terrainLayerCounts"], {32: 2})
+        empty = dict(raw, terrainLayers=[])
+        self.assertEqual(doc["scenario"], project(empty, self.profile)["scenario"])
+        sample = measure(doc, project(empty, self.profile), profile=self.profile)["comparison"]
+        self.assertEqual(sample["terrainLayersChanged"], 2)
+        self.assertEqual(sample["terrainIdChanged"], 0)
+        shifted = dict(raw, terrainLayers=[[0, 5, 99], [27, 13, 32], [25, 0, 32]])
+        self.assertEqual(differences(raw, shifted)["terrainLayersChanged"], 2)
+        self.assertEqual(differences(raw, raw)["terrainLayersChanged"], 0)
+        unknown = project(shifted, self.profile, base_terrain=True)
+        self.assertTrue(any(i["level"] == "block" and i["code"] == "layer_99" for i in unknown["issues"]))
+        legacy = dict(raw)
+        del legacy["terrainLayers"]
+        self.assertIsNone(differences(raw, legacy)["terrainLayersChanged"])
+        self.assertIsNone(describe(legacy)["terrainLayerCounts"])
+        self.assertIsNone(measure(doc, project(legacy, self.profile),
+                                  profile=self.profile)["comparison"]["terrainLayersChanged"])
+
+    def test_editor_layer_invalid_cells_and_object_annotations(self):
+        from sim.maps.projection import project
+        source = self.opening()["original"]
+        source["objects"][0].update(initialFrame=3, hasCaption=True, captureFlag=0)
+        raw = dict(source=dict(format="aoe2scenario"), width=80, height=80, **source,
+                   tiles=[[0, 0]] * 6400, terrainLayers=[])
+        doc = project(raw, self.profile)
+        self.assertTrue({"editor_caption", "editor_frame"} <= {i["code"] for i in doc["issues"]})
+        self.assertEqual(doc["original"]["objects"][0]["initialFrame"], 3)
+        self.assertTrue(any(i["level"] == "block" and i["code"] == "capture_0" for i in doc["issues"]))
+        for layers in ([[1, 7, 32], [1, 7, 32]], [[80, 0, 32]], [[0, 1.5, 32]], [[0, 0, -1]]):
+            with self.subTest(layers=layers), self.assertRaisesRegex(ValueError, "附加地形"):
+                project(dict(raw, terrainLayers=layers), self.profile)
+
     def test_editor_base_terrain_is_explicit_local_and_still_blocks_unknown_tiles(self):
         from sim.maps.projection import project
         doc = self.opening()

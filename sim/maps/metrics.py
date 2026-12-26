@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from itertools import combinations, product
 import math
 
-from .projection import key
+from .projection import key, layer_difference
 from .setup import create, opening_error
 
 
@@ -127,6 +127,8 @@ def _diff(doc, ref):
                 sameDimensions=equal, comparableSeedAndSize=eligible,
                 passabilityChanged=changed(a["rows"], b["rows"]), heightChanged=changed(a["heights"], b["heights"]),
                 terrainIdChanged=changed(doc.get("terrainIds"), ref.get("terrainIds")),
+                terrainLayersChanged=(layer_difference(doc["markers"].get("terrainLayers"),
+                                                       ref["markers"].get("terrainLayers")) if equal else None),
                 resources=errors(resources), resourcesWithAmounts=errors(amounts), units=errors(actors),
                 startsEqual=doc["starts"] == ref["starts"], slotsEqual=first["slots"] == second["slots"],
                 animalPlacementsEqual=animals(doc) == animals(ref),

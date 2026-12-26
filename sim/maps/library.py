@@ -61,6 +61,7 @@ def features(doc, reverse=False):
 
     return dict(heights=[row[::-1] if reverse else row for row in layout["heights"]],
                 terrainIds=[row[::-1] if reverse else row for row in doc.get("terrainIds", [])],
+                terrainLayers=[[w - 1 - x if reverse else x, y, k] for x, y, k in marks.get("terrainLayers", [])],
                 relics=[point(p) for p in marks["relics"]],
                 animals=[[a[0], point(a[1])] for a in marks["animals"]],
                 sites=[[n["source"], n["amount"], point(n["pos"])] for n in doc["scenario"]["nodes"]],

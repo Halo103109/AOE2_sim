@@ -1,4 +1,4 @@
-import React,{useEffect,useRef,useState} from 'react'
+import React,{useEffect,useMemo,useRef,useState} from 'react'
 import {drawBeast} from './art/animals'
 import {requestConfig} from './mapModel'
 import type {Terrain} from './mapModel'
@@ -8,7 +8,7 @@ import {relief} from './relief'
 const minerals:Record<string,string>={wood:'#244c39',gold:'#ffd362',stone:'#dae0e3',food:'#f28354'}
 const surfaces:Record<string,string>={'~':'深水','#':'障碍','=':'浅滩 / 海岸','.':'陆地'}
 
-function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['seats']){
+function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['seats'],focus?:[number,number,number]){
   const span=Math.max(c.canvas.width,c.canvas.height)
   for(const [j,row] of land.rows.entries())for(let i=0;i<row.length;i++){
     const id=land.terrainIds?.[j]?.[i]
@@ -44,29 +44,46 @@ function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['sea
     c.font='bold '+(size+3)+'px sans-serif';c.textAlign='center';c.textBaseline='middle'
     c.fillStyle='#ffffff';c.fillText(owner,p[0]*t,p[1]*t+1)
   }
+  if(focus){
+    // One optional locator ring. Painting every layer hides the underlying map.
+    const [x,y]=focus
+    c.beginPath()
+    c.arc((x+.5)*t,(y+.5)*t,Math.max(13,t*.95),0,Math.PI*2)
+    c.lineWidth=7;c.strokeStyle='#15232e';c.stroke()
+    c.lineWidth=3.5;c.strokeStyle='#fff8dd';c.stroke()
+  }
 }
 
-export function MapCanvas({land,seats,inspect=false}:{land:Terrain;seats:Setup['seats'];inspect?:boolean}){
+export function MapCanvas({land,seats,inspect=false,estimates=false,focus}:{
+  land:Terrain;seats:Setup['seats'];inspect?:boolean;estimates?:boolean;focus?:[number,number,number]
+}){
   const node=useRef<HTMLCanvasElement>(null)
   const [hover,setHover]=useState('')
   const w=land.rows[0].length,h=land.rows.length,t=Math.max(1,Math.floor(1024/Math.max(w,h)))
+  const layers=useMemo(()=>{
+    const cells=new Map<number,number>()
+    if(inspect)for(const [x,y,id] of land.terrainLayers||[])cells.set(y*w+x,id)
+    return cells
+  },[inspect,land.terrainLayers,w])
   useEffect(()=>{
     const c=node.current?.getContext('2d')
-    if(c)paint(c,land,t,seats)
+    if(c)paint(c,land,t,seats,focus)
     setHover('')
-  },[land,seats,t])
+  },[land,seats,t,focus])
   function look(event:React.MouseEvent<HTMLCanvasElement>){
     const b=event.currentTarget.getBoundingClientRect()
     const x=Math.floor((event.clientX-b.left)*w/b.width),y=Math.floor((event.clientY-b.top)*h/b.height)
     const mark=land.rows[y]?.[x]
     if(!mark)return setHover('')
     const terrainId=land.terrainIds?.[y]?.[x],level=land.heights?.[y]?.[x]
+    const layer=layers.get(y*w+x)
     const here=([a,b]:Point)=>Math.floor(a)===x&&Math.floor(b)===y
     const item=land.sites?.find(([,,p])=>here(p))
     const animal=land.animals?.find(([,p])=>here(p))
     const unit=land.units?.find(([,,p])=>here(p))
     setHover([x+' , '+y,surfaces[mark]+(terrainId!==undefined?' #'+terrainId:''),
-      level!==undefined?'高程 '+level:'',animal?.[0],item?item[0]+' × '+item[1]:'',
+      layer!==undefined?'附加层 #'+layer:'',level!==undefined?'高程 '+level:'',animal?.[0],
+      item?item[0]+' × '+item[1]+(estimates?'（估计）':''):'',
       unit?'P'+unit[0]+' '+unit[1]:'',land.relics?.some(here)?'遗迹':''].filter(Boolean).join(' · '))
   }
   return <>
