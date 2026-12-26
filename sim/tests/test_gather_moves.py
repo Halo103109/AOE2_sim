@@ -119,6 +119,106 @@ def _idle_move_script(pt, *, shares=(60, 40, 0, 0), filter_idle=True):
     """
 
 
+class BlockedWorkerMoveTests(unittest.TestCase):
+    """An accepted direct move into our own solid footprint can remain live forever."""
+
+    def scene(self, seat, *, shares=(0, 100, 0, 0), book=None, **kwargs):
+        point = (10.5 if seat == 1 else 37.5, 15.5)
+        w, ai, workers, _, _, _ = _crowded_scene(
+            seat, _idle_move_script(point, shares=shares), crew=[(14.5, 13.5)],
+            book=openings() if book is None else book, **kwargs)
+        uid = workers[0]
+        _, batch, rows = _scan_once(w, ai, seat)
+        self.assertEqual(batch, (Order(uid, "move", point=point),))
+        self.assertFalse(rows[0][2])
+        w.step()
+        w.step()
+        self.assertGreater(w.units[uid].blocked, 0)
+        return w, ai, uid
+
+    @mirrored
+    def test_owned_blocked_order_yields_to_positive_shares_and_delivers(self, seat):
+        for mode in (True, SHARES):
+            with self.subTest(mode=mode):
+                w, ai, uid = self.scene(seat, auto_gather=mode)
+                _, accepted, _ = _run_controller(w, ai, seat, 90)
+                self.assertIn((2, uid, "helper/gather", ""), accepted)
+                self.assertIn("labor:own-building-blocked-move", ai.state.approximations)
+                self.assertGreater(w.players[seat].totals.get("delivered", (0,) * 4)[1], 0)
+
+    @mirrored
+    def test_loaded_worker_must_deliver_before_reassignment(self, seat):
+        point = (10.5 if seat == 1 else 37.5, 15.5)
+        w, ai, workers, nodes, _, _ = _crowded_scene(
+            seat, _idle_move_script(point, shares=(100, 0, 0, 0)), crew=[(14.5, 13.5)],
+            book=openings())
+        uid = workers[0]
+        u = w.units[uid]
+        wood = w.resource_handle(seat, nodes["wood"])
+        self.assertFalse(w.issue({seat: (Order(uid, "gather", wood),)})[0][2])
+        for _ in range(80):
+            w.step()
+            if u.cargo:
+                break
+        load = u.cargo
+        self.assertGreater(load, 0)
+        self.assertFalse(w.issue({seat: (Order(uid, "idle"),)})[0][2])
+        w.step()
+        self.assertEqual(_scan_once(w, ai, seat)[1], (Order(uid, "move", point=point),))
+        w.step()
+        self.assertGreater(u.blocked, 0)
+        self.assertEqual(_scan_once(w, ai, seat)[1], (Order(uid, "drop"),))
+        before = w.players[seat].stock[1]
+        for _ in range(80):
+            w.step()
+            if not u.cargo:
+                break
+        self.assertEqual(u.cargo, 0)
+        self.assertEqual(w.players[seat].stock[1], before + load)
+        audit(w)
+
+
+    @mirrored
+    def test_manual_reissue_of_same_point_preserves_external_ownership(self, seat):
+        w, ai, uid = self.scene(seat)
+        current = w.units[uid].order
+        self.assertFalse(w.issue({seat: (current,)})[0][2])
+        w.step()
+        self.assertEqual(_scan_once(w, ai, seat)[1], ())
+        self.assertEqual(w.units[uid].order, current)
+        self.assertNotIn(uid, ai.assisted)
+
+    @mirrored
+    def test_no_takeover_without_site_consent_or_ownership_tracking(self, seat):
+        for options in (dict(nodes={}), dict(auto_gather=False), dict(shares=(0, 0, 0, 0)),
+                        dict(allow_approximate=False), dict(book=legacy())):
+            with self.subTest(options=tuple(options)):
+                w, ai, uid = self.scene(seat, **options)
+                self.assertEqual(_scan_once(w, ai, seat)[1], ())
+                self.assertEqual(w.units[uid].order.verb, "move")
+                self.assertNotIn("labor:own-building-blocked-move", ai.state.approximations)
+
+    @mirrored
+    def test_recheck_footprint_before_reassigning(self, seat):
+        for replace in (False, True):
+            with self.subTest(foreign_replacement=replace):
+                w, ai, uid = self.scene(seat)
+                home = next(u for u in w.units.values() if u.owner == seat and u.kind == "town_center")
+                # Keep a drop-off available even after the target is gone.
+                w.spawn(seat, "town_center", (6 if seat == 1 else 42, 23))
+                w.kill(home, 0)
+                if replace:
+                    w.spawn(3 - seat, "town_center", home.pos)
+                self.assertEqual(_scan_once(w, ai, seat)[1], ())
+                self.assertEqual(w.units[uid].order.verb, "move")
+                self.assertNotIn(uid, ai.assisted)
+                if not replace:
+                    pos = w.units[uid].pos
+                    w.step()
+                    self.assertNotEqual(w.units[uid].pos, pos)
+
+
+
 class NearMoveRepairTests(unittest.TestCase):
     """Repeated zero-progress near-point moves must not starve positive gatherer shares."""
 

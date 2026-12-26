@@ -261,7 +261,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         )
 
     def _own_building_at(self, routes, dest, medium):
-        if not self.arrival.edge or routes.allows(dest, medium):
+        if routes.allows(dest, medium):
             return None
         key = routes.solid.get((floor(dest[0]), floor(dest[1])))
         if key is not None and key[0] == self.view.owner:
@@ -283,7 +283,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         spec = self.bank.types[u.kind]
         wide, no_trees, narrow = self._arrival_grids()
         context = self._move_context(u, spec)
-        building = self._own_building_at(wide, dest, spec.medium)
+        building = self._own_building_at(wide, dest, spec.medium) if self.arrival.edge else None
         if building is None:
             if self._endpoint_reached(narrow, u, spec, dest):
                 return ("direct", 2, context, None)
@@ -369,7 +369,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                 return False
         wide, no_trees, narrow = self._arrival_grids()
         context = self._move_context(u, spec)
-        building = self._own_building_at(wide, dest, spec.medium)
+        building = self._own_building_at(wide, dest, spec.medium) if self.arrival.edge else None
         if building is not None:
             facing = self.seat.facing or 1
             wide_dest = self._edge_target(wide, building, u.pos, dest, spec.medium, facing)
@@ -484,6 +484,20 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             return False
         return self._arrival_complete(u, point, include_arrival=True, proof=record[1].get(point))
 
+    def _blocked_worker_move(self, u):
+        """Only reconsider an exact move this script still owns, after a motionless step."""
+        # begin() already checked the latest command serial and discarded moving workers.
+        watch = self.mem.get("move_watch", {}).get(u.id)
+        if (not watch or u.order.verb != "move" or u.order.point is None
+                or u.pos != watch[0] or u.order.point != watch[1] or self.view.tick <= watch[2][1]
+                or (self.arrival and self.arrival.edge)
+                or (not self.arrival and "arrival" in getattr(self.view, "modules", ()))):
+            return False
+        dest = self._canonical_dest(u.order.point)
+        routes = self._arrival_grids()[0]
+        building = self._own_building_at(routes, dest, self.bank.types[u.kind].medium)
+        return bool(building and building.finished and building.kind not in self._gate_kinds)
+
     def finish(self, f):
         self.remember_scout_moves()
         self.staff_foundations(f)
@@ -501,10 +515,22 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             allocating = max(weights) > 0 if weights else not self.shares_only
             stalled = self.mem.get("stalled_moves", {})
             reserved_roles = self.approaches | self.scout_orders | self.retreat_orders | self.builder_orders
+            blocked = set()
             released, retained, protected = {}, {}, set()
             for u in self.view.own:
                 if not self.bank.types[u.kind].gathers:
                     continue
+                if (allocating and weights and self.allow_approximate and self.bank.reach
+                        and u.id not in reserved_roles and u.id not in sent
+                        and self._blocked_worker_move(u)):
+                    # A carrier first needs a real trip to an accessible drop-off.
+                    if not u.cargo:
+                        blocked.add(u.id)
+                        continue
+                    if self.bank.reach.unloading(u, self.view.own):
+                        self.bank.send(u, "drop")
+                        blocked.add(u.id)
+                        continue
                 if u.id in sent:
                     order = sent[u.id]
                     if (allocating and u.finished and not u.inside and u.id not in reserved_roles
@@ -523,12 +549,19 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                     # Never cancel or redirect it to satisfy helper quotas.
                     sent[u.id] = None
                     protected.add(u.id)
-            prior = set(sent)
+            prior = set(sent) - blocked
             if allocating:
                 if self.shares_only:
                     # The shares are the script's. Which worker takes which site is ours.
                     f.approximate("labor:gatherer-shares")
                 self.bank.gather_unassigned()
+            for actor in blocked:
+                # Never cancel a live order just because the helper found no gather site.
+                proposal = sent.get(actor)
+                if proposal and proposal.verb in ("gather", "drop"):
+                    f.approximate("labor:own-building-blocked-move")
+                else:
+                    sent.pop(actor, None)
             self.assisted = frozenset(sent.keys() - prior)
             for actor in protected:
                 del sent[actor]
