@@ -177,6 +177,14 @@ class Facts:
         actors.extend(n for n in self.nodes if n.live and n.owner == player)
         return actors
 
+    def visible_spent_farms(self):
+        """Join only this seat's current observation by its own resource handles."""
+        return frozenset(
+            u.id for u in self.bank.by_type.get("farm", ())
+            if u.finished and u.resource_id and (node := self.bank.known.get(u.resource_id))
+            and node[1] == "food" and node[3] == 0 and node[5] == self.view.tick
+        )
+
     def count(self, f, code, owner, total=False, town=False):
         if self.absent_local(f, code, owner):
             return 0
@@ -184,7 +192,15 @@ class Facts:
             return sum(not town or self.in_town(f, u) for u in self.search_objects(f, code, owner))
         b = self.bank
         if owner == self.view.owner and not town and code != 621 and not 973 <= code <= 984:
-            return sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
+            n = sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
+            if self.spent_farms and self.catalog.objects.get(code) == "farm":
+                # Only direct farm counts change. Keep the buildings, searches, classes and
+                # idle-farm fact intact. A reserved renewal is pending until the next View.
+                f.approximate("farm:spent-counts-v1")
+                n -= len(self.spent_farms)
+                if total and b.renewing:
+                    n += len(self.spent_farms.intersection(b.renewing))
+            return n
         return sum(self.matches(f, u, code) and (total or u.finished) and (
                    not town or self.in_town(f, u)) for u in self.units(owner))
 

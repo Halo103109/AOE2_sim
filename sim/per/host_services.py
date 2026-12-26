@@ -71,6 +71,9 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.rally_updates = {}
         self.rally_targets = {}
         self._names = {}
+        self.spent_farms = ()
+        if controller.support.book.get("script_farm_counts", False):
+            self.spent_farms = self.visible_spent_farms()
 
     @classmethod
     def supports(cls, side, row):
