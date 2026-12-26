@@ -372,20 +372,31 @@ class Rules:
         kernel = research_kernel()
         if kernel is not None and (native := kernel.profile(self, civ, researched)) is not None:
             return native
+        return self.resolve(civ, researched)
+
+    def resolve(self, civ="", researched=(), watch=None):
+        """``profile`` in plain Python, never native. Only ``sim.provenance`` passes ``watch``."""
         if self.extended or civ:
             from .civilizations import derive
-            return derive(self, civ, researched)
+            return derive(self, civ, researched, watch)
         types = dict(self.types)
         lines = {}
         for key in researched:
             tech = self.techs[key]
-            types = self.apply(types, tech)
+            if watch is not None:
+                watch(("techs", key), tech, key, None, None)
+            types = self.apply(types, tech, watch)
             for a, b in tech.upgrades:
+                before = lines
                 lines = {n: b if target == a else target for n, target in lines.items()}
                 lines[a] = b
+                if watch is not None:
+                    for n, target in lines.items():
+                        if n == a or before[n] != target:
+                            watch(("techs", key, "upgrades"), (a, b), n, before.get(n), target)
         return types, dict(self.techs), dict(self.rates), dict(self.supplies), lines, frozenset()
 
-    def apply(self, types, tech):
+    def apply(self, types, tech, watch=None):
         """Return side-local definitions. Only flat modifiers are in the reference profile."""
         out = types.copy()
         for name, spec in types.items():
@@ -400,6 +411,8 @@ class Rules:
                     gains = {3: delta.get("shield", 0), 4: delta.get("armor", 0)}
                     changes["armors"] = tuple((k, v + gains.get(k, 0)) for k, v in spec.armors)
                 out[name] = replace(spec, **changes)
+                if watch is not None:
+                    watch(("techs", tech.name, "changes"), tech.changes, name, spec, out[name])
         return out
 
     def __deepcopy__(self, memo):
