@@ -24,6 +24,9 @@ pub enum Bank { Goal, Sn }
 pub enum Operand { Const(i64), Goal(usize), Sn(usize) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlayerCheck { Valid, Active, Stance(i64) }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Code {
     /// World services, approximations and malformed commands. The caller runs the rule.
     Foreign,
@@ -35,6 +38,9 @@ pub enum Code {
     CompareFlag(usize, bool, Operand),
     Modify(Bank, usize, Math, Operand),
     ModifyFlag(usize, bool, Operand),
+    AddPoint(usize, usize, Operand),
+    PointDistance(usize, usize, usize),
+    PlayerQuery(i64, PlayerCheck),
     SetGoal(usize, i64),
     SetSn(usize, i64),
     GetIndirect(Operand, usize),
@@ -135,7 +141,13 @@ pub struct Program {
     pub rules: Vec<Rule>,
     pub strings: Vec<String>,
     pub skipped: u32,
-    /// Entry i counts foreign commands in the rules before i.
+    // The string table also holds literals and symbol names. A scan needs
+    // counters for instruction names and the skipped-division marker only.
+    pub slots: Vec<usize>,
+    pub operations: usize,
+    pub hosted: bool,
+    /// Prefix sum of foreign commands that interrupt a candidate span.
+    /// Actions behind a player guard can still cause a runtime handoff.
     pub foreign: Vec<u32>,
     /// Strings of the script-named strategic registers, in slot order.
     pub named: Vec<u32>,
@@ -173,6 +185,8 @@ struct Decoder<'a> {
     globals: HashMap<u32, usize>,
     seat: i64,
     scripted: bool,
+    hosted: bool,
+    operations: Vec<bool>,
 }
 
 fn core(token: &str) -> Option<i64> {
@@ -308,6 +322,11 @@ impl Decoder<'_> {
         Some((test(self.sign(spec))?, rhs))
     }
 
+    fn point_key(&self, id: u32) -> Option<usize> {
+        // Zero is the host's current point, and both registers must be legal.
+        self.goal(id).filter(|&slot| slot < GOALS as usize)
+    }
+
     fn code(&mut self, row: &[u32], fact: bool) -> Option<Code> {
         let op = self.strings[row[0] as usize].clone();
         let a = &row[1..];
@@ -318,6 +337,16 @@ impl Decoder<'_> {
                 | "up-compare-sn" | "up-compare-const" | "timer-triggered" | "up-timer-status"
                 | "game-time" | "random-number" | "player-number"
         );
+        if self.hosted && fact {
+            use PlayerCheck::*;
+            match (op.as_str(), a) {
+                ("player-valid", [n]) => return Some(Code::PlayerQuery(self.num(*n)?, Valid)),
+                ("player-in-game", [n]) => return Some(Code::PlayerQuery(self.num(*n)?, Active)),
+                ("stance-toward" | "players-stance", [n, s]) =>
+                    return Some(Code::PlayerQuery(self.num(*n)?, Stance(self.num(*s)?))),
+                _ => {}
+            }
+        }
         if !either && condition != fact {
             return None;
         }
@@ -359,6 +388,12 @@ impl Decoder<'_> {
                 let rhs = self.operand(*s, *v)?;
                 let add = match self.sign(*s) { "+" => true, "-" => false, _ => return None };
                 Code::ModifyFlag(self.goal(*k)?, add, rhs)
+            }
+            ("up-get-point-distance", [p, q, dest]) if self.hosted => {
+                Code::PointDistance(self.point_key(*p)?, self.point_key(*q)?, self.goal(*dest)?)
+            }
+            ("up-add-point", [to, from, s, v]) if self.hosted => {
+                Code::AddPoint(self.point_key(*to)?, self.point_key(*from)?, self.operand(*s, *v)?)
             }
             ("set-goal", [k, v]) => Code::SetGoal(self.goal(*k)?, self.num(*v)?),
             ("set-strategic-number", [k, v]) => Code::SetSn(self.sn(*k)?, self.num(*v)?),
@@ -414,6 +449,7 @@ impl Decoder<'_> {
         let flat: Option<Vec<u32>> =
             row.iter().map(|t| if let Tree::Word(id) = t { Some(*id) } else { None }).collect();
         let Tree::Word(op) = row.first()? else { return None };
+        self.operations[*op as usize] = true;
         let code = flat.and_then(|r| self.code(&r, fact)).unwrap_or(Code::Foreign);
         Some(Command { op: *op, code })
     }
@@ -583,12 +619,48 @@ impl Fact {
     }
 }
 
+impl Program {
+    /// Zero means Python owns the first test. Minus one marks a mixed
+    /// rule with a startable prefix. Otherwise estimate consecutive rules,
+    /// including short-circuitable player queries. A closed backward
+    /// edge can make a short arithmetic loop worth entering.
+    pub fn spans(&self) -> Vec<i64> {
+        let mut lengths = vec![0; self.rules.len()];
+        let mut next = 0;
+        for (pc, rule) in self.rules.iter().enumerate().rev() {
+            if self.foreign[pc] != self.foreign[pc + 1] {
+                lengths[pc] = if rule.native_start { -1 } else { 0 };
+                next = 0;
+                continue;
+            }
+            next += 1;
+            for command in &rule.actions {
+                let to = match command.code {
+                    Code::JumpBy(n) => pc as i64 + 1 + n,
+                    Code::JumpTo(Operand::Const(n)) => n,
+                    _ => continue,
+                };
+                if (0..=pc as i64).contains(&to) {
+                    if self.foreign[to as usize] == self.foreign[pc] {
+                        next = i64::from(i32::MAX);
+                    } else if pc - (to as usize) < 16 {
+                        // The VM returns this back-edge to the host batcher.
+                        // Do not charge the following block to the estimate.
+                        next = 1;
+                    }
+                    break;
+                }
+            }
+            lengths[pc] = next;
+        }
+        lengths
+    }
+}
+
 /// See `sim/native/ai.md` for the word layout. `None` means a malformed stream.
 pub fn decode(words: &[i64], blob: &[u8]) -> Option<Program> {
     let mut read = Reader { words, at: 0 };
-    if read.next()? != 1 {
-        return None;
-    }
+    let hosted = match read.next()? { 1 => false, 2 => true, _ => return None };
     let seat = read.next().filter(|n| (1..=i64::from(i32::MAX)).contains(n))?;
     let n = read.count()?;
     let mut strings = Vec::with_capacity(n);
@@ -602,8 +674,9 @@ pub fn decode(words: &[i64], blob: &[u8]) -> Option<Program> {
         return None;
     }
     let mut d = Decoder {
+        operations: vec![false; n],
         read, strings, resolved: HashMap::new(), constants: HashMap::new(), named: HashMap::new(),
-        functions: HashMap::new(), globals: HashMap::new(), seat, scripted: false,
+        functions: HashMap::new(), globals: HashMap::new(), seat, scripted: false, hosted,
     };
     for _ in 0..d.read.count()? {
         let (a, b) = (d.id()?, d.id()?);
@@ -649,7 +722,12 @@ pub fn decode(words: &[i64], blob: &[u8]) -> Option<Program> {
         }
         let more = facts.iter().map(Fact::foreign).sum::<u32>()
             + actions.iter().map(|c| u32::from(c.foreign())).sum::<u32>();
-        foreign.push(foreign.last()? + more);
+        // A player guard rejects out-of-lobby numbers before any action.
+        // A failed guard may therefore keep looping here. A successful one
+        // still hands off the entire rule before a foreign action is visible.
+        let guarded = matches!(facts.first()?, Fact::Leaf(Command { code: Code::PlayerQuery(..), .. }))
+            && facts.iter().all(|f| f.foreign() == 0);
+        foreign.push(foreign.last()? + if guarded { 0 } else { more });
         let native_start = !facts.first()?.first().foreign();
         rules.push(Rule { facts, actions, native_start });
     }
@@ -660,7 +738,15 @@ pub fn decode(words: &[i64], blob: &[u8]) -> Option<Program> {
     let mut named: Vec<(usize, u32)> = d.named.iter().map(|(&id, &slot)| (slot, id)).collect();
     named.sort_unstable();
     let named = named.into_iter().map(|(_, id)| id).collect();
-    Some(Program { seat, rules, skipped, foreign, named, globals, functions, strings: d.strings })
+    d.operations[skipped as usize] = true;
+    let mut operations = 0;
+    let slots = d.operations.into_iter().map(|used| {
+        let slot = operations;
+        operations += usize::from(used);
+        slot
+    }).collect();
+    Some(Program { seat, rules, skipped, slots, operations, hosted, foreign, named, globals, functions,
+                   strings: d.strings })
 }
 
 impl Reader<'_> {

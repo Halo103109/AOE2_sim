@@ -121,7 +121,20 @@ fn section(out: &mut Vec<i64>, tag: i64, rows: impl IntoIterator<Item = i64>) {
 }
 
 fn run_core(program: &Program, b: &Buffers) -> Option<Vec<i64>> {
-    let &[ms, seconds, roll, pc, stop, left, fast, calls] = <&[i64; HEAD]>::try_from(b.head).ok()?;
+    let (head, players) = if program.hosted {
+        let (&word, head) = b.head.split_last()?;
+        let bits = u32::try_from(word).ok()?;
+        // One nibble per lobby number: present, active, two stance bits.
+        for i in 0..8 {
+            if !matches!((bits >> (4 * i)) & 15, 0 | 1 | 3 | 5 | 7 | 13 | 15) {
+                return None;
+            }
+        }
+        (head, bits)
+    } else {
+        (b.head, 0)
+    };
+    let &[ms, seconds, roll, pc, stop, left, fast, calls] = <&[i64; HEAD]>::try_from(head).ok()?;
     let rules = program.rules.len() as i64;
     let clock = (0..=EXACT).contains(&ms) && (0..=EXACT).contains(&seconds);
     if !clock || !(0..stop).contains(&pc) || stop > rules || !(0..=4_000_000).contains(&left)
@@ -134,7 +147,8 @@ fn run_core(program: &Program, b: &Buffers) -> Option<Vec<i64>> {
     }
     let script = if b.script.is_empty() { None } else { Some(script(b.script, program)?) };
     let mut m = Machine::new(program, Start {
-        ms, seconds, roll, pc, stop, left, fast: fast == 1, calls, goals: b.goals, strategic: b.strategic,
+        ms, seconds, roll, pc, stop, left, fast: fast == 1, calls, players,
+        goals: b.goals, strategic: b.strategic,
         timers: b.timers, disabled: b.disabled, random: generator(b.random)?, script,
         script_random: generator(b.script_random)?,
     });
@@ -237,6 +251,25 @@ pub extern "C" fn aoes_ai_release(handle: u64) -> i32 {
     guard(|| match registry().programs.as_mut().and_then(|p| p.remove(&handle)) {
         Some(_) => 1,
         None => AOES_ERR,
+    })
+}
+
+/// Optional PER layout. The first words are stretch estimates
+/// (see Program::spans), followed by the named register string IDs.
+///
+/// # Safety
+/// `out` must be valid for `no` elements.
+#[no_mangle]
+pub unsafe extern "C" fn aoes_ai_spans(handle: u64, out: *mut i64, no: usize) -> i32 {
+    guard(|| {
+        if !apart(out, no, &[]) {
+            return AOES_ERR;
+        }
+        let p = some!(find(handle));
+        let mut rows = p.spans();
+        rows.extend(p.named.iter().map(|&id| i64::from(id)));
+        // SAFETY: `out` was checked for `no` elements.
+        unsafe { deliver(&rows, out, no) }
     })
 }
 

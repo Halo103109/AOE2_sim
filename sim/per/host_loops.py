@@ -7,9 +7,10 @@ use normal dispatch.
 """
 from collections import Counter
 import re
+from types import MappingProxyType
 
 from .language import ScriptError
-from .register_ops import compare
+from .register_ops import compare, signed
 
 _LOW, _HIGH = -(2**31), 2**31-1
 _LITERAL = re.compile(r"[+-]?\d{1,10}")
@@ -177,3 +178,87 @@ def advance(frame, start, end, left, objects):
         return _run(frame, start, end, left//(end-start+1), objects)
     except (_Slow, ScriptError):
         return 0
+
+
+def _jump(f, rule):
+    if len(rule.actions) == 1:
+        row = rule.actions[0]
+        if len(row) == 3 and row[:2] == ("up-jump-direct", "c:"):
+            return _number(f, row[2])
+    raise _Slow
+
+
+def probe_loops(f, plans):
+    """Compile the miss path of two common guarded object walks.
+
+    The increment either precedes the negative ID test in the same rule or
+    sits at the target of its forward jump. The existing affine batcher
+    always declines this negation before reaching any other host operation.
+    """
+    result = {}
+    rules = f.script.rules
+    for pc, rule in enumerate(rules):
+        if not pc or len(rule.facts) not in (1, 2):
+            continue
+        neg = rule.facts[-1]
+        if (len(neg) != 2 or neg[0] != "not" or len(neg[1]) != 3
+                or neg[1][:2] != ("up-set-target-by-id", "g:")):
+            continue
+        start = pc - 1
+        prefix, rest = plans[start]
+        if rest or len(prefix) != 1:
+            continue
+        op, _, reg, test, mode, operand, negative = prefix[0]
+        if op != "up-compare-goal" or negative or mode not in ("s", "c"):
+            continue
+        try:
+            if len(rule.facts) == 2:
+                end = pc
+            else:
+                end = _jump(f, rule)
+                if not pc < end < len(rules) or len(rules[end].facts) != 1:
+                    continue
+            update = rules[end].facts[0]
+            if (_jump(f, rules[end]) != start or _number(f, neg[1][2]) != reg
+                    or len(update) != 4 or update[0] != "up-modify-goal"
+                    or update[2] not in ("c:+", "c:-") or _number(f, update[1]) != reg):
+                continue
+            delta = _number(f, update[3]) * (1 if update[2] == "c:+" else -1)
+        except _Slow:
+            continue
+        result[end] = start, reg, test, mode, operand, delta
+    return MappingProxyType(result)
+
+
+def run_probes(f, plan, end, left, objects):
+    """Evaluate each guard, increment and lookup. Leave hits to normal dispatch."""
+    start, reg, test, mode, operand, delta = plan
+    probe = start + 1
+    if any(pc in f.state.disabled for pc in (start, probe, end)):
+        return 0, 0
+    early = probe == end
+    width = 2 if early else 3
+    limit = f.sn.get(operand, 0) if mode == "s" else operand
+    cursor = f.goals.get(reg, -1)
+    n = 0
+    append = f.fired.append
+    # Stop at a partial lap. The interpreter must still report the exact
+    # budget error (or handle a real object) at its own source location.
+    while left >= width and not test(cursor, limit):
+        value = signed(cursor + delta)
+        if (value if early else cursor) in objects:
+            break
+        if not early:
+            append(probe)
+        append(end)
+        cursor = value
+        n += 1
+        left -= width
+    if n:
+        f.put(reg, cursor)
+        calls = f.state.counters
+        calls["up-compare-goal"] += n
+        calls["up-set-target-by-id"] += n
+        calls["up-jump-direct"] += (width-1)*n
+        calls["up-modify-goal"] += n
+    return n, n*width
