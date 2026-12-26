@@ -471,6 +471,9 @@ class _Session:
             at += 2 + size
             if tag == 1:
                 self.goals.native(data)
+                # Every written goal is listed, also one that got the same value again.
+                for slot in data[::2]:
+                    frame.tiles.pop(slot, None)
             elif tag == 2:
                 self.sn.native(data)
             elif tag == 3:

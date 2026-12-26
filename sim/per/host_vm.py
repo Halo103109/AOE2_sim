@@ -217,6 +217,10 @@ class Frame:
         self.seat = self.state.seat
         self.goals = self.state.goals
         self.sn = self.state.strategic
+        # Goals known to hold a map tile coordinate: {goal: (axis, value)}.
+        # Evidence of this scan only, never part of the persistent State. Every
+        # write to a goal withdraws it, including one that repeats the value.
+        self.tiles = {}
         self.ms, self.seconds = ms, ms // 1000
         self.service = service
         self.pc = self.next = self.steps = 0
@@ -295,6 +299,16 @@ class Frame:
 
     def put(self, goal, value):
         self.goals[address(goal)] = signed(int(value))
+        self.tiles.pop(goal, None)
+
+    def mark_tile(self, goal, axis):
+        """A producer just wrote the x (0) or y (1) coordinate of a map tile here."""
+        self.tiles[goal] = axis, self.goals[goal]
+
+    def tile_pair(self, goal):
+        """Whether goal and goal+1 still hold what tile producers wrote in this scan."""
+        return all(goal+i in self.goals and self.tiles.get(goal+i) == (i, self.goals[goal+i])
+                   for i in (0, 1))
 
     def value(self, spec, token):
         mode = spec.partition(":")[0] if ":" in spec else "c"
@@ -364,6 +378,8 @@ class Frame:
                     self.approximate("math:zero-divisor-preserve")
                 else:
                     bank[key] = (flag32 if op.endswith("-flag") else math32)(old, sign, rhs)
+                    if not strategic:
+                        self.tiles.pop(key, None)
             else:
                 if op.endswith("-flag") and sign in ("<", ">", "<=", ">="):
                     self.approximate("flag:ordered-bitmask")
@@ -434,7 +450,7 @@ class Frame:
             self.xs_calls += 1
             if self.xs_calls > 1024:
                 raise ScriptError("too many XS calls")
-            result = self.state.xs.call(name, self.goals, self.sn)
+            result = self.state.xs.call(name, self.goals, self.sn, tiles=self.tiles)
             self.event("xs", function=name)
             if fact:
                 if result is None:

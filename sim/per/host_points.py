@@ -21,6 +21,9 @@ class Points:
 
     def prepare_points(self, f):
         self.known_routes = None    # built by the first path query of this scan
+        # Whether the target point was set in this scan from proven map tiles.
+        # A point kept from an earlier scan has to be set again to count.
+        self.target_tile = False
         self.center = self.grid.width // 2, self.grid.height // 2
         self.extent = self.grid.width, self.grid.height
         tc = min((u for u in self.view.own if u.kind == "town_center" and u.finished),
@@ -66,10 +69,19 @@ class Points:
         dx, dy = ((0, .5), (.5, 0), (1, .5), (.5, 1))[adjust-1]
         return x+dx, y+dy
 
-    def write(self, f, k, xy):
+    def write(self, f, k, xy, *, tiles=False):
+        """Store a pair. tiles: both values are proven map tile coordinates."""
         i = f.key(k)
         f.put(i, xy[0])
         f.put(i+1, xy[1])
+        if tiles:
+            f.mark_tile(i, 0)
+            f.mark_tile(i+1, 1)
+
+    def tiles(self, f, k):
+        """Whether a stored pair is proven to hold map tiles. Goal 0 is no stored pair."""
+        i = f.num(k)
+        return i > 0 and f.tile_pair(i)
 
     def bound(self, xy, margin=0, scale=1):
         # In precise mode the caller already supplies the margin in
@@ -160,7 +172,11 @@ class Points:
             if f.num(where) >= 41 and 0 <= f.num(goal) <= 13:
                 f.approximate("point:reversed-arguments")
                 where, goal = goal, where
-            self.write(f, goal, self.origin(f, f.num(where)))
+            option = f.num(where)
+            xy = self.origin(f, option)
+            # (-1,-1) reports a missing position. Reading the target point back
+            # says no more about its unit than what is known of the target.
+            self.write(f, goal, xy, tiles=xy != (-1, -1) and (option != 13 or self.target_tile))
         elif op in ("up-set-target-point", "up-set-precise-target-point"):
             xy = self.point(f, a[0])
             # Store the unchecked pair verbatim. Only a precision-aware
@@ -169,11 +185,15 @@ class Points:
             self.mem["point"] = xy if "precise" in op else self.bound(xy)
             if "precise" in op:
                 self.mem["unchecked_point"] = True
+                # Documented as identical to up-set-target-point except for the
+                # bounds. With a map tile inside them, nothing is left to differ.
+                self.target_tile = self.tiles(f, a[0]) and self.bound(xy) == xy
             else:
                 self.mem.pop("unchecked_point", None)
+                self.target_tile = True
         elif op in ("up-copy-point", "up-bound-point"):
             xy = self.point(f, a[1])
-            self.write(f, a[0], self.bound(xy) if "bound" in op else xy)
+            self.write(f, a[0], self.bound(xy) if "bound" in op else xy, tiles=self.tiles(f, a[1]))
         elif op == "up-bound-precise-point":
             option, margin = f.num(a[1]), f.value(*a[2:])
             if option not in (0, 1):
@@ -182,7 +202,8 @@ class Points:
                 # Some scripts compare virtual flanks outside the map. This
                 # affects arithmetic only. World orders still check map bounds.
                 f.approximate("point:expanded-bounds")
-            self.write(f, a[0], self.bound(self.point(f, a[0]), margin, 100 if option else 1))
+            self.write(f, a[0], self.bound(self.point(f, a[0]), margin, 100 if option else 1),
+                       tiles=not option and self.tiles(f, a[0]))
         elif op in ("up-add-point", "up-lerp-tiles", "up-cross-tiles", "up-lerp-percent"):
             p, q = self.point(f, a[0]), self.point(f, a[1])
             k = f.value(*a[2:])
