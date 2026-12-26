@@ -32,7 +32,7 @@ def _number(frame, raw):
 def _run(f, start, end, count, objects):
     calls, delta = Counter(), Counter()
     reads, writes, probes, fired = [], [], [], []
-    fixed = set()
+    fixed, stamped = set(), set()
 
     def goal(i):
         if not 1 <= i <= 16000:
@@ -129,6 +129,7 @@ def _run(f, start, end, count, objects):
                 if key not in f.goals or goal(key) != _number(f, row[2]):
                     raise _Slow
                 fixed.add(key)
+                stamped.add(key)
             elif pc == end and (
                 op == "up-jump-rule" and len(row) == 2 and end+1+_number(f, row[1]) == start or
                 op == "up-jump-direct" and len(row) == 3 and row[1] == "c:" and _number(f, row[2]) == start
@@ -164,6 +165,8 @@ def _run(f, start, end, count, objects):
         return 0
     for key, step in delta.items():
         f.goals[key] = f.goals.get(key, -1) + count*step
+    for key in stamped.union(delta):
+        f.tiles.pop(key, None)
     f.fired.extend(fired*count)
     f.state.counters.update({op: n*count for op, n in calls.items()})
     return count*(end-start+1)

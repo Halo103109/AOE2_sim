@@ -95,10 +95,12 @@ class Search:
             if self.mem.get("unchecked_point") and limits != (-1, -1):
                 # Direct searches often receive plain map coordinates through
                 # the unchecked setter. Do not guess when choosing a different
-                # scale would change the decision for this candidate.
+                # scale would change the decision for this candidate, unless
+                # this scan proved that the center is an ordinary map tile.
                 precise = (center[0] / 100, center[1] / 100)
                 if within(dist(u.pos, precise), limits) != accepts:
-                    f.approximate("point:unchecked-search-center")
+                    if not self.target_tile:
+                        f.approximate("point:unchecked-search-center")
                 else:
                     f.state.counters["point/equal-distance-filter"] += 1
             if not accepts:

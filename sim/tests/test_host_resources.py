@@ -8,6 +8,7 @@ from sim.match import Match, openings
 from sim.per import Seat
 from sim.per.host_controller import HostController
 from sim.per.host_probe import probe
+from sim.per.language import ScriptError
 from sim.tests.test_host_vm import script
 
 
@@ -163,31 +164,40 @@ class ResourceTests(TestCase):
 
     def test_both_coordinate_domains_are_consumed_in_their_native_units(self):
         # The unchecked setter can carry a regular position for resource
-        # search, or hundredths for object-data-to-precise.
-        w, ai, tc, worker = self.fixture("""
-            (defrule (true) =>
-              (up-full-reset-search)
-              (up-find-local c: villager c: 1)
-              (up-set-target-object 1 c: 0)
-              (up-get-point 12 61)
-              (up-set-precise-target-point 61)
-              (up-filter-status c: 3 c: 0)
-              (up-filter-distance c: -1 c: 3)
-              (up-find-resource c: gold c: 8)
-              (up-get-search-state 71)
-              (set-goal 61 1050) (set-goal 62 850)
-              (up-set-precise-target-point 61)
-              (up-get-object-data 80 74)
-              (set-goal 61 14) (set-goal 62 10)
-              (up-set-target-point 61)
-              (up-get-object-data 46 75))""")
-        ai.allow_approximate = True
-        w.resource("gold", (11.5, 8.5), 180)
-        w.step()
-        ai(w.observe(1))
-        self.assertEqual((ai.goals[73], ai.goals[74], ai.goals[75]), (1, 100, 19))
-        self.assertIn("point:unchecked-search-center", ai.state.approximations)
-        self.assertNotIn("unchecked_point", ai.state.memory)
+        # search, or hundredths for object-data-to-precise. A tile read in this
+        # scan is exact. The same numbers from the script still need the switch.
+        for source, known in (("(up-get-point 12 61)", True), ("(set-goal 61 10) (set-goal 62 7)", False)):
+            for loose in (False, True):
+                with self.subTest(source=source, loose=loose):
+                    w, ai, tc, worker = self.fixture(f"""
+                        (defrule (true) =>
+                          (up-full-reset-search)
+                          (up-find-local c: villager c: 1)
+                          (up-set-target-object 1 c: 0)
+                          {source}
+                          (up-set-precise-target-point 61)
+                          (up-filter-status c: 3 c: 0)
+                          (up-filter-distance c: -1 c: 3)
+                          (up-find-resource c: gold c: 8)
+                          (up-get-search-state 71)
+                          (set-goal 61 1050) (set-goal 62 850)
+                          (up-set-precise-target-point 61)
+                          (up-get-object-data 80 74)
+                          (set-goal 61 14) (set-goal 62 10)
+                          (up-set-target-point 61)
+                          (up-get-object-data 46 75))""")
+                    ai.allow_approximate = loose
+                    w.resource("gold", (11.5, 8.5), 180)
+                    w.step()
+                    if not known and not loose:
+                        with self.assertRaisesRegex(ScriptError, "point:unchecked-search-center"):
+                            ai(w.observe(1))
+                        continue
+                    ai(w.observe(1))
+                    self.assertEqual((ai.goals[73], ai.goals[74], ai.goals[75]), (1, 100, 19))
+                    self.assertEqual(ai.state.approximations,
+                                     set() if known else {"point:unchecked-search-center"})
+                    self.assertNotIn("unchecked_point", ai.state.memory)
 
     def test_default_action_farms_the_building_and_reports_its_worker(self):
         body = """
