@@ -70,7 +70,8 @@ def named_content(ai):
 
 def _inputs(match):
     """Objects that a snapshot refers to by name. They must match on both sides."""
-    result = {"idle": _hold, "rules": match._game._world.rules}
+    result = {"idle": _hold}
+    result.update(match._game._world.rules.snapshot_items())
     for seat in match._scripts:
         policy = match._policy(seat)
         result.update({f"{seat}/schedule": policy.schedule, **named_inputs(seat, policy.ai)})
