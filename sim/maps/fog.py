@@ -20,19 +20,25 @@ def empty(w):
     return grid
 
 
-def _observe(grid, actual, sources):
+def _observe(grid, actual, sources, *, current=False):
     # Scan only the rows under a sight circle. Slice tests run in C and skip
     # stationary units on most ticks, without iterating over the whole map.
     known = list(grid.explored)
+    visible = ["0"*grid.width]*grid.height if current else None
     changes = {}
     for px, py, r in sources:
         left, top = px-.5, py-.5
         for y in range(max(0, ceil(top-r)), min(grid.height, floor(top+r)+1)):
             half = sqrt(max(0., r*r-(top-y)**2))
             a, b = max(0, ceil(left-half)), min(grid.width, floor(left+half)+1)
+            if a < b and visible is not None:
+                visible[y] = visible[y][:a] + "1"*(b-a) + visible[y][b:]
             if a < b and "0" in known[y][a:b]:
                 known[y] = known[y][:a] + "1"*(b-a) + known[y][b:]
                 changes.setdefault(y, []).append((a, b))
+    if visible is not None:
+        # A scout can leave a known area without revealing any additional terrain.
+        grid.visible_rows = tuple(visible)
     if not changes:
         return False
     rows, heights = list(grid.rows), list(grid.heights)
@@ -63,7 +69,7 @@ def refresh(w, controllers):
         grid = terrain(policy)
         viewers = w.systems.vision(w, k) if w.systems else (k,)
         sources = (disk for owner in viewers for disk in groups[owner])
-        changed = _observe(grid, w.grid, sources)
+        changed = _observe(grid, w.grid, sources, current=hasattr(policy, "seat"))
         # Routes know only seen trees and remember them until a witnessed change.
         forest = w.routes[k].forest
         if forest != grid.forest:

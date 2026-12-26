@@ -28,6 +28,10 @@ class Points:
         self.has_center = tc is not None
         if tc is not None:
             self.mem["last_town_center"] = tile(tc.pos)
+        if hasattr(self.grid, "visible_rows"):
+            # Imported maps already sample tile centres every tick, including
+            # the movement between scans and the permitted shared vision.
+            return
         self.seen = self.mem.setdefault("seen", set())
         # Track observations at scan cadence, never use a hidden visibility bitmap.
         for c in self.view.visible:
@@ -41,6 +45,16 @@ class Points:
                 for j in range(max(0, floor(y-r)), min(self.extent[1], floor(y+r)+1)):
                     if (x-i)**2 + (y-j)**2 <= r*r:
                         self.seen.add((i, j))
+
+    def point_explored(self, pos):
+        if not hasattr(self.grid, "visible_rows"):
+            return 15 if self.scan.duc.sight(pos) else 128 if pos in self.seen else 0
+        if not self.grid.contains(pos):
+            return 0
+        x, y = tile(pos)
+        if self.grid.visible_rows[y][x] == "1":
+            return 15
+        return 128 if self.grid.explored[y][x] == "1" else 0
 
     def point(self, f, k):
         i = f.num(k)
@@ -136,6 +150,14 @@ class Points:
             return self.reflected(home)
         raise ScriptError(f"unimplemented position {option}")
 
+    def _public_routes(self):
+        if self.known_routes is None:
+            self.known_routes = KnownRoutes(self.view, self.catalog.rules, self.grid)
+            if getattr(self.grid, "explored", None):
+                # Fixed-map seats remember a tree until they witness its removal.
+                self.known_routes.grid.forest = self.grid.forest
+        return self.known_routes
+
     def path(self, f, point, option):
         obj = self.selected
         if not obj or not self.grid.contains(point):
@@ -147,9 +169,7 @@ class Points:
             medium = "water" if obj.kind == "fish" else "land"
         else:
             medium = self.bank.public_types[obj.kind].medium
-        if self.known_routes is None:
-            self.known_routes = KnownRoutes(self.view, self.catalog.rules, self.grid)
-        length = self.known_routes.distance(
+        length = self._public_routes().distance(
             obj.pos, point, medium, exact=bool(option), facing=self.seat.facing,
             indoors=bool(getattr(obj, "inside", 0) or obj.id > 0 and self.bank.public_types[obj.kind].footprint))
         return 65535 if length is None else rounded(length)
@@ -202,7 +222,7 @@ class Points:
             elif op.endswith("path-distance"):
                 v = self.path(f, pos, f.num(a[1]))
             elif op == "up-point-explored":
-                v = 15 if self.scan.duc.sight(pos) else 128 if pos in self.seen else 0
+                v = self.point_explored(pos)
             elif not self.grid.contains(pos):
                 v = -1
             elif op.endswith("elevation"):

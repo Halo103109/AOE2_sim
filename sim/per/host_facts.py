@@ -221,8 +221,12 @@ class Facts:
         if code == 21:
             return len(self.view.techs)
         if code == 22:
-            f.approximate("exploration:scan-time")
-            return len(self.seen)*100/(self.grid.width*self.grid.height)
+            if hasattr(self.grid, "visible_rows"):
+                count = sum(row.count("1") for row in self.grid.explored)
+            else:
+                f.approximate("exploration:scan-time")
+                count = len(self.seen)
+            return count*100/(self.grid.width*self.grid.height)
         if code in (37, 40):
             return self.fact_value(f, self.view.owner, 32 if code == 37 else 31, 0)
         if code == 48:

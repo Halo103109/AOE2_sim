@@ -1,5 +1,6 @@
 """A public-view approach phase for explicit distant construction requests."""
 from collections import Counter
+from copy import copy
 from math import ceil, dist, floor
 
 from .language import ScriptError
@@ -200,14 +201,18 @@ class Placement:
         self.approaches = set()
         self.held_cost = [0]*4
         pending = self.mem.get("approaches", {})
+        stamps = self.mem.pop("approach_serials", {})
         for uid, (name, site, goal, expires, escrow) in list(pending.items()):
             worker = self.own.get(uid)
             b = self.bank
             spec = b.types[name]
             del pending[uid]
             failure = None
+            owned = uid in stamps and self._site_command(uid) == stamps[uid]
             if worker is None or worker.inside or not worker.finished:
                 failure = "builder_unavailable"
+            elif uid in stamps and not owned:
+                failure = "builder_reassigned"
             elif worker.order.verb != "idle" and (worker.order.verb != "move" or worker.order.point != goal):
                 failure = "builder_reassigned"
             elif f.ms >= expires:
@@ -225,10 +230,27 @@ class Placement:
                 self.scheduled_cells.update(self.grid.footprint(site, spec.dimensions))
                 f.event("arrived-at-site", actor=self.handle(worker), item=name)
             elif worker.order.verb == "move":
-                self.hold_site(worker, spec, site, goal, expires, escrow)
+                if owned:
+                    grid = self._approach_grid()
+                    if not grid.allows(goal, b.types[worker.kind].medium):
+                        # A scout may have uncovered the destination since the order.
+                        # Keep the original deadline, escrow and exact building site.
+                        route = self._stage(grid, worker, spec, site)
+                        if route is None:
+                            failure = "approach_unreachable"
+                        else:
+                            goal, _ = route
+                            f.event("reroute-site", actor=self.handle(worker), item=name)
+                if not failure:
+                    self.hold_site(worker, spec, site, goal, expires, escrow)
             else:
                 failure = "approach_interrupted"
             if failure:
+                # A canceled reservation must not strand the builder on a dead move.
+                # An intervening order (even to the same point) belongs to its issuer.
+                if (owned and worker and not worker.inside and worker.finished
+                        and worker.order.verb == "move" and worker.order.point == goal):
+                    b.send(worker, "idle")
                 b.failures.append(("build", name, failure))
                 f.event("release-site", item=name, reason=failure)
         if not pending:
@@ -237,6 +259,11 @@ class Placement:
     def hold_site(self, worker, spec, site, goal, expires, escrow):
         b = self.bank
         b.send(worker, "move", point=goal)
+        if getattr(self.grid, "explored", None):
+            serial = self._site_command(worker.id)
+            if b.sent[worker.id] is not None:
+                serial = serial[0]+1, self.view.tick
+            self.mem.setdefault("approach_serials", {})[worker.id] = serial
         self.approaches.add(worker.id)
         self.mem.setdefault("approaches", {})[worker.id] = (spec.name, site, goal, expires, escrow)
         self.occupied.update(self.grid.footprint(site, spec.dimensions))
@@ -245,33 +272,56 @@ class Placement:
         b.pay(spec)
         self.held_cost = [v+c for v, c in zip(self.held_cost, spec.cost)]
 
+    def _site_command(self, uid):
+        return next(((count, tick) for actor, count, tick in self.view.commands if actor == uid), (0, 0))
+
+    def _approach_grid(self):
+        if not getattr(self.grid, "explored", None):
+            return self.bank.gov.grid
+        # Use the same remembered blockers as PER path queries. Temporary
+        # reservations must not leak into later queries or reveal the referee.
+        routes = self._public_routes()
+        grid = copy(routes.grid)
+        grid.walkable = routes.gates  # a previous query may have opened its own endpoints
+        grid.solid = grid.solid | self.bank.gov.grid.solid
+        return grid
+
+    def _stage(self, grid, worker, spec, site):
+        unit = self.bank.types[worker.kind]
+        cells = frozenset(grid.footprint(site, spec.dimensions))
+        near = grid.around(site, unit.sight, unit.medium, cells, self.seat.facing)
+        for goal in sorted(near, key=lambda p: dist(worker.pos, p))[:8]:
+            path = grid.route(worker.pos, goal, unit.medium, 0, self.seat.facing)
+            if path:
+                return goal, path
+        return None
+
     def approach_site(self, f, spec, point, escrow, *, check=False):
-        b, grid = self.bank, self.bank.gov.grid
+        b = self.bank
         site = self.buildable_tile(spec, point)
         if site is None or spec.medium != "land":
             return None
-        cells = frozenset(grid.footprint(site, spec.dimensions))
         workers = [u for u in b.workers if u.id not in b.sent and not u.inside and u.finished
                    and u.order.verb in ("idle", "gather", "guard")
                    and dist(u.pos, site) > b.types[u.kind].sight]
+        if not workers:
+            return None
+        grid = self._approach_grid()
         for u in sorted(workers, key=lambda u: (bool(u.cargo), dist(u.pos, site), u.id)):
             unit = b.types[u.kind]
             if unit.speed <= 0 or unit.medium != "land":
                 continue
-            # Approach the near edge of the site on public terrain. Never
-            # stand on the footprint or consult an unseen enemy obstruction.
-            near = grid.around(site, unit.sight, unit.medium, cells, self.seat.facing)
-            for goal in sorted(near, key=lambda p: dist(u.pos, p))[:8]:
-                path = grid.route(u.pos, goal, unit.medium, 0, self.seat.facing)
-                if not path:
-                    continue
-                if check:
-                    return u
-                length = sum(map(dist, [u.pos, *path[:-1]], path))
-                expires = f.ms + ceil(1000*(10 + 2*length/unit.speed))
-                f.approximate("manager:approach-building")
-                self.hold_site(u, spec, site, goal, expires, escrow)
-                f.event("approach-site", actor=self.handle(u), item=spec.name,
-                        x=floor(site[0]), y=floor(site[1]))
+            route = self._stage(grid, u, spec, site)
+            if route is None:
+                continue
+            if check:
                 return u
+            goal, path = route
+            length = sum(map(dist, [u.pos, *path[:-1]], path))
+            expires = f.ms + ceil(1000*(10 + 2*length/unit.speed))
+            f.approximate("manager:approach-building")
+            self.hold_site(u, spec, site, goal, expires, escrow)
+            f.event("approach-site", actor=self.handle(u), item=spec.name,
+                    x=floor(site[0]), y=floor(site[1]))
+            return u
         return None
