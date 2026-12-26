@@ -254,6 +254,10 @@ class Orders:
         if action in (0, 1, 2, 3, 4, 7, 19):
             if not self.grid.contains(point) or not spec.speed:
                 return False
+            if (self.script_water_move and action == 1 and f.op == "up-target-point"
+                    and target is None and u.kind == "villager" and spec.medium == "land"
+                    and u.finished and not u.inside and u.id not in b.sent and self._water_goal(point)):
+                return self._worker_water_move(f, u, point)
             if action == 2:
                 if self.posture:
                     if not eligible(spec):

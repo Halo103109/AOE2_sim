@@ -50,6 +50,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         # Books with gather_access, and auto_gather="shares" on any book, direct workers by receipts.
         # Legacy books with auto_gather=True/False keep their old bookkeeping.
         self.receipts = controller.labor_receipts
+        self.script_water_move = controller.support.book.get("script_water_move", False)
         systems = controller.support.book.get("systems")
         self.arrival = (Arrival({} if systems["arrival"] is None else systems["arrival"])
                         if isinstance(systems, dict) and "arrival" in systems else None)
@@ -221,6 +222,34 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                 wide = no_trees
             self._arrival_grids_cache = (wide, no_trees, narrow)
         return self._arrival_grids_cache
+
+    def _water_goal(self, point):
+        # An integer x edge belongs to the same local cell as in combat.travel.
+        x, y = self._canonical_dest(point)
+        return self.grid.rows[floor(y)][floor(x)] == "~"
+
+    def _worker_water_move(self, f, u, point):
+        """Project only a scripted land worker's explicit water move onto a known route."""
+        f.approximate("order:worker-water-move")
+        routes = self._arrival_grids()[2]  # includes known trees, buildings and closed gates
+        goal, facing = self._canonical_dest(point), self.seat.facing
+        cells = routes.around(goal, 5, "land", facing=facing)
+        cells.sort(key=lambda p: (dist(p, goal), dist(p, u.pos), p[0] * facing, p[1]))
+        # Bound the number of route probes even for completely disconnected islands.
+        for dest in cells[:8]:
+            if dist(u.pos, dest) <= 1e-8:
+                break  # already at the best point, don't oscillate with the next cell
+            if routes.straight(u.pos, dest, "land") or routes.route(u.pos, dest, "land", 0, facing):
+                return self.bank.send(u, "move", point=dest)
+
+        # A failed request must not reserve the worker or cancel somebody else's task.
+        # begin() checked the last accepted serial and movement for each watched order.
+        watch = self.mem.get("move_watch", {}).get(u.id) if self.auto_gather else None
+        if (watch and u.order.verb == "move" and u.pos == watch[0]
+                and u.order.point == watch[1] and self.view.tick > watch[2][1]
+                and self._water_goal(u.order.point)):
+            return self.bank.send(u, "idle")
+        return False
 
     def _edge_candidates(self, routes, building, u_pos, dest, medium, facing):
         width, height = self.bank.types[building.kind].dimensions

@@ -71,6 +71,8 @@ class HostController:
             raise ValueError("expected boolean script_groups")
         if self.script_groups:
             self.constants = GROUP_CONSTANTS | self.constants
+        if type(config.get("script_water_move", False)) is not bool:
+            raise ValueError("expected boolean script_water_move")
         construction = (config.get("systems") or {}).get("construction") or {}
         self.independent_rally = construction.get("independent_rally") is True
         config.setdefault("economy", {})["siege_reserve"] = False
