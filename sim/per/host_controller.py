@@ -73,6 +73,11 @@ class HostController:
             self.constants = GROUP_CONSTANTS | self.constants
         if type(config.get("script_water_move", False)) is not bool:
             raise ValueError("expected boolean script_water_move")
+        # A world-level fallback could silently move a worker even when a
+        # script never opted into approximate orders. Keep these runs separate.
+        arrival = (config.get("systems") or {}).get("arrival") or {}
+        if isinstance(arrival, dict) and arrival.get("worker_shore", False) is not False:
+            raise ValueError("worker_shore is for direct scenarios only, use script_water_move")
         construction = (config.get("systems") or {}).get("construction") or {}
         self.independent_rally = construction.get("independent_rally") is True
         config.setdefault("economy", {})["siege_reserve"] = False

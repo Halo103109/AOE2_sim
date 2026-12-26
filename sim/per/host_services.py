@@ -5,6 +5,7 @@ from math import dist, floor, hypot, isclose
 
 from ..arrival import Arrival
 from ..map import Grid
+from ..shore import bank_point, water_target
 from .host_catalog import LABOR
 from .host_path import KnownRoutes
 from .host_scenario import civ_name
@@ -223,31 +224,24 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
             self._arrival_grids_cache = (wide, no_trees, narrow)
         return self._arrival_grids_cache
 
-    def _water_goal(self, point):
-        # An integer x edge belongs to the same local cell as in combat.travel.
-        x, y = self._canonical_dest(point)
-        return self.grid.rows[floor(y)][floor(x)] == "~"
+    def _water_goal(self, u, point):
+        return water_target(self.grid, u.pos, self._canonical_dest(point))
 
-    def _worker_water_move(self, f, u, point):
+    def _worker_water_move(self, f, u, point, reason):
         """Project only a scripted land worker's explicit water move onto a known route."""
-        f.approximate("order:worker-water-move")
+        f.approximate("order:worker-" + reason + "-move")
         routes = self._arrival_grids()[2]  # includes known trees, buildings and closed gates
         goal, facing = self._canonical_dest(point), self.seat.facing
-        cells = routes.around(goal, 5, "land", facing=facing)
-        cells.sort(key=lambda p: (dist(p, goal), dist(p, u.pos), p[0] * facing, p[1]))
-        # Bound the number of route probes even for completely disconnected islands.
-        for dest in cells[:8]:
-            if dist(u.pos, dest) <= 1e-8:
-                break  # already at the best point, don't oscillate with the next cell
-            if routes.straight(u.pos, dest, "land") or routes.route(u.pos, dest, "land", 0, facing):
-                return self.bank.send(u, "move", point=dest)
+        dest = bank_point(routes, u.pos, goal, facing)
+        if dest is not None and dist(u.pos, dest) > 1e-8:
+            return self.bank.send(u, "move", point=dest)
 
         # A failed request must not reserve the worker or cancel somebody else's task.
         # begin() checked the last accepted serial and movement for each watched order.
         watch = self.mem.get("move_watch", {}).get(u.id) if self.auto_gather else None
         if (watch and u.order.verb == "move" and u.pos == watch[0]
                 and u.order.point == watch[1] and self.view.tick > watch[2][1]
-                and self._water_goal(u.order.point)):
+                and self._water_goal(u, u.order.point)):
             return self.bank.send(u, "idle")
         return False
 

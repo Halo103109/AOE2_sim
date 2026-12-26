@@ -147,6 +147,8 @@ def _restore(template, envelope, expected):
             setattr(game, field, state[name])
         _budget(game, live._limits)
         where = "result"
+        require(arrival.shore_binding(game._world) == arrival.shore_binding(template._game._world),
+                "snapshot worker_shore differs from template")
         # Recompute digests from the rebuilt objects. The recorded log is not executed.
         world = game._world
         fresh_w = template._game._world.systems.wildlife if template._game._world.systems is not None else None
