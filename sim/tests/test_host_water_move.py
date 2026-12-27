@@ -1,4 +1,5 @@
 """View-only compatibility for explicit, scripted land-worker moves to water."""
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -11,6 +12,8 @@ from sim.per.host_match import Package, Schedule, ScriptMatch
 from sim.per.language import ScriptError
 from sim.per.sources import MappingSource
 from sim.session import ReplayError
+from sim.studio import branch
+from sim.studio.battle import Battle
 from sim.tests.test_host_vm import script
 
 
@@ -214,3 +217,20 @@ class WaterMoveTests(TestCase):
         game.run(12)
         restored.run(12)
         self.assertEqual(game.report(), restored.report())
+
+    def test_memory_point_binds_script_water_move_before_install(self):
+        def session(enabled):
+            world, ai, _ = self.scene(enabled=enabled)
+            return Battle(SimpleNamespace(world=world, controllers={1: ai}, periods={1: 2}))
+
+        self.assertEqual(branch.bindings(session(False)), branch.bindings(session(None)))
+        for enabled, other in ((True, False), (False, True)):
+            source = session(enabled)
+            point = branch.freeze(source)
+            wrong = session(other)
+            before = branch.freeze(wrong).state
+            with self.assertRaisesRegex(ReplayError, "PER"):
+                branch.restore(point, wrong)
+            self.assertEqual(before, branch.freeze(wrong).state)
+            fresh = branch.restore(point, session(enabled))
+            self.assertEqual(fresh.s.controllers[1].support.book["script_water_move"], enabled)

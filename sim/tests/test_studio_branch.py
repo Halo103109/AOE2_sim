@@ -86,6 +86,24 @@ class Case(unittest.TestCase):
 
 
 class State(Case):
+    def test_script_board_policy_is_per_seat_and_bound_before_installing_a_point(self):
+        original = self.fresh(SCRIPTED)
+        self.assertNotIn("script_board_after_arrival", self.profiles["match"].options)
+        for seat in (1, 2):
+            self.assertIs(original.s.controllers[seat].support.book["script_board_after_arrival"], True)
+        for old in (False, True):
+            with self.subTest(legacy=old):
+                saved, fresh = self.fresh(SCRIPTED), self.fresh(SCRIPTED)
+                (saved if old else fresh).s.controllers[2].support.book["script_board_after_arrival"] = False
+                self.assertEqual(bindings(saved)["scripts"]["1"], bindings(fresh)["scripts"]["1"])
+                self.assertNotEqual(bindings(saved)["scripts"]["2"], bindings(fresh)["scripts"]["2"])
+                saved.advance(2)
+                self.assertFalse(saved.error)
+                before = freeze(fresh)
+                with self.assertRaisesRegex(ReplayError, "PER"):
+                    restore(freeze(saved), fresh)
+                self.assertEqual(freeze(fresh), before)
+
     def test_restored_battle_equals_the_original_now_and_after_every_later_tick(self):
         for name, config, ticks, more in (("arena", ARENA, 34, 40), ("match", MATCH, 61, 24),
                                           ("islands", ISLANDS, 61, 24), ("scripts", SCRIPTED, 61, 24)):

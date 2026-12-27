@@ -165,6 +165,30 @@ class Orders:
             return False
         return b.send(u, "gather", rid)
 
+    def _board_after_arrival(self, f, u, target):
+        """An explicit garrison can precede helper work after a spent point move."""
+        prior = self.bank.sent.get(u.id)
+        if (self._point_moves is None or prior is None or self._point_moves.get(u.id) is not prior
+                or u.order.verb != "idle" or u.inside or not u.finished
+                or u.id in self.approaches or u.id in self.scout_orders
+                or u.id in self.retreat_orders
+                or target.id not in self.own or target.kind != "town_center"
+                or not target.finished or target.inside):
+            return False
+        worker, host = self.bank.types[u.kind], self.bank.types[target.kind]
+        if (not worker.gathers or worker.footprint or worker.medium != "land"
+                or host.medium != worker.medium or not host.footprint or host.transport
+                or host.garrison <= target.capacity_used
+                or not self._zero_progress_move(u, prior.point, self.mem.get("stalled_moves", {}))):
+            return False
+        # Preserve this actor's position in the batch. No extra command, path,
+        # admission or credit here. World still validates and executes boarding.
+        f.approximate("order:board-after-arrival")
+        self.bank.sent[u.id] = Order(u.id, "board", target.id)
+        f.event("duc-replace", actor=self.handle(u), previous=1, command=7,
+                target=self.handle(target))
+        return True
+
     def target(self, f, u, target, point, action):
         b = self.bank
         if isinstance(u, Node):
@@ -247,7 +271,11 @@ class Orders:
                 if isinstance(target, Node) or not own or u.id == target.id:
                     return False
                 room = b.types[target.kind].garrison or b.types[target.kind].transport
-                return bool(room > target.capacity_used and b.send(u, "board", target.id))
+                if room <= target.capacity_used:
+                    return False
+                if u.id in b.sent and self._board_after_arrival(f, u, target):
+                    return True
+                return b.send(u, "board", target.id)
             if action in (3, 4):
                 f.approximate("order:follow-last-visible-position")
             point = target.pos
@@ -355,7 +383,13 @@ class Orders:
                     f.approximate("order:multiple-targets")
                 target = (min(remotes, key=lambda t: dist(u.pos, t.pos))
                           if f.num(a[0]) else remotes[i % len(remotes)])
+            track = (self._point_moves is not None and action == 1 and not by_object
+                     and u.id in self.own and u.id not in self.bank.sent)
             ok = self.target(f, u, target, point, action)
+            if track and ok:
+                move = self.bank.sent.get(u.id)
+                if move is not None and move.verb == "move" and move.point is not None:
+                    self._point_moves[u.id] = move
             if not ok:
                 self.bank.failures.append((op, str(action), "no_eligible_direct_order"))
             f.event("duc", actor=h, command=action, reserved=ok,

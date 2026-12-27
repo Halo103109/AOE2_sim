@@ -2,22 +2,28 @@
 from __future__ import annotations
 
 from collections import Counter
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from random import Random
 import re
+from types import MappingProxyType
 
 from ..settlement import current_ai
 from .host_loader import Script
 from .host_trace import Trace
-from .host_loops import advance
+from .host_loops import advance, probe_loops, run_probes
 from .host_predicates import decode, matches, next_match, tables
 from .language import ScriptError, public_operation
-from .register_ops import compare, flag32, flag_test, math32, signed
+from .register_ops import _MATH, compare, flag32, flag_test, math32, signed
 from .xs_host import XS
 from .xs_syntax import compile_xs
 
 _LITERAL = re.compile(r"[+-]?\d{1,11}")
+# Only operations without diagnostic cases. Division, annotations, bindings
+# and invalid addresses still run through the ordinary interpreter.
+_UPDATES = {mode + ":" + op: (mode == "g", fn)
+            for mode in ("c", "g") for op, fn in _MATH.items()}
+
 _CORE = {"yes": 1, "no": 0, "true": 1, "false": 0, "timer-disabled": 0,
          "timer-triggered": 1, "timer-running": 2, "dark-age": 0, "feudal-age": 1,
          "castle-age": 2, "imperial-age": 3, "post-imperial-age": 4,
@@ -127,6 +133,8 @@ class Machine:
         fast = bool(until is None and not detail and getattr(service, "batch_misses", False))
         plans = None
         indexed = {}
+        probes = {}
+        literals = {}
         if fast and getattr(service, "static_constants", False):
             # The seat and the optional binding table are part of decoding.
             # A changed binding must never reuse a previous scan's operands.
@@ -134,8 +142,13 @@ class Machine:
             if self._predicates is None or self._predicates[0] != identity:
                 decoded = tuple(decode(frame, r, _CORE) for r in rules)
                 self._predicates = ((frame.seat, dict(service.constants)), decoded,
-                                    tables(rules, decoded))
-            _, plans, indexed = self._predicates
+                                    tables(rules, decoded), probe_loops(frame, decoded),
+                                    MappingProxyType({}))
+            _, plans, indexed, candidates, literals = self._predicates
+            if frame._standard:
+                probes = candidates
+                frame._fast = True
+                frame._literals = literals.copy()
             disabled = {indexed[p][0] for p in frame.state.disabled if p in indexed}
         loops = Counter()
         native = current_ai()
@@ -190,9 +203,17 @@ class Machine:
             if fast and frame.next < pc:
                 loops[pc] += 1
                 if loops[pc] % 4 == 0:
-                    skipped = advance(frame, frame.next, pc, left, service.objects)
-                    left -= skipped
-                    frame.batched += skipped
+                    plan = probes.get(pc)
+                    if plan and frame.next == plan[0]:
+                        # These laps still evaluate every guard and ID. They
+                        # consume budget but are not affine batches.
+                        laps, steps = run_probes(frame, plan, pc, left, service.objects)
+                        loops[pc] += laps
+                        left -= steps
+                    else:
+                        skipped = advance(frame, frame.next, pc, left, service.objects)
+                        left -= skipped
+                        frame.batched += skipped
             pc = frame.next
         if native is not None:
             native.close()
@@ -203,16 +224,38 @@ class Machine:
             service.finish(frame)
         frame.state.passes += 1
         frame.steps = self.budget - left
+        if frame._fast and len(frame._literals) > len(literals):
+            # Publish only after a successful scan. Forks can share this
+            # read-only seed. No frame retains a writable reference to it.
+            seed = MappingProxyType(frame._literals.copy())
+            self._predicates = (*self._predicates[:4], seed)
         self.state = frame.state
         return frame
 
 
 class Frame:
     def __init__(self, machine, ms, service):
+        from .host_services import Services
+
         self.script = machine.script
         self.symbols = machine.resolved
         self._literals = {}
-        self.state = deepcopy(machine.state)
+        self._standard = type(service) is Services and "invoke" not in vars(service)
+        self._fast = False
+        state = machine.state
+        memo = {}
+        if self._standard:
+            # Scalar register maps, observed integer tiles and handle IDs
+            # need private containers, not a recursive copy of each integer.
+            # Preserve any references to them elsewhere in the state graph.
+            for table in (state.goals, state.strategic, state.timers, state.counters,
+                          state.memory.get("seen"), state.memory.get("handles")):
+                if table is not None:
+                    memo[id(table)] = table.copy()
+            for rng in (state.random, state.xs.random):
+                if type(rng) is Random:
+                    memo[id(rng)] = copy(rng)
+        self.state = deepcopy(state, memo)
         self.state.ms = ms
         self.seat = self.state.seat
         self.goals = self.state.goals
@@ -268,7 +311,7 @@ class Frame:
             self.approximate("number:numeric-prefix")
             return integer(token.split("-", 1)[0])
         value = integer(token)
-        # Cache only plain literals during this scan. Player tokens, dynamic
+        # Cache only plain literals. Player tokens, dynamic
         # constants and diagnostic coercions still take their original path.
         self._literals[raw] = value
         return value
@@ -329,13 +372,26 @@ class Frame:
         return bool(self.dispatch(row, True))
 
     def dispatch(self, row, fact):
-        op, *a = row
+        op = row[0]
         self.op = op
         self.state.counters[op] += 1
+        if op == "up-modify-goal" and self._fast and len(row) == 4:
+            update = _UPDATES.get(row[2])
+            if update is not None:
+                indirect, fn = update
+                dst = self._literals.get(row[1])
+                rhs = self._literals.get(row[3])
+                if (dst is not None and 1 <= dst <= 16000 and rhs is not None
+                        and (not indirect or 1 <= rhs <= 16000)):
+                    if indirect:
+                        rhs = self.goals.get(rhs, -1)
+                    self.put(dst, fn(self.goals.get(dst, -1), rhs))
+                    return True
         if op not in (FACTS if fact else ACTIONS):
             if self.service is None:
                 raise ScriptError("unknown operation or unsupported position", kind="missing-handler")
             return self.service.invoke(self, row, fact)
+        a = row[1:]
         if len(a) != WIDTH[op]:
             raise ScriptError(f"expected {WIDTH[op]} operands, received {len(a)}")
         if op in ("true", "false", "disable-self", "do-nothing"):
