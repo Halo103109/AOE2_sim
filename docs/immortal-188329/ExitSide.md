@@ -2,7 +2,7 @@
 
 2026-12-27 · 外部 Immortal v0.10f · live-v1 DAT 188329 · 仅供诊断
 
-[总报告](README.md) · [追击与出驻](Pursuit.md) · [分组数据](Later.csv)
+[总报告](README.md) · [追击与出驻](Pursuit.md) · [第二头十箭全失与逐轮核对](Flight.md) · [分组数据](Later.csv)
 
 本地 `codex/immortal-hunt-side-188329`（`6dfd574`），父版本 `4fc75a9`。T 为当前可见猎物追击目标，F 为玩家循环的中立焦点，M 为冲车形态的本地搜索，Z 为同批出驻选址。
 
