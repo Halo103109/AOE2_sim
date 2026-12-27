@@ -25,7 +25,7 @@ def border_penalty(x, y, bounds, n):
     return excess+max(0, top+trim-y, y-bottom+trim)
 
 
-def _diagonal(nw, north, ne, east, se, south, sw, west):
+def _diagonal(nw, north, ne, east, se, south, sw, west, *, shoreline=False):
     """Close separated runs around a corner on generated grids.
 
     The sweeps expose earlier changes immediately. Preserve a straight
@@ -36,12 +36,38 @@ def _diagonal(nw, north, ne, east, se, south, sw, west):
     if not (nw or ne or se or sw):
         return False
     ring = (nw, north, ne, east, se, south, sw, west)
+    # The north row updates before this coast cell. Defer an isolated
+    # north contact beside an east-facing bank. The next pass can connect
+    # the bank through the north-east corner without flooding the centre.
+    if shoreline and north and east and se and sum(ring) == 3:
+        return False
     if not (north and south or west and east):
         if nw and se and (ne and east or sw and (south or west)):
             return False
         if nw and (ne and east or sw and (south or north)) and sum(ring) == 3:
             return False
     return sum(p and not ring[i-1] for i, p in enumerate(ring)) > 1
+
+
+def _base_corner(tiles, ground, filled, x, y, ring):
+    """Prefer the next axial bridge to filling a second cell beside it.
+
+    The scan moves east, then south. The north-east gap may only have
+    become pinched after its row was visited. A lower bank formed by a
+    previous fill may likewise leave a one-cell gap immediately east.
+    Only defer if that bridge would make the corner unnecessary. This
+    estimate applies to the unoccupied base layer, never to hills or fords.
+    """
+    nw, north, ne, east, se, south, sw, west = ring
+    if not _diagonal(*ring):
+        return False
+    if (north and south) or (west and east):
+        return True
+    if north and east and not ne and y >= 2 and tiles[y-2][x+1] == ground:
+        return _diagonal(nw, north, True, east, se, south, sw, west)
+    if ne and se and not east and south and (x, y+1) in filled:
+        return _diagonal(nw, north, ne, True, se, south, sw, west)
+    return True
 
 
 def fill_gaps(tiles, occupied, ground, charge, *, shoreline=False, natural=False):
@@ -60,18 +86,25 @@ def fill_gaps(tiles, occupied, ground, charge, *, shoreline=False, natural=False
                 above = tiles[y-1] if y else None
                 below = tiles[y+1] if y+1 < n else None
                 for x, tile in enumerate(row):
-                    if (tile == ground or (x, y) in occupied
-                            or shoreline and terrain_symbol(tile) != "." and not (natural and tile == 4)):
+                    if tile == ground or (x, y) in occupied:
+                        continue
+                    # A natural beach or shallows can be enclosed by water.
+                    # A bridge/ford placed later by a connection stays intact.
+                    if shoreline and terrain_symbol(tile) != "." and not (natural and tile in (2, 4)):
                         continue
                     left, right = x > 0, x+1 < n
                     west, east = left and row[x-1] == ground, right and row[x+1] == ground
                     north = above is not None and above[x] == ground
                     south = below is not None and below[x] == ground
                     if diagonal:
-                        close = _diagonal(above is not None and left and above[x-1] == ground, north,
-                                          above is not None and right and above[x+1] == ground, east,
-                                          below is not None and right and below[x+1] == ground, south,
-                                          below is not None and left and below[x-1] == ground, west)
+                        ring = (above is not None and left and above[x-1] == ground, north,
+                                above is not None and right and above[x+1] == ground, east,
+                                below is not None and right and below[x+1] == ground, south,
+                                below is not None and left and below[x-1] == ground, west)
+                        if shoreline or occupied:
+                            close = _diagonal(*ring, shoreline=shoreline)
+                        else:
+                            close = _base_corner(tiles, ground, filled, x, y, ring)
                     else:
                         close = west and east or north and south
                     if close:

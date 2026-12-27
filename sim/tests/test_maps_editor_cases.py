@@ -935,10 +935,7 @@ class EditorExports(unittest.TestCase):
                 layout = got["scenario"]["map"]
                 original = ref["scenario"]["map"]
                 self.assertEqual(layout["heights"], original["heights"])
-                coast = {"wc1-water_1000_n2": 2, "wc1-water_1001_n2": 6}
-                changed = sum(a != b for gr, rr in zip(got["terrainIds"], ref["terrainIds"], strict=True)
-                              for a, b in zip(gr, rr, strict=True))
-                self.assertEqual(changed, coast.get(name, 0))
+                self.assertEqual(got["terrainIds"], ref["terrainIds"])
                 if name.startswith("el5-"):
                     continue
                 # Independently verify every 3x3 centre and the complete set
@@ -982,7 +979,7 @@ class EditorExports(unittest.TestCase):
                 if name.startswith(("e4-", "lh1-", "gt", "t7-")):
                     delta = sum(a != b for gr, rr in zip(actual, expected, strict=True)
                                 for a, b in zip(gr, rr, strict=True))
-                    self.assertEqual(delta, 2 if name == "gt5-beachmark_1000_n2" else 0)
+                    self.assertEqual(delta, 0)
                 if name.startswith("c3-"):
                     self.assertEqual(actual, expected)
                     self.assertEqual(Counter(t for row in actual for t in row),
@@ -1015,6 +1012,15 @@ class EditorExports(unittest.TestCase):
                     self.assertEqual(sum(i != j for a, b in zip(actual, expected, strict=True)
                                          for i, j in zip(a, b, strict=True)), 0)
                     self.assertEqual(got["scenario"]["map"]["heights"], ref["scenario"]["map"]["heights"])
+                if name.startswith("cn2-"):
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(stats["routed"], 3)
+                    trace = source["landscape"]
+                    self.assertEqual(trace["connectionDraws"]-trace["terrainDraws"], 1+4*(48+48+96))
+                if name.startswith("cn7e-"):
+                    self.assertEqual(actual, expected)
+                    self.assertIn("rms_connection_conflict", self.blocked(got))
+                    self.assertEqual(stats["routed"], 5)
                 if name.startswith("cn5a-"):
                     self.assertEqual(stats, dict(groups=1, routed=3, failed=0))
                 if name.startswith("cn5b-"):
@@ -1041,11 +1047,13 @@ class EditorExports(unittest.TestCase):
                     pairs = Counter((i, j) for a, b in zip(actual, expected, strict=True)
                                     for i, j in zip(a, b, strict=True))
                     self.assertEqual(pairs[4, 4], 115)
-                    self.assertEqual(sum(n for (i, j), n in pairs.items() if i != j), 2)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(got["scenario"]["map"]["rows"], ref["scenario"]["map"]["rows"])
                 if name.startswith("cn8c-"):
                     self.assertEqual(sum(row.count(51) for row in expected), 557)
                     self.assertEqual(actual, expected)
                 if name.startswith("k3-"):
+                    self.assertEqual(actual, expected)
                     self.assertGreater(sum(row.count(2) for row in actual), 0)
                     self.assertNotIn("connections", source)
 
@@ -1054,7 +1062,7 @@ class EditorExports(unittest.TestCase):
             ref, got = self.pair(f"cn1-path_{seed}_n2")
             roads = [sum(row.count(24) for row in d["terrainIds"]) for d in (ref, got)]
             self.assertEqual(roads, [291, 291])
-            self.assertEqual(got["source"]["connectionVersion"], 2)
+            self.assertEqual(got["source"]["connectionVersion"], 3)
             self.assertFalse(got["source"]["accumulateConnections"])
             self.assertIn("geometry_only", self.blocked(got))
             # Exact terrain on a no-player probe cannot establish general seed parity.

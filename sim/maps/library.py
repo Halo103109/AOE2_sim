@@ -89,9 +89,13 @@ def preview(doc):
                 spawns=list(doc["starts"].items()), civs=[row["civ"] for row in cfg["slots"]])
 
 
-def summary(doc, identity, name):
+def summary(doc, identity, name, *, worker=None):
     cfg, marks = doc["scenario"], doc["markers"]
     rows, heights = cfg["map"]["rows"], cfg["map"]["heights"]
+    # This is an inspection result. Never add villagers to the map document
+    # or give these pre-game counts to the controller.
+    villagers = Counter(u["owner"] for u in cfg["units"] if u["kind"] == worker)
+    by_seat = {str(s["id"]): villagers[s["id"]] for s in cfg["slots"]} if worker else None
     supply = Counter()
     for node in cfg["nodes"]:
         supply[node["kind"]] += node["amount"]
@@ -102,7 +106,7 @@ def summary(doc, identity, name):
     return dict(id=identity, name=name, width=len(rows[0]), height=len(rows), source=doc["source"],
                 levels=[min(map(min, heights)), max(map(max, heights))],
                 players=doc["source"].get("players", len(cfg["slots"])), slots=cfg["slots"],
-                counts=counts, supply=dict(supply), **offshore_stock(doc),
+                counts=counts, workersBySeat=by_seat, supply=dict(supply), **offshore_stock(doc),
                 blocked=any(i["level"] == "block" for i in doc["issues"]), issues=doc["issues"],
                 tags=tag_map(doc), trainingEligible=False, rules=doc["rules"],
                 **({"effectiveRules": doc["effectiveRules"]} if "effectiveRules" in doc else {}))
@@ -168,7 +172,7 @@ class Library:
         if known:
             return deepcopy(known[1])
         doc, name = self._decode(identity, data)
-        card = summary(doc, identity, name)
+        card = summary(doc, identity, name, worker=self.profile.options.get("worker"))
         if len(canonical(card)) <= MAX_CARD:
             with self._lock:
                 self._cards[identity] = (revision, deepcopy(card))
@@ -194,7 +198,7 @@ class Library:
 
     def describe(self, identity, *, detail=False):
         doc, name = self._read(identity)
-        result = summary(doc, identity, name)
+        result = summary(doc, identity, name, worker=self.profile.options.get("worker"))
         if detail:
             result["preview"] = preview(doc)
         return result
@@ -258,4 +262,4 @@ class Library:
                     os.replace(temp.name, path)
                 finally:
                     Path(temp.name).unlink(missing_ok=True)
-        return summary(doc, identity, name)
+        return summary(doc, identity, name, worker=self.profile.options.get("worker"))

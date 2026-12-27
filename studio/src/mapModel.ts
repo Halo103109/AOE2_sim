@@ -49,6 +49,7 @@ type Issue = {level:'info'|'review'|'block';code:string;message:string;count:num
 export type MapCard = {
   id:string;name:string;players:number;slots:Slot[];width:number;height:number;levels:[number,number]
   issues:Issue[];blocked:boolean;tags:[string,string|null];rules:string
+  workersBySeat?:Record<string,number>|null
   counts:Record<string,number>;supply:Record<string,number>;trainingEligible:false;offshoreGold?:OffshoreGold
   source:{format:string;version:string;teamPositions?:boolean;build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
     resourceRecord?:{mapKey:string;sha256:string;version:string;build:number;matched:number;different:number
@@ -58,6 +59,25 @@ export type MapCard = {
 }
 export type MapDetail = MapCard & {preview:Terrain|null}
 export type MapList = {maps:MapCard[];errors:{id:string;message:string}[]}
+
+// Compare the literal opening counts. A positive stock alone says nothing
+// about what a particular civilization can afford or what its AI will do.
+export function openingWarnings(card:MapCard){
+  if(card.blocked)return []
+  const workers=card.workersBySeat
+  if(!workers)return card.issues.some(i=>i.code==='no_workers')?['脚本未放置开局村民，部分 AI 可能无法启动经济。']:[]
+  const empty:string[]=[],other:string[]=[]
+  for(const slot of card.slots){
+    if(workers[slot.id]!==0)continue
+    const zero=slot.stock.length===4&&slot.stock.every(n=>n===0)
+    const group=zero?empty:other
+    group.push('P'+slot.id)
+  }
+  const lines:string[]=[]
+  if(empty.length)lines.push(empty.join('、')+' 没有开局村民，食物、木材、黄金和石料库存均为 0。按原图开局，经济可能无法启动。')
+  if(other.length)lines.push(other.join('、')+' 没有开局村民。请检查城镇中心是否能训练村民，以及 AI 是否下达生产命令。')
+  return lines
+}
 
 // Metadata only. Never read the contents of directory candidates until the
 // user selects them. Names are relative to the RMS, not to the drive or scan.

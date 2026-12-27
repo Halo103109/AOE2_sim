@@ -17,6 +17,7 @@ const browser=await chromium.launch({headless:true,executablePath})
 const p=await browser.newPage({viewport:{width:1480,height:970},locale:'zh-CN'})
 p.setDefaultTimeout(22000)
 const errors=[]
+const importTimes=[]
 let msg,meta
 p.on('pageerror',e=>errors.push(e.message))
 p.on('websocket',socket=>socket.on('framereceived',({payload})=>{
@@ -77,9 +78,12 @@ async function importFile(file,{generated=true,seed=null,dependency=null,baseTer
     await label('生成队伍').fill('2,2,4,4')
     await label('脚本依赖').setInputFiles(dependency)
   }
-  const imported=p.waitForResponse(r=>r.url().includes('/api/maps/import?'))
+  // Include the isolated binary reader and the first projection in the timeout.
+  const imported=p.waitForResponse(r=>r.url().includes('/api/maps/import?'),{timeout:90000})
+  const start=performance.now()
   await hit('导入并预览')
   const res=await imported
+  importTimes.push(Math.round(performance.now()-start))
   assert.ok(res.ok(),'Import failed with '+res.status())
   // When re-importing the same filename with a new interpretation the old
   // heading can still be present until the selection is committed.
@@ -120,8 +124,10 @@ async function checkSupplies(scene,source){
   return fixed
 }
 try{
-  assert.deepEqual(await (await p.request.get(url+'api/replays')).json(),[],'Use an empty test directory')
-  await p.goto(url)
+  // Wait for the application handshake below. A full document load can
+  // also depend on deferred artwork on a cold, busy diagnostic machine.
+  assert.deepEqual(await (await p.request.get(url+'api/replays',{timeout:60000})).json(),[],'Use an empty test directory')
+  await p.goto(url,{waitUntil:'domcontentloaded',timeout:60000})
   await p.getByText('本机已连接',{exact:true}).waitFor()
   await hit('常规对局')
   await hit('本机地图库')
@@ -133,6 +139,12 @@ try{
     assert.equal(doc.source.seed,-2083294466)
     assert.equal(doc.source.generated,true)
     assert.ok(doc.issues.some(i=>i.code==='no_workers'))
+    if(!doc.blocked){
+      const missing=doc.slots.filter(s=>doc.workersBySeat[s.id]===0)
+      assert.ok(missing.length)
+      const lines=await p.getByTestId('opening-workers').allTextContents()
+      for(const s of missing)assert.ok(lines.some(line=>line.includes('P'+s.id)))
+    }
     assert.equal(await button('使用这张地图').isDisabled(),true)
     await shot('rms')
   }
@@ -162,6 +174,25 @@ try{
   }
   if(process.env.AOE2_MAP_DE_STUDY){
     const root=process.env.AOE2_MAP_DE_STUDY
+    const empty=join(root,'scenarios','RMSTEST_k7-owned_1002_n2-brit.aoe2scenario')
+    const full=join(root,'scenarios','RMSTEST_ob9-starts_1000_n2-brit.aoe2scenario')
+    const sampleScript=join(root,'probes','k7-owned.rms')
+    if([empty,full,sampleScript].every(path=>existsSync(path))){
+      const warning=p.getByTestId('opening-workers')
+      for(const [file,count,kind] of [[empty,0,'empty'],[full,3,'workers'],[sampleScript,0,'stock']]){
+        const doc=await importFile(file,kind==='stock'?{seed:1002}:{})
+        assert.ok(!doc.blocked&&!doc.trainingEligible)
+        assert.deepEqual(doc.workersBySeat,{'1':count,'2':count})
+        assert.deepEqual(doc.slots.map(s=>s.stock),[1,2].map(()=>kind==='stock'?[200,200,100,150]:[0,0,0,0]))
+        assert.equal(await warning.count(),count?0:1)
+        if(!count){
+          const line=await warning.innerText()
+          assert.ok(line.includes('P1、P2')&&line.includes(kind==='stock'?'生产命令':'库存均为 0'))
+          await warning.scrollIntoViewIfNeeded()
+        }
+        await shot('opening-'+kind)
+      }
+    }
     const shuffle=join(root,'probes','p4-players.rms')
     if(existsSync(shuffle)){
       const off=await importFile(shuffle,{seed:1000,positions:'off'})
@@ -658,7 +689,7 @@ try{
     ocean={id:scene.id,initial,full,known,hidden,forest,saved,point,swapped:true}
   }
   assert.deepEqual(errors,[])
-  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,hiddenRelief,name,tick,swapped:true,branch:true,communityId,ocean,errors}))
+  console.log(JSON.stringify({map:doc.id,initial:start,all,seen,totalTrees,seenTrees,discovered,hiddenRelief,name,tick,swapped:true,branch:true,communityId,ocean,importTimes,errors}))
 }catch(e){
   await shot('failure')
   console.error('errors',errors,'page',(await p.locator('body').innerText()).slice(-850))

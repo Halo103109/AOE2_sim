@@ -16,6 +16,21 @@ const card={id:'9'.repeat(64),rules:'mock',blocked:false,slots:[slot(1,'celts'),
 const catalog={rules:'mock',civs:card.slots.map(({civ})=>({kind:civ})),levels:[{kind:'moderate'}],
   strategies:[{kind:'balanced'}],scripts:[{kind:'test',label:'Test',playable:['celts']}],units:[],techs:[]}
 
+test('opening warnings use initial villagers and stock by seat without inferring affordability',()=>{
+  const empty={...card.slots[0],stock:[0,0,0,0]}
+  const input={...card,issues:[],slots:[empty,card.slots[1]],workersBySeat:{1:0,2:0}}
+  const before=structuredClone(input)
+  const [a,b]=m.openingWarnings(input)
+  assert.match(a,/P1 没有开局村民.*均为 0/)
+  assert.match(b,/P2 没有开局村民.*训练村民/)
+  assert.doesNotMatch(b,/均为 0/)
+  assert.deepEqual(m.openingWarnings({...input,workersBySeat:{1:3,2:1}}),[])
+  assert.deepEqual(m.openingWarnings({...input,workersBySeat:{1:3}}),[])
+  assert.deepEqual(m.openingWarnings({...input,workersBySeat:null}),[])
+  assert.deepEqual(m.openingWarnings({...input,blocked:true}),[])
+  assert.deepEqual(input,before)
+})
+
 test('only the active diagnostic map gets its recorded civilization modifiers',()=>{
   const other={effects:[],research:{}}
   const base={...catalog,combat:{modifiers:{techs:{},civs:{other}}}}

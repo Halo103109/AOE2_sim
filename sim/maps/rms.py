@@ -29,7 +29,7 @@ from .rms_regions import Expansion, Region
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v9"
+VERSION = "sim.rms.subset.v10"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
 
@@ -491,7 +491,7 @@ class Builder:
                 continue
             stats["routed"] += 1
             paint_link(tiles, self.tiles, self.occupied, path, widths, width, paint, replacement,
-                       self.rng, self.charge, undo, overlays=(self.masks, self.beaches))
+                       self.land_rng, self.charge, undo, overlays=(self.masks, self.beaches))
         if undo:
             for (x, y), old in undo.items():
                 tiles[y][x] = old
@@ -500,6 +500,8 @@ class Builder:
         blocks = [b for b in self.program.blocks if b.name.startswith("create_connect_")]
         if not blocks:
             return
+        # Use the landscape stream, independent of the policy or match seed.
+        self.land_rng.raw()
         groups = networks(blocks, self.lands, self.teams, self.issues, self.charge)
         tiles = self.tiles
         if not self.program.accumulate and (len(blocks) > 1 or blocks[0].name in (
@@ -513,6 +515,7 @@ class Builder:
             self.at = block.where
             stats["groups"] += 1
             self.connect(block, centres, tiles, stats)
+        source["landscape"]["connectionDraws"] = self.land_rng.draws
 
     def coastline(self, source, phase):
         self.at = phase
@@ -964,10 +967,10 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
         source["circleRadius"] = list(program.circle)
         issues.add("review", "rms_ring", "按百分比半径和格数偏移生成环形分区，尚未用相同设置的原版存档核验")
     if any(b.name.startswith("create_connect_") for b in program.blocks):
-        source.update(connectionVersion=2, accumulateConnections=program.accumulate)
+        source.update(connectionVersion=3, accumulateConnections=program.accumulate)
         mode = "叠加先前指令结果" if program.accumulate else "向后续指令撤销每格最近一次涂色"
         issues.add("review", "rms_connections",
-                   f"连接 v2 · {mode}。八邻路径与矩形刷宽度近似，地形着色不保证单位能通行")
+                   f"连接 v3 · {mode}。按地形序列逐边估计宽度，地形着色不保证单位能通行")
     if any(b.name in ("create_land", "create_player_lands")
            and ("number_of_tiles" in b.attributes or "land_percent" in b.attributes)
            for b in program.blocks):

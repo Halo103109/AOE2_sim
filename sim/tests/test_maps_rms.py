@@ -234,7 +234,7 @@ class Scatter(unittest.TestCase):
                              (b"default_terrain_size 2 0", 2), (b"terrain_size GRASS 3 0", 3)):
             doc = generate("r.rms", lands+spec+b" }", self.profile, size=60)
             self.assertTrue(doc["source"]["generated"], doc["issues"])
-            self.assertEqual(doc["source"]["connectionVersion"], 2)
+            self.assertEqual(doc["source"]["connectionVersion"], 3)
             self.assertFalse(doc["source"]["accumulateConnections"])
             ground = doc["terrainIds"]
             # The last step departs from x = 53. A radius of 0 draws a one-cell strip.
@@ -313,13 +313,13 @@ class Scatter(unittest.TestCase):
         from sim.maps.rms_connections import paint_link
 
         ground = [[0]*6 for _ in range(6)]
-        draws = iter([1, 1, 1, 1, 0, 0, 0, 0, -1, -1, -1, -1])
+        draws = iter([3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1])
 
-        def draw(lo, hi):
-            self.assertEqual((lo, hi), (-2, 2))
+        def draw(size):
+            self.assertEqual(size, 4)
             return next(draws)
 
-        rng = SimpleNamespace(randrange=draw)
+        rng = SimpleNamespace(bounded=draw)
         paint_link(ground, ground, {(3, 1)}, [(0, 0), (1, 0), (2, 0), (3, 0)], {},
                    (0, 2), {}, 24, rng, lambda _: None)
         self.assertEqual(ground[0], [0, 24, 24, 24, 0, 0])
@@ -435,6 +435,36 @@ class Scatter(unittest.TestCase):
         self.assertEqual(grid[2][4], 1)
         self.assertEqual(grid[4][4], 4)
 
+    def test_axial_bridge_can_preserve_the_side_of_a_new_bank(self):
+        from sim.maps.rms_land import _base_corner
+
+        tiles = [[0]*5 for _ in range(5)]
+        # On the first scan a gap to the north-east can close vertically.
+        north = (False, True, False, True, True, False, False, False)
+        tiles[0][3] = 1
+        self.assertFalse(_base_corner(tiles, 1, set(), 2, 2, north))
+        self.assertTrue(_base_corner(tiles, 1, set(), 2, 1, north))
+        tiles[0][3] = 0
+        self.assertTrue(_base_corner(tiles, 1, set(), 2, 2, north))
+        # Distinguish a bank extended in a previous sweep from original land.
+        south = (False, False, True, False, True, True, True, False)
+        self.assertTrue(_base_corner(tiles, 1, set(), 2, 2, south))
+        self.assertFalse(_base_corner(tiles, 1, {(2, 3)}, 2, 2, south))
+        # A horizontal pinch takes priority over the deferred corner.
+        tiles[0][3] = 1
+        self.assertTrue(_base_corner(tiles, 1, set(), 2, 2, (*north[:-1], True)))
+
+    def test_shore_can_enclose_a_natural_beach_but_not_a_marked_ford(self):
+        from sim.maps.rms_land import shore
+
+        for kind, natural, result in ((2, True, 1), (4, True, 1), (2, False, 2), (4, False, 4),
+                                      (37, True, 37), (51, True, 51)):
+            with self.subTest(kind=kind, natural=natural):
+                grid = [[1]*5 for _ in range(5)]
+                grid[2][2] = kind
+                shore(grid, set(), {}, {}, lambda _: None, natural=natural)
+                self.assertEqual(grid[2][2], result)
+
     def test_fixed_conformity_preserves_core_shape_and_height(self):
         from sim.maps.rms_land import border_penalty
 
@@ -486,8 +516,11 @@ class Scatter(unittest.TestCase):
         ground[0][1] = 14
         masks = {(x, 0): [1, ground[0][x], 35] for x in range(5)}
         beaches = {q: 51 for q in masks}
+        from sim.maps.rms_draws import MapRandom
+        rng = MapRandom(4)
         paint_link(ground, ground, set(), [(x, 0) for x in range(5)], {}, (0, 0), {0: 24},
-                   None, None, lambda _: None, overlays=(masks, beaches))
+                   None, rng, lambda _: None, overlays=(masks, beaches))
+        self.assertEqual(rng.draws, 16)
         self.assertEqual(ground[0], [24, 14, 24, 24, 0])
         self.assertEqual(set(masks), {(1, 0), (4, 0)})
         self.assertEqual(set(masks), set(beaches))

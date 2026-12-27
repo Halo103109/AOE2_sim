@@ -71,7 +71,14 @@ def networks(blocks, lands, teams, issues, charge):
                 yield block, [land.centre for land in lands if land.owner in (None, owner)]
         else:
             raise ValueError(f"{block.where} · 未支持的连接指令 {name}")
-    yield from extra
+    for slot, (block, points) in enumerate(extra, start=len(blocks)):
+        # Deferred team groups share the trailing slots with the per-player
+        # neutral fan. Keep the overlap explicit even in a geometry preview.
+        if slot <= last_copy:
+            issues.add("block", "rms_connection_conflict",
+                       "中立连接占用了追加的队伍连线位置，预览不含此组，暂不可开局", block.where)
+            continue
+        yield block, points
 
 
 class NoRoute(ValueError):
@@ -143,14 +150,13 @@ def paint_link(tiles, output, occupied, path, widths, default_width, paint, fall
 
     Exclude the destination. Draw four margins independently in the
     half-open interval [size-variance, size+variance) for a variable brush.
+    Even a fixed margin consumes a draw. The next link resumes this stream.
     """
     n = len(tiles)
     cells = set()
     for x, y in reversed(path[:-1]):
         radius, variance = widths.get(tiles[y][x], default_width)
-        left = right = top = bottom = radius
-        if variance:
-            left, top, right, bottom = (radius+rng.randrange(-variance, variance) for _ in range(4))
+        left, top, right, bottom = (radius-variance+rng.bounded(2*variance) for _ in range(4))
         x0, x1 = max(0, x-left), min(n, x+right+1)
         y0, y1 = max(0, y-top), min(n, y+bottom+1)
         if x0 >= x1 or y0 >= y1:

@@ -26,6 +26,7 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
         studio_standin.write(folder)
         profiles = {name: converted.load(name, folder) for name in ("arena", "match")}
         rules, opts = profiles["match"].rules, profiles["match"].options
+        self.worker = opts["worker"]
         catalog = SimpleNamespace(objects={109: opts["base"], 83: opts["worker"], 448: "scout"},
                                   rules=rules, civilizations={})
         self.enterContext(patch.object(converted, "script_catalog", return_value=(catalog, ())))
@@ -126,7 +127,14 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([result], listing["maps"])
             self.assertNotIn(str(self.root), str(listing))
         async with self.client.get(self.url+"/api/maps/"+result["id"]) as r:
-            doc = (await r.json())["preview"]
+            detail = await r.json()
+            doc = detail["preview"]
+        self.assertEqual(detail["workersBySeat"], result["workersBySeat"])
+        self.assertEqual(set(result["workersBySeat"]), {"1", "2"})
+        for seat, count in result["workersBySeat"].items():
+            self.assertEqual(count, sum(owner == int(seat) and kind == self.worker
+                                        for owner, kind, _ in doc["units"]))
+        self.assertNotIn("workersBySeat", doc)
         endpoint = self.url+"/api/maps/"+result["id"]+"/access"
         async with self.client.get(endpoint, headers={"Origin": "https://example.org"}) as r:
             self.assertEqual(r.status, 403)

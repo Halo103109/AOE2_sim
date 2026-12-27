@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react'
 import {AlertTriangle,Check,FilePlus2,FolderOpen,Map as Atlas,Shuffle} from 'lucide-react'
 import type {Catalog,Point,Setup} from './model'
 import {MapCanvas} from './MapPreview'
-import {gateInfo,lotInfo,nearbyIncludes,queryMaps,selectMap,swapControls,whaleInfo,type MapCard,type MapDetail,type MapList} from './mapModel'
+import {gateInfo,lotInfo,nearbyIncludes,openingWarnings,queryMaps,selectMap,swapControls,whaleInfo,type MapCard,type MapDetail,type MapList} from './mapModel'
 
 const labels:Record<string,string>={aoe2scenario:'场景',aoe2record:'录像开局',rms:'随机脚本'}
 const order={block:0,review:1,info:2}
@@ -187,7 +187,7 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
         </details>
       </div>}
       {source.format==='rms'&&<p>已解析 {source.blocks} 个代码块 · 同种子原版一致性未验证</p>}
-      {card.issues.some(i=>i.code==='no_workers')&&<p className="mapCaution">脚本未放置开局村民，部分 AI 可能无法启动经济。</p>}
+      {openingWarnings(card).map(line=><p key={line} className="mapCaution" data-testid="opening-workers">{line}</p>)}
       <div className="mapNumbers">
         <span>单位与建筑 <b>{n.units}</b></span><span>资源点 <b>{n.nodes}</b></span>
         <span>阻挡树 <b>{n.trees}</b></span><span>动物来源 <b>{n.animals}</b></span>
@@ -233,7 +233,9 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
         {source.teamPositions!=null&&(source.teamPositions?' · 固定队伍位置开':' · 固定队伍位置关')}</p>}
       <details><summary>版本与开局库存</summary>
         <p>PER　{card.tags.filter(Boolean).join(' · ')}</p>
-        {card.slots.map(p=><p key={p.id}>P{p.id}　{p.team?'队伍 '+p.team:'独立'} · 人口 {p.cap}<br/>食 / 木 / 金 / 石　{p.stock.join(' / ')}</p>)}
+        {card.slots.map(p=><p key={p.id}>P{p.id}　{p.team?'队伍 '+p.team:'独立'} · 人口 {p.cap}
+          {card.workersBySeat?.[p.id]!=null&&<> · 开局村民 {card.workersBySeat[p.id]}</>}
+          <br/>食 / 木 / 金 / 石　{p.stock.join(' / ')}</p>)}
         <p>源文件 SHA-256<br/>{source.sha256}</p>
         <p>规则 SHA-256<br/>{card.rules}</p>
         <p>地图 SHA-256<br/>{card.id}</p>

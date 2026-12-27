@@ -6,6 +6,7 @@
 
 - 在可开局的预览中展开 **比较各席可达资源**。选择木材、浆果、黄金或石料，比较开局村民数量、15 格内总量、可达量、受阻量与全图最近可达点。页内手动展开才加载，演练期间拒绝查询。尚无村民时将显示无法测量。
 - 原始席位数、已识别文明、时代、库存、人口上限和外交随地图固定。未识别文明和 RMS 开局需逐席明确选择文明。没有城镇中心时拒绝启动，不补资源或工人。
+- 看预览中的每席开局村民数。可以启动但没有村民的席位会出现提示。四项库存都是 0 时，检查地图是否原本依赖剧情发放资源。有库存时，检查城镇中心是否允许训练村民、所选 AI 是否会从零村民开局。提示不修改库存，也不会帮 AI 下达生产命令。
 - 设置两个控制器，记下对局种子与时限，开始第一场，暂停并保存。返回配置，点 **交换 AI** 再开一场。交换控制器、策略和难度，保留地图、位置、队伍、颜色、文明和初始库存。多席可指定任意两席。若脚本不支持目标席位的文明，需另选兼容的 AI。
 - **水平镜像地图** 会左右翻转整个世界。比较同图换边时保持该选项不变。**对局种子** 控制模拟随机流。RMS 的**地图种子**在导入时使用，之后换 AI 不会重新生成。
 - 本机回放库可查看历史。真正重推需要选择一个现存的精确恢复点，保留同名 `.json.gz` 和 `.points`，以及相同地图、模拟器、地图模块、转换档和脚本。升级后请保留原工作树和数据目录。
@@ -249,14 +250,15 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 
 ### 地形连接和水岸
 
-- `sim.rms.subset.v9` 会改变按脚本重新生成的地图指纹。保留原版本和原数据目录。不要在冻结实验上重导或更换地图。参见[地形对照](maps-validation.md#高程与悬崖复验)和[开局对象与席位差异](maps-validation.md#从脚本生成起始对象)。
+- `sim.rms.subset.v10` 会改变按脚本重新生成的地图指纹。保留原版本和原数据目录。不要在冻结实验上重导或更换地图。参见[连接、岸线和队伍位置实测](maps-validation.md#连接宽度和岸线复验)、[高程对照](maps-validation.md#高程与悬崖复验)和[开局对象与席位差异](maps-validation.md#从脚本生成起始对象)。
 - 高度层逐层扩张，接着平滑高差。悬崖在地形生成阶段预留用地，落地后按路径占格。场景用部件方向和图形帧复核相邻连接，录像继续按其自身记录。朝向不明、冲突和缺口逐项报告。不能由通行格一致推断单位碰撞、坡面伤害或所有地形纹理一致。
 
 [生成器](../sim/maps/rms.py)只在读入 RMS 时执行下列步骤。固定场景、录像和已保存在地图库中的布局直接采用原格网。重新生成会得到新的内容指纹，旧回放应配合当时的程序、地图和同名 `.points` 恢复。
 
-- `connectionVersion=2` 标记[连接计算](../sim/maps/rms_connections.py)。先按命令选取端点，再在地形网格上搜索路径，按笔刷宽度替换地形。路径连线、土地所属和玩家外交分别处理。检查 `source.connections` 中的分组数 `groups`、找到的路线数 `routed` 和失败数 `failed`。某条命令只选中一个端点时无法连线。地形没有匹配替换条件时，找到路线也不会凭空铺一条道路。
-- 支持玩家陆地、全部陆地、同队、指定分区及中立陆地连接。其中 `create_connect_same_land_zones` 按观察到的样本连接所有陆地，跨区行为仍需核实。对中立连接可能覆盖的后续命令，逐条记录 `rms_connection_conflict`，仅提供预览。没有路线时用 `rms_no_route` 列出失败次数和端点示例并阻止开局。解析或生成超限时停止。
-- `terrain_cost` 可以是小数，非正费用限制路径进入该格。费用不是单位的移动速度。起点可从受限地形离开，路径不斜穿两个格子之间封闭的角。沿路按 `terrain_size` 处理宽度和变化量。第一条连接前的 `accumulate_connections` 让后续命令看到之前的全部涂色。默认模式在下一组计算前撤销每格最后一次涂色，最终显示保留写入结果。队伍顺序、等价路径和可变宽度仍属近似。
+- `connectionVersion=3` 标记[连接计算](../sim/maps/rms_connections.py)。先按命令选取端点，再在地形网格上搜索路径，按笔刷宽度替换地形。路径连线、土地所属和玩家外交分别处理。检查 `source.connections` 中的分组数 `groups`、找到的路线数 `routed` 和失败数 `failed`。某条命令只选中一个端点时无法连线。地形没有匹配替换条件时，找到路线也不会凭空铺一条道路。
+- 支持玩家陆地、全部陆地、同队、指定分区及中立陆地连接。其中 `create_connect_same_land_zones` 按观察到的样本连接所有陆地，跨区行为仍需核实。对中立连接可能覆盖的后续命令及延后的队伍连线，逐条记录 `rms_connection_conflict`，仅提供预览。没有路线时用 `rms_no_route` 列出失败次数和端点示例并阻止开局。解析或生成超限时停止。
+- `terrain_cost` 可以是小数，非正费用限制路径进入该格。费用不是单位的移动速度。起点可从受限地形离开，路径不斜穿两个格子之间封闭的角。沿路按 `terrain_size` 处理宽度和变化量，排除终点。从地形生成的随机序列继续，进入连接层时读一次，每个路径格按左、上、右、下各读一次，即使变化量为 0 也消耗读数。可核对 `source.landscape.connectionDraws`。第一条连接前的 `accumulate_connections` 让后续命令看到之前的全部涂色。默认模式在下一组计算前撤销每格最后一次涂色，最终显示保留写入结果。队伍顺序、等价路径和可变宽度仍属近似。
+- 水岸按水格与浅滩周围的八邻格判断，地形阶段允许水隙包围天然海滩或浅滩。连接脚本后来铺出的浅滩不参与这次填补。岛岸、冰面和特殊通行需另核对。仅对生成的图生效，导入的固定布局沿用原格子。
 - [陆地分区](../sim/maps/rms_regions.py)与[水岸](../sim/maps/rms_land.py)按指定边界、`border_fuzziness`、`land_conformity`、`set_circular_base` 和 `base_elevation` 生成。陆地扩张保留先前已分配区域，显式核心重叠按脚本顺序处理。高程支持 0 至 16。水域分区的基础高程置零，未校准相邻高差。平地、树林和水岸的通行判定另查「通行」图层。
 - `source.shore` 按生成阶段记录补水格和新海滩格。遇到普通水面 1 或浅滩 4 时近似处理邻岸，保留浅滩和指定岸型。横竖及部分斜向窄隙按邻接格估计。深水、斜岸、冰岸、潮汐和模组通行仍需对照同版本原图。总量相同也要核对坐标。参看[逐格复验](maps-validation.md#高程与悬崖复验)。
 
@@ -431,4 +433,4 @@ $env:AOE2_MAP_LAYOUT_CASES = $env:AOE2_MAP_DE_STUDY
 
 公开合约测试使用替身。真实输入测试要求自行放置 [aoc-mgz 公开测试集](https://github.com/happyleavesaoc/aoc-mgz/tree/2592a1b0c548ef94abb9ce91be61ed093e5b8994/tests/recs) 的 `de-62.0.aoe2record` 并验证摘要。另可放置 [chapter_1.aoe2scenario](https://github.com/ptazithos/aoe2-probe/tree/7a960162d4c468b662fb01eb1fd765aa29adffdc/resources) 和 [simple_arabia.rms](https://github.com/kroffske/aoe2-rms-with-llm/tree/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps)。跨进程 AI 测试读取 `AOE2_STUDIO_AI` 和可选的 `AOE2_MAP_AI` 注册键，默认 `immortal`。缺材料时用例跳过，不能据此判定通过。 新版测试单独读取 `AOE2_MAP_RECENT`。只提供主样本即可跑 188329 固定图。对照 6 份公开实录时，将 [test_bench](https://github.com/chris-h-sg/aoe2-squire/tree/9c7bc1a88da2be0de9919e366f78631a4bf75094/test_bench) 和 [mgz PR 147](https://github.com/happyleavesaoc/aoc-mgz/pull/147) 中的目标文件按 [测试清单](../sim/tests/test_maps_modern.py) 命名，并逐一核对 SHA-256。
 
-网页改动在 `studio` 中运行 `npm ci`、`npm test`、`npm run build`。对一个**空的隔离数据目录**启动 Studio，在另一终端设置 `STUDIO_TEST_URL` 为打印出来的回环地址、`AOE2_MAP_SAMPLE` 为上述实录文件路径、`AOE2_MAP_AI` 为控制器键，再运行 `npm run test:maps`。可附加 `AOE2_MAP_SOURCES` 目录、`AOE2_MAP_BLOCKED` 剧情场景、`AOE2_MAP_RMS` 简化脚本、`AOE2_MAP_FULL_RMS` 上述社区示例路径（实测预览与换边）、`AOE2_MAP_UNSUPPORTED` 未支持的 RMS、指向 `examples/maps` 的 `AOE2_MAP_TEMPLATE`（四席选文明、分队、依赖导入与开局）、`AOE2_MAP_DE_STUDY`（可选，包含下属 `probes` 和 `scenarios` 两个目录，用于中立房屋和兵营预览）以及 `AOE2_MAP_SHOTS` 截图输出目录。测试会真实导入地图、运行两边 AI、保存和恢复，请不要指向正在使用的 Studio。
+网页改动在 `studio` 中运行 `npm ci`、`npm test`、`npm run build`。对一个**空的隔离数据目录**启动 Studio，在另一终端设置 `STUDIO_TEST_URL` 为打印出来的回环地址、`AOE2_MAP_SAMPLE` 为上述实录文件路径、`AOE2_MAP_AI` 为控制器键，再运行 `npm run test:maps`。可附加 `AOE2_MAP_SOURCES` 目录、`AOE2_MAP_BLOCKED` 剧情场景、`AOE2_MAP_RMS` 简化脚本、`AOE2_MAP_FULL_RMS` 上述社区示例路径（实测预览与换边）、`AOE2_MAP_UNSUPPORTED` 未支持的 RMS、指向 `examples/maps` 的 `AOE2_MAP_TEMPLATE`（四席选文明、分队、依赖导入与开局）、`AOE2_MAP_DE_STUDY`（可选，包含 `probes` 和 `scenarios` 两个目录，用于中立建筑、密林、零村民警告和带初始工人的对照）以及 `AOE2_MAP_SHOTS` 截图输出目录。测试会真实导入地图、运行两边 AI、保存和恢复，请不要指向正在使用的 Studio。
