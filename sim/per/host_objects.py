@@ -495,6 +495,9 @@ class Objects:
         exists = obj is not None or code is not None
         v = self.field(f, f.num(a[0]), obj, code=code)
         if op.startswith("up-get-"):
-            f.put(f.key(a[1]), v)
+            field, goal = f.num(a[0]), f.key(a[1])
+            f.put(goal, v)
+            if obj is not None and field in (8, 9):
+                f.mark_tile(goal, field-8)
             return exists
         return exists and f.test(v, *a[1:])

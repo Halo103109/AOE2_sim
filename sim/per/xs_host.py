@@ -154,9 +154,12 @@ class XS:
                 pending.extend(child for child in term[1:] if isinstance(child, tuple))
             call.execute(row, self.values)
 
-    def call(self, name, goals, strategic, *, limit=100_000):
-        """Synchronous PER call. Time and memory limits are independent per seat."""
-        call = _Call(self, goals, strategic, limit)
+    def call(self, name, goals, strategic, *, limit=100_000, tiles=None):
+        """Synchronous PER call. Time and memory limits are independent per seat.
+
+        tiles is the caller's coordinate evidence. A goal written here loses its entry.
+        """
+        call = _Call(self, goals, strategic, limit, tiles)
         try:
             value = call.function(name, ())
         except (ArithmeticError, TypeError, ValueError, RecursionError) as error:
@@ -171,8 +174,9 @@ class _Return(Exception):
 
 
 class _Call:
-    def __init__(self, state, goals, strategic, limit):
+    def __init__(self, state, goals, strategic, limit, tiles=None):
         self.state = state
+        self.tiles = {} if tiles is None else tiles
         self.goals = goals
         self.strategic = strategic
         self.left = limit
@@ -200,6 +204,8 @@ class _Call:
             if name.startswith("xsGet"):
                 return target.get(slot, -1 if goal else 0)
             target[slot] = _convert("int", args[1])
+            if goal:
+                self.tiles.pop(slot, None)
         elif name == "xsGetRandomNumberMax":
             return s.random.randrange(_index(args[0], 1, 2**31-1))
         elif name == "xsArrayCreateInt":
