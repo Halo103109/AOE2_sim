@@ -20,6 +20,8 @@ from . import cliffs, health
 SCHEMA = "sim.fixed-map.v1"
 PROJECTION = 1
 MAX_ENTITIES = 4096
+# Only lots observed in the paired editor experiments. No ownership logic.
+NEUTRAL_LOTS = {70: "房屋", 12: "兵营"}
 # Fixed trees are resource nodes, not mobile actors. A densely forested
 # layout gets a separate allowance without increasing the non-tree limit.
 MAX_WITH_TREES = 8192
@@ -575,6 +577,26 @@ def project(raw, profile, *, base_terrain=False):
                 annotations.setdefault("placedScouts", {})["o"+str(obj["ref"])] = owner
                 issues.add("review", "placed_scout_448",
                            "保留编辑器预放的侦察兵 448，不解锁本文明生产或替换兵种，原版开局变化待校准", obj["ref"])
+        if (not obj["owner"] and oid in NEUTRAL_LOTS and obj.get("status", 2) == 2
+                and obj.get("garrison", -1) == -1):
+            # Keep Gaia out of the players array and out of sim.scenario.v1.
+            # These rectangles exist only on the pregame inspection surface.
+            name = catalog.objects.get(oid)
+            spec = catalog.rules.types.get(name)
+            if spec and spec.footprint:
+                try:
+                    cells_in_lot = Grid.footprint(pos, spec.dimensions)
+                    if not all(0 <= x < w and 0 <= y < h for x, y in cells_in_lot):
+                        raise ValueError("off map")
+                except ValueError:
+                    issues.add("block", f"footprint_{oid}", f"中立建筑 {oid} 占地越界或未对齐，保留原坐标", obj["ref"])
+                else:
+                    annotations.setdefault("neutralBuildings", []).append(
+                        dict(id=oid, ref=obj["ref"], pos=pos, size=list(spec.dimensions),
+                             capture=obj.get("captureFlag")))
+                    issues.add("block", f"object_{oid}",
+                               f"中立{NEUTRAL_LOTS[oid]} {oid} 仅预览占地，尚不支持归属和俘获", [obj["ref"], *pos])
+                    continue
         if _project_object(obj, pos, owner, catalog, scenario, issues, annotations, caps.get(owner, {})) == "#":
             cells[int(pos[1])][int(pos[0])] = "#"
             if src["format"] == "aoe2record":

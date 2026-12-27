@@ -119,3 +119,17 @@ test('RMS without original civilizations needs an explicit choice for each seat'
   cfg.seats[1].team=1
   assert.match(m.blockedReason(cfg,rms,catalog),/不符/)
 })
+
+test('neutral preview inspects the whole footprint and keeps unobserved capture unknown',()=>{
+  const lots=[{id:12,ref:3,pos:[10.5,10.5],size:[3,3],capture:1},
+    {id:70,ref:4,pos:[13,11],size:[2,2],capture:null}]
+  assert.equal(m.lotAt(lots,9,9),lots[0])
+  assert.equal(m.lotAt(lots,11,11),lots[0])
+  assert.equal(m.lotAt(lots,12,11),lots[1])
+  assert.equal(m.lotAt(lots,13,10),lots[1])
+  for(const [x,y] of [[9,8],[8,9],[12,9],[14,10],[10,12]])assert.equal(m.lotAt(lots,x,y),undefined)
+  assert.equal(m.lotAt(undefined,1,1),undefined)
+  assert.equal(m.lotInfo(lots[0]),'中立兵营 #12 · 3 × 3 · 俘获标记 1')
+  assert.equal(m.lotInfo(lots[1]),'中立房屋 #70 · 2 × 2 · 俘获标记 未知')
+  assert.match(m.lotInfo({...lots[1],capture:0}),/俘获标记 0$/)
+})

@@ -136,6 +136,9 @@ def _diff(doc, ref):
     def animals(data):
         return Counter((a[0], *a[1], a[2], a[3]) for a in data["markers"]["animals"])
 
+    def lots(data):
+        return Counter((o["id"], *o["pos"], *o["size"]) for o in data["markers"].get("neutralBuildings", ()))
+
     def actors(cfg):
         return Counter((u["owner"], u["kind"], *u["pos"]) for u in cfg["units"])
 
@@ -146,7 +149,16 @@ def _diff(doc, ref):
     seed, other = doc["source"].get("seed"), ref["source"].get("seed")
     eligible = (equal and seed is not None and seed == other and len(first["slots"]) == len(second["slots"])
                 and doc["source"]["format"] == "rms" and ref["source"]["format"] == "aoe2record")
-    return dict(reference=key(ref), referenceBuild=ref["source"].get("build"), referenceSeed=other,
+    placed, observed = lots(doc), lots(ref)
+    extra = {}
+    if placed or observed:
+        # Position and footprint only. Never infer an editor capture flag from RMS.
+        def counts(side):
+            return dict(Counter(str(k[0]) for k in side.elements()))
+        extra["neutralBuildings"] = dict(generated=counts(placed), reference=counts(observed),
+                                          extra=sum((placed-observed).values()),
+                                          missing=sum((observed-placed).values()))
+    return dict(reference=key(ref), referenceBuild=ref["source"].get("build"), referenceSeed=other, **extra,
                 sameDimensions=equal, comparableSeedAndSize=eligible,
                 passabilityChanged=changed(a["rows"], b["rows"]), heightChanged=changed(a["heights"], b["heights"]),
                 terrainIdChanged=changed(doc.get("terrainIds"), ref.get("terrainIds")),

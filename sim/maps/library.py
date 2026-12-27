@@ -73,7 +73,9 @@ def preview(doc):
     if doc["source"].get("generated") is False:
         return None
     cfg = doc["scenario"]
+    lots = doc["markers"].get("neutralBuildings")
     return dict(rules=doc["rules"], rows=cfg["map"]["rows"], **features(doc),
+                **({"neutralBuildings": lots} if lots else {}),
                 forest=[[math.floor(n) for n in row["pos"]] for row in cfg["nodes"] if row["blocks"]],
                 resources=[[row["kind"], row["pos"]] for row in cfg["nodes"] if not row["blocks"]],
                 spawns=list(doc["starts"].items()), civs=[row["civ"] for row in cfg["slots"]])

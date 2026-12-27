@@ -21,6 +21,10 @@ from sim.maps.setup import create
 
 # Community test files from the revision in docs/maps-validation.md. No network access.
 HASHES = {
+    "c9-foundation_1004_n2-brit":
+        "4da00599fa6a54b134b42e1b1fd200ba23fcccdc2780d17e03b5ac9b93a031fe",
+    "c9-foundation_1005_n2-brit":
+        "411ea566b70838b96443fc8f892c6cfa9457a46bd731f3e3eeda19999dca6f9c",
     "ck-b1-villroute_1009_n2-brit":
         "4a156a8dc08cefdd680188c18eaa6c9eb5bccbb9a2efbc10cfe7b533719c70bc",
     "ck-b1-villroute_1010_n2-brit":
@@ -67,6 +71,8 @@ HASHES = {
         "4a92ef399c54a65877bb6f4f036e8ad1d1b969df14cb6d3bd186b36a2fcb5bd3",
 }
 SCRIPTS = {
+    "c9-foundation":
+        "8ef8fbffb7553d23af994efa05fef4c7a9f7aa8b40176442b7700d1ceb15be27",
     "k7-owned":
         "f640502f04f7e98815dc21246dd73cb5c39e705ecd2f28317ef6dbfc538f3d38",
     "k8-civs":
@@ -104,6 +110,43 @@ class EditorExports(unittest.TestCase):
         raw = read_binary(data, ".aoe2scenario")
         self.assertEqual(raw["source"]["version"], "1.59")
         return raw
+
+    def test_neutral_houses_and_barracks_keep_footprints_outside_player_slots(self):
+        from sim.map import Grid
+        from sim.maps.library import features, preview
+        for seed in (1004, 1005):
+            ref, got = self.pair(f"c9-foundation_{seed}_n2-brit")
+            self.assertIn("capture_1", self.blocked(ref))
+            for doc, flag in ((ref, 1), (got, None)):
+                self.assertTrue({"object_70", "object_12"} <= self.blocked(doc))
+                self.assertFalse(doc["trainingEligible"])
+                self.assertIsNone(measure(doc, profile=self.profile).get("workerAccess"))
+                self.assertNotIn("neutralBuildings", features(doc))
+                view = preview(doc)
+                lots = view["neutralBuildings"]
+                self.assertEqual(Counter(o["id"] for o in lots), {70: 3, 12: 2})
+                self.assertEqual(Counter(o["id"] for o in doc["original"]["objects"] if o["owner"]),
+                                 {109: 2, 70: 6, 12: 2, 68: 2})
+                self.assertEqual(Counter(u[0] for u in view["units"]), {1: 6, 2: 6})
+                raw = {o["ref"]: o for o in doc["original"]["objects"]}
+                occupied = set()
+                for o in lots:
+                    orig = raw[o["ref"]]
+                    self.assertEqual((o["id"], o["pos"], o["capture"]), (orig["id"], orig["pos"], flag))
+                    self.assertEqual(orig["owner"], 0)
+                    self.assertEqual(o["size"], {70: [2, 2], 12: [3, 3]}[o["id"]])
+                    cells = set(Grid.footprint(o["pos"], tuple(o["size"])))
+                    self.assertFalse(occupied & cells)
+                    occupied.update(cells)
+                self.assertEqual(len(occupied), 30)
+                for reverse in (False, True):
+                    with self.assertRaises(ValueError):
+                        create(doc, self.profile, seed=771, duration=30, reverse=reverse)
+            result = measure(got, ref, profile=self.profile)["comparison"]["neutralBuildings"]
+            self.assertEqual(result["generated"], {"70": 3, "12": 2})
+            self.assertEqual(result["generated"], result["reference"])
+            self.assertGreater(result["missing"], 0)
+            self.assertEqual(result["extra"], result["missing"])
 
     def test_starting_land_sizes_against_unmodified_editor_exports(self):
         # Check count errors, not shape or DE random number parity.

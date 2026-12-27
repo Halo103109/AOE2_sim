@@ -106,6 +106,31 @@ class Scatter(unittest.TestCase):
         self.assertEqual(sum(row.count(6) for row in doc["terrainIds"]), 162)
         self.assertEqual(sum(row.count(0) for row in doc["terrainIds"]), 8025)
 
+    def test_neutral_building_requires_explicit_owner_and_remains_preview_only(self):
+        # The mock maps ID 70 to a known building; the public editor test checks
+        # the actual DE wide and narrow footprints against the conversion.
+        catalog, _ = converted.script_catalog(self.profile)
+        catalog.objects[70] = self.profile.options["base"]
+        text = b"create_object 70 { set_gaia_object_only number_of_objects 2 min_distance_to_players 8 }"
+        doc = self.run_map(text, ok=False)
+        self.assertTrue(doc["source"]["generated"])
+        self.assertEqual(doc["source"]["neutralBuildingPreview"], 1)
+        self.assertEqual({i["code"] for i in doc["issues"] if i["level"] == "block"}, {"object_70"})
+        self.assertEqual([u["owner"] for u in doc["scenario"]["units"]], [1, 2])
+        self.assertEqual([o["owner"] for o in doc["original"]["objects"] if o["id"] == 70], [0, 0])
+        self.assertEqual(len(doc["markers"]["neutralBuildings"]), 2)
+        self.assertTrue(all(o["capture"] is None for o in doc["markers"]["neutralBuildings"]))
+        for attempt in (doc, {**doc, "issues": []}):
+            with self.assertRaisesRegex(ValueError, "只能预览"):
+                create(attempt, self.profile, seed=771, duration=30)
+        for failed in (text.replace(b"set_gaia_object_only ", b""), text.replace(b"70 ", b"83 ")):
+            self.assertFalse(self.run_map(failed, ok=False)["source"]["generated"])
+        # A normal, owned house is still an actor and uses the original owner.
+        normal = self.run_map(text.replace(b"set_gaia_object_only", b"set_place_for_every_player"))
+        self.assertNotIn("neutralBuildings", normal["markers"])
+        self.assertNotIn("neutralBuildingPreview", normal["source"])
+        self.assertEqual(Counter(u["owner"] for u in normal["scenario"]["units"]), {1: 3, 2: 3})
+
     def test_global_land_geometry_is_blocked_for_a_match_even_when_generated(self):
         base = b"""<LAND_GENERATION> base_terrain GRASS
             create_land { terrain_type DIRT number_of_tiles 0 base_size 2 land_position 50 50 }

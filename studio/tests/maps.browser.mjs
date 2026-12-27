@@ -136,6 +136,36 @@ try{
     }
     await shot('blocked')
   }
+  if(process.env.AOE2_MAP_DE_STUDY){
+    const root=process.env.AOE2_MAP_DE_STUDY
+    for(const file of [join(root,'scenarios','RMSTEST_c9-foundation_1004_n2-brit.aoe2scenario'),
+                       join(root,'probes','c9-foundation.rms')]){
+      const rms=file.endsWith('.rms')
+      const card=await importFile(file,rms?{seed:1004}:{})
+      const lots=card.preview.neutralBuildings
+      assert.ok(card.blocked&&!card.trainingEligible)
+      assert.ok(await button('使用这张地图').isDisabled())
+      assert.equal(lots.length,5)
+      assert.equal(lots.filter(o=>o.id===70).length,3)
+      assert.equal(lots.filter(o=>o.id===12).length,2)
+      assert.equal(card.preview.units.length,12)
+      assert.ok(lots.every(o=>o.capture===(rms?null:1)))
+      await label('定位中立建筑').check()
+      const info=p.getByTestId('neutral-lot')
+      for(const [i,lot]of lots.entries()){
+        if(i)await hit('下一个中立建筑')
+        const name=(lot.id===70?'中立房屋':'中立兵营')+' #'+lot.id
+        const value=name+' · '+lot.size.join(' × ')+' · 俘获标记 '+(rms?'未知':'1')+' · ('+lot.pos.join(', ')+')'
+        await p.getByText(value,{exact:true}).waitFor()
+        assert.equal(await info.innerText(),value)
+      }
+      await hit('下一个中立建筑')
+      await hit('上一个中立建筑')
+      await info.scrollIntoViewIfNeeded()
+      await shot(rms?'neutral-rms':'neutral-scene')
+      await label('定位中立建筑').uncheck()
+    }
+  }
   if(process.env.AOE2_MAP_SOURCES){
     await label('扫描地图目录').setInputFiles(process.env.AOE2_MAP_SOURCES)
     await label('候选地图').waitFor()

@@ -1,7 +1,21 @@
 import {seat, preset} from './model'
 import type {Catalog,Setup,Point,Meta} from './model'
 
+export type NeutralLot = {id:12|70;ref:number;pos:Point;size:Point;capture:number|null}
+
+export function lotName(lot:NeutralLot){
+  return (lot.id===70?'中立房屋':lot.id===12?'中立兵营':'中立建筑')+' #'+lot.id
+}
+export function lotInfo(lot:NeutralLot){
+  return lotName(lot)+' · '+lot.size.join(' × ')+' · 俘获标记 '+(lot.capture??'未知')
+}
+export function lotAt(lots:NeutralLot[]|undefined,x:number,y:number){
+  return lots?.find(({pos:[a,b],size:[w,h]})=>
+    x>=a-w/2&&x<a+w/2&&y>=b-h/2&&y<b+h/2)
+}
+
 export type Terrain = {
+  neutralBuildings?:NeutralLot[]
   rules:string; rows:string[]; forest:Point[]; heights?:number[][]; terrainIds?:number[][]
   terrainLayers?:[number,number,number][]
   resources:[string,Point][]; spawns:[string,Point][]; wildlife?:[string,string,Point][]

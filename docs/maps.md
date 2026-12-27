@@ -257,6 +257,8 @@ $a.orderedEvents -eq $r.orderedEvents
 
 ### 场景 1.59 的归属、预放与失效对象
 
+- **中立房屋和兵营**。预览中的斜线方框标记已完成、未驻留在其他对象里的中立房屋（70）和兵营（12）。勾选 **定位中立建筑** 可逐座核对编号、坐标、尺寸与俘获标记。玩家的单位和建筑计数不含这些中立建筑。俘获没有实现，后端也会阻止开局。
+- 对明确写有 `set_gaia_object_only` 的这两类 RMS 建筑，保留占地供比较，生成来源增加 `neutralBuildingPreview=1`。脚本未给俘获标记时显示“未知”。`compare-editor` 中 `neutralBuildings` 的 `missing` 与 `extra` 按编号、位置和尺寸比较，未推测俘获行为。旧卡片使用导入时的数据。若仍遇到旧版的投放错误，请重新导入原件，保留旧卡片供旧回放使用。参见[中立建筑对照](maps-validation.md#中立房屋和兵营)。
 - 俘获标记决定接近时的自动易主规则，不能据此判断僧侣转换。对已完成、具备映射的玩家单位和建筑，以及中立猎物和遗迹，记录标记 0。按[官方更新说明](https://www.ageofempires.com/news/age-of-empires-ii-definitive-edition-update-185872/)，绵羊可能另有自动易主任务。编号 594 的标记 0 和 2 均保留文件中的初始主人，之后按模拟器家畜模块近似。标记 1、3 以及尚未支持的组合会阻止开局。
 - 场景中已有的 448 号侦察兵即使受原席文明禁用，也只按原标签、原席位和坐标预放。生产、普通生成和科技限制不变。仅支持已确认的 1.59 组合。编辑器和原版开局时的兵种替换仍需另行校准。
 - 1.59 中已失效的中立装饰 1358 只保留来源。无驻军、无储量和额外规则的失效 411 号树，仅在同一坐标有对应活树时排除重复木材和阻挡。不能用这一例外忽略其他树或单位。
@@ -339,4 +341,4 @@ $env:AOE2_MAP_TRIG = 'D:\Private\Math Trig July 2026.rms'
 
 公开合约测试使用替身。真实输入测试要求自行放置 [aoc-mgz 公开测试集](https://github.com/happyleavesaoc/aoc-mgz/tree/2592a1b0c548ef94abb9ce91be61ed093e5b8994/tests/recs) 的 `de-62.0.aoe2record` 并验证摘要。另可放置 [chapter_1.aoe2scenario](https://github.com/ptazithos/aoe2-probe/tree/7a960162d4c468b662fb01eb1fd765aa29adffdc/resources) 和 [simple_arabia.rms](https://github.com/kroffske/aoe2-rms-with-llm/tree/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps)。跨进程 AI 测试读取 `AOE2_STUDIO_AI` 和可选的 `AOE2_MAP_AI` 注册键，默认 `immortal`。缺材料时用例跳过，不能据此判定通过。 新版测试单独读取 `AOE2_MAP_RECENT`。只提供主样本即可跑 188329 固定图。对照 6 份公开实录时，将 [test_bench](https://github.com/chris-h-sg/aoe2-squire/tree/9c7bc1a88da2be0de9919e366f78631a4bf75094/test_bench) 和 [mgz PR 147](https://github.com/happyleavesaoc/aoc-mgz/pull/147) 中的目标文件按 [测试清单](../sim/tests/test_maps_modern.py) 命名，并逐一核对 SHA-256。
 
-网页改动在 `studio` 中运行 `npm ci`、`npm test`、`npm run build`。对一个**空的隔离数据目录**启动 Studio，在另一终端设置 `STUDIO_TEST_URL` 为打印出来的回环地址、`AOE2_MAP_SAMPLE` 为上述实录文件路径、`AOE2_MAP_AI` 为控制器键，再运行 `npm run test:maps`。可附加 `AOE2_MAP_SOURCES` 目录、`AOE2_MAP_BLOCKED` 剧情场景、`AOE2_MAP_RMS` 简化脚本、`AOE2_MAP_FULL_RMS` 上述社区示例路径（实测预览与换边）、`AOE2_MAP_UNSUPPORTED` 未支持的 RMS、指向 `examples/maps` 的 `AOE2_MAP_TEMPLATE`（四席选文明、分队、依赖导入与开局）及 `AOE2_MAP_SHOTS` 截图输出目录。测试会真实导入地图、运行两边 AI、保存和恢复，请不要指向正在使用的 Studio。
+网页改动在 `studio` 中运行 `npm ci`、`npm test`、`npm run build`。对一个**空的隔离数据目录**启动 Studio，在另一终端设置 `STUDIO_TEST_URL` 为打印出来的回环地址、`AOE2_MAP_SAMPLE` 为上述实录文件路径、`AOE2_MAP_AI` 为控制器键，再运行 `npm run test:maps`。可附加 `AOE2_MAP_SOURCES` 目录、`AOE2_MAP_BLOCKED` 剧情场景、`AOE2_MAP_RMS` 简化脚本、`AOE2_MAP_FULL_RMS` 上述社区示例路径（实测预览与换边）、`AOE2_MAP_UNSUPPORTED` 未支持的 RMS、指向 `examples/maps` 的 `AOE2_MAP_TEMPLATE`（四席选文明、分队、依赖导入与开局）、`AOE2_MAP_DE_STUDY`（可选，包含下属 `probes` 和 `scenarios` 两个目录，用于中立房屋和兵营预览）以及 `AOE2_MAP_SHOTS` 截图输出目录。测试会真实导入地图、运行两边 AI、保存和恢复，请不要指向正在使用的 Studio。

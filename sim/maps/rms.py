@@ -14,7 +14,7 @@ import random
 
 from .. import converted
 from ..map import Grid
-from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, SOURCE_IDS, SOURCES,
+from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, NEUTRAL_LOTS, SOURCE_IDS, SOURCES,
                          Issues, assemble, capacity_error, dense_terrain, project, terrain_symbol)
 from .rms_areas import ActorAreas
 from .rms_parser import Reader
@@ -583,7 +583,8 @@ class Builder:
         neutral = oid in SOURCE_IDS or oid in ANIMALS or oid == 285 or oid in DECORATION
         if not neutral and spec is None:
             raise ValueError(f"未识别对象编号 {oid}")
-        if a.get("set_gaia_object_only") and not neutral:
+        lot = bool(a.get("set_gaia_object_only") and oid in NEUTRAL_LOTS and spec and spec.footprint)
+        if a.get("set_gaia_object_only") and not (neutral or lot):
             raise ValueError(f"未支持 Gaia 单位 {oid}")
         if oid == 117:
             # A wall directive may create an entire enclosure and extra
@@ -603,7 +604,7 @@ class Builder:
             origins = [(0, self.land_ids[target])]
         else:
             origins = [(0, None)]
-        if not neutral and origins[0][0] == 0:
+        if not (neutral or lot) and origins[0][0] == 0:
             raise ValueError(f"对象 {oid} 未指定所属玩家")
         if oid in HERDS and origins[0][0] and not a.get("set_gaia_object_only"):
             self.issues.add("review", "herd_owner", "家畜按原玩家放置，运行时按附近单位重新认领", block.where)
@@ -770,7 +771,8 @@ class Builder:
                 anchors.append(candidate)
                 if gap:
                     self.exclusions.update(self.exclude([candidate], gap-1))
-                player = owner if not neutral or oid in HERDS and not a.get("set_gaia_object_only") else 0
+                # A Gaia building uses its full footprint above but never a player seat.
+                player = 0 if a.get("set_gaia_object_only") or (neutral and oid not in HERDS) else owner
                 for placed in planned:
                     self.place(oid, player, *placed)
                     if "actor_area" in a:
@@ -915,6 +917,8 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
         try:
             builder = Builder(program, size, players, seed, profile, issues, teams)
             doc = builder.build(source)
+            if doc["markers"].get("neutralBuildings"):
+                source["neutralBuildingPreview"] = 1
             if not any(i["level"] == "block" for i in (*issues.output(), *doc["issues"])):
                 create(doc, profile, seed=0, duration=1)
             source["generated"] = True
