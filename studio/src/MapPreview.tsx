@@ -1,6 +1,6 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react'
 import {drawBeast} from './art/animals'
-import {lotAt,lotInfo,requestConfig} from './mapModel'
+import {gateInfo,lotAt,lotInfo,requestConfig} from './mapModel'
 import type {Terrain} from './mapModel'
 import {colors, type Point, type Setup} from './model'
 import {relief} from './relief'
@@ -40,7 +40,28 @@ function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['sea
     c.beginPath();c.moveTo(left,top+h*t);c.lineTo(left+w*t,top);c.stroke()
     c.restore()
   }
-  for(const [owner,,p] of land.units||[])dot(p,r*.85,seats[owner-1]?.color||colors[(owner-1)%8])
+  for(const [owner,kind,p] of land.units||[]){
+    const color=seats[owner-1]?.color||colors[(owner-1)%8]
+    if(kind!=='wall'){dot(p,r*.85,color);continue}
+    const x=(p[0]-.5)*t,y=(p[1]-.5)*t
+    c.fillStyle='#13232e';c.fillRect(x,y,t,t)
+    c.fillStyle=color;c.fillRect(x+t*.16,y+t*.16,t*.68,t*.68)
+  }
+  // A bracketed space in the wall has known grid dimensions only.
+  for(const {pos:[x,y],size} of land.gates||[]){
+    if(!size){dot([x,y],r,'#70edff');continue}
+    const [w,h]=size
+    c.save()
+    c.fillStyle='#74effc';c.strokeStyle='#102a34';c.lineWidth=Math.max(1,t*.28)
+    const left=(x-w/2)*t,top=(y-h/2)*t
+    c.fillRect(left,top,w*t,h*t)
+    c.strokeRect(left,top,w*t,h*t)
+    c.beginPath()
+    if(w>h){c.moveTo(x*t,top);c.lineTo(x*t,top+h*t)}
+    else{c.moveTo(left,y*t);c.lineTo(left+w*t,y*t)}
+    c.stroke()
+    c.restore()
+  }
   for(const [species,,[a,b]] of land.wildlife||[])drawBeast(c,species,a*t,b*t,span*.031)
   for(const [,p] of land.animals||[])dot(p,r*.87,'#ffdbaf','#a54524')
   for(const [a,b] of land.relics||[]){
@@ -58,7 +79,7 @@ function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['sea
     // One optional locator ring. Painting every layer hides the underlying map.
     const [x,y]=focus
     c.beginPath()
-    c.arc(x*t,y*t,Math.max(13,t*.95),0,Math.PI*2)
+    c.arc(x*t,y*t,Math.max(19,t*2.8),0,Math.PI*2)
     c.lineWidth=7;c.strokeStyle='#15232e';c.stroke()
     c.lineWidth=3.5;c.strokeStyle='#fff8dd';c.stroke()
   }
@@ -89,13 +110,14 @@ export function MapCanvas({land,seats,inspect=false,estimates=false,focus}:{
     const layer=layers.get(y*w+x)
     const here=([a,b]:Point)=>Math.floor(a)===x&&Math.floor(b)===y
     const lot=lotAt(land.neutralBuildings,x,y)
+    const gate=lotAt(land.gates,x,y)
     const item=land.sites?.find(([,,p])=>here(p))
     const animal=land.animals?.find(([,p])=>here(p))
     const unit=land.units?.find(([,,p])=>here(p))
     setHover([x+' , '+y,surfaces[mark]+(terrainId!==undefined?' #'+terrainId:''),
       layer!==undefined?'附加层 #'+layer:'',level!==undefined?'高程 '+level:'',animal?.[0],
       item?item[0]+' × '+item[1]+(estimates?'（估计）':''):'',
-      lot?lotInfo(lot):'',
+      lot?lotInfo(lot):'',gate?gateInfo(gate):'',
       unit?'P'+unit[0]+' '+unit[1]:'',land.relics?.some(here)?'遗迹':''].filter(Boolean).join(' · '))
   }
   return <>

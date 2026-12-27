@@ -9,13 +9,24 @@ export function lotName(lot:NeutralLot){
 export function lotInfo(lot:NeutralLot){
   return lotName(lot)+' · '+lot.size.join(' × ')+' · 俘获标记 '+(lot.capture??'未知')
 }
-export function lotAt(lots:NeutralLot[]|undefined,x:number,y:number){
-  return lots?.find(({pos:[a,b],size:[w,h]})=>
-    x>=a-w/2&&x<a+w/2&&y>=b-h/2&&y<b+h/2)
+export type GateMarker = {id:64|88;ref:number;owner:number;pos:Point;size:Point|null;capture:number|null}
+
+export function gateInfo(gate:GateMarker){
+  const span=gate.size?'墙间 '+gate.size.join(' × '):'跨度未知'
+  return 'P'+gate.owner+' 城门 #'+gate.id+' · '+span+' · 通行未知'
+}
+
+export function lotAt<T extends NeutralLot|GateMarker>(lots:T[]|undefined,x:number,y:number){
+  return lots?.find(({pos:[a,b],size})=>{
+    if(!size)return Math.floor(a)===x&&Math.floor(b)===y
+    const [w,h]=size
+    return x>=a-w/2&&x<a+w/2&&y>=b-h/2&&y<b+h/2
+  })
 }
 
 export type Terrain = {
   neutralBuildings?:NeutralLot[]
+  gates?:GateMarker[]
   rules:string; rows:string[]; forest:Point[]; heights?:number[][]; terrainIds?:number[][]
   terrainLayers?:[number,number,number][]
   resources:[string,Point][]; spawns:[string,Point][]; wildlife?:[string,string,Point][]

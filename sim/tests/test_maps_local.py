@@ -70,6 +70,8 @@ def assert_ai_pair(self, root, card):
             self.assertEqual(scans["approximateCalls"], seat["approximateCalls"])
             self.assertEqual(scans["rejected"], seat["rejected"])
             self.assertEqual(bool(scans["firstRejection"]), bool(seat["rejected"]))
+            self.assertLessEqual(scans["boardRejections"], scans["rejected"])
+            self.assertEqual(bool(scans["firstBoardRejection"]), bool(scans["boardRejections"]))
             if key != "builtin" and seat["approximateCalls"]:
                 self.assertTrue(scans["firstApproximation"]["code"])
                 self.assertGreaterEqual(scans["firstApproximation"]["tick"], 0)

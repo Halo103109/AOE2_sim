@@ -14,7 +14,7 @@ import random
 
 from .. import converted
 from ..map import Grid
-from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, NEUTRAL_LOTS, SOURCE_IDS, SOURCES,
+from .projection import (ANIMALS, DECORATION, GATE_FORMS, HERDS, MAX_ENTITIES, NEUTRAL_LOTS, SOURCE_IDS, SOURCES,
                          Issues, assemble, capacity_error, dense_terrain, project, terrain_symbol)
 from .rms_areas import ActorAreas
 from .rms_parser import Reader
@@ -116,6 +116,7 @@ class Builder:
         self.tree_count = 0
         self.dense = False
         self.objects = []
+        self.wall_preview = False
         self.catalog = converted.script_catalog(profile)[0]
         self.budget = 14_000_000
         self.areas = ActorAreas(size, self.charge)
@@ -576,6 +577,41 @@ class Builder:
             if point in reserved:
                 expand(*point)
 
+    def _enclosure(self, block, radius):
+        """Preview a square ring. Only for the distance band [r, r+1]."""
+        attrs = block.attributes
+        # Four open corners. The four central cells on each side belong
+        # to one gate, with a centre on a tile edge along the long axis.
+        self.check_capacity(117, 4 * (2*radius-4) * len(self.homes))
+        self.charge(4 * (2*radius-1) * len(self.homes))
+
+        def line(x, y):
+            for side in (-radius, radius):
+                for step in range(1-radius, radius):
+                    if not -2 <= step < 2:
+                        yield 117, (x + side + .5, y + step + .5)
+                        yield 117, (x + step + .5, y + side + .5)
+                yield 64, (x, y + side + .5)
+                yield 88, (x + side + .5, y)
+
+        for owner, centre in self.homes.items():
+            self.areas.selection(block, owner, 1)
+            for oid, pos in line(*centre):
+                cells = Grid.footprint(pos, GATE_FORMS.get(oid, (1, 1)))
+                for x, y in cells:
+                    if not (0 <= x < self.size and 0 <= y < self.size):
+                        raise ValueError(f"玩家 {owner} 的围墙或城门越界 ({x}, {y})，未缩小或平移")
+                    if ((x, y) in self.occupied or (x, y) in self.exclusions
+                            or terrain_symbol(self.tiles[y][x]) != "."):
+                        raise ValueError(f"玩家 {owner} 的围墙或城门在 ({x}, {y}) 受阻，未截断或覆盖")
+                self.place(oid, owner, pos, cells)
+                if "actor_area" in attrs:
+                    for x, y in cells:
+                        self.areas.paint(attrs["actor_area"], attrs.get("actor_area_radius", 1), x, y, owner)
+        self.wall_preview = True
+        self.issues.add("block", "rms_wall_line",
+                        "围墙按方形近似，含四个门位。城门通行和投放区未核验，仅供预览", block.where)
+
     def actors(self, block):
         oid, a, n = block.number, block.attributes, self.size
         name = "villager" if oid == 293 else self.catalog.objects.get(oid)
@@ -586,11 +622,6 @@ class Builder:
         lot = bool(a.get("set_gaia_object_only") and oid in NEUTRAL_LOTS and spec and spec.footprint)
         if a.get("set_gaia_object_only") and not (neutral or lot):
             raise ValueError(f"未支持 Gaia 单位 {oid}")
-        if oid == 117:
-            # A wall directive may create an entire enclosure and extra
-            # segments. The point anchors are useful for preview only.
-            self.issues.add("block", "rms_wall_line",
-                            "石墙只绘出锚点，尚未还原围墙和连接段，不能用于对局", block.where)
         if "terrain_to_place_on" in a:
             terrain(a["terrain_to_place_on"])
         if a.get("set_place_for_every_player"):
@@ -641,6 +672,15 @@ class Builder:
         low = limited(a.get("min_distance_to_players", 0), 0, 2*n, "min_distance_to_players")
         high = limited(a.get("max_distance_to_players", 0 if oid == 109 and not a.get("find_closest") else 2*n),
                        low, 2*n, "max_distance_to_players")
+        if oid == 117:
+            supported = {"set_place_for_every_player", "min_distance_to_players", "max_distance_to_players",
+                         "number_of_objects", "actor_area", "actor_area_radius"}
+            if (a.get("set_place_for_every_player") and "max_distance_to_players" in a and not block.repeat
+                    and a.keys() <= supported and groups == 1 and 4 <= low and high == low + 1
+                    and name == "wall" and spec.dimensions == (1, 1)):
+                return self._enclosure(block, low)
+            self.issues.add("block", "rms_wall_line",
+                            "此石墙指令只绘出锚点，尚未还原围墙和连接段，不能用于对局", block.where)
         gap = limited(a.get("min_distance_group_placement", 0), 0, 2*n, "min_distance_group_placement")
         temporary = limited(a.get("temp_min_distance_group_placement", 0), 0, 2*n,
                             "temp_min_distance_group_placement")
@@ -831,6 +871,8 @@ class Builder:
                                    for j, other in enumerate(self.teams, 1)])
                    for i, t in enumerate(self.teams, 1)]
         tiles = [(terrain, z) for row, heights in zip(self.tiles, self.levels) for terrain, z in zip(row, heights)]
+        if self.wall_preview:
+            source["wallEnclosurePreview"] = 1
         doc = project(dict(source=source, width=self.size, height=self.size, tiles=tiles,
                            players=players, objects=self.objects), self.profile)
         if self.cliff_paths:

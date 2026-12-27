@@ -19,6 +19,38 @@ GROUND = ("(set-strategic-number 292 5) (set-goal 11 10) (set-goal 12 9) "
           "(up-target-point 11 action-gather -1 -1)")
 
 
+class BoardEvents(TestCase):
+    def test_board_rejection_samples_before_step_and_keeps_first_of_each_kind(self):
+        from types import SimpleNamespace
+        from sim.maps.diagnostics import _record_rejection, _unit_before_tick
+
+        row = dict(rejected=0, firstRejection=None, boardRejections=0, firstBoardRejection=None)
+        host = SimpleNamespace(kind="town_center", owner=1, pos=(29, 14), returning=False,
+                               builders_needed=2, capacity_used=0)
+        before = {3: (1, (31, 13), False, "villager", 0, 0), 7: _unit_before_tick(host)}
+        host.builders_needed = 0
+        host.capacity_used = 1
+        order = dict(event="rejected", tick=104, actor=3, owner=1, target=7, verb="board", reason="cannot_board")
+        _record_rejection(row, dict(order, tick=99, verb="build", reason="occupied"), before)
+        _record_rejection(row, order, before)
+        _record_rejection(row, dict(order, tick=106, reason="conflict"), before)
+        self.assertEqual(row["firstRejection"]["tick"], 99)
+        self.assertEqual((row["rejected"], row["boardRejections"]), (3, 2))
+        self.assertEqual(row["firstBoardRejection"],
+                         dict(tick=104, reason="cannot_board", actor=dict(id=3, kind="villager", pos=(31, 13)),
+                              target=dict(id=7, kind="town_center", pos=(29, 14), buildersNeeded=2, capacityUsed=0)))
+
+    def test_unknown_and_other_seat_board_targets_are_indistinguishable(self):
+        from sim.maps.diagnostics import _record_rejection
+
+        other = {8: (2, (24, 26), False, "transport", 0, 4)}
+        for target in (8, 9):
+            row = dict(rejected=0, firstRejection=None, boardRejections=0, firstBoardRejection=None)
+            order = dict(tick=12, verb="board", owner=1, actor=8, target=target, reason="unavailable")
+            _record_rejection(row, order, other)
+            self.assertEqual(row["firstBoardRejection"], dict(tick=12, reason="unavailable"))
+
+
 class DeliveryEvents(TestCase):
     def test_repeating_drop_is_not_a_second_physical_deposit(self):
         from sim.maps.diagnostics import _record_economy

@@ -686,6 +686,35 @@ class OpeningTest(unittest.TestCase):
         self.assertIsNone(measure(doc, project(legacy, self.profile),
                                   profile=self.profile)["comparison"]["terrainLayersChanged"])
 
+    def test_editor_gate_labels_unconfirmed_centres_without_moving_them(self):
+        from sim.maps.projection import project
+        src = self.opening()["original"]
+        gate = dict(owner=1, id=64, ref=60000, status=2, pos=[30, 20.5], captureFlag=0)
+        walls = [dict(gate, id=117, ref=10000+i, pos=[x, 20.5]) for i, x in enumerate((27.5, 32.5))]
+        self.catalog.objects[117] = "wall"
+        self.assertIn("wall", self.profile.rules.types)
+        raw = dict(source=dict(format="aoe2scenario", version="1.59"), width=80, height=80,
+                   players=src["players"], tiles=[[0, 0]] * 6400, terrainLayers=[])
+
+        def spans(objects, original=raw):
+            doc = project(dict(original, objects=src["objects"] + objects), self.profile)
+            self.assertTrue(any(i["level"] == "block" for i in doc["issues"]))
+            return preview(doc).get("gates", [])
+
+        self.assertEqual(spans([gate, *walls])[0]["size"], [4, 1])
+        for entries in ([gate], [gate, walls[0], dict(walls[1], owner=2)],
+                        [gate, *walls, dict(walls[1], ref=11, pos=[31.5, 20.5])],
+                        [gate, *walls, dict(gate, ref=12)],
+                        [dict(gate, pos=[29.5, 20.5]), *walls], [dict(gate, pos=[1, 20.5])]):
+            marks = spans(entries)
+            self.assertEqual(len(marks), sum(o['id'] == 64 for o in entries))
+            for tag in marks:
+                self.assertIsNone(tag["size"])
+                self.assertEqual(tag["pos"], entries[0]["pos"])
+        for obj in (dict(gate, owner=0), dict(gate, garrison=4), dict(gate, status=7), dict(gate, id=659)):
+            self.assertFalse(spans([obj, *walls]))
+        self.assertFalse(spans([gate, *walls], dict(raw, source=dict(format="aoe2scenario", version="1.58"))))
+
     def test_editor_layer_invalid_cells_and_object_annotations(self):
         from sim.maps.projection import project
         source = self.opening()["original"]

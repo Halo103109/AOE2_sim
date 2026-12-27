@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react'
 import {AlertTriangle,Check,FilePlus2,FolderOpen,Map as Atlas,Shuffle} from 'lucide-react'
 import type {Catalog,Setup} from './model'
 import {MapCanvas} from './MapPreview'
-import {lotInfo,nearbyIncludes,queryMaps,selectMap,swapControls,type MapCard,type MapDetail,type MapList} from './mapModel'
+import {gateInfo,lotInfo,nearbyIncludes,queryMaps,selectMap,swapControls,type MapCard,type MapDetail,type MapList} from './mapModel'
 
 const labels:Record<string,string>={aoe2scenario:'场景',aoe2record:'录像开局',rms:'随机脚本'}
 const order={block:0,review:1,info:2}
@@ -78,12 +78,30 @@ function AccessTable({card}:{card:MapDetail}){
   </details>
 }
 
+function Locator({name,count,at,change}:{
+  name:string;count:number;at:number;change:(n:number)=>void
+}){
+  return <div className="mapLayer">
+    <label className="check"><input type="checkbox" aria-label={'定位'+name}
+      checked={at>=0} onChange={e=>change(e.target.checked?0:-1)}/>定位{name}</label>
+    {at>=0?<><span>{at+1} / {count}</span>
+      {count>1&&<>
+        <button className="outline" aria-label={'上一个'+name} onClick={()=>change((at+count-1)%count)}>‹</button>
+        <button className="outline" aria-label={'下一个'+name} onClick={()=>change((at+1)%count)}>›</button>
+      </>}
+    </>:<span>共 {count.toLocaleString('zh-CN')} 座</span>}
+  </div>
+}
+
 function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
-  const [index,locate]=useState(-1)
-  const [building,locateBuilding]=useState(-1)
+  const [pin,setPin]=useState({kind:'',index:-1})
   const {counts:n,supply:s,source}=card
+  const selected=(kind:string)=>pin.kind===kind?pin.index:-1
+  const change=(kind:string)=>(index:number)=>setPin({kind,index})
+  const index=selected('layer'),locate=change('layer')
   const layers=card.preview?.terrainLayers||[],focus=layers[index]
-  const lots=card.preview?.neutralBuildings||[],lot=lots[building]
+  const lots=card.preview?.neutralBuildings||[],lot=lots[selected('lot')]
+  const gates=card.preview?.gates||[],gate=gates[selected('gate')]
   const estimates=card.issues.some(i=>i.code.startsWith('assume_'))
   if(!card.preview)return <div className="mapMissing"><h3>{card.name}</h3>
     <p>RMS · {source.parsed?'已解析，生成受阻':'未完全解析'} · {source.blocks} 个代码块 · 种子 {source.seed}</p>
@@ -92,7 +110,7 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
   return <div className="mapFocus">
     <div className="mapFigure">
       <MapCanvas land={card.preview} seats={cfg.seats} inspect estimates={estimates}
-          focus={lot?lot.pos:focus?[focus[0]+.5,focus[1]+.5]:undefined}/>
+          focus={lot?lot.pos:gate?gate.pos:focus?[focus[0]+.5,focus[1]+.5]:undefined}/>
     </div>
     <div className="mapText">
       <div className="mapEyebrow">{labels[source.format]}　{source.build?'Build '+source.build:source.version}</div>
@@ -128,24 +146,18 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
       </div>
       <p>编号代表出生点，菱形代表遗迹。动物图标只标来源，实际行为未标定。</p>
       {lots.length>0&&<>
-        <p className="mapCaution">斜线方框表示中立建筑，只显示占地。归属和俘获尚未模拟，不能开局。</p>
-        <div className="mapLayer">
-          <label className="check"><input type="checkbox" aria-label="定位中立建筑"
-            checked={!!lot} onChange={e=>{locate(-1);locateBuilding(e.target.checked?0:-1)}}/>定位中立建筑</label>
-          {lot?<><span>{building+1} / {lots.length}</span>
-            {lots.length>1&&<>
-              <button className="outline" aria-label="上一个中立建筑"
-                onClick={()=>locateBuilding((building+lots.length-1)%lots.length)}>‹</button>
-              <button className="outline" aria-label="下一个中立建筑"
-                onClick={()=>locateBuilding((building+1)%lots.length)}>›</button>
-            </>}
-          </>:<span>共 {lots.length.toLocaleString('zh-CN')} 座</span>}
-        </div>
+        <p className="mapCaution">斜线方框为另计的中立建筑，只显示占地。归属和俘获尚未模拟，不能开局。</p>
+        <Locator name="中立建筑" count={lots.length} at={selected('lot')} change={change('lot')}/>
         {lot&&<p data-testid="neutral-lot">{lotInfo(lot)} · ({lot.pos.join(', ')})</p>}
+      </>}
+      {gates.length>0&&<>
+        <p className="mapCaution">城门另计。青色长条表示同一席位的石墙缺口，圆点只标中心。通行未核验，不能开局。</p>
+        <Locator name="城门" count={gates.length} at={selected('gate')} change={change('gate')}/>
+        {gate&&<p data-testid="gate-marker">{gateInfo(gate)} · ({gate.pos.join(', ')})</p>}
       </>}
       {layers.length>0&&<div className="mapLayer">
         <label className="check"><input type="checkbox" aria-label="定位附加层"
-          checked={!!focus} onChange={e=>{locateBuilding(-1);locate(e.target.checked?0:-1)}}/>定位附加层</label>
+          checked={!!focus} onChange={e=>locate(e.target.checked?0:-1)}/>定位附加层</label>
         {focus?<><span>#{focus[2]} · ({focus[0]}, {focus[1]})</span>
           {layers.length>1&&<><button className="outline" aria-label="上一格附加层"
             onClick={()=>locate((index+layers.length-1)%layers.length)}>‹</button>

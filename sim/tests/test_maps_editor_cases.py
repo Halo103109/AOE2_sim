@@ -148,6 +148,64 @@ class EditorExports(unittest.TestCase):
             self.assertGreater(result["missing"], 0)
             self.assertEqual(result["extra"], result["missing"])
 
+    def test_editor_gate_spans_match_both_walls_without_faking_permission(self):
+        from sim.map import Grid
+        from sim.maps.library import features, preview
+        for seed in (1013, 1014):
+            ref, got = self.pair(f"cm-w5-actorarea_{seed}_n2-brit")
+            self.assertEqual(got["source"]["wallEnclosurePreview"], 1)
+            self.assertIn("rms_wall_line", self.blocked(got))
+            for doc, capture in ((ref, 0), (got, None)):
+                self.assertTrue({"object_64", "object_88"} <= self.blocked(doc))
+                self.assertNotIn("gates", features(doc))
+                self.assertFalse(doc["trainingEligible"])
+                self.assertIsNone(measure(doc, profile=self.profile).get("workerAccess"))
+                view = preview(doc)
+                gates = view["gates"]
+                walls = {tuple(pos): owner for owner, name, pos in view["units"] if name == "wall"}
+                self.assertEqual(len(walls), 120)
+                self.assertEqual(len(view["units"]), 122)
+                self.assertEqual(Counter((g["owner"], g["id"]) for g in gates),
+                                 {(seat, oid): 2 for seat in (1, 2) for oid in (64, 88)})
+                raw = {o["ref"]: o for o in doc["original"]["objects"]}
+                cells = set()
+                for g in gates:
+                    o = raw[g["ref"]]
+                    self.assertEqual((g["id"], g["owner"], g["pos"], g["capture"]),
+                                     (o["id"], o["owner"], o["pos"], capture))
+                    self.assertEqual(g["size"], {64: [4, 1], 88: [1, 4]}[g["id"]])
+                    x, y = g["pos"]
+                    dx, dy = (1, 0) if g["id"] == 64 else (0, 1)
+                    for dist in (-2.5, 2.5):
+                        self.assertEqual(walls[x + dx*dist, y + dy*dist], g["owner"])
+                    for i, j in Grid.footprint(g["pos"], tuple(g["size"])):
+                        self.assertNotIn((i + .5, j + .5), walls)
+                        cells.add((i, j))
+                self.assertEqual(len(cells), 32)
+                for reverse in (False, True):
+                    for candidate in (doc, dict(doc, issues=[])):
+                        with self.assertRaisesRegex(ValueError, "只能预览"):
+                            create(candidate, self.profile, seed=771, duration=30, reverse=reverse)
+                wall_cells = {(floor(x), floor(y)) for x, y in walls} | cells
+                self.assertEqual(len(wall_cells), 152)
+                self.assertFalse(wall_cells.intersection(tuple(map(floor, n["pos"])) for n in doc["scenario"]["nodes"]))
+                # The first gold directive asks for 12 individual objects
+                # per player outside a one-tile border around the walls.
+                gold = [tuple(map(floor, o["pos"])) for o in doc["original"]["objects"] if o["id"] == 66]
+                self.assertEqual(len(gold), 36)
+                for start in doc["starts"].values():
+                    near = [(x, y) for x, y in gold if max(abs(x-start[0]), abs(y-start[1])) <= 14]
+                    self.assertGreaterEqual(len(near), 12)
+                    for x, y in near:
+                        self.assertTrue(all(max(abs(x-i), abs(y-j)) >= 2 for i, j in wall_cells))
+            summary = measure(got, ref, profile=self.profile)["comparison"]
+            self.assertEqual(summary["gates"], dict(generated={"64": 4, "88": 4},
+                                                     reference={"64": 4, "88": 4}, extra=8, missing=8))
+            self.assertEqual(summary["wallOffsetsFromBases"], dict(matched=128, extra=0, missing=0))
+            self.assertFalse(summary["startsEqual"])
+            # Moving the bases still moves their land, even with identical walls.
+            self.assertEqual(summary["terrainIdChanged"], {1013: 1688, 1014: 1118}[seed])
+
     def test_starting_land_sizes_against_unmodified_editor_exports(self):
         # Check count errors, not shape or DE random number parity.
         cases = (("k7-owned_1002_n2-brit", 2, 1002, 2150, 1800),
@@ -401,18 +459,13 @@ class EditorExports(unittest.TestCase):
             self.assertEqual(comparison["resources"]["extra"]-comparison["resources"]["missing"],
                              layout-exported)
 
-    def test_positive_half_counts_agree_but_capture_and_wall_gaps_stay_blocked(self):
+    def test_positive_half_counts_agree_but_turkey_capture_stays_blocked(self):
         for seed in (1013, 1014):
             ref, got = self.pair(f"cm-q3-fractions_{seed}_n2-brit")
             for doc in (ref, got):
                 n = self.counts(doc)
                 self.assertEqual([n[x] for x in (48, 65, 66, 594, 833)], [9, 25, 12, 3, 4])
             self.assertIn("capture_0", self.blocked(ref))
-            ref, got = self.pair(f"cm-w5-actorarea_{seed}_n2-brit")
-            self.assertEqual([self.counts(doc)[117] for doc in (ref, got)], [120, 2])
-            self.assertIn("rms_wall_line", self.blocked(got))
-            with self.assertRaises(ValueError):
-                create(got, self.profile, seed=1, duration=30)
 
     def test_later_scaling_directive_wins_at_three_lobby_sizes(self):
         for suffix, expected in (("n2", [4, 8, 6]), ("n4", [8, 8, 12]), ("n2_size-200", [4, 24, 6])):

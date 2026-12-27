@@ -5,7 +5,7 @@ validated runtime fields ever enter World. Nothing here grants training status.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 import math
@@ -22,6 +22,7 @@ PROJECTION = 1
 MAX_ENTITIES = 4096
 # Only lots observed in the paired editor experiments. No ownership logic.
 NEUTRAL_LOTS = {70: "房屋", 12: "兵营"}
+GATE_FORMS = {64: (4, 1), 88: (1, 4)}
 # Fixed trees are resource nodes, not mobile actors. A densely forested
 # layout gets a separate allowance without increasing the non-tree limit.
 MAX_WITH_TREES = 8192
@@ -379,6 +380,37 @@ def _editor_lots(catalog, actors, cells, ids, issues):
                            [actor["label"], x, y])
 
 
+def _gate_spans(gates, units, width, height, issues):
+    """Measure wall gaps, never make a gate passable or infer lock state."""
+    # The two editor forms align to different grid axes. An isolated
+    # centre or a wall owned by another seat does not confirm the span.
+    walls = defaultdict(list)
+    for unit in units:
+        if unit["kind"] == "wall":
+            walls[tuple(unit["pos"])].append(unit["owner"])
+    spans, occupied = [], Counter()
+    for gate in gates:
+        size = GATE_FORMS[gate["id"]]
+        try:
+            gap = Grid.footprint(gate["pos"], size)
+        except ValueError:
+            gap = ()
+        if not gap or any(not (0 <= x < width and 0 <= y < height) for x, y in gap):
+            issues.add("block", f"footprint_{gate['id']}", "城门与网格未对齐或跨出边界，仅标记中心", gate["ref"])
+            continue
+        occupied.update(gap)
+        spans.append((gate, size, gap))
+    for gate, size, gap in spans:
+        left, top = gap[0]
+        dx, dy = int(size[0] > 1), int(size[1] > 1)
+        ends = [(left + .5 + step * dx, top + .5 + step * dy) for step in (-1, 4)]
+        if (all(walls.get(pos) == [gate["owner"]] for pos in ends)
+                and all(occupied[x, y] == 1 and (x + .5, y + .5) not in walls for x, y in gap)):
+            gate["size"] = list(size)
+        else:
+            issues.add("review", "gate_span", "未确认由同一席墙段夹出的独立四格缺口，仅标记城门中心", gate["ref"])
+
+
 def _editor_layers(raw, width, height, issues):
     """Keep the secondary field separate from the base terrain and collision mask."""
     seen, rows = set(), []
@@ -507,6 +539,7 @@ def project(raw, profile, *, base_terrain=False):
     if "terrainLayers" in raw:
         annotations["terrainLayers"] = _editor_layers(raw, w, h, issues)
     editor = src["format"] == "aoe2scenario" and src.get("version") == "1.59"
+    enclosures = src["format"] == "rms" and src.get("wallEnclosurePreview") == 1
     live_trees = set()
     bases = defaultdict(set)
     for obj in raw["objects"]:
@@ -577,6 +610,13 @@ def project(raw, profile, *, base_terrain=False):
                 annotations.setdefault("placedScouts", {})["o"+str(obj["ref"])] = owner
                 issues.add("review", "placed_scout_448",
                            "保留编辑器预放的侦察兵 448，不解锁本文明生产或替换兵种，原版开局变化待校准", obj["ref"])
+        if (owner and oid in GATE_FORMS and (enclosures or editor and obj.get("status") == 2)
+                and obj.get("garrison", -1) == -1 and catalog.objects.get(oid) not in catalog.rules.types):
+            annotations.setdefault("gates", []).append(
+                dict(id=oid, ref=obj["ref"], owner=owner, pos=pos, size=None, capture=obj.get("captureFlag")))
+            issues.add("block", f"object_{oid}", f"城门 {oid} 仅预览位置，转换档未提供可用的通行规则",
+                       [obj["ref"], *pos])
+            continue
         if (not obj["owner"] and oid in NEUTRAL_LOTS and obj.get("status", 2) == 2
                 and obj.get("garrison", -1) == -1):
             # Keep Gaia out of the players array and out of sim.scenario.v1.
@@ -601,6 +641,8 @@ def project(raw, profile, *, base_terrain=False):
             cells[int(pos[1])][int(pos[0])] = "#"
             if src["format"] == "aoe2record":
                 cliff_parts.append(obj)
+    if "gates" in annotations:
+        _gate_spans(annotations["gates"], scenario["units"], w, h, issues)
     if cliff_parts:
         cliffs.connect(cliff_parts, cells, issues)
     if src["format"] == "aoe2scenario":

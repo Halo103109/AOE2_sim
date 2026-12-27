@@ -113,6 +113,7 @@ $first.players | ConvertTo-Json -Depth 8
 | `deliveryEvents` | 按食物、木材、黄金、石料的英文键统计实际交付笔数。计入自动返程，与请求数没有一对一关系 |
 | `delivered` | 本段实际交付量，顺序见 `resourceOrder`。按事件求和后逐项核对该席累计交付的增量，遇到不一致停止 |
 | `firstDelivery`、`lastDeliveryTick` | 本段首笔的绝对拍、资源和数量，以及末笔的绝对拍，尚未送回时为 `null` |
+| `boardRejections`、`firstBoardRejection` | 区间内 `board` 被世界拒绝的次数和首例，包括拍数、原因及可识别的己方单位。目标的 `buildersNeeded` 和 `capacityUsed` 是本拍开始时的剩余施工量、已用驻留位。外方或不存在的对象省略，不能仅凭 `cannot_board` 判断是满员 |
 | `forestMoves` | PER 在本段针对树格集结、林缘落脚、停滞和绕行的近似调用次数。计数不能替代世界回执 |
 
 检查具体一席可以用 `$first.players.'1'.interval | ConvertTo-Json -Depth 6`。恢复局的 `interval` 从指定恢复点重新计数，和连续局比较请看累计的 `totals`。本段数据只做裁判端诊断，不进入脚本视野和回放。
@@ -166,6 +167,8 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 使用依赖时加 `--dependency "逻辑名=本地路径"`。该命令只读选中的输入，不入图库。场景本身不能证明种子或脚本来源。结果保留 `declaredSeed`、`seedSource=declared`、`referenceSeed=null` 和 `deSeedParity=not_verified`。缺少原始储量时 `referenceAmounts=not_observed`，不计算 `resourcesWithAmounts`。其余供给量仍为投影估计。
 
 先看 `failedInputs` 和每行的 `error`，再看 `reference.blocked`、`generated.source.parsed`、`generated.source.generated` 与 `generated.blocked`。读取成功的行仍可能只有预览。比较时先核对 `generated.comparison.projectedCounts` 中的地形格、单位、资源点、动物归属和遗迹数量，再看 `startShiftBySeat`、具体坐标差异和 `delta` 中的资源距离与通路。出生点偏移是同席两座开局城镇中心间的直线格数，缺少对应点时不作距离推断。布局能重复只代表模拟器内的确定性。见[实测范围和差异](maps-validation.md#决定版编辑器配对)。
+
+对带门的两张图，`gates` 分列各类型数量，并按席位、类型、中心和尺寸报告位置上的多出与缺失。`wallOffsetsFromBases` 另将各席的墙和门减去本席基地坐标，比较相对形状。只有两图席位对应、每席基地唯一、门位尺寸可判定时才计算，否则为 `null`。两个指标不能互换。详见[实测两例](maps-validation.md#城门和围墙)。
 
 对照中的 `terrainCountMismatch` 将每种地形格数差的绝对值求和后除以二。`terrainIdChanged` 比较同一位置的编号。`nearestStartBySeat` 分列原图与生成图距离最近其他基地的直线格数，包含盟友，席位起点缺失或有多个基地时不推断。总量相同不保证资源位置、出生点、坡地和通路一致。
 
@@ -257,6 +260,8 @@ $a.orderedEvents -eq $r.orderedEvents
 
 ### 场景 1.59 的归属、预放与失效对象
 
+- **城门**。勾选 **定位城门**，逐座检查席位、编号与中心。在 1.59 中，对转换档没有可用通行映射的已完工自有 64、88 号门，单列 `markers.gates`。它们不进入单位计数。只在两端有同一席位的石墙且占地检查通过时标出 4 × 1 或 1 × 4 的缺口，其他情况仅标中心，尺寸未知。门的开关和通行未标定，不能开局。
+- 对每席放置一次、距离带为 `r` 到 `r+1`、`r` 至少为 4 的简单 117 号石墙指令，生成器可试绘缺角方形围墙和四座门。支持本次样本中的 `actor_area` 与 `actor_area_radius`。生成来源会标记 `wallEnclosurePreview=1`，仍有 `rms_wall_line` 阻塞。越界或占地冲突时不裁剪。其他围墙指令可能只有锚点或解析错误。
 - **中立房屋和兵营**。预览中的斜线方框标记已完成、未驻留在其他对象里的中立房屋（70）和兵营（12）。勾选 **定位中立建筑** 可逐座核对编号、坐标、尺寸与俘获标记。玩家的单位和建筑计数不含这些中立建筑。俘获没有实现，后端也会阻止开局。
 - 对明确写有 `set_gaia_object_only` 的这两类 RMS 建筑，保留占地供比较，生成来源增加 `neutralBuildingPreview=1`。脚本未给俘获标记时显示“未知”。`compare-editor` 中 `neutralBuildings` 的 `missing` 与 `extra` 按编号、位置和尺寸比较，未推测俘获行为。旧卡片使用导入时的数据。若仍遇到旧版的投放错误，请重新导入原件，保留旧卡片供旧回放使用。参见[中立建筑对照](maps-validation.md#中立房屋和兵营)。
 - 俘获标记决定接近时的自动易主规则，不能据此判断僧侣转换。对已完成、具备映射的玩家单位和建筑，以及中立猎物和遗迹，记录标记 0。按[官方更新说明](https://www.ageofempires.com/news/age-of-empires-ii-definitive-edition-update-185872/)，绵羊可能另有自动易主任务。编号 594 的标记 0 和 2 均保留文件中的初始主人，之后按模拟器家畜模块近似。标记 1、3 以及尚未支持的组合会阻止开局。

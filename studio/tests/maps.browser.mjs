@@ -165,6 +165,31 @@ try{
       await shot(rms?'neutral-rms':'neutral-scene')
       await label('定位中立建筑').uncheck()
     }
+    for(const file of [join(root,'scenarios','RMSTEST_cm-w5-actorarea_1013_n2-brit.aoe2scenario'),
+                       join(root,'probes','cm-w5-actorarea.rms')]){
+      const rms=file.endsWith('.rms')
+      const wallMap=await importFile(file,rms?{seed:1013}:{})
+      if(rms)assert.equal(wallMap.source.wallEnclosurePreview,1)
+      assert.ok(wallMap.blocked&&!wallMap.trainingEligible)
+      assert.ok(await button('使用这张地图').isDisabled())
+      const gates=wallMap.preview.gates
+      assert.equal(gates.length,8)
+      assert.equal(wallMap.preview.units.filter(u=>u[1]==='wall').length,120)
+      await label('定位城门').check()
+      const info=p.getByTestId('gate-marker')
+      for(const [index,g]of gates.entries()){
+        if(index)await hit('下一个城门')
+        const span=g.id===64?'4 × 1':'1 × 4'
+        const value='P'+g.owner+' 城门 #'+g.id+' · 墙间 '+span+' · 通行未知 · ('+g.pos.join(', ')+')'
+        await p.getByText(value,{exact:true}).waitFor()
+        assert.equal(await info.innerText(),value)
+      }
+      await hit('下一个城门')
+      await hit('上一个城门')
+      await info.scrollIntoViewIfNeeded()
+      await shot(rms?'gates-rms':'gates')
+      await label('定位城门').uncheck()
+    }
   }
   if(process.env.AOE2_MAP_SOURCES){
     await label('扫描地图目录').setInputFiles(process.env.AOE2_MAP_SOURCES)

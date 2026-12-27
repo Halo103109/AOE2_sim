@@ -101,6 +101,35 @@ def _record_economy(scans, event, before):
         row["lastDeliveryTick"] = event["tick"]
 
 
+def _unit_before_tick(unit):
+    # A builder can finish the target or a garrison can empty during the
+    # same step. Keep only immutable values, never a live Unit reference.
+    return unit.owner, unit.pos, unit.returning, unit.kind, unit.builders_needed, unit.capacity_used
+
+
+def _record_rejection(row, event, before):
+    row["rejected"] += 1
+    if row["firstRejection"] is None:
+        row["firstRejection"] = {k: event.get(k) for k in ("tick", "verb", "item", "point", "reason")}
+    if event["verb"] != "board":
+        return
+    row["boardRejections"] += 1
+    if row["firstBoardRejection"] is not None:
+        return
+    detail = dict(tick=event["tick"], reason=event["reason"])
+    row["firstBoardRejection"] = detail
+    # Never identify a guessed id or expose a foreign unit's position.
+    for role in ("actor", "target"):
+        uid = event.get(role)
+        prior = before.get(uid)
+        if prior is None or prior[0] != event["owner"]:
+            continue
+        _, pos, _, kind, remaining, used = prior
+        detail[role] = dict(id=uid, kind=kind, pos=pos)
+        if role == "target":
+            detail[role].update(buildersNeeded=remaining, capacityUsed=used)
+
+
 def run(maps, scripts, args):
     if not args.ack_diagnostic:
         raise ValueError("仅用于未标定的本机诊断，请查看差异后添加 --ack-diagnostic")
@@ -120,7 +149,7 @@ def run(maps, scripts, args):
     at = w.tick
     if args.checkpoint is not None and not at < args.checkpoint < at+args.ticks:
         raise ValueError("恢复点必须在此次运行的起止拍之间")
-    before = {k: (u.owner, u.pos, u.returning) for k, u in w.units.items()}
+    before = {k: _unit_before_tick(u) for k, u in w.units.items()}
     opening = {k: tuple(p.totals.get("delivered", (0,) * len(RESOURCES))) for k, p in w.players.items()}
     moved, distance = set(), Counter()
     interval = sha256()
@@ -140,6 +169,7 @@ def run(maps, scripts, args):
     # approximations below also include the prefix of a resumed match.
     scans = {k: dict(approximateCalls=0, policyBlocks=0, firstPolicyBlock=None,
                      firstApproximation=None, rejected=0, firstRejection=None,
+                     boardRejections=0, firstBoardRejection=None,
                      acceptedByVerb=Counter(), dropsAlreadyReturning=0, firstDelivery=None,
                      lastDeliveryTick=None, deliveryEvents=Counter(), delivered=[0] * len(RESOURCES),
                      forestMoves=Counter())
@@ -154,11 +184,7 @@ def run(maps, scripts, args):
         for event in batch:
             _record_economy(scans, event, before)
             if event["event"] == "rejected":
-                row = scans[event["owner"]]
-                row["rejected"] += 1
-                if row["firstRejection"] is None:
-                    row["firstRejection"] = {k: event.get(k) for k in
-                                             ("tick", "verb", "item", "point", "reason")}
+                _record_rejection(scans[event["owner"]], event, before)
         if w.tick > after:
             checked += len(batch)
             event_log.update(canonical([w.tick, batch]))
@@ -172,7 +198,7 @@ def run(maps, scripts, args):
             if step > 0 and not unit.inside:
                 moved.add((unit.owner, uid))
                 distance[unit.owner] += step
-            current[uid] = (unit.owner, unit.pos, unit.returning)
+            current[uid] = _unit_before_tick(unit)
         before = current
         interval.update(canonical([w.tick, dict(w.counts)]))
         room.sample(b)

@@ -133,3 +133,17 @@ test('neutral preview inspects the whole footprint and keeps unobserved capture 
   assert.equal(m.lotInfo(lots[1]),'中立房屋 #70 · 2 × 2 · 俘获标记 未知')
   assert.match(m.lotInfo({...lots[1],capture:0}),/俘获标记 0$/)
 })
+
+test('gate inspection spans only measured gaps and preserves ownership',()=>{
+  const gates=[{id:64,owner:2,pos:[40,20.5],size:[4,1]},
+    {id:88,owner:1,pos:[9.5,12],size:[1,4]},
+    {id:64,owner:1,pos:[18,20.5],size:null}]
+  for(let n=0;n<4;n++){
+    assert.equal(m.lotAt(gates,38+n,20),gates[0])
+    assert.equal(m.lotAt(gates,9,10+n),gates[1])
+  }
+  for(const [x,y]of [[38,19],[42,20],[9,14],[10,12],[17,20],[19,20]])assert.equal(m.lotAt(gates,x,y),undefined)
+  assert.equal(m.lotAt(gates,18,20),gates[2])
+  assert.equal(m.gateInfo(gates[0]),'P2 城门 #64 · 墙间 4 × 1 · 通行未知')
+  assert.equal(m.gateInfo(gates[2]),'P1 城门 #64 · 跨度未知 · 通行未知')
+})

@@ -106,6 +106,43 @@ class Scatter(unittest.TestCase):
         self.assertEqual(sum(row.count(6) for row in doc["terrainIds"]), 162)
         self.assertEqual(sum(row.count(0) for row in doc["terrainIds"]), 8025)
 
+    def test_square_enclosure_reserves_gates_and_wall_before_later_resources(self):
+        catalog, _ = converted.script_catalog(self.profile)
+        catalog.objects[117] = "wall"
+        wall = (b"create_object STONE_WALL { set_place_for_every_player "
+                b"min_distance_to_players 6 max_distance_to_players 7 actor_area 8 actor_area_radius 1 }")
+        gold = (b" create_object 66 { set_place_for_every_player set_gaia_object_only number_of_objects 22 "
+                b"min_distance_to_players 4 max_distance_to_players 9 avoid_actor_area 8 }")
+        doc = self.run_map(wall + gold, ok=False)
+        self.assertEqual(key(doc), key(self.run_map(wall + gold, ok=False)))
+        self.assertTrue(doc["source"]["generated"])
+        self.assertEqual(doc["source"]["wallEnclosurePreview"], 1)
+        objects = doc["original"]["objects"]
+        self.assertEqual(Counter(o["id"] for o in objects), {109: 2, 117: 56, 64: 4, 88: 4, 66: 44})
+        self.assertTrue(all(o["size"] for o in doc["markers"]["gates"]))
+        from sim.map import Grid
+        used = set()
+        for obj in objects:
+            if obj["id"] in (64, 88, 117):
+                dims = {64: (4, 1), 88: (1, 4), 117: (1, 1)}[obj["id"]]
+                used.update(Grid.footprint(obj["pos"], dims))
+        self.assertEqual(len(used), 88)
+        for obj in objects:
+            if obj["id"] == 66:
+                x, y = map(floor, obj["pos"])
+                self.assertGreater(min(max(abs(x-i), abs(y-j)) for i, j in used), 1)
+        for option in (b"number_of_objects 2", b"min_distance_to_map_edge 1"):
+            raw = wall.replace(b"}", option + b" }")
+            unsupported = self.run_map(raw, ok=False)
+            self.assertNotIn("wallEnclosurePreview", unsupported["source"])
+            self.assertIn("rms_wall_line", {x["code"] for x in unsupported["issues"]})
+        for raw in (wall + b" " + wall, wall.replace(b" 6 ", b" 88 ").replace(b" 7 ", b" 89 ")):
+            blocked = self.run_map(raw, ok=False)
+            self.assertFalse(blocked["source"]["generated"])
+            self.assertNotIn("gates", blocked["markers"])
+            self.assertTrue(any(i["code"] == "rms_generation" and "围墙" in i["message"]
+                                for i in blocked["issues"]))
+
     def test_neutral_building_requires_explicit_owner_and_remains_preview_only(self):
         # The mock maps ID 70 to a known building; the public editor test checks
         # the actual DE wide and narrow footprints against the conversion.

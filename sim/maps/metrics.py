@@ -118,6 +118,27 @@ def _slot_delta(first, second):
                 missingSeats=sorted(right.keys()-left.keys()), extraSeats=sorted(left.keys()-right.keys()))
 
 
+def _wall_offsets(doc):
+    """Only compare shapes relative to unambiguous bases. Never move an object."""
+    starts = doc["starts"]
+    if (set(starts) != {str(s["id"]) for s in doc["scenario"]["slots"]}
+            or any(i["code"] == "many_bases" for i in doc["issues"])):
+        return None
+    result = Counter()
+    for unit in doc["scenario"]["units"]:
+        if unit["kind"] == "wall":
+            x, y = unit["pos"]
+            a, b = starts[str(unit["owner"])]
+            result[unit["owner"], "wall", x-a, y-b] += 1
+    for gate in doc["markers"].get("gates", ()):
+        if not gate["size"]:
+            return None
+        x, y = gate["pos"]
+        a, b = starts[str(gate["owner"])]
+        result[gate["owner"], gate["id"], x-a, y-b, *gate["size"]] += 1
+    return result
+
+
 def _diff(doc, ref):
     first, second = doc["scenario"], ref["scenario"]
     a, b = first["map"], second["map"]
@@ -136,8 +157,12 @@ def _diff(doc, ref):
     def animals(data):
         return Counter((a[0], *a[1], a[2], a[3]) for a in data["markers"]["animals"])
 
-    def lots(data):
-        return Counter((o["id"], *o["pos"], *o["size"]) for o in data["markers"].get("neutralBuildings", ()))
+    def markers(data, field):
+        return Counter((o["id"], o.get("owner"), *o["pos"], *(o["size"] or ()))
+                       for o in data["markers"].get(field, ()))
+
+    def counts(side):
+        return dict(Counter(str(k[0]) for k in side.elements()))
 
     def actors(cfg):
         return Counter((u["owner"], u["kind"], *u["pos"]) for u in cfg["units"])
@@ -149,15 +174,20 @@ def _diff(doc, ref):
     seed, other = doc["source"].get("seed"), ref["source"].get("seed")
     eligible = (equal and seed is not None and seed == other and len(first["slots"]) == len(second["slots"])
                 and doc["source"]["format"] == "rms" and ref["source"]["format"] == "aoe2record")
-    placed, observed = lots(doc), lots(ref)
     extra = {}
-    if placed or observed:
-        # Position and footprint only. Never infer an editor capture flag from RMS.
-        def counts(side):
-            return dict(Counter(str(k[0]) for k in side.elements()))
-        extra["neutralBuildings"] = dict(generated=counts(placed), reference=counts(observed),
-                                          extra=sum((placed-observed).values()),
-                                          missing=sum((observed-placed).values()))
+    for field in ("neutralBuildings", "gates"):
+        placed, observed = markers(doc, field), markers(ref, field)
+        if placed or observed:
+            # Count by form. Location comparisons include seat and measured
+            # dimensions, never inferred lock state or capture behavior.
+            extra[field] = dict(generated=counts(placed), reference=counts(observed),
+                                extra=sum((placed-observed).values()), missing=sum((observed-placed).values()))
+    if "gates" in extra:
+        left, right = _wall_offsets(doc), _wall_offsets(ref)
+        extra["wallOffsetsFromBases"] = None
+        if left is not None and right is not None and doc["starts"].keys() == ref["starts"].keys():
+            extra["wallOffsetsFromBases"] = dict(matched=(left & right).total(), extra=(left-right).total(),
+                                                 missing=(right-left).total())
     return dict(reference=key(ref), referenceBuild=ref["source"].get("build"), referenceSeed=other, **extra,
                 sameDimensions=equal, comparableSeedAndSize=eligible,
                 passabilityChanged=changed(a["rows"], b["rows"]), heightChanged=changed(a["heights"], b["heights"]),
