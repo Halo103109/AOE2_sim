@@ -2,9 +2,11 @@
 from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
+import json
 from math import floor
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
@@ -21,6 +23,10 @@ from sim.maps.setup import create
 
 # Community test files from the revision in docs/maps-validation.md. No network access.
 HASHES = {
+    "p4-players_1000_n4r":
+        "ce061f6acfb3ccb1a77e463d8a6e25f389a88d78582cea35ea20a17d7608b94b",
+    "p4-players_1000_n5t11022":
+        "8bb7c19e9401b13769b99f1650c7f2abc877c94ee06b4c547e4c1d1e803829d8",
     "c9-foundation_1004_n2-brit":
         "4da00599fa6a54b134b42e1b1fd200ba23fcccdc2780d17e03b5ac9b93a031fe",
     "c9-foundation_1005_n2-brit":
@@ -71,6 +77,7 @@ HASHES = {
         "4a92ef399c54a65877bb6f4f036e8ad1d1b969df14cb6d3bd186b36a2fcb5bd3",
 }
 SCRIPTS = {
+    "p4-players": "b0c089661c6075d1a7cf338c3649a58aefbeeb66bade34cd7b48571802a9a39c",
     "c9-foundation":
         "8ef8fbffb7553d23af994efa05fef4c7a9f7aa8b40176442b7700d1ceb15be27",
     "k7-owned":
@@ -110,6 +117,46 @@ class EditorExports(unittest.TestCase):
         raw = read_binary(data, ".aoe2scenario")
         self.assertEqual(raw["source"]["version"], "1.59")
         return raw
+
+    def test_editor_comparison_exposes_one_way_and_unused_allies(self):
+        from sim.maps.visual import ComparisonPage
+
+        script = self.root / "probes" / "p4-players.rms"
+        code = script.read_bytes()
+        self.assertEqual(sha256(code).hexdigest(), SCRIPTS["p4-players"])
+        scenes = []
+        for suffix in ("n5t11022", "n4r"):
+            name = "p4-players_1000_"+suffix
+            file = self.root / "scenarios" / f"RMSTEST_{name}.aoe2scenario"
+            data = file.read_bytes()
+            self.assertEqual(sha256(data).hexdigest(), HASHES[name])
+            scenes.append((file.name, data, 1000))
+        with TemporaryDirectory() as base:
+            target = Path(base) / "local.html"
+            page = ComparisonPage(target)
+            result = compare_scenarios(self.profile, script.name, code, {}, scenes, capture=page.capture)
+            page.write(result)
+            payload = target.read_text(encoding="utf8").split('id="source" type="application/json">')[1]
+            _, (first, second) = json.loads(payload.split("</script>")[0])
+        self.assertEqual(result["failedInputs"], 1)
+        five, four = result["runs"]
+        self.assertEqual(five["editorDiplomacy"], dict(activeSeats=[1, 2, 3, 4, 5], oneWayAllies=[[3, 4]],
+                                                       alliesOutsideActive=[[5, 6]]))
+        self.assertEqual(four["editorDiplomacy"], dict(activeSeats=[1, 2, 3, 4], oneWayAllies=[],
+                                                       alliesOutsideActive=[[4, 5]]))
+        self.assertIsNone(five["settings"]["teams"])
+        self.assertIsNone(five["generated"])
+        self.assertIsNone(five["repeatIdentical"])
+        self.assertIn("外交", five["error"])
+        self.assertTrue(four["repeatIdentical"])
+        self.assertTrue(four["generated"]["blocked"])
+        self.assertEqual(four["settings"]["teams"], [None]*4)
+        for (meta, ref, _), row in zip((first, second), (five, four), strict=True):
+            self.assertEqual(meta["editorDiplomacy"], row["editorDiplomacy"])
+            self.assertEqual(ref["id"], row["reference"]["id"])
+            self.assertTrue(ref["blocked"])
+        self.assertIsNone(first[2])
+        self.assertEqual(second[2]["id"], four["generated"]["id"])
 
     def test_neutral_houses_and_barracks_keep_footprints_outside_player_slots(self):
         from sim.map import Grid

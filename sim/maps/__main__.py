@@ -32,6 +32,9 @@ def parser():
         item.add_argument("file", type=Path)
         item.add_argument("--dependency", action="append", default=[], metavar="NAME=FILE",
                           help="explicit local RMS dependency, repeat for each include")
+        if name in ("compare", "compare-editor"):
+            item.add_argument("--html", type=Path, metavar="NEW_FILE.html",
+                              help="write a new private, offline comparison of projected layouts")
         if name == "import":
             item.add_argument("--amounts-from", metavar="RECORD_ID",
                               help="pair scenario supplies with an imported recording after an exact location check")
@@ -113,6 +116,10 @@ def dispatch(args):
     if op in ("import", "sweep", "compare", "compare-editor"):
         data = read_file(args.file, MAX_BINARY)
         deps = dependencies(args.dependency)
+        report = None
+        if op in ("compare", "compare-editor") and args.html is not None:
+            from .visual import ComparisonPage
+            report = ComparisonPage(args.html)
         if op == "compare-editor":
             from .metrics import compare_scenarios
             if (args.file.suffix.lower() != ".rms" or len(args.scene) > 32
@@ -125,16 +132,21 @@ def dispatch(args):
                 except ValueError:
                     declared = None
                 refs.append((Path(path).name, Path(path), declared))
-            return compare_scenarios(profile, args.file.name, data, deps, refs,
-                                     read=lambda path: read_file(path, MAX_BINARY))
-        if op == "compare":
+            compare = compare_scenarios
+        elif op == "compare":
             from .metrics import compare_recordings
             if (args.file.suffix.lower() != ".rms" or len(args.recordings) > 32
                     or any(p.suffix.lower() != ".aoe2record" for p in args.recordings)):
                 raise ValueError("请先指定一个 .rms 文件，再指定 1 至 32 个 .aoe2record 文件")
             refs = ((p.name, p) for p in args.recordings)
-            return compare_recordings(profile, args.file.name, data, deps, refs,
-                                      read=lambda path: read_file(path, MAX_BINARY))
+            compare = compare_recordings
+        if op in ("compare", "compare-editor"):
+            result = compare(profile, args.file.name, data, deps, refs,
+                             read=lambda path: read_file(path, MAX_BINARY),
+                             capture=report.capture if report else None)
+            if report:
+                report.write(result)
+            return result
         if op == "sweep":
             from .metrics import sweep
             return sweep(maps, args, data, deps)

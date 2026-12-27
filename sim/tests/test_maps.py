@@ -406,6 +406,101 @@ class OpeningTest(unittest.TestCase):
         self.assertEqual(items["runs"][1]["declaredSeed"], -7)
         binary.assert_not_called()
 
+    def test_html_keeps_json_contract_and_labels_untrusted_content_as_text(self):
+        from base64 import b64decode
+        from sim.maps.__main__ import dispatch, parser
+        from sim.maps.visual import PAYLOAD
+
+        folder = self.library.root.parent
+        record = folder / "ref.aoe2record"
+        record.write_bytes(b"source")
+        viewer = folder / "private.html"
+        ref = self.opening(7)
+        ref["source"] = dict(format="aoe2record", seed=7, headerOnly=True, version="test", sha256="f"*64)
+        ref["terrainIds"][0][0] = 65535
+        ref["scenario"]["map"]["heights"][0][0] = 255
+        markup = "</script><script>window.__untrusted=true</script>"
+        ref["issues"].append(dict(level="block", code="untrusted", message=markup, examples=[], count=1))
+        args = ["--builtin-only", "compare", str(ROOT / "groves.rms"), str(record),
+                "--dependency", "grove.inc="+str(ROOT / "grove.inc")]
+        with patch("sim.maps.__main__.converted.load", return_value=self.profile), \
+                patch("sim.maps.binary.read_binary", return_value={}) as reader, \
+                patch("sim.maps.projection.project", return_value=ref):
+            original = dispatch(parser().parse_args(args))
+            result = dispatch(parser().parse_args(args+["--html", str(viewer)]))
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(result, original)
+        self.assertFalse(self.library.root.exists())
+        text = viewer.read_text(encoding="utf8")
+        self.assertNotIn(PAYLOAD, text)
+        self.assertNotIn(markup, text)
+        self.assertNotIn(str(folder), text)
+        self.assertIn("default-src 'none'", text)
+        data = text.split('id="source" type="application/json">', 1)[1].split("</script>", 1)[0]
+        header, ((meta, actual, generated),) = json.loads(data)
+        self.assertFalse(header["trainingEligible"] or header["calibrated"])
+        self.assertEqual(header["deSeedParity"], "not_verified")
+        self.assertEqual(meta["settings"]["seed"], 7)
+        self.assertEqual(actual["issues"][-1]["message"], markup)
+        self.assertTrue(actual["blocked"])
+        self.assertEqual(b64decode(actual["map"]["terrain"])[:2], b"\xff\xff")
+        self.assertEqual(b64decode(actual["map"]["height"])[0], 255)
+        self.assertEqual(generated["id"], original["runs"][0]["generated"]["id"])
+        self.assertNotIn("scenario", generated)
+        self.assertNotIn("map", original["runs"][0]["generated"])
+
+    def test_html_distinguishes_invalid_input_and_unavailable_layout(self):
+        from sim.maps.metrics import compare_scenarios
+        from sim.maps.visual import ComparisonPage
+
+        target = self.library.root.parent / "result.html"
+        report = ComparisonPage(target)
+        ref = self.opening()
+        ref["source"] = dict(format="aoe2scenario", version="1.59")
+        with patch("sim.maps.binary.read_binary", return_value={}), \
+                patch("sim.maps.projection.project", return_value=ref):
+            result = compare_scenarios(self.profile, "missing.rms", SAMPLE, {},
+                                       [("bad", b"x", None), ("scene", b"y", 1)], capture=report.capture)
+        report.write(result)
+        data = target.read_text(encoding="utf8").split('id="source" type="application/json">')[1]
+        _, (bad, no_map) = json.loads(data.split("</script>")[0])
+        self.assertIn("error", bad[0])
+        self.assertEqual(bad[1:], [None, None])
+        self.assertIn("map", no_map[1])
+        self.assertNotIn("map", no_map[2])
+        self.assertIsNone(no_map[0]["repeatIdentical"])
+        self.assertTrue(no_map[2]["blocked"])
+        self.assertIsNone(no_map[0]["diff"])
+
+    def test_comparison_page_never_overwrites_or_writes_past_limit(self):
+        from sim.maps.visual import ComparisonPage
+
+        directory = self.library.root.parent
+        with self.assertRaisesRegex(ValueError, "html"):
+            ComparisonPage(directory / "input.rms")
+        target = directory / "other.html"
+        report = ComparisonPage(target)
+        result = dict(script="test", runs=[])
+        target.write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            ComparisonPage(target)
+        with self.assertRaises(FileExistsError):
+            report.write(result)
+        self.assertEqual(target.read_bytes(), b"other")
+        other = directory / "large.html"
+        with patch("sim.maps.visual.MAX_PAGE", 16), self.assertRaisesRegex(ValueError, "64 MiB"):
+            ComparisonPage(other).write(result)
+        self.assertFalse(other.exists())
+
+    def test_only_active_players_contribute_outgoing_editor_relations(self):
+        from sim.maps.metrics import _editor_alliances
+        players = [dict(id=2, diplomacy=[3, 3, 0, 0]), dict(id=4, diplomacy=[3, 3, 3, 3])]
+        self.assertEqual(_editor_alliances(players),
+                         dict(activeSeats=[2, 4], oneWayAllies=[[2, 4]], alliesOutsideActive=[[2, 3]]))
+        players[0]["diplomacy"][2] = 3
+        players[1]["diplomacy"][1] = 0
+        self.assertIsNone(_editor_alliances(players))
+
     def test_broken_reference_does_not_skip_next(self):
         def load(item):
             if not item:

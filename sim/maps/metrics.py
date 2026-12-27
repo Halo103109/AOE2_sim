@@ -270,14 +270,14 @@ def _difference(sample, reference):
                                - sum(p["reachable"] for p in reference["paths"]))
 
 
-def compare_recordings(profile, name, data, deps, recordings, *, read=None):
+def compare_recordings(profile, name, data, deps, recordings, *, read=None, capture=None):
     """A read-only comparison, independent of the contents of any user library.
 
     Each input must be paired by the user. An RMS map ID or a numeric seed does
     not prove that a recording was created with these script and dependency bytes.
     """
     inputs = ((label, item, None) for label, item in recordings)
-    return _compare(profile, name, data, deps, inputs, read, editor=False)
+    return _compare(profile, name, data, deps, inputs, read, editor=False, capture=capture)
 
 
 def _editor_placements(doc, ref):
@@ -377,17 +377,30 @@ def _land_at_reference_starts(profile, name, data, deps, opts, ref):
                 trainingEligible=False)
 
 
-def compare_scenarios(profile, name, data, deps, scenes, *, read=None):
+def compare_scenarios(profile, name, data, deps, scenes, *, read=None, capture=None):
     """Compare editor exports against declared RMS seeds, without guessing file provenance."""
-    return _compare(profile, name, data, deps, scenes, read, editor=True)
+    return _compare(profile, name, data, deps, scenes, read, editor=True, capture=capture)
 
 
-def _compare(profile, name, data, deps, inputs, read, *, editor):
+def _editor_alliances(players):
+    """Keep the file's seat numbers. Only rows of active players were read."""
+    active = {p["id"] for p in players}
+    pairs = {(p["id"], other) for p in players
+             for other, relation in enumerate(p["diplomacy"][:8], 1)
+             if p["id"] != other and relation == 0}
+    one_way = sorted([a, b] for a, b in pairs if b in active and (b, a) not in pairs)
+    unused = sorted([a, b] for a, b in pairs if b not in active)
+    if one_way or unused:
+        return dict(activeSeats=sorted(active), oneWayAllies=one_way, alliesOutsideActive=unused)
+    return None
+
+
+def _compare(profile, name, data, deps, inputs, read, *, editor, capture):
     from .binary import read_binary
     from .projection import project
     from .rms import generate
     rows = []
-    for label, item, declared in inputs:
+    for index, (label, item, declared) in enumerate(inputs):
         row = dict(file=label, settings=None, reference=None, scriptMatch="not_verified",
                    deSeedParity="not_verified", repeatIdentical=None, generated=None, delta=None)
         rows.append(row)
@@ -398,7 +411,8 @@ def _compare(profile, name, data, deps, inputs, read, *, editor):
                 continue
         try:
             raw = read(item) if read is not None else item
-            ref = project(read_binary(raw, ".aoe2scenario" if editor else ".aoe2record"), profile)
+            source_data = read_binary(raw, ".aoe2scenario" if editor else ".aoe2record")
+            ref = project(source_data, profile)
             info = measure(ref, profile=profile)
         except (OSError, ValueError, RecursionError) as exc:
             kind = "场景" if editor else "录像"
@@ -410,12 +424,23 @@ def _compare(profile, name, data, deps, inputs, read, *, editor):
         opts = dict(seed=seed, players=info["geometry"]["players"], size=width,
                     teams=[s["team"] for s in ref["scenario"]["slots"]])
         row.update(settings=opts, reference=info)
+        if editor:
+            warnings = _editor_alliances(source_data.get("players", ()))
+            if warnings:
+                row["editorDiplomacy"] = warnings
+        del raw, source_data
+        if capture:
+            capture(index, "reference", ref, info)
         if seed is None:
             row["error"] = "录像没有可核对的地图种子"
         elif not 2 <= opts["players"] <= 8:
             row["error"] = "比较需要 2 到 8 个活动席位"
         elif any(i["code"] in ("diplomacy", "asymmetric_teams", "team_conflict", "no_opponent")
                  for i in ref["issues"]):
+            # Never present the partial partition of a one-way alliance as
+            # original lobby settings. This row is not passed to generate().
+            if editor:
+                opts["teams"] = None
             row["error"] = ("原场景" if editor else "原录像")+"的外交无法映射到生成席位"
         elif width != height or not 40 <= width <= 480:
             row["error"] = "此尺寸不在 RMS 当前生成范围内"
@@ -425,6 +450,8 @@ def _compare(profile, name, data, deps, inputs, read, *, editor):
             if doc["source"]["generated"]:
                 other = generate(name, data, profile, dependencies=deps, **opts)
                 row["repeatIdentical"] = key(doc) == key(other)
+            if capture:
+                capture(index, "generated", doc, sample)
             row["delta"] = _difference(sample, info)
             if editor:
                 # A .aoe2scenario has neither a verifiable map seed nor observed

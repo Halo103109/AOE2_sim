@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本机地图对照 · AOE2_sim</title>
+<style>
+:root{color-scheme:light;--ink:#17363b;--weak:#546c70;--line:#d1dcd7;--teal:#006958;--warn:#99441c;--paper:#fffefa}
+*{box-sizing:border-box}
+body{margin:0;background:#f3f4ed;color:var(--ink);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1640px;margin:auto;padding:22px clamp(12px,3vw,50px) 32px}
+header,nav,.flex,.panelHead,.picker,.layers,#legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,nav,.flex,.panelHead{justify-content:space-between}
+header{padding-bottom:16px;border-bottom:1px solid var(--line)}
+h1,h2,h3,p{margin:0;overflow-wrap:anywhere}h1{font-size:clamp(23px,2.4vw,34px);letter-spacing:-.035em}
+h2{font-size:18px}h3{font-size:15px}
+small,.weak,caption,summary,footer{font-size:13px;color:var(--weak)}
+.brand{color:var(--teal);font-weight:750;letter-spacing:.12em;font-size:12px}
+.warn,.notice{color:var(--warn)}.notice{background:#f8ead8;padding:6px 10px;border-radius:6px;font-size:13px;font-weight:650}
+nav{margin:17px 0}.picker{flex:auto;min-width:0}.flex{margin-bottom:10px}
+button,select{font:inherit;border-radius:7px;border:1px solid #b8cac3;background:var(--paper);color:var(--ink);padding:6px 12px;cursor:pointer}
+button[aria-pressed=true]{background:var(--teal);border-color:var(--teal);color:white}
+button:hover,select:hover{border-color:var(--teal)}:focus-visible{outline:3px solid #c77a30;outline-offset:2px}
+select{min-width:0;width:min(36vw,530px);max-width:100%;overflow:hidden;text-overflow:ellipsis}
+label{cursor:pointer;white-space:nowrap}input{accent-color:var(--teal);vertical-align:middle}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+article,section{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:14px;min-width:0}
+.panelHead{margin-bottom:10px;gap:4px}.view{position:relative}
+canvas{display:block;width:100%;height:auto;border-radius:6px;background:#e5ebe5;cursor:crosshair}
+.empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:14px;color:var(--weak);overflow:auto;overflow-wrap:anywhere}
+[hidden]{display:none!important}.read{font-size:13px;min-height:23px;margin-top:7px;overflow-wrap:anywhere}
+.note{font-size:13px;color:var(--weak)}
+#legend{font-size:12px;color:var(--weak);margin:9px 0 14px;gap:5px 16px}
+#legend i{display:inline-block;border-radius:3px;width:10px;height:10px;margin-right:5px;border:1px solid #0002}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px}
+table{border-collapse:collapse;width:100%;text-align:right;font-size:13px}
+caption{text-align:left;color:var(--teal);font-weight:650;padding-bottom:5px}
+th,td{padding:5px 4px;border-bottom:1px solid #e5eae6;overflow-wrap:anywhere}
+th:first-child,td:first-child{text-align:left}thead th{font-weight:500;color:var(--weak)}
+tbody th{font-weight:450}#notice{padding:9px 12px;background:#f0f5ee;border-radius:7px;margin-top:12px}
+details{border-top:1px solid var(--line);margin-top:12px;padding-top:10px}
+summary{cursor:pointer;color:var(--teal)}details p{margin:6px 0;overflow-wrap:anywhere}
+footer{margin-top:11px}strong{color:var(--teal)}
+@media(max-width:900px){.grid,.split{grid-template-columns:1fr}select{flex:auto;width:100%}main{max-width:620px}.picker{gap:6px}nav{margin:12px 0}.layers{gap:5px}button{padding:6px 9px}article,section{padding:10px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><div class="brand">AOE2_SIM　/　本机地图实验</div><h1>开局布局对照</h1></div>
+  <div class="notice">原版同种子未核验 · 仅供诊断 · 禁止训练</div>
+</header>
+<nav aria-label="样本列表">
+  <div class="picker">
+    <select id="case" aria-label="选择样本"></select>
+    <button id="back" aria-label="上一个样本">←</button><span id="seq"></span><button id="next" aria-label="下一个样本">→</button>
+  </div>
+  <p id="count"></p>
+</nav>
+<div class="flex">
+  <div><h2 id="title"></h2><p class="weak" id="meta"></p></div>
+  <div class="layers" role="group" aria-label="对照图层">
+    <button data-mode="terrain">地形</button><button data-mode="height">高程</button>
+    <button data-mode="pass">通行</button><button data-mode="wood">森林</button>
+    <label><input id="marks" type="checkbox" checked> 显示对象</label>
+  </div>
+</div>
+<div id="panels" class="grid"></div>
+<div id="legend"></div>
+<section>
+  <div class="split" id="stats"></div>
+  <p id="notice"></p>
+  <details><summary>逐席资源与通路</summary><div id="seats" class="split"></div></details>
+  <details id="more"><summary id="why"></summary><div class="split" id="issues"></div></details>
+</section>
+<footer>
+  <p>移动指针或用方向键同步查看格子。差异图只计算所选图层，对象标注不改变格数。森林按开局阻挡树格计算，通行按基础网格计算。</p>
+  <p>存有本地布局，请妥善保管。此页不连接网络。场景种子由使用者声明，录像只解析开局。不能凭种子确认脚本来源。缺失的指标用“—”表示。</p>
+</footer>
+<noscript>查看离线对照页需要在浏览器中启用 JavaScript。</noscript>
+</main>
+<script id="source" type="application/json">__MAP_COMPARISON__</script>
+<script>
+'use strict'
+const $=id=>document.getElementById(id)
+const [report,rows]=JSON.parse($('source').textContent)
+const choice=$('case'), controls=[...document.querySelectorAll('[data-mode]')]
+const fmt=x=>x==null?'—':typeof x==='number'?x.toLocaleString('zh-CN',{maximumFractionDigits:3}):String(x)
+function el(tag,text,cls){
+  const node=document.createElement(tag)
+  if(text!=null)node.textContent=text
+  if(cls)node.className=cls
+  return node
+}
+const panels=['原始开局','模拟器生成','逐格差异'].map(label=>{
+  const box=el('article'),head=el('div',null,'panelHead'),msg=el('small'),wrap=el('div',null,'view')
+  const canvas=el('canvas'),missing=el('div',null,'empty'),read=el('p',null,'read'),note=el('p',null,'note')
+  canvas.tabIndex=0
+  canvas.setAttribute('aria-label',label+'网格')
+  head.append(el('h3',label),msg)
+  wrap.append(canvas,missing)
+  box.append(head,wrap,read,note)
+  $('panels').append(box)
+  return {canvas,ctx:canvas.getContext('2d'),msg,missing,read,note}
+})
+rows.forEach(([meta],i)=>choice.add(new Option(meta.file,String(i))))
+const failures=rows.filter(([m])=>m.error).length
+const ready=rows.filter(([,a,b])=>a&&b&&!a.blocked&&!b.blocked).length
+$('count').textContent=rows.length+' 组　'+ready+' 组两侧可开局　'+failures+' 组输入失败'
+let index=0,mode='terrain',meta,sides,layers,focusX,focusY
+const seatColors=['#6d7469','#185aaf','#a63536','#197552','#a76e06','#8e3671','#506079','#507725','#8e4c25']
+const passColors={'.':'#d6dcb7','~':'#699eb5','=':'#82cbc6','#':'#615e59'}
+const passNames={'.':'陆地','~':'水域','=':'浅滩','#':'阻挡'}
+const resourceNames={forest:'树木',gold_vein:'黄金',stone_vein:'石料',berry:'浆果',hunt:'猎物',herd:'牲畜',shore_fish:'岸鱼',deep_fish:'深水鱼'}
+const equal='#e4ebe5',orange='#c65f2b',blue='#256693',tree='#125942',grass='#eee8d3'
+function unpack(side){
+  if(!side?.map)return null
+  const m=side.map,{width:w,height:h}=side.geometry,pass=m.rows.join('')
+  const terrain=new Uint16Array(w*h),z=atob(m.height),t=atob(m.terrain)
+  if(t.length!==w*h*2||z.length!==w*h||pass.length!==w*h)throw Error('图层与原文件尺寸不符')
+  for(let i=0;i<w*h;i++)terrain[i]=t.charCodeAt(i*2)+256*t.charCodeAt(i*2+1)
+  const height=Uint8Array.from(z,c=>c.charCodeAt(0)),wood=new Uint8Array(w*h)
+  for(const [x,y]of m.forest)wood[y*w+x]=1
+  const notes=new Map()
+  function mark([a,b],name,[width=1,depth=1]=[]){
+    const x=Math.floor(a-width/2+.5),y=Math.floor(b-depth/2+.5)
+    for(let j=y;j<y+depth;j++)for(let i=x;i<x+width;i++){
+      if(i<0||j<0||i>=w||j>=h)continue
+      const k=j*w+i
+      if(!notes.has(k))notes.set(k,[])
+      notes.get(k).push(name)
+    }
+  }
+  for(const [src,pos]of m.sites)mark(pos,resourceNames[src]||src)
+  for(const [id,pos,owner,kind]of m.animals)mark(pos,'动物 #'+kind+' · P'+owner)
+  for(const [owner,kind,pos]of m.units)mark(pos,'P'+owner+' '+kind)
+  for(const p of m.relics)mark(p,'遗迹')
+  for(const g of m.gates||[])mark(g.pos,'P'+g.owner+' 城门 #'+g.id,g.size||undefined)
+  for(const b of m.neutralBuildings||[])mark(b.pos,'中立建筑 #'+b.id,b.size)
+  for(const [x,y,id]of m.terrainLayers)mark([x+.5,y+.5],'附加地形 '+id)
+  return {w,h,pass,terrain,height,wood,notes,m}
+}
+function color(v){
+  if(mode==='pass')return passColors[v]||'#f9b4cb'
+  if(mode==='wood')return v?tree:grass
+  if(mode==='height')return ['#e7e6cf','#b9ce9d','#819d74','#946d50','#57412f'][Math.min(v,4)]
+  return ({0:'#c6d59c',1:'#5795b4',2:'#d9cb85',6:'#cb9c66',10:'#476647',14:'#b48a4d'})[v]||
+         'hsl('+((v*137.508)%360)+' 35% '+(52+v%25)+'%)'
+}
+function paintObjects(ctx,layer,scale){
+  const map=layer.m
+  ctx.save()
+  ctx.scale(scale,scale)
+  function box(pos,size,fill){
+    const [w,h]=size||[.8,.8]
+    ctx.fillStyle=fill
+    ctx.fillRect(pos[0]-w/2,pos[1]-h/2,w,h)
+  }
+  function dot(p,fill,r){
+    ctx.fillStyle=fill
+    ctx.strokeStyle='#ffffff'
+    ctx.lineWidth=1.4/scale
+    ctx.beginPath();ctx.arc(p[0],p[1],r/scale,0,Math.PI*2)
+    ctx.fill();ctx.stroke()
+  }
+  for(const [kind,p]of map.sites)dot(p,kind==='gold_vein'?'#d39a09':kind==='stone_vein'?'#505465':'#ad4d2d',4.6)
+  for(const [owner,type,p]of map.units)box(p,type==='wall'?[1,1]:null,seatColors[owner])
+  for(const b of map.neutralBuildings||[])box(b.pos,b.size,'#752f64')
+  for(const g of map.gates||[]){
+    if(g.size)box(g.pos,g.size,'#00c0bd')
+    else dot(g.pos,'#00c0bd',5)
+  }
+  for(const p of map.relics)dot(p,'#793192',7)
+  for(const [,p]of map.animals)dot(p,'#9a4622',5.5)
+  for(const [seat,p]of map.spawns){
+    dot(p,seatColors[seat],21)
+    ctx.fillStyle='#fff';ctx.font='bold '+25/scale+'px sans-serif'
+    ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(seat,p[0],p[1])
+  }
+  ctx.restore()
+}
+function draw(panel,i){
+  const {canvas,ctx,missing,msg,note,read}=panel
+  const [a,b]=layers,diff=i===2
+  const layer=diff?(a&&b&&a.w===b.w&&a.h===b.h?a:null):layers[i]
+  panel.layer=layer;panel.image=null
+  delete canvas.dataset.changed
+  read.textContent='';note.textContent=''
+  const {w,h}=layer||a||b||{w:1,h:1}
+  const scale=Math.max(2,Math.round(1024/Math.max(w,h)))
+  canvas.width=w*scale;canvas.height=h*scale
+  missing.hidden=!!layer
+  canvas.tabIndex=layer?0:-1
+  if(!layer){
+    msg.textContent=diff?'无可比布局':i?'未生成':'未读入'
+    missing.textContent=diff?'需要两张同尺寸的布局':meta.error||sides[i]?.issues?.find(x=>x.level==='block')?.message||'无预览数据'
+    return
+  }
+  const bitmap=el('canvas')
+  bitmap.width=w;bitmap.height=h
+  const brush=bitmap.getContext('2d'),colors=new Map()
+  let changes=0,more=0
+  for(let k=0;k<w*h;k++){
+    const value=layer[mode][k]
+    if(!diff){
+      if(!colors.has(value))colors.set(value,color(value))
+      brush.fillStyle=colors.get(value)
+    }else if(value===b[mode][k]){
+      brush.fillStyle=equal
+    }else{
+      changes++
+      if(value>b[mode][k])more++
+      brush.fillStyle=(mode==='height'||mode==='wood')&&value>b[mode][k]?blue:orange
+    }
+    brush.fillRect(k%w,Math.floor(k/w),1,1)
+  }
+  ctx.imageSmoothingEnabled=false
+  ctx.drawImage(bitmap,0,0,canvas.width,canvas.height)
+  if(diff){
+    canvas.dataset.changed=String(changes)
+    msg.textContent=fmt(changes)+' 格 · '+(100*changes/(w*h)).toFixed(2)+'%'
+    const key={height:'heightChanged',terrain:'terrainIdChanged',pass:'passabilityChanged'}[mode]
+    const n=meta.diff?.[key]
+    if(n!=null&&n!==changes)throw Error('差异格与比较结果不一致')
+    note.textContent=mode==='wood'?'仅原图有树 '+fmt(more)+' 格 · 仅生成图有树 '+fmt(changes-more)+' 格':
+      mode==='height'?'原图较高 '+fmt(more)+' 格 · 生成图较高 '+fmt(changes-more)+' 格':'共对照 '+fmt(w*h)+' 格'
+  }else{
+    const d=sides[i],geo=d.geometry
+    msg.textContent=d.blocked?'仅预览':'可诊断开局'
+    msg.className=d.blocked?'warn':''
+    if($('marks').checked)paintObjects(ctx,layer,scale)
+    note.textContent='阻挡树 '+fmt(geo.forestTiles)+' 格 · 林线 '+fmt(geo.woodlineEdges)+' 边 · 林片 '+fmt(geo.stands)
+  }
+  panel.image=ctx.getImageData(0,0,canvas.width,canvas.height)
+}
+function cursor(x,y){
+  const base=layers[0]||layers[1]
+  if(!base)return
+  focusX=Math.max(0,Math.min(base.w-1,x));focusY=Math.max(0,Math.min(base.h-1,y))
+  panels.forEach(({ctx,canvas,read,layer,image},i)=>{
+    if(!layer)return
+    ctx.putImageData(image,0,0)
+    if(focusX>=layer.w||focusY>=layer.h){read.textContent='图外';return}
+    const s=canvas.width/layer.w,k=focusY*layer.w+focusX
+    ctx.beginPath();ctx.arc((focusX+.5)*s,(focusY+.5)*s,Math.max(12,s*.65),0,Math.PI*2)
+    ctx.lineWidth=6;ctx.strokeStyle='#fff';ctx.stroke()
+    ctx.lineWidth=3;ctx.strokeStyle='#17363b';ctx.stroke()
+    const detail=i===2?[layers[0][mode][k]===layers[1][mode][k]?'所选图层相同':'所选图层不同']:
+      ['地形 '+layer.terrain[k],'高程 '+layer.height[k],passNames[layer.pass[k]]||'未知',layer.wood[k]?'阻挡树':'',...(layer.notes.get(k)||[])]
+    read.textContent='('+focusX+', '+focusY+') '+detail.filter(Boolean).join(' · ')
+  })
+}
+for(const p of panels){
+  p.canvas.onpointermove=e=>{
+    if(!p.layer)return
+    const r=p.canvas.getBoundingClientRect()
+    cursor(Math.floor((e.clientX-r.left)*p.layer.w/r.width),Math.floor((e.clientY-r.top)*p.layer.h/r.height))
+  }
+  p.canvas.onkeydown=e=>{
+    const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key]
+    if(!delta)return
+    e.preventDefault()
+    cursor(focusX+delta[0],focusY+delta[1])
+  }
+}
+function paint(){
+  for(const b of controls)b.setAttribute('aria-pressed',String(b.dataset.mode===mode))
+  const legend=mode==='wood'?[[tree,'阻挡树'],[grass,'无树'],[blue,'仅原图有树'],[orange,'仅生成图有树']]:
+    mode==='pass'?[...Object.keys(passColors).map(k=>[passColors[k],passNames[k]]),[orange,'类别不同']]:
+    mode==='height'?[[color(0),'低地'],[color(2),'高程 2'],[color(4),'高程 4 以上'],[blue,'原图较高'],[orange,'生成图较高']]:
+    [[color(0),'地形 0'],[color(1),'地形 1'],[color(6),'地形 6'],[color(10),'地形 10'],[orange,'编号不同']]
+  if($('marks').checked)legend.push([seatColors[1],'席位号为出生点'],['#9a4622','食物或动物'],['#d39a09','黄金'],['#505465','石料'],['#793192','遗迹'])
+  if($('marks').checked&&layers.some(l=>l?.m.gates?.length))legend.push(['#00c0bd','城门'])
+  if($('marks').checked&&layers.some(l=>l?.m.neutralBuildings?.length))legend.push(['#752f64','中立建筑'])
+  $('legend').replaceChildren()
+  for(const [shade,name]of legend){
+    const line=el('span'),dot=el('i')
+    dot.style.background=shade;line.append(dot,name);$('legend').append(line)
+  }
+  panels.forEach(draw)
+  cursor(focusX,focusY)
+}
+function table(target,label,header,data){
+  const table=el('table'),head=el('thead'),body=el('tbody'),top=el('tr')
+  for(const text of header)top.append(el('th',text))
+  head.append(top)
+  for(const cells of data){
+    const tr=el('tr')
+    cells.forEach((x,i)=>tr.append(el(i?'td':'th',fmt(x))))
+    body.append(tr)
+  }
+  table.append(el('caption',label),head,body)
+  target.append(table)
+}
+const pct=n=>n==null?null:(n*100).toFixed(2)+'%'
+const routes=d=>d?.paths?.length?d.paths.filter(x=>x.reachable).length+' / '+d.paths.length:null
+function metrics(){
+  const [a,b]=sides,d=meta.diff,block=$('stats')
+  block.replaceChildren()
+  const headers=['指标','原图','生成图']
+  const row=(name,f)=>[name,...sides.map(f)]
+  const region=[
+    row('有高差的相邻边',s=>pct(s?.geometry?.slopeFraction)),row('最大林片（格）',s=>s?.geometry?.largestStand),
+    row('可连通席位对',routes),row('最近树木距离极差',s=>s?.nearestSpread?.forest),
+    row('15 格内木材极差',s=>s?.supplySpreadWithin15?.forest),
+    row('15 格内可达木材极差',s=>s?.workerAccess?.supplySpreadWithin15?.forest)]
+  const projected=[
+    row('单位和建筑',s=>s?.map?.units.length),row('资源点（含阻挡树）',s=>s?.map?.resources),
+    row('动物来源',s=>s?.map?.animals.length),row('遗迹',s=>s?.map?.relics.length),
+    row('门位 / 中立建筑',s=>s?.map?(s.map.gates?.length||0)+' / '+(s.map.neutralBuildings?.length||0):null)]
+  table(block,'地形与可达性',headers,region)
+  table(block,'投影数量',headers,projected)
+  let lines=[]
+  if(meta.error)lines.push(meta.error+'。')
+  if(meta.editorDiplomacy){
+    const pairs=list=>list.map(([from,to])=>'P'+from+' → P'+to).join('，')
+    const {oneWayAllies,alliesOutsideActive}=meta.editorDiplomacy
+    if(oneWayAllies.length)lines.push('单向同盟 '+pairs(oneWayAllies)+'。')
+    if(alliesOutsideActive.length)lines.push('盟友指向未启用席位 '+pairs(alliesOutsideActive)+'。仅按活动席位比较，原版分区可能受影响。')
+  }
+  for(const [label,side]of [['原图',a],['生成图',b]]){
+    const none=Object.keys(side?.workerAccess?.seats||{}).filter(id=>!side.workerAccess.seats[id].workers)
+    if(none.length)lines.push(label+' P'+none.join('、P')+' 无开局村民，可达量未测。')
+  }
+  if(d){
+    lines.push('坐标比较发现 '+fmt(d.resources.missing)+' 个原图资源点（含阻挡树）、'+fmt(d.units.missing)+' 个原图单位或建筑未匹配。')
+    if(d.wallOffsetsFromBases)lines.push('各席按基地对齐后，有 '+fmt(d.wallOffsetsFromBases.matched)+' 个墙和门匹配。')
+    if(d.terrainCountMismatch!=null)lines.push('按地形种类汇总的格数偏差为 '+fmt(d.terrainCountMismatch)+'。')
+    if(d.startShiftBySeat)lines.push('基地偏移（格） '+Object.entries(d.startShiftBySeat).map(([seat,n])=>'P'+seat+' '+fmt(n)).join('，')+'。')
+  }
+  if(!lines.length)lines.push('没有可比较的完整布局，请查看下方的来源和限制。')
+  $('notice').textContent=lines.join(' ')
+  const seats=$('seats'),issues=$('issues')
+  seats.replaceChildren();issues.replaceChildren()
+  let warnings=0
+  for(const [i,s]of sides.entries()){
+    const title=i?'生成图':'原图',local=el('div'),refs=el('div')
+    seats.append(local);issues.append(refs)
+    refs.append(el('h3',title))
+    if(!s){
+      refs.append(el('p',meta.error||'无结果'))
+      local.append(el('p',title+'无布局'));continue
+    }
+    const {source}=s
+    refs.append(el('p',[source.format,source.version,'版本 '+(source.build??'未知')].filter(Boolean).join(' · ')),
+                el('p','文件 SHA-256　'+(source.sha256||'未知')),el('p','布局指纹　'+s.id))
+    for(const [name,sha]of Object.entries(source.dependencies||{})){
+      refs.append(el('p','依赖 '+name+'　'+sha))
+    }
+    for(const entry of s.issues){
+      const {level,code,message,count,examples}=entry
+      if(level==='block')warnings++
+      const kind={block:'阻塞',review:'待核',info:'记录'}[level]||level
+      refs.append(el('p',[kind,code,message,'× '+count,examples?.length?JSON.stringify(examples):''].filter(Boolean).join(' · '),
+                     level==='block'?'warn':'weak'))
+    }
+    if(!s.seats){local.append(el('p',title+'仅供预览，未计算开局路径。'));continue}
+    const resources=[]
+    for(const [id,seat]of Object.entries(s.seats))for(const [k,n]of Object.entries(seat.nearest)){
+      const nearby=s.workerAccess?.seats[id]?.supplyWithin15
+      resources.push(['P'+id,resourceNames[k]||k,n,seat.supplyWithin15[k]??0,nearby?.[k]])
+    }
+    table(local,title+' · 距离为直线格数，储量与可达量均限 15 格',['席位','资源','最近','储量','可达'],resources)
+    local.append(el('p','可达量仅核对村民从开局位置到树、浆果、金矿和石矿的通路，不能预测派工和交付。','note'))
+    table(local,title+' · 基地之间的陆路',['席位对','直线','路径'],(s.paths||[]).map(p=>[p.seats.join(' / '),p.straight,p.reachable?p.path:'不通']))
+  }
+  $('why').textContent='来源与限制　'+warnings+' 项阻塞记录'
+  $('more').open=!!meta.error||!b?.map
+}
+function show(i){
+  index=(i+rows.length)%rows.length
+  choice.value=String(index)
+  const [entry,a,b]=rows[index]
+  meta=entry;sides=[a,b];layers=sides.map(unpack)
+  const geo=a?.geometry,seed=entry.settings?.seed??entry.declaredSeed
+  const repeat=entry.repeatIdentical
+  $('seq').textContent=(index+1)+' / '+rows.length
+  $('title').textContent=report.script+' · '+('declaredSeed'in entry?'声明种子 ':'录像种子 ')+(seed==null?'未知':String(seed))
+  const status=['两次生成不一致','两次生成相同']
+  $('meta').textContent=[geo?geo.width+' × '+geo.height+' 格　'+geo.players+' 席':'尺寸未知',
+    b?.source.parsed===true?'已解析':b?.source.parsed===false?'未通过解析':'解析未验证',
+    repeat==null?'确定性未验证':status[Number(repeat)]].join('　·　')
+  focusX=Math.floor((geo?.width||1)/2);focusY=Math.floor((geo?.height||1)/2)
+  paint();metrics()
+}
+choice.onchange=()=>show(Number(choice.value))
+$('back').onclick=()=>show(index-1)
+$('next').onclick=()=>show(index+1)
+$('marks').onchange=paint
+for(const button of controls)button.onclick=()=>{mode=button.dataset.mode;paint()}
+show(0)
+</script>
+</body>
+</html>

@@ -154,6 +154,23 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 - **和原版比较**。`compare` 只读配对 1 至 32 份 DE 录像，用录像的地图种子、尺寸、人数和队伍设置生成。不会写入地图库。缺种子、无法映射外交或生成失败时明确提示。若要比较两张已导入的图，使用 `metrics 当前ID --reference 参考ID`。工具无法由录像自动证明脚本和依赖版本相同，所以 `deSeedParity` 保持 `not_verified`。即使两次模拟器生成相同，也需另核原版。
 - **指标含义**。`slopeFraction` 是水平与垂直相邻格中高程不同的比例。`woodlineEdges` 统计有树格与图内无树陆地或浅滩的共边，`stands` 和 `largestStand` 使用四邻连通。距离按城镇中心到资源点的直线距离，`nearestSpread` 是最远席与最近席的差。`supplySpreadWithin15` 比较 15 格内供给极差。通路利用真实 Grid 阻挡，从首方基地最近的空闲陆地查询到另一方基地 3 格内的路线。它不代表所有兵种、登陆路线或多人通行。配对 `delta` 为生成值减实录值，只有双方都能启动时才计算。请结合多局、换边和交付率评估公平性，单一差值不决定胜负。
 
+### 本机逐格对照页
+
+已有场景或录像时，在 `compare-editor` 或 `compare` 后加 `--html` 和一个全新的本地文件名。输出目录需已存在。这里的脚本、文件名和种子供替换，实际配对须使用同一脚本版本与依赖。两条命令可以分别运行。
+
+```powershell
+& $py -B -X utf8 -m sim.maps --builtin-only compare-editor 'D:\Private\MyMap.rms' `
+  --scene 1000 'D:\Private\Seed1000.aoe2scenario' --scene 1001 'D:\Private\Seed1001.aoe2scenario' `
+  --html 'D:\Private\editor-check.html'
+& $py -B -X utf8 -m sim.maps --builtin-only compare 'D:\Private\MyMap.rms' `
+  'D:\Private\A.aoe2record' 'D:\Private\B.aoe2record' --html 'D:\Private\record-check.html'
+```
+
+- 用浏览器打开输出文件。下拉框切换样本，鼠标或方向键同步定位。选择地形、高程、通行或森林，第三张图仅标出该层差异。取消「显示对象」可查被图标遮住的格子。森林按阻挡树的格坐标集合比较，基础通行不计算建筑、森林和单位造成的动态阻挡。
+- 展开「逐席资源与通路」，并排查看基地到资源的直线距离、半径 15 格的储量和开局村民能接近的数量。缺少村民或不支持该种资源时，可达量显示为“—”。场景中未记录的实际储量仍按估计显示。
+- 展开「来源与限制」核对脚本和文件摘要、所用依赖、阻塞项和近似处理。侧栏缺图时先看该行的 `error`。原图可读而生成失败时，原图仍可查看，差异图留空。相同种子不足以证明原件与所选脚本匹配。
+- 仅显式选择时才生成对照页。命令仍将 JSON 写到标准输出，页面只用该次计算的投影和指标，未导入地图库。超过 64 MiB 请分批，已存在的文件不会被覆盖。**页面内含地图布局及文件名，请只存放在私有目录，不要提交到 Git 或用于训练。**
+
 ### 配对决定版编辑器导出
 
 在原游戏中使用所选脚本和依赖，记录地图种子、人数、队伍、尺寸、文明和客户端版本。生成后直接保存成场景。不要用改过地形、对象或席位的副本代替。每个 `--scene` 后依次给出此次生成的地图种子和对应文件，可重复 1 至 32 次。
@@ -167,6 +184,8 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 使用依赖时加 `--dependency "逻辑名=本地路径"`。该命令只读选中的输入，不入图库。场景本身不能证明种子或脚本来源。结果保留 `declaredSeed`、`seedSource=declared`、`referenceSeed=null` 和 `deSeedParity=not_verified`。缺少原始储量时 `referenceAmounts=not_observed`，不计算 `resourcesWithAmounts`。其余供给量仍为投影估计。
 
 先看 `failedInputs` 和每行的 `error`，再看 `reference.blocked`、`generated.source.parsed`、`generated.source.generated` 与 `generated.blocked`。读取成功的行仍可能只有预览。比较时先核对 `generated.comparison.projectedCounts` 中的地形格、单位、资源点、动物归属和遗迹数量，再看 `startShiftBySeat`、具体坐标差异和 `delta` 中的资源距离与通路。出生点偏移是同席两座开局城镇中心间的直线格数，缺少对应点时不作距离推断。布局能重复只代表模拟器内的确定性。见[实测范围和差异](maps-validation.md#决定版编辑器配对)。
+
+如果发现活动席向未启用席结盟，`editorDiplomacy.alliesOutsideActive` 按原文件席号列出发起方和目标。`oneWayAllies` 只检查活动席之间的单向同盟。无法用普通队伍表达外交时，`settings.teams` 留空，不生成推测的对局。未启用席位的反向关系不在读取范围内。请参照[五人场景](maps-validation.md#五人图的单向同盟)。
 
 对带门的两张图，`gates` 分列各类型数量，并按席位、类型、中心和尺寸报告位置上的多出与缺失。`wallOffsetsFromBases` 另将各席的墙和门减去本席基地坐标，比较相对形状。只有两图席位对应、每席基地唯一、门位尺寸可判定时才计算，否则为 `null`。两个指标不能互换。详见[实测两例](maps-validation.md#城门和围墙)。
 
