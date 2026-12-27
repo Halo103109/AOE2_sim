@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from sim.map import Grid
-from sim.maps.diagnostics import _block_window, _record_block
+from sim.maps.diagnostics import _block_window, _record_block, _record_blocks, _unit_before_tick
 
 
 class MovementSummaryTests(TestCase):
@@ -15,7 +15,8 @@ class MovementSummaryTests(TestCase):
         other = Grid.plain(4, 2)
         other.explored = ("1111", "1111")
         self.ctrl = {1: SimpleNamespace(seat=SimpleNamespace(grid=self.grid)), 2: SimpleNamespace(grid=other)}
-        self.before = {10: (1, (3.4, 1), True, "villager"), 20: (2, (1, 1), False, "archer")}
+        self.before = {10: (1, (3.4, 1), True, "villager", 0, 0, ()),
+                       20: (2, (1, 1), False, "archer", 0, 0, ())}
         self.all = _block_window(self.ctrl)
         self.tail = _block_window(self.ctrl)
 
@@ -64,3 +65,77 @@ class MovementSummaryTests(TestCase):
         self.assertEqual(row["byDestination"], {"exploredOther": 1, "knownTree": 1, "unexplored": 1})
         self.assertEqual(self.tail["seats"][1]["first"]["destination"], "knownTree")
         self.assertEqual(row["first"]["destination"], "unexplored")
+
+    def prior(self, uid, point, *, seat=1, verb="move", waiting=4, path=()):
+        u = SimpleNamespace(owner=seat, pos=(1, 1), returning=False, kind="archer", builders_needed=0,
+                            capacity_used=0, order=SimpleNamespace(verb=verb), blocked=waiting,
+                            path_goal=(*point, 0, 11), path=path)
+        self.before[uid] = _unit_before_tick(u)
+        u.path_goal = ()
+        u.blocked = 0
+
+    @staticmethod
+    def accepted(uid, verb="move", owner=1, at=4):
+        return dict(tick=at, event="accepted", actor=uid, owner=owner, verb=verb)
+
+    @staticmethod
+    def failure(uid, goal=(1.5, .5), at=5):
+        return dict(tick=at, event="blocked", actor=uid, destination=goal)
+
+    def test_same_endpoint_in_one_seat_needs_two_distinct_movers(self):
+        point = (1.5, .5)
+        for uid in (11, 12, 13, 14, 15):
+            self.prior(uid, point)
+        self.prior(20, point, seat=2)
+        self.prior(16, (1.7, .5))
+        events = [self.accepted(11), self.accepted(12, "gather"), self.accepted(14, owner=2),
+                  self.failure(11), self.failure(13, list(point)), self.failure(12), self.failure(14),
+                  self.failure(20), self.failure(15, at=6), self.failure(16, (1.7, .5))]
+        _record_blocks(events, self.before, self.ctrl, self.all, self.tail)
+        a, b = self.all["seats"].values()
+        self.assertEqual(a["byOrder"], {"newMove": 1, "samePointRetry": 3, "other": 2})
+        self.assertEqual(a["sharedMove"], dict(events=2, groups=1, maxActors=2))
+        self.assertEqual(b["byOrder"], {"samePointRetry": 1})
+        self.assertEqual(b["sharedMove"], dict(events=0, groups=0, maxActors=0))
+        self.assertEqual(self.all, self.tail)
+        self.assertNotIn("1.5", json.dumps(self.all))
+
+    def test_stance_does_not_replace_a_move_receipt_or_break_a_retry(self):
+        for uid in (11, 12, 13):
+            self.prior(uid, (1.5, .5))
+        batch = [self.accepted(11), self.accepted(11, "stance"),
+                 self.accepted(12, "stance"), self.accepted(12), self.accepted(13, "stance")]
+        batch.extend(self.failure(uid) for uid in (11, 12, 13))
+        _record_blocks(batch, self.before, self.ctrl, self.all, self.tail)
+        stats = self.all["seats"][1]
+        self.assertEqual(stats["byOrder"], {"newMove": 2, "samePointRetry": 1})
+        self.assertEqual(stats["sharedMove"], dict(events=3, groups=1, maxActors=3))
+        self.assertEqual(self.all, self.tail)
+
+    def test_one_mover_repeat_not_a_group_and_multiple_endpoints_stay_separate(self):
+        for uid in range(5):
+            self.prior(uid, (1.5, .5))
+        events = [self.failure(0), self.failure(0)]
+        _record_blocks(events, self.before, self.ctrl, self.all)
+        self.assertEqual(self.all["seats"][1]["sharedMove"]["events"], 0)
+        events = [self.accepted(uid) for uid in range(5)]
+        events.extend(self.failure(uid, (1.5, .5) if uid < 2 else (1.6, .5)) for uid in range(5))
+        _record_blocks(events, self.before, self.ctrl, self.all, self.tail)
+        for window in (self.all, self.tail):
+            self.assertEqual(window["seats"][1]["sharedMove"], dict(events=5, groups=2, maxActors=3))
+        self.assertEqual(self.all["seats"][1]["events"], 7)
+        self.assertEqual(self.tail["seats"][1]["events"], 5)
+
+    def test_off_target_or_prior_non_move_is_not_a_move_retry(self):
+        point = (1.5, .5)
+        self.prior(11, point, verb="gather")
+        self.prior(12, point, waiting=0)
+        self.prior(13, point, path=[point])
+        self.prior(14, (1.5, .4))
+        self.prior(15, point)
+        batch = [self.failure(i) for i in (11, 12, 13, 14, 15, 99)]
+        _record_blocks(batch, self.before, self.ctrl, self.all, self.tail)
+        self.assertEqual(self.all["unassigned"], 1)
+        self.assertEqual(self.all["seats"][1]["byOrder"], {"samePointRetry": 1, "other": 4})
+        self.assertEqual(self.all["seats"][1]["sharedMove"]["events"], 0)
+        self.assertEqual(self.all, self.tail)

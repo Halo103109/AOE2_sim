@@ -71,6 +71,11 @@ def assert_ai_pair(self, root, card):
             self.assertEqual(counts["events"], sum(counts["byKind"].values()))
             self.assertEqual(counts["events"], sum(counts["byDestination"].values()))
             self.assertLessEqual(counts["returning"], counts["events"])
+            self.assertEqual(sum(counts["byOrder"].values()), counts["events"])
+            group = counts["sharedMove"]
+            self.assertLessEqual(group["maxActors"], group["events"])
+            self.assertLessEqual(2*group["groups"], group["events"])
+            self.assertLessEqual(group["events"], counts["events"]-counts["byOrder"].get("other", 0))
         self.assertEqual(count, result["events"].get("blocked", 0))
         for i, key in enumerate(keys, 1):
             seat = result["players"][str(i)]

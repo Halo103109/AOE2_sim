@@ -26,8 +26,8 @@ class BoardEvents(TestCase):
 
         row = dict(rejected=0, firstRejection=None, boardRejections=0, firstBoardRejection=None)
         host = SimpleNamespace(kind="town_center", owner=1, pos=(29, 14), returning=False,
-                               builders_needed=2, capacity_used=0)
-        before = {3: (1, (31, 13), False, "villager", 0, 0), 7: _unit_before_tick(host)}
+                               builders_needed=2, capacity_used=0, blocked=0)
+        before = {3: (1, (31, 13), False, "villager", 0, 0, ()), 7: _unit_before_tick(host)}
         host.builders_needed = 0
         host.capacity_used = 1
         order = dict(event="rejected", tick=104, actor=3, owner=1, target=7, verb="board", reason="cannot_board")

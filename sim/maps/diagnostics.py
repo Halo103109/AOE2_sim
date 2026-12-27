@@ -102,10 +102,11 @@ def _record_economy(scans, event, before):
 
 
 def _block_stats():
-    return dict(events=0, byKind=Counter(), byDestination=Counter(), returning=0, first=None)
+    return dict(events=0, byKind=Counter(), byDestination=Counter(), byOrder=Counter(),
+                sharedMove=dict(events=0, groups=0, maxActors=0), returning=0, first=None)
 
 
-def _record_block(event, before, controllers, *windows):
+def _record_block(event, before, controllers, *windows, receipt=None):
     """Describe a failed path query, never the cause or a period of inactivity.
 
     Sample the seat's terrain memory at the end of the step. In particular,
@@ -122,7 +123,12 @@ def _record_block(event, before, controllers, *windows):
     grid = terrain(controllers[seat])
     goal = event.get("destination")
     category = "unavailable"
+    reason = "other"
     if grid.contains(goal):
+        if receipt == (seat, "move"):
+            reason = "newMove"
+        elif receipt is None and prior[6] and prior[6][:2] == tuple(goal):
+            reason = "samePointRetry"
         x, y = map(int, goal)
         if grid.explored[y][x] != "1":
             category = "unexplored"
@@ -135,10 +141,45 @@ def _record_block(event, before, controllers, *windows):
         row["events"] += 1
         row["byKind"][kind] += 1
         row["byDestination"][category] += 1
+        row["byOrder"][reason] += 1
         row["returning"] += int(bool(returning))
         if row["first"] is None:
             row["first"] = dict(tick=event["tick"], kind=kind, destination=category,
                                 returning=bool(returning))
+    if reason != "other":
+        return seat, event["tick"], tuple(goal)
+
+
+def _record_blocks(batch, before, controllers, *windows):
+    """Count repeated paths separately from new move orders in this step.
+
+    A move receipt is dated at the start of the step. Failed paths are dated
+    after advancing the clock. Never carry a per-run history across a save.
+    Group only moves with the same seat, failure tick and exact endpoint.
+    """
+    failures = [e for e in batch if e["event"] == "blocked"]
+    if not failures:
+        return
+    # Settings are independent of a mobile unit's task (World._setting).
+    # A stance receipt can follow a move receipt or arrive during a retry.
+    receipts = {(e.get("actor"), e["tick"] + 1): (e["owner"], e["verb"])
+                for e in batch if e["event"] == "accepted"
+                and e["verb"] not in ("stance", "hold_inside", "rally")}
+    groups = {}
+    for e in failures:
+        uid = e.get("actor")
+        receipt = receipts.get((uid, e["tick"]))
+        key = _record_block(e, before, controllers, *windows, receipt=receipt)
+        if key is not None:
+            groups.setdefault(key, Counter())[uid] += 1
+    for (seat, _, _), actors in groups.items():
+        if len(actors) < 2:
+            continue
+        for window in windows:
+            group = window["seats"][seat]["sharedMove"]
+            group["events"] += sum(actors.values())
+            group["groups"] += 1
+            group["maxActors"] = max(group["maxActors"], len(actors))
 
 
 def _block_window(players):
@@ -148,7 +189,9 @@ def _block_window(players):
 def _unit_before_tick(unit):
     # A builder can finish the target or a garrison can empty during the
     # same step. Keep only immutable values, never a live Unit reference.
-    return unit.owner, unit.pos, unit.returning, unit.kind, unit.builders_needed, unit.capacity_used
+    blocked_move = unit.path_goal if unit.blocked and unit.order.verb == "move" and not unit.path else ()
+    return (unit.owner, unit.pos, unit.returning, unit.kind, unit.builders_needed, unit.capacity_used,
+            blocked_move)
 
 
 def _record_rejection(row, event, before):
@@ -168,7 +211,7 @@ def _record_rejection(row, event, before):
         prior = before.get(uid)
         if prior is None or prior[0] != event["owner"]:
             continue
-        _, pos, _, kind, remaining, used = prior
+        _, pos, _, kind, remaining, used = prior[:6]
         detail[role] = dict(id=uid, kind=kind, pos=pos)
         if role == "target":
             detail[role].update(buildersNeeded=remaining, capacityUsed=used)
@@ -267,16 +310,14 @@ def run(maps, scripts, args):
                 _record_policy(scans[k], b.s.controllers[k], w.tick-1)
         for event in batch:
             _record_economy(scans, event, before)
-            if event["event"] == "blocked":
-                if w.tick > after:
-                    _record_block(event, before, b.s.controllers, blocks, suffix_blocks)
-                else:
-                    _record_block(event, before, b.s.controllers, blocks)
-            elif event["event"] == "rejected":
+            if event["event"] == "rejected":
                 _record_rejection(scans[event["owner"]], event, before)
         if w.tick > after:
+            _record_blocks(batch, before, b.s.controllers, blocks, suffix_blocks)
             checked += len(batch)
             event_log.update(canonical([w.tick, batch]))
+        else:
+            _record_blocks(batch, before, b.s.controllers, blocks)
         # No diagnostic events/flags may enter a restore point or change a
         # Studio replay. Keep memory bounded by one tick, even for long games.
         del w.events[prefix:]
