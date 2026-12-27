@@ -179,7 +179,7 @@ class TownCenterDepositTests(TestCase):
     def test_fork_and_studio_point_keep_the_policy_before_admission(self):
         def battle(enabled):
             w, tc, worker = self.scene(enabled)
-            return Battle(SimpleNamespace(world=w, controllers={})), tc, worker
+            return Battle(SimpleNamespace(world=w, controllers={}, periods={})), tc, worker
 
         for option, other in ((None, True), (True, None)):
             b, tc, worker = battle(option)
