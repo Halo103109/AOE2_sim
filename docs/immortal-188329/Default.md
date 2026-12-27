@@ -1,6 +1,6 @@
 # 使用本机注册表且关闭野生动物的 5400 秒实档对局
 
-2026-12-27 · [总报告](README.md) · [带货停工](Delivery.md) · [维修](Repairs.md)
+2026-12-27 · [总报告](README.md) · [带货停工](Delivery.md) · [维修](Repairs.md) · [逐田收支及后期中断](Sustained.md)
 
 **实测结论**　Immortal 完成三次升代，能生产、侦察、建设和交战。出现一笔 4 木延迟 3989 拍送达，末段 1537 游戏秒没有粮食入库，最后 15 名村民全部空闲。以 5400 秒超时未决，双方无胜者，无脚本异常。未发现这局有浆果丢失。
 
@@ -91,3 +91,47 @@
 - 另在四个时刻记录目标槽和筛选值。第 10752 拍 PC9344 找到 15 人，PC9345 累加整格坐标，PC9346 把合计 166、540 按人数计算为 11、36，再复制到 241、242。PC9347 读到战略数 71 为 19，对类型 109 的条件成立。PC9348 的三轮筛选依次检查对象字段 5、32、73，均保留这 15 人。其中 32 均为 0，73 为 3、−2、1 的人数依次是 9、5、1。PC9349 使用算出的组内位置。这个结论只针对这条路径。第 7168 和 9728 拍没有观察到同样的坐标重算。
 - 第 10752 拍这批人到目标的实际距离为 0.264 至 0.586 格。当前目标附近是石矿和磨坊。紧接着 PC9350 才把搜索中心设为 (16, 34)，以 8 格上限查找木材。第一轮 6 个候选中最近的也在 51.15 格外，第二轮也没有选到木材。搜索处理见 `sim/per/host_search.py` 的 `find` 和 `eligible`。这两次搜索发生在命令之后，不能拿它们解释上一条移动为何选中该点。
 - 本席此刻看到 17 块已耗尽的田。记忆里还有金 2820、木 600 和石 293，其中当拍看到金 420、木 600 和石 293。没有新的食物供应。战略数 117 至 120 为 100、0、0、0，只有食物有派工份额。库存有食物 49、木 228、金 1592、石 623。没有其他凭据时不应强行改派 15 人去采木或补发粮食。
+
+## 不用个人录像，如何冷启动复验
+
+在本地 `aec31b5` 的项目根目录运行。需要自行准备获授权的 188329 转换档和同一版 Immortal 注册表。指定 `AOE2_TEST_PROFILES`、`IMMORTAL_REGISTRY` 和独立的 `AOE2_DATA_DIR`。本例使用注册表原本开启的近似和派工，若不同应先记录配置，不要改采集端。命令只在内存中开一局，按时间抽查并复算终局。它不输出逐人轨迹。
+
+```powershell
+@'
+import os
+from pathlib import Path
+from sim import converted
+from sim.economy import audit
+from sim.studio.battle import Battle
+from sim.studio.packages import registry
+from sim.studio.scenes import build
+
+p = converted.load("match", Path(os.environ["AOE2_TEST_PROFILES"]))
+bots = registry(Path(os.environ["IMMORTAL_REGISTRY"]), *converted.script_catalog(p))
+assert bots["immortal"].approximate and bots["immortal"].gather
+cfg = dict(mode="match", seed=10, terrain="open", spacing=36, limit_s=5400,
+           wildlife=False, reverse=False,
+           seats=[dict(ai="immortal", civ="britons", difficulty="extreme"),
+                  dict(ai="builtin", civ="franks", difficulty="moderate")])
+b = Battle(build(cfg, p, scripts=bots))
+w, ai = b.world, b.s.controllers[1]
+assert w.rules.fingerprint == converted.LIVE and w.hz == 2
+assert ai.script.digest == "f745fc813cc75b5456625103e289485137f087525ce3ed37814d9e67548e6af2"
+assert not getattr(w.observe(1), "wildlife", ())
+assert not any(ai.support.book.get(k, False) for k in
+               ("script_gaia_focus", "script_farm_counts", "script_building_repair",
+                "script_idle_drop", "script_merged_search", "script_wildlife_targets"))
+for end in (120, 1330, 1800, 2700, 5048, 6144, 7168, 7726, 8192, 9728, 9836, 10800):
+    b.advance(end - w.tick)
+    assert not b.error and w.tick == end
+    audit(w)
+    player = w.players[1]
+    print(w.tick, player.age, b.orders[1], b.failed[1], player.totals.get("delivered"))
+print(w.outcome, w.checksum())
+assert tuple(player.totals["delivered"]) == (9434, 8328, 5512, 2073)
+assert (b.orders[1], b.failed[1]) == (41624, 0)
+assert w.checksum() == "40588b64f4322c3d13603ce6fa55cc48aa80b68cc84e3558b468725214a337b4"
+'@ | python -B -E -X utf8 -u -
+```
+
+这条命令已在同一基础档和注册表从零复验。第一席发出 41624 条命令，世界拒单为零，终局为超时。资源交付和终局世界摘要均与原局相同。全局一致性还需分段核对脚本、事件、命令回执和中间状态，不能用一个终局摘要替代。
