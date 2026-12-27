@@ -6,6 +6,7 @@ from math import dist
 from .host_catalog import RES, STOCK
 from .host_points import rounded
 from .host_scenario import civ_name
+from .host_search import _POOL_LIMIT
 from .language import ScriptError
 
 _KEYS = (
@@ -125,12 +126,16 @@ class Facts:
             return ("villager",)
         if code == -1:
             return tuple(self.bank.types)
+        names = self._type_names(code)
+        if not names:
+            f.approximate(f"unavailable:object:{code}")
+        return names
+
+    def _type_names(self, code):
         names = self._names.get(code)
         if names is None:
             names = tuple(dict.fromkeys(self.catalog.objects[k] for k in self.catalog.object_ids(code)))
             self._names[code] = names
-        if not names:
-            f.approximate(f"unavailable:object:{code}")
         return names
 
     def matches(self, f, u, code):
@@ -167,12 +172,31 @@ class Facts:
         f.state.counters[f"inventory/{why}/{code}"] += 1
         return True
 
+    def _candidates(self, f, code, owner):
+        """Narrow by immutable kinds only. Reapply matches and live filters."""
+        if not f._fast or code in (-1, 621) or 973 <= code <= 984:
+            return self.units(owner)
+        key = owner, code
+        pool = self._unit_pools.get(key)
+        if pool is None:
+            units = self.units(owner)
+            if not units:
+                return ()
+            names = self._type_names(code)
+            if not names:
+                # Each object can contribute a separate diagnostic.
+                return units
+            pool = tuple(u for u in units if u.kind in names)
+            if len(self._unit_pools) < _POOL_LIMIT:
+                self._unit_pools[key] = pool
+        return pool
+
     def search_objects(self, f, code, player):
         """Living herds can move, but never contribute to the army or population."""
         if self.absent_local(f, code, player):
             return []
         if not self.has_livestock or code not in (-1, 594, 958):
-            return [u for u in self.units(player) if self.matches(f, u, code)]
+            return [u for u in self._candidates(f, code, player) if self.matches(f, u, code)]
         actors = list(self.units(player)) if code == -1 else []
         actors.extend(n for n in self.nodes if n.live and n.owner == player)
         return actors
@@ -186,7 +210,7 @@ class Facts:
         if owner == self.view.owner and not town and code != 621 and not 973 <= code <= 984:
             return sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
         return sum(self.matches(f, u, code) and (total or u.finished) and (
-                   not town or self.in_town(f, u)) for u in self.units(owner))
+                   not town or self.in_town(f, u)) for u in self._candidates(f, code, owner))
 
     def units(self, owner):
         if owner == self.view.owner:
@@ -371,21 +395,29 @@ class Facts:
         if key is None:
             key = f.num(raw)
         if op == "up-get-fact":
-            ids = [self.view.owner]
+            ids = (self.view.owner,)
         elif "focus" in op or "target" in op:
             ids = self.players(f, -206 if "focus" in op else -207)
         else:
             ids = self.players(f, f.num(a[0]))
-        word = f.resolve(param)
-        if key in (25, 26, 28, 29, 44, 45, 46) and word.endswith("-line") and word not in self.constants:
-            f.approximate(f"unavailable:line:{word}")
-            values = [0 for _ in ids]
+        unavailable = False
+        if key in (25, 26, 28, 29, 44, 45, 46):
+            word = f.resolve(param)
+            unavailable = word.endswith("-line") and word not in self.constants
+            if unavailable:
+                f.approximate(f"unavailable:line:{word}")
+        if not ids:
+            result = -1
+        elif unavailable:
+            result = 0
+        elif len(ids) == 1:
+            result = self.fact_value(f, ids[0], key, f.num(param))
         else:
             values = [self.fact_value(f, p, key, f.num(param)) for p in ids]
-        reduce = {"up-get-fact-max": max, "up-get-fact-min": min, "up-get-fact-sum": sum}.get(op)
-        result = (reduce(values) if reduce else values[0]) if values else -1
+            reduce = {"up-get-fact-max": max, "up-get-fact-min": min, "up-get-fact-sum": sum}.get(op)
+            result = reduce(values) if reduce else values[0]
         f.put(f.key(out), result)
-        return bool(values)
+        return bool(ids)
 
     def execute(self, f, op, a):
         if op in _GET:

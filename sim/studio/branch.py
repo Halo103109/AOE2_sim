@@ -65,7 +65,7 @@ def bindings(battle):
 
 
 def _inputs(battle):
-    result = {"rules": battle.world.rules}
+    result = dict(battle.world.rules.snapshot_items())
     for seat, ai in _scripts(battle).items():
         result.update(named_inputs(seat, ai))
     return result
