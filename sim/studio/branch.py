@@ -11,6 +11,7 @@ once more and must give the same digest, otherwise nothing is returned.
 """
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from importlib.resources import files
@@ -32,7 +33,7 @@ MAX_STATE = 256 * 1024**2
 _CLASSES = {**CLASSES, **graph.registry((armies, formations))}
 _COUNTERS = ("decisions", "orders", "failed", "approximations", "latest", "hits", "impacts", "interventions",
              "tracks")
-_PARTS = ("world", "controllers", "flight", *_COUNTERS)
+_PARTS = ("world", "controllers", "flight", "binding", *_COUNTERS)
 
 
 def _studio():
@@ -59,7 +60,7 @@ def _scripts(battle):
 def bindings(battle):
     """Content of everything a point refers to by name, plus the untouched opening."""
     return dict(initial=battle._initial, rules=battle.world.rules.fingerprint,
-                periods={str(k): v for k, v in battle.s.periods.items()},
+                periods={str(k): v for k, v in sorted(battle.s.periods.items())},
                 scripts={str(k): codec.digest(_tree(controller_binding(ai)))
                          for k, ai in _scripts(battle).items()})
 
@@ -74,7 +75,10 @@ def _inputs(battle):
 def encode(battle):
     # Settle pending sightings first, as every frame and observation of this tick does.
     battle.world._refresh()
+    # Direct forks have no archive header. The graph points to scripts by name,
+    # so checking the decoded controller alone cannot identify the source script.
     state = dict(world=battle.world, controllers=battle.s.controllers,
+                 binding=codec.digest(bindings(battle)),
                  # Battle keys these rows by object identity, which no file can keep.
                  flight=list(battle.flight.values()),
                  **{name: getattr(battle, name) for name in _COUNTERS})
@@ -132,12 +136,22 @@ def restore(point, battle):
                 and restored_w.verified == fresh_w.verified,
                 "恢复点的野生动物核验状态与当前开局绑定不符",
             )
+        require(state["binding"] == codec.digest(bindings(battle)),
+                "恢复点的开局、决策周期或 PER 控制器与当前配置不一致")
+        # Verify the decoded graph before installing even one field on the destination.
+        candidate = copy(battle)
+        candidate.s = copy(battle.s)
+        candidate.world = candidate.s.world = world
+        candidate.s.controllers = state["controllers"]
+        candidate.flight = {id(row[0]): row for row in state["flight"]}
+        for name in _COUNTERS:
+            setattr(candidate, name, state[name])
+        require(sha256(encode(candidate)).hexdigest() == point.state, "还原后的世界或控制器状态不一致")
         battle.world = battle.s.world = world
         battle.s.controllers = state["controllers"]
-        battle.flight = {id(row[0]): row for row in state["flight"]}
+        battle.flight = candidate.flight
         for name in _COUNTERS:
             setattr(battle, name, state[name])
-        require(sha256(encode(battle)).hexdigest() == point.state, "还原后的世界或控制器状态不一致")
         return battle
     except (ValueError, TypeError, KeyError, AttributeError, IndexError, ArithmeticError,
             AssertionError, RecursionError, zlib.error) as exc:
