@@ -66,7 +66,7 @@ def bindings(battle):
 
 
 def _inputs(battle):
-    result = {"rules": battle.world.rules}
+    result = dict(battle.world.rules.snapshot_items())
     for seat, ai in _scripts(battle).items():
         result.update(named_inputs(seat, ai))
     return result
@@ -107,6 +107,12 @@ def restore(point, battle):
         world = state["world"]
         require(world.tick == point.tick and world.outcome is None
                 and state["controllers"].keys() == battle.s.controllers.keys(), "内容不完整")
+        # Direct in-memory forks do not pass through the .points header.
+        # Check PER policy options before replacing any part of the new battle.
+        for seat, fresh in _scripts(battle).items():
+            restored = state["controllers"][seat]
+            require(isinstance(restored, HostController) and named_content(restored) == named_content(fresh),
+                    "恢复点的 PER 控制器配置与当前开局不一致")
         require(tc_deposit_binding(world) == tc_deposit_binding(battle.world),
                 "恢复点的 tc_deposit 设置与当前开局不一致")
         fresh_w = battle.world.systems.wildlife if battle.world.systems is not None else None

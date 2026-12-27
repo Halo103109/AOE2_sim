@@ -47,6 +47,8 @@ _SIGNATURES = {
     "aoes_ai_targets": _args("ddq"),
 }
 _FOREIGN, _NEED_ROLL, _NEED_SCRIPT, _BUDGET, _CHUNK, _REFUSED, _LOOP, _NEED_SCRIPT_ROLL = range(1, 9)
+_HANDOFF = {_NEED_SCRIPT: "xs-state", _BUDGET: "budget", _LOOP: "service-loop",
+            _REFUSED: "error-or-approximation"}
 _GOALS, _STRATEGIC = 16001, 512
 _KINDS = {"void": 0, "bool": 1, "int": 2, "float": 3, "string": 4}
 _BINARY = {op: i for i, op in enumerate(
@@ -251,10 +253,13 @@ def _first(row):
 class _Program:
     """A compiled script of one seat, shared by all forks of its controller."""
 
-    def __init__(self, ai, machine, constants, seat):
+    def __init__(self, ai, machine, constants, seat, hosted):
         # The strong reference keeps the identity in the cache key unambiguous.
         self.script, self.constants = machine.script, dict(constants)
+        self.hosted = hosted
         words, blob, table = _encode(machine, self.constants, seat)
+        if hosted:
+            words[0] = 2
         self.names, self.ids = table.names, table.ids
         out = array("Q", [0])
         rc = ai._call("compile", _ptr(words, "q"), len(words), _ptr(blob, "B"), len(blob),
@@ -265,25 +270,36 @@ class _Program:
         finalize(self, ai._fns["release"], self.handle)
         rules = len(self.script.rules)
         layout = array("q", bytes(8 * (rules + len(self.names))))
-        n = ai._call("layout", self.handle, _ptr(layout, "q"), len(layout))
+        entry = "spans" if ai.spans else "layout"
+        n = ai._call(entry, self.handle, _ptr(layout, "q"), len(layout))
         if n < rules:
-            raise RuntimeError(f"aoes_ai_layout failed (error code {n})")
+            raise RuntimeError(f"aoes_ai_{entry} failed (error code {n})")
         self.named = [self.names[i] for i in layout[rules:n]]
         self.globals = [(row[2], row[1]) for row in machine.state.xs.library.globals]
-        self.why = [None if layout[pc] else "command:" + _public(_first(rule.facts[0]))
-                    for pc, rule in enumerate(self.script.rules)]
+        why = [None if layout[pc] else "command:" + _public(_first(rule.facts[0]))
+               for pc, rule in enumerate(self.script.rules)]
+        if ai.spans:
+            # A mixed rule may start natively but has estimated length -1.
+            # minimum=1 intentionally tries every startable rule.
+            self.handoff = [
+                reason or ("short-stretch" if ai.minimum > 1 and layout[pc] < ai.minimum else None)
+                for pc, reason in enumerate(why)
+            ]
+            return
         # How many consecutive rules can start natively, and whether one of them may
         # jump back: a short stretch only pays for its call when it is a loop.
-        self.reach = array("q", bytes(8 * (rules + 1)))
+        reach = array("q", bytes(8 * (rules + 1)))
         jumps = bytearray(rules + 1)
         for pc in range(rules - 1, -1, -1):
             if layout[pc]:
-                self.reach[pc] = self.reach[pc + 1] + 1
+                reach[pc] = reach[pc + 1] + 1
                 jumps[pc] = jumps[pc + 1] or any(
                     row[0] in ("up-jump-rule", "up-jump-direct") for row in self.script.rules[pc].actions)
         for pc in range(rules):
             if jumps[pc]:
-                self.reach[pc] = max(self.reach[pc], ai.minimum)
+                reach[pc] = max(reach[pc], ai.minimum)
+        self.handoff = [(reason or "short-stretch") if n < ai.minimum else None
+                        for n, reason in zip(reach, why)]
 
 
 class _Bank(dict):
@@ -314,11 +330,15 @@ class _Bank(dict):
     def native(self, pairs):
         for slot, value in zip(pairs[::2], pairs[1::2]):
             self.dense[slot] = value
-            super().__setitem__(slot if slot < self.limit else self.names[slot - self.limit], value)
+            dict.__setitem__(self, slot if slot < self.limit else self.names[slot - self.limit], value)
 
     def __setitem__(self, key, value):
-        self._mirror(key, value)
-        super().__setitem__(key, value)
+        if (type(key) is int and 0 <= key < self.limit and type(value) is int
+                and -(2**31) <= value < 2**31):
+            self.dense[key] = value
+        else:
+            self._mirror(key, value)
+        dict.__setitem__(self, key, value)
 
     def __delitem__(self, key):
         super().__delitem__(key)
@@ -374,6 +394,24 @@ class _Session:
         self.disabled, self.known = bytearray(len(program.script.rules)), -1
         self.random = self.script = self.script_random = None
         self.script_calls, self.script_off = frame.xs_calls, False
+        # These arrays have a fixed size for this scan. Keep both the owners
+        # and the ctypes views alive, never share them with another session.
+        self.head = array("q", [0]) * 8
+        if program.hosted:
+            # Seat-local and observation-local. Only the host's existing
+            # roster, active set and stance are visible here, never a World.
+            service = frame.service
+            players = 0
+            for number, owner in service.seat.players.items():
+                if 1 <= number <= 8:
+                    entry = 1 | (int(owner in service.scan.active) << 1) | (service.stance(owner) << 2)
+                    players |= entry << (4 * (number - 1))
+            self.head.append(players)
+        self.inputs = (program.handle, _ptr(self.head, "q"), len(self.head),
+                       _ptr(self.goals.dense, "i"), len(self.goals.dense),
+                       _ptr(self.sn.dense, "i"), len(self.sn.dense))
+        self.mask = _ptr(self.disabled, "B")
+        self.output = None
 
     def close(self):
         """Back to the frame's own dicts, before anything outside the rules can see the state."""
@@ -386,10 +424,11 @@ class _Session:
 
     def run(self, pc, left, loops):
         """Advance natively. The rule at the returned position is the caller's to run."""
-        ai, program, frame = self.ai, self.program, self.frame
-        if program.reach[pc] < ai.minimum:
-            ai._fallback(program.why[pc] or "short-stretch")
+        handoff = self.program.handoff[pc]
+        if handoff:
+            self.ai._fallback(handoff)
             return pc, left
+        ai, program, frame = self.ai, self.program, self.frame
         if self.goals.broken or self.sn.broken:
             ai._fallback("register-value")
             return pc, left
@@ -405,13 +444,13 @@ class _Session:
         while True:
             try:
                 timers = array("q", chain.from_iterable(state.timers.items()))
-                head = array("q", (state.ms, frame.seconds, state.roll, pc, self.stop, left,
-                                   self.fast, frame.xs_calls))
+                head = self.head
+                head[0], head[1], head[2], head[3] = state.ms, frame.seconds, state.roll, pc
+                head[4], head[5], head[6], head[7] = self.stop, left, self.fast, frame.xs_calls
             except (OverflowError, TypeError):
                 ai._fallback("register-value")
                 return pc, left
-            out = ai._scan(program, head, self.goals.dense, self.sn.dense, timers, self.disabled,
-                           self.random, self.script, self.script_random)
+            out = ai._scan(self, timers)
             reason, pc, left = out[:3]
             self._apply(out, loops)
             if reason == _CHUNK:
@@ -428,9 +467,11 @@ class _Session:
                 self.script_random = _words(state.xs.random)
                 continue
             if reason:
-                ai._fallback({_FOREIGN: "command:" + _public(program.names[out[6]]),
-                              _NEED_SCRIPT: "xs-state", _BUDGET: "budget", _LOOP: "service-loop",
-                              _REFUSED: "error-or-approximation"}[reason])
+                if reason == _FOREIGN:
+                    label = "command:" + _public(program.names[out[6]])
+                else:
+                    label = _HANDOFF[reason]
+                ai._fallback(label)
             return pc, left
 
     def _script(self):
@@ -535,7 +576,10 @@ class NativeAI:
 
     def __init__(self, path, fns, minimum):
         self.path, self._fns, self.minimum = path, fns, minimum
+        self.spans = "spans" in fns
         self._calls = dict.fromkeys(("compile", "layout", "scan", "sites", "quotas", "targets"), 0)
+        if self.spans:
+            self._calls["spans"] = 0
         self._stats = dict.fromkeys(("rules_native", "xs_calls_native", "units_native"), 0)
         self._reasons = Counter()
         self._programs = OrderedDict()
@@ -572,13 +616,25 @@ class NativeAI:
                 raise RuntimeError(f"aoes_ai_{name} failed (error code {n})")
             room *= 4
 
-    def _scan(self, program, head, goals, sn, timers, disabled, random, script, script_random):
-        out, self._room = self._output(
-            "scan", "q", self._room, program.handle, _ptr(head, "q"), len(head), _ptr(goals, "i"), len(goals),
-            _ptr(sn, "i"), len(sn), _ptr(timers, "q"), len(timers), _ptr(disabled, "B"), len(disabled),
-            _ptr(random, "I"), len(random or ()), _ptr(script, "q"), len(script or ()),
-            _ptr(script_random, "I"), len(script_random or ()))
-        return out
+    def _scan(self, session, timers):
+        # An unsuccessful ABI call leaves all inputs untouched. Reuse output
+        # storage within a scan only, and never expose the unwritten tail.
+        rng, xs, script_rng = session.random, session.script, session.script_random
+        while True:
+            if session.output is None:
+                session.output = array("q", [0]) * self._room
+                session.result = _ptr(session.output, "q")
+            size = len(session.output)
+            n = self._call(
+                "scan", *session.inputs, _ptr(timers, "q"), len(timers), session.mask, len(session.disabled),
+                _ptr(rng, "I"), len(rng or ()), _ptr(xs, "q"), len(xs or ()),
+                _ptr(script_rng, "I"), len(script_rng or ()), session.result, size)
+            if n >= 0:
+                return session.output[:n].tolist()
+            if n != -2 or size >= _MAX_WORDS:
+                raise RuntimeError(f"aoes_ai_scan failed (error code {n})")
+            session.output = None
+            self._room = size * 4
 
     def session(self, machine, frame, stop, *, fast=False, until=None, detail=False):
         """Prepare one scan, or say why Python runs all of it."""
@@ -594,11 +650,13 @@ class NativeAI:
             self._fallback("scan:dynamic-constants")
             return None
         constants = service.constants if service is not None else {}
-        key = id(machine.script), frame.seat, service is None
+        from ..per.host_services import Services
+        hosted = self.spans and type(service) is Services
+        key = id(machine.script), frame.seat, service is None, hosted, self.minimum
         program = self._programs.get(key)
         if program is None or program.constants != constants:
             try:
-                program = _Program(self, machine, constants, frame.seat)
+                program = _Program(self, machine, constants, frame.seat, hosted)
             except _Unsupported as exc:
                 self._fallback(f"scan:{exc}")
                 return None
@@ -709,6 +767,10 @@ def _load(path, minimum) -> NativeAI:
         fn = getattr(lib, name)
         fn.argtypes, fn.restype = argtypes, ctypes.c_int32
         fns[name.removeprefix("aoes_ai_")] = fn
+    spans = getattr(lib, "aoes_ai_spans", None)
+    if spans is not None:
+        spans.argtypes, spans.restype = _SIGNATURES["aoes_ai_layout"], ctypes.c_int32
+        fns["spans"] = spans
     return NativeAI(path, fns, minimum)
 
 

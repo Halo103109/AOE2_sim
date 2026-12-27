@@ -23,12 +23,15 @@ fn compile(last: &[&str]) -> u64 {
 }
 
 fn scan(handle: u64, left: i64, room: usize) -> (i32, Vec<i64>) {
-    let head = [0i64, 0, 0, 0, 1, left, 1, 0];
+    scan_head(handle, &[0i64, 0, 0, 0, 1, left, 1, 0], room)
+}
+
+fn scan_head(handle: u64, head: &[i64], room: usize) -> (i32, Vec<i64>) {
     let (goals, sn, disabled) = (vec![-1i32; 16_001], vec![0i32; 512], [0u8; 1]);
     let mut out = vec![-9i64; room];
     let none = std::ptr::null;
     let rc = unsafe {
-        aoes_ai_scan(handle, head.as_ptr(), 8, goals.as_ptr(), goals.len(), sn.as_ptr(), sn.len(),
+        aoes_ai_scan(handle, head.as_ptr(), head.len(), goals.as_ptr(), goals.len(), sn.as_ptr(), sn.len(),
                      std::ptr::null(), 0, disabled.as_ptr(), 1, none(), 0, std::ptr::null(), 0, none(), 0,
                      out.as_mut_ptr(), room)
     };
@@ -95,4 +98,51 @@ fn every_entry_point_checks_its_buffers() {
     let nan = [f64::NAN; 6];
     let rc = unsafe { aoes_ai_targets(nan.as_ptr(), 6, std::ptr::null(), 0, good, 8) };
     assert_eq!(rc, AOES_ERR);
+}
+
+#[test]
+fn spans_distinguish_whole_rules_mixed_rules_and_loops() {
+    let done = compile(&["do-nothing"]);
+    let mixed = compile(&["train", "villager"]);
+    let looped = compile(&["up-jump-direct", "c:", "0"]);
+    let mut out = [-9i64; 2];
+    for (handle, expected) in [(done, 1), (mixed, -1), (looped, i64::from(i32::MAX))] {
+        let rc = unsafe { aoes_ai_spans(handle, out.as_mut_ptr(), out.len()) };
+        assert_eq!((rc, out), (1, [expected, -9]));
+        assert_eq!(unsafe { aoes_ai_layout(handle, out.as_mut_ptr(), 1) }, 1);
+        assert_eq!(out[0], 1);
+        assert_eq!(unsafe { aoes_ai_spans(handle, out.as_mut_ptr(), 0) }, AOES_ERR_SPACE);
+        assert_eq!(unsafe { aoes_ai_spans(handle, std::ptr::null_mut(), 1) }, AOES_ERR);
+        assert_eq!(aoes_ai_release(handle), 1);
+        assert_eq!(unsafe { aoes_ai_spans(handle, out.as_mut_ptr(), 1) }, AOES_ERR);
+        assert_eq!(out, [1, -9]);
+    }
+}
+
+#[test]
+fn register_points_require_hosted_input() {
+    let (mut words, blob) = sample(&["up-add-point", "3", "1", "c:", "2"]);
+    for (version, stop) in [(1, Stop::Foreign), (2, Stop::Done)] {
+        words[0] = version;
+        let mut handle = 0;
+        let rc = unsafe {
+            aoes_ai_compile(words.as_ptr(), words.len(), blob.as_ptr(), blob.len(), &mut handle, 1)
+        };
+        assert_eq!(rc, 1);
+        let (n, out) = if version == 2 {
+            assert_eq!(scan(handle, 10, 64).0, AOES_ERR);
+            for word in [-1, 2, 9, 16i64 << 28] {
+                let (rc, untouched) = scan_head(handle, &[0, 0, 0, 0, 1, 10, 1, 0, word], 64);
+                assert_eq!((rc, untouched), (AOES_ERR, vec![-9; 64]));
+            }
+            scan_head(handle, &[0, 0, 0, 0, 1, 10, 1, 0, 0xf3], 64)
+        } else {
+            scan(handle, 10, 64)
+        };
+        assert!(n >= 9);
+        assert_eq!(out[0], stop as i64);
+        assert_eq!(aoes_ai_release(handle), 1);
+    }
+    words[0] = 3;
+    assert!(program::decode(&words, &blob).is_none());
 }

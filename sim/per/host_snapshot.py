@@ -65,12 +65,16 @@ def named_content(ai):
     # Immutable and derived from the index that Catalog.digest covers.
     tables.pop("inventory")
     tables["rules"] = tables["rules"].fingerprint
-    return ai.script.digest, ai.machine.resolved, tables
+    binding = ai.script.digest, ai.machine.resolved, tables
+    if ai.support.book.get("script_board_after_arrival", False):
+        binding = (*binding, "script_board_after_arrival")
+    return binding
 
 
 def _inputs(match):
     """Objects that a snapshot refers to by name. They must match on both sides."""
-    result = {"idle": _hold, "rules": match._game._world.rules}
+    result = {"idle": _hold}
+    result.update(match._game._world.rules.snapshot_items())
     for seat in match._scripts:
         policy = match._policy(seat)
         result.update({f"{seat}/schedule": policy.schedule, **named_inputs(seat, policy.ai)})
