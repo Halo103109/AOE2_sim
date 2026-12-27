@@ -686,16 +686,35 @@ class Decisions:
 
     def start(self, u, s, p, occupied):
         """Lay a foundation, or walk to where its site can be seen. Returns the verb sent."""
+        grid = self.gov.grid
         sight = self.types[u.kind].sight
-        unseen = self.survey(p, s.dimensions) if self.gov.survey_building else ()
-        if not unseen and dist(u.pos, p) <= sight:
+        close = dist(u.pos, p) <= sight
+        cells = grid.footprint(p, s.dimensions)
+        if self.gov.survey_building:
+            unseen = self.survey(p, s.dimensions)
+        elif close and hasattr(grid, "explored"):
+            # Imported layouts expose only the seat's exploration mask.
+            # The site centre can be in range while its corners are unknown.
+            unseen = tuple((x+.5, y+.5) for x, y in cells if grid.explored[y][x] != "1")
+        else:
+            unseen = ()
+        if close and not unseen:
             self.send(u, "build", point=p, item=s.name)
             self.pay(s)
             return "build"
-        occupied.update(self.gov.grid.footprint(p, s.dimensions))
-        approach = self.gov.grid.around(p, sight, "land", occupied, self.gov.facing)
+        occupied.update(cells)
+        approach = grid.around(p, sight, "land", occupied, self.gov.facing)
         if unseen:
-            approach = [q for q in approach if all(dist(q, tile) <= sight for tile in unseen)]
+            if self.gov.survey_building:
+                approach = [q for q in approach if all(dist(q, tile) <= sight for tile in unseen)]
+            else:
+                # A large lot may have no single vantage point. Gain as much
+                # information as possible before the next siting decision.
+                targets = {q: sum(dist(q, t) <= sight for t in unseen) for q in approach}
+                best = max(targets.values(), default=0)
+                if not best:
+                    return ""
+                approach = [q for q in approach if targets[q] == best]
         if not approach:
             return ""
         self.send(u, "move", point=min(approach, key=lambda q: dist(q, u.pos)))

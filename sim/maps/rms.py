@@ -14,9 +14,11 @@ import random
 
 from .. import converted
 from ..map import Grid
-from .projection import (ANIMALS, DECORATION, GATE_FORMS, HERDS, MAX_ENTITIES, NEUTRAL_LOTS, SOURCE_IDS, SOURCES,
+from .projection import (ANIMALS, BEACH, DECORATION, GATE_FORMS, HERDS, MAX_ENTITIES, NEUTRAL_LOTS, SOURCE_IDS, SOURCES,
                          Issues, assemble, capacity_error, dense_terrain, project, terrain_symbol)
 from .rms_areas import ActorAreas
+from .rms_connections import Land, NoRoute, cost, networks, paint_link, route
+from .rms_land import border_penalty, fill_gaps, inside, shore, target_radius
 from .rms_parser import Reader
 from .setup import create
 
@@ -103,7 +105,9 @@ class Builder:
         self.tiles = [[terrain(program.base)] * size for _ in range(size)]
         self.levels = [[0] * size for _ in range(size)]
         self.homes = {}
-        self.land_centres = []
+        self.lands = []
+        self.shaped = False
+        self.beaches = {}
         self.land_bases = set()
         self.land_ids = {}
         self.land_context = {}
@@ -190,13 +194,30 @@ class Builder:
             raise ValueError("不支持为 create_player_lands 指定单独坐标或所属玩家")
         if "set_zone_by_team" in a and ("zone" in a or not player_lands):
             raise ValueError("set_zone_by_team 只适用于未指定 zone 的 create_player_lands")
-        left, top, right, bottom = self.bounds(a)
+        bounds = self.bounds(a)
+        left, top, right, bottom = bounds
+        bounded = bounds != (0, 0, size, size)
         adherence = limited(a.get("border_fuzziness", 20), -(2**31), 100, "border_fuzziness")
-        fuzz = 0 if adherence < 0 else 100-adherence
+        conformity = limited(a.get("land_conformity", 0), -(2**31), 100, "land_conformity")
+        level = limited(a.get("base_elevation", 0), 0, 16, "base_elevation")
+        circular = bool(a.get("set_circular_base"))
         ground = terrain(a.get("terrain_type", 0))
         radius = limited(a.get("base_size", 3), 0, size//2, "base_size")
         gap = limited(a.get("other_zone_avoidance_distance", 0), 0, size, "other_zone_avoidance_distance")
         count = self.count if player_lands else 1
+        target = self.quota(a, 0, count)
+        extent = target_radius(target, radius, circular)
+        if conformity == 100:
+            radius = extent
+        if terrain_symbol(ground) != ".":
+            level = 0
+        if "base_elevation" in a:
+            self.issues.add("review", "rms_land_height",
+                            "分区高程应用于实际投放格，水面按零高程，边缘和相邻高差仍需核对", block.where)
+        if "land_conformity" in a or bounded:
+            self.shaped = True
+            self.issues.add("review", "rms_border",
+                            "按分区半径或越界距离约束扩张，边缘形状、填隙和随机序列为近似", block.where)
         start = self.rng.random()*math.tau
         order = list(range(1, count+1))
         if player_lands and self.program.placement == "grouped_by_team":
@@ -224,7 +245,6 @@ class Builder:
                 if any(math.dist((x, y), p) < max(4, gap) for p in self.homes.values()):
                     raise ValueError("玩家分区重叠")
                 self.homes[owner] = (x, y)
-            self.land_centres.append((x, y))
             if "land_id" in a:
                 if a["land_id"] in self.land_ids:
                     raise ValueError("重复 land_id")
@@ -235,6 +255,7 @@ class Builder:
             if a.get("set_zone_by_team"):
                 team = self.teams[owner-1]
                 zone = team-9 if team else ("independent", owner)
+            self.lands.append(Land((x, y), zone, owner))
             forbidden = set()
             if gap and self.zones:
                 frontier = [(i, j) for (i, j), other in self.zones.items() if zone != other]
@@ -250,30 +271,38 @@ class Builder:
             def eligible(i, j):
                 if not (0 <= i < size and 0 <= j < size) or (i, j) in forbidden:
                     return False
-                if left <= i < right and top <= j < bottom:
+                if not bounded or conformity > 0 or adherence <= 0:
                     return True
-                return bool(fuzz and self.rng.randrange(100) < fuzz)
+                chance = border_penalty(i, j, bounds, size)*adherence
+                return chance == 0 or self.rng.randrange(100) >= chance
 
             self.charge((2*radius+1)**2)
             bases = [(i, j) for j in range(y-radius, y+radius+1)
                      for i in range(x-radius, x+radius+1) if eligible(i, j)
-                     and (not a.get("set_circular_base") or (i-x)**2+(j-y)**2 <= radius**2)]
-            # Do not let later expansion repaint a previously placed starting
-            # square. An explicit overlapping base is still painted in file order.
+                     and inside(i-x, j-y, radius, circular)]
+            # Protect previous allocations from later expansion. Overlapping
+            # bases still take precedence in file order.
             core = set(bases)
 
             def extend(i, j):
-                return ((i, j) in core or (i, j) not in self.land_bases) and eligible(i, j)
+                if (i, j) in core:
+                    return True
+                if (i, j) in self.zones or not eligible(i, j):
+                    return False
+                return (conformity <= 0 or inside(i-x, j-y, extent, circular)
+                        or self.rng.randrange(100) > conformity)
 
-            target = self.quota(a, 0, count)
             # Legacy maps request additional land outside the initial base.
             # A full-map percentage already distributes the entire area.
-            if self.program.behavior_version == 1 or a.get("land_percent") == 100:
+            if conformity == 100:
+                quota = len(bases)
+            elif self.program.behavior_version == 1 or a.get("land_percent") == 100:
                 quota = max(len(bases), target)
             else:
                 quota = min(size*size, len(bases) + target)
             for i, j in self.grow(bases, extend, quota, a.get("clumping_factor", 42)):
                 self.tiles[j][i] = ground
+                self.levels[j][i] = level
                 self.zones[i, j] = zone
             self.land_bases.update(core)
 
@@ -371,6 +400,8 @@ class Builder:
             limited(target, 1, 16, "create_elevation")
         else:
             terrain(target)
+        if "beach_terrain" in a and a["beach_terrain"] not in BEACH:
+            raise ValueError("beach_terrain 仅支持已识别的海滩地形编号")
         if "base_terrain" in a:
             terrain(a["base_terrain"])
         count = limited(a.get("number_of_clumps", 1), 1, 1_000_000 if hills else 4096, "number_of_clumps")
@@ -428,6 +459,10 @@ class Builder:
             self.issues.add("review", "patch_shortfall", f"地形目标 {quota} 格，实际放置 {len(cells)} 格", block.where)
         if not hills:
             for x, y in cells:
+                if "beach_terrain" in a:
+                    self.beaches[x, y] = a["beach_terrain"]
+                else:
+                    self.beaches.pop((x, y), None)
                 if mask:
                     self.masks[x, y] = [mask, self.tiles[y][x], target]
                 else:
@@ -444,31 +479,11 @@ class Builder:
                 self.levels[y][x] = max(self.levels[y][x], height)
             cells = {(x, y) for x, y in cells if all(q in cells for q in self.neighbours(x, y))}
 
-    def _links(self, block):
-        if block.name == "create_connect_all_lands":
-            if len(self.land_centres) < 2:
-                raise ValueError("连接全部陆地至少需要两个陆地中心")
-            self.issues.add("review", "rms_all_lands",
-                            f"{len(self.land_centres)} 个陆地中心逐对连接，使用模拟器代价和路径，未复现原版路线",
-                            block.where)
-            yield from combinations(self.land_centres, 2)
-            return
-        allied = block.name == "create_connect_teams_lands"
-        if allied and not any(t and self.teams.count(t) > 1 for t in self.teams):
-            self.issues.add("info", "no_allies", "当前无同队席位，未连接队友", block.where)
-        networks = defaultdict(list)
-        for owner, start in self.homes.items():
-            team = self.teams[owner-1]
-            linked = networks[(team or -owner) if allied else 0]
-            if linked:
-                yield start, min(linked, key=lambda p: math.dist(start, p))
-            linked.append(start)
-
-    def connect(self, block):
+    def connect(self, block, centres, tiles, stats):
         a = block.attributes
         costs, paint, widths = {}, {}, {}
         replacement = None
-        default = limited(a.get("default_terrain_cost", 1), 1, 1_000_000, "default_terrain_cost")
+        default = cost(a.get("default_terrain_cost", 1))
         width = a.get("default_terrain_size", (1, 0))
         for op, v in block.repeat:
             if op == "default_terrain_replacement":
@@ -477,7 +492,7 @@ class Builder:
                 continue
             k = terrain(v[0])
             if op == "terrain_cost":
-                costs[k] = limited(v[1], 1, 1_000_000, "terrain_cost")
+                costs[k] = cost(v[1])
             elif op == "replace_terrain":
                 paint[k] = terrain(v[1])
             elif op == "terrain_size":
@@ -487,37 +502,52 @@ class Builder:
             limited(variation, 0, 12, "terrain_size")
         if not paint and replacement is None:
             raise ValueError("连接缺少 replace_terrain 或 default_terrain_replacement，未擅自铺路")
-        for start, goal in self._links(block):
-            queue, cost, prev = [(0, start)], {start: 0}, {start: None}
-            while queue:
-                self.charge(5)
-                distance, cell = heapq.heappop(queue)
-                if cell == goal:
-                    break
-                if distance != cost[cell]:
-                    continue
-                for other in self.neighbours(*cell):
-                    if other in self.occupied:
-                        continue
-                    x, y = other
-                    step = distance + costs.get(self.tiles[y][x], default)
-                    if step < cost.get(other, math.inf):
-                        cost[other], prev[other] = step, cell
-                        heapq.heappush(queue, (step, other))
-            if goal not in prev:
-                raise ValueError("连接被悬崖隔断")
-            cells, p = set(), goal
-            while p is not None:
-                x, y = p
-                main, variation = widths.get(self.tiles[y][x], width)
-                r = max(0, (main + self.rng.randint(-variation, variation))//2)
-                self.charge((r*2+1)**2)
-                cells.update(around(x, y, r, self.size))
-                p = prev[p]
-            for x, y in cells:
-                if (x, y) not in self.occupied:
-                    old = self.tiles[y][x]
-                    self.tiles[y][x] = paint.get(old, old if replacement is None else replacement)
+        if len(centres) < 2:
+            self.issues.add("info", "rms_no_link", f"{block.name} 本组不足两个陆地中心", self.at)
+        undo = {} if tiles is not self.tiles else None
+        for start, goal in combinations(centres, 2):
+            self.charge(128)  # Bound even failed and coincident pairs.
+            try:
+                path = route(tiles, self.occupied, start, goal, costs, default, self.charge)
+            except NoRoute as exc:
+                stats["failed"] += 1
+                self.issues.add("block", "rms_no_route", str(exc), f"{self.at} · {start} → {goal}")
+                continue
+            stats["routed"] += 1
+            paint_link(tiles, self.tiles, self.occupied, path, widths, width, paint, replacement,
+                       self.rng, self.charge, undo, overlays=(self.masks, self.beaches))
+        if undo:
+            for (x, y), old in undo.items():
+                tiles[y][x] = old
+
+    def connections(self, source):
+        blocks = [b for b in self.program.blocks if b.name.startswith("create_connect_")]
+        if not blocks:
+            return
+        groups = networks(blocks, self.lands, self.teams, self.issues, self.charge)
+        tiles = self.tiles
+        if not self.program.accumulate and (len(blocks) > 1 or blocks[0].name in (
+                "create_connect_to_nonplayer_land", "create_connect_teams_lands")):
+            # The output keeps all writes. The next command starts on a
+            # scratch grid with the final paint on each touched cell undone.
+            self.charge(self.size**2)
+            tiles = [row[:] for row in self.tiles]
+        stats = source["connections"] = dict(groups=0, routed=0, failed=0)
+        for block, centres in groups:
+            self.at = block.where
+            stats["groups"] += 1
+            self.connect(block, centres, tiles, stats)
+
+    def coastline(self, source, phase):
+        self.at = phase
+        result = shore(self.tiles, self.occupied, self.beaches, self.masks, self.charge)
+        if result is not None:
+            if "shore" not in source:
+                source["shore"] = {}
+                self.issues.add("review", "rms_shore",
+                                "按 WATER 和 SHALLOW 的八邻格生成海滩。仅修补横竖方向的单格水隙，"
+                                "斜岸、冰岸及自定义通行仍未标定")
+            source["shore"][phase] = result
 
     def check_capacity(self, oid, extra):
         trees = self.tree_count + (extra if SOURCE_IDS.get(oid) == "forest" else 0)
@@ -834,23 +864,30 @@ class Builder:
             requires_homes = {"set_place_for_every_player", "min_distance_to_players",
                               "max_distance_to_players", "set_avoid_player_start_areas"}
             if (self.homes or not phases["create_land"] or any(
-                    b.name in ("create_connect_teams_lands", "create_connect_all_players_land")
+                    b.name in ("create_connect_teams_lands", "create_connect_all_players_land",
+                               "create_connect_to_nonplayer_land")
                     or requires_homes.intersection(b.attributes)
                     for b in self.program.blocks)):
                 raise ValueError("缺少玩家分区，未自动生成出生点")
             self.issues.add("block", "geometry_only",
                             "脚本只定义全图布局，缺少玩家分区。可预览和比较，不能开局")
             source["geometryOnly"] = True
+        if self.shaped or any(1 in row for row in self.tiles):
+            cleaned = fill_gaps(self.tiles, self.land_bases, self.program.base, self.charge)
+            for i, j in cleaned:
+                self.levels[j][i] = 0
+            source["landBoundaryVersion"] = 1
+            source["baseFill"] = len(cleaned)
         for key in ("create_elevation", "create_terrain"):
             if key == "create_terrain" and self.program.cliffs:
                 self.cliffs()
             for b in phases[key]:
                 self.at = b.where
                 self.patches(b, key == "create_elevation")
-        for b in self.program.blocks:
-            if b.name.startswith("create_connect_"):
-                self.at = b.where
-                self.connect(b)
+        self.coastline(source, "terrain_generation")
+        self.connections(source)
+        if "connections" in source:
+            self.coastline(source, "connection_generation")
         # Determine the allowance from actual terrain after replacements, never
         # from a request to scatter a large number of explicit tree objects.
         count = sum(tile in FORESTS for row in self.tiles for tile in row)
@@ -913,6 +950,11 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
     source.update(sections=program.sections, statements=program.statements, blocks=len(program.blocks),
                   dependencies=program.dependencies, branches=program.branches)
     source["behaviorVersion"] = program.behavior_version or 0
+    if any(b.name.startswith("create_connect_") for b in program.blocks):
+        source.update(connectionVersion=2, accumulateConnections=program.accumulate)
+        mode = "叠加先前指令结果" if program.accumulate else "向后续指令撤销每格最近一次涂色"
+        issues.add("review", "rms_connections",
+                   f"连接 v2 · {mode}。八邻路径与矩形刷宽度近似，地形着色不保证单位能通行")
     if any(b.name in ("create_land", "create_player_lands")
            and ("number_of_tiles" in b.attributes or "land_percent" in b.attributes)
            for b in program.blocks):

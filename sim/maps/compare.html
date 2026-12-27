@@ -26,6 +26,10 @@ select{min-width:0;width:min(36vw,530px);max-width:100%;overflow:hidden;text-ove
 label{cursor:pointer;white-space:nowrap}input{accent-color:var(--teal);vertical-align:middle}
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 article,section{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:14px;min-width:0}
+#byTerrain{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;margin:8px 0 12px}
+#byTerrain select{width:auto;flex:none;padding:4px 9px}
+#customId{width:8em;border:1px solid #b8cac3;padding:6px;border-radius:5px}
+#terrainSummary{color:var(--teal);font-size:13px;overflow-wrap:anywhere}
 #cutPanel{border-left:4px solid #d62f60;background:#fff4ef;border-radius:5px;padding:7px 12px;margin-bottom:10px}
 #cutPanel select{width:auto;font-size:13px;margin-right:8px}
 #cutPanel span{font-size:13px}
@@ -69,6 +73,12 @@ footer{margin-top:11px}strong{color:var(--teal)}
     <label><input id="marks" type="checkbox" checked> 显示对象</label>
   </div>
 </div>
+<div id="byTerrain" hidden>
+  <label for="terrainPick">按编号对照</label>
+  <select id="terrainPick" aria-label="按地形编号对照"></select>
+  <input id="customId" autocomplete="off" type="number" min="0" max="65535" step="1" aria-label="输入地形编号" placeholder="输入其他编号" hidden>
+  <span id="terrainSummary" aria-live="polite"></span>
+</div>
 <div id="cutPanel" hidden>
   <label for="cut">最少清树格　</label><select id="cut" aria-label="清树示意方向"></select>
   <span id="cutStatus"></span>
@@ -82,7 +92,7 @@ footer{margin-top:11px}strong{color:var(--teal)}
   <details id="more"><summary id="why"></summary><div class="split" id="issues"></div></details>
 </section>
 <footer>
-  <p>移动指针或用方向键同步查看格子。差异图只计算所选图层，对象标注不改变格数。森林按开局阻挡树格计算，通行按基础网格计算。</p>
+  <p>移动指针或用方向键同步查看格子。差异图只计算所选图层。按编号对照会隐藏对象，按原图和生成图中仅一侧含所选地形的格数计算差异，比例以全图为分母。森林按开局阻挡树格计算，通行按基础网格计算。</p>
   <p>存有本地布局，请妥善保管。此页不连接网络。场景种子由使用者声明，录像只解析开局。不能凭种子确认脚本来源。缺失的指标用“—”表示。</p>
 </footer>
 <noscript>查看离线对照页需要在浏览器中启用 JavaScript。</noscript>
@@ -118,9 +128,45 @@ $('count').textContent=rows.length+' 组　'+ready+' 组两侧可开局　'+fail
 let index=0,mode='terrain',meta,sides,layers,focusX,focusY
 const seatColors=['#6d7469','#185aaf','#a63536','#197552','#a76e06','#8e3671','#506079','#507725','#8e4c25']
 const passColors={'.':'#d6dcb7','~':'#699eb5','=':'#82cbc6','#':'#615e59'}
-const passNames={'.':'陆地','~':'水域','=':'浅滩','#':'阻挡'}
+const passNames={'.':'陆地','~':'水域','=':'陆海可通行','#':'阻挡'}
 const resourceNames={forest:'树木',gold_vein:'黄金',stone_vein:'石料',berry:'浆果',hunt:'猎物',herd:'牲畜',shore_fish:'岸鱼',deep_fish:'深水鱼'}
 const equal='#e4ebe5',orange='#c65f2b',blue='#256693',tree='#125942',grass='#eee8d3'
+const surfaces={0:'草地',1:'水面',2:'海滩',4:'浅滩',5:'落叶',6:'泥地',10:'森林',14:'沙地',
+                24:'道路',32:'雪地',35:'冰面',37:'冰岸',51:'植被海滩'}
+const terrainText=id=>'地形 '+id+(surfaces[id]?' '+surfaces[id]:'')
+const terrainPick=$('terrainPick'), overlap='#117965'
+let terrainCodes=[],tallies,selected=null
+function terrainMenu(){
+  tallies=layers.map(l=>{
+    if(!l)return null
+    const counts=new Map()
+    for(const n of l.terrain)counts.set(n,(counts.get(n)||0)+1)
+    return counts
+  })
+  terrainCodes=[...new Set(tallies.flatMap(t=>t?[...t.keys()]:[]))].sort((a,b)=>a-b)
+  terrainPick.replaceChildren(new Option('全部地形',''))
+  for(const n of terrainCodes.slice(0,256))terrainPick.append(new Option(terrainText(n),String(n)))
+  // A mod may supply thousands of distinct 16-bit IDs.
+  $('customId').hidden=terrainCodes.length<=256
+  $('customId').value=''
+  selected=null
+}
+function filterTerrain(){
+  const input=$('customId')
+  const code=input.value||terrainPick.value
+  selected=mode==='terrain'&&input.validity.valid&&code!==''?Number(code):null
+  $('byTerrain').hidden=mode!=='terrain'||!terrainCodes.length
+  $('terrainSummary').textContent=tallies.map((m,i)=>(i?'生成图 ':'原图 ')+
+    (m?(selected==null?fmt(m.size)+' 种':fmt(m.get(selected)||0)+' 格'):'无数据')).join('　·　')
+}
+function terrainLegend(){
+  if(selected!=null)return [[color(selected),terrainText(selected)],[overlap,'两图重合'],[blue,'仅原图'],[orange,'仅生成图']]
+  const visible=terrainCodes.slice(0,12)
+  const list=visible.map(id=>[color(id),terrainText(id)])
+  if(terrainCodes.length>visible.length)list.push(['transparent','其余 '+(terrainCodes.length-visible.length)+' 种可按编号查看'])
+  list.push([orange,'编号不同'])
+  return list
+}
 function unpack(side){
   if(!side?.map)return null
   const m=side.map,{width:w,height:h}=side.geometry,pass=m.rows.join('')
@@ -156,7 +202,8 @@ function color(v){
   if(mode==='pass')return passColors[v]||'#f9b4cb'
   if(mode==='wood')return v?tree:grass
   if(mode==='height')return ['#e7e6cf','#b9ce9d','#819d74','#946d50','#57412f'][Math.min(v,4)]
-  return ({0:'#c6d59c',1:'#5795b4',2:'#d9cb85',6:'#cb9c66',10:'#476647',14:'#b48a4d'})[v]||
+  return ({0:'#c6d59c',1:'#5795b4',2:'#e0bd60',4:'#64d4cb',5:'#987547',6:'#cb9c66',
+            10:'#476647',14:'#c6a372',24:'#695842',32:'#eaf6fd',35:'#a4dcec',37:'#93babf',51:'#c6b875'})[v]||
          'hsl('+((v*137.508)%360)+' 35% '+(52+v%25)+'%)'
 }
 function paintObjects(ctx,layer,scale){
@@ -233,12 +280,17 @@ function draw(panel,i){
   const bitmap=el('canvas')
   bitmap.width=w;bitmap.height=h
   const brush=bitmap.getContext('2d'),colors=new Map()
-  let changes=0,more=0
+  let changes=0,more=0,matched=0
   for(let k=0;k<w*h;k++){
     const value=layer[mode][k]
     if(!diff){
       if(!colors.has(value))colors.set(value,color(value))
-      brush.fillStyle=colors.get(value)
+      brush.fillStyle=selected!=null&&value!==selected?'#eff1eb':colors.get(value)
+    }else if(selected!=null){
+      const left=value===selected,right=b.terrain[k]===selected
+      if(left&&right)matched++
+      if(left!==right){changes++;if(left)more++}
+      brush.fillStyle=left?(right?overlap:blue):(right?orange:equal)
     }else if(value===b[mode][k]){
       brush.fillStyle=equal
     }else{
@@ -255,14 +307,19 @@ function draw(panel,i){
     msg.textContent=fmt(changes)+' 格 · '+(100*changes/(w*h)).toFixed(2)+'%'
     const key={height:'heightChanged',terrain:'terrainIdChanged',pass:'passabilityChanged'}[mode]
     const n=meta.diff?.[key]
-    if(n!=null&&n!==changes)throw Error('差异格与比较结果不一致')
-    note.textContent=mode==='wood'?'仅原图有树 '+fmt(more)+' 格 · 仅生成图有树 '+fmt(changes-more)+' 格':
+    if(selected==null&&n!=null&&n!==changes)throw Error('差异格与比较结果不一致')
+    if(selected!=null){
+      if((tallies[0].get(selected)||0)!==matched+more)throw Error('原图地形计数不一致')
+      if((tallies[1].get(selected)||0)!==matched+changes-more)throw Error('生成图地形计数不一致')
+      $('terrainSummary').textContent+='　·　重合 '+fmt(matched)+' 格'
+      note.textContent='仅原图 '+fmt(more)+' 格 · 仅生成图 '+fmt(changes-more)+' 格'
+    }else note.textContent=mode==='wood'?'仅原图有树 '+fmt(more)+' 格 · 仅生成图有树 '+fmt(changes-more)+' 格':
       mode==='height'?'原图较高 '+fmt(more)+' 格 · 生成图较高 '+fmt(changes-more)+' 格':'共对照 '+fmt(w*h)+' 格'
   }else{
     const d=sides[i],geo=d.geometry
     msg.textContent=d.blocked?'仅预览':'可诊断开局'
     msg.className=d.blocked?'warn':''
-    if($('marks').checked)paintObjects(ctx,layer,scale)
+    if($('marks').checked&&selected==null)paintObjects(ctx,layer,scale)
     const trace=clearing(d)
     if(trace.length){
       ctx.save()
@@ -289,8 +346,11 @@ function cursor(x,y){
     ctx.beginPath();ctx.arc((focusX+.5)*s,(focusY+.5)*s,Math.max(12,s*.65),0,Math.PI*2)
     ctx.lineWidth=6;ctx.strokeStyle='#fff';ctx.stroke()
     ctx.lineWidth=3;ctx.strokeStyle='#17363b';ctx.stroke()
-    const detail=i===2?[layers[0][mode][k]===layers[1][mode][k]?'所选图层相同':'所选图层不同']:
-      ['地形 '+layer.terrain[k],'高程 '+layer.height[k],passNames[layer.pass[k]]||'未知',layer.wood[k]?'阻挡树':'',...(layer.notes.get(k)||[])]
+    const detail=i===2?[selected==null?
+      (layers[0][mode][k]===layers[1][mode][k]?'所选图层相同':'所选图层不同'):
+      layers[0].terrain[k]===selected?(layers[1].terrain[k]===selected?'两图重合':'仅原图'):
+      (layers[1].terrain[k]===selected?'仅生成图':'两图均非所选地形')]:
+      [terrainText(layer.terrain[k]),'高程 '+layer.height[k],passNames[layer.pass[k]]||'未知',layer.wood[k]?'阻挡树':'',...(layer.notes.get(k)||[])]
     if(i!==2&&clearing(sides[i]).some(([x,y])=>x===focusX&&y===focusY))detail.push('最少清树示意格')
     read.textContent='('+focusX+', '+focusY+') '+detail.filter(Boolean).join(' · ')
   })
@@ -309,15 +369,24 @@ for(const p of panels){
   }
 }
 function paint(){
+  filterTerrain()
+  $('marks').parentElement.hidden=selected!=null
   for(const b of controls)b.setAttribute('aria-pressed',String(b.dataset.mode===mode))
   const legend=mode==='wood'?[[tree,'阻挡树'],[grass,'无树'],[blue,'仅原图有树'],[orange,'仅生成图有树']]:
     mode==='pass'?[...Object.keys(passColors).map(k=>[passColors[k],passNames[k]]),[orange,'类别不同']]:
     mode==='height'?[[color(0),'低地'],[color(2),'高程 2'],[color(4),'高程 4 以上'],[blue,'原图较高'],[orange,'生成图较高']]:
-    [[color(0),'地形 0'],[color(1),'地形 1'],[color(6),'地形 6'],[color(10),'地形 10'],[orange,'编号不同']]
-  if($('marks').checked)legend.push([seatColors[1],'席位号为出生点'],['#9a4622','食物或动物'],['#d39a09','黄金'],['#505465','石料'],['#793192','遗迹'])
-  if($('marks').checked&&layers.some(l=>l?.m.whales?.length))legend.push(['#07526a','鲸（海上黄金另计）'])
-  if($('marks').checked&&layers.some(l=>l?.m.gates?.length))legend.push(['#00c0bd','城门'])
-  if($('marks').checked&&layers.some(l=>l?.m.neutralBuildings?.length))legend.push(['#752f64','中立建筑'])
+    terrainLegend()
+  if($('marks').checked&&selected==null){
+    const maps=layers.filter(Boolean).map(l=>l.m)
+    if(maps.some(m=>m.spawns.length))legend.push([seatColors[1],'席位号为出生点'])
+    if(maps.some(m=>m.animals.some(a=>a[3]!==2625)||m.sites.some(s=>!['gold_vein','stone_vein'].includes(s[0]))))legend.push(['#9a4622','食物或动物'])
+    if(maps.some(m=>m.sites.some(s=>s[0]==='gold_vein')))legend.push(['#d39a09','黄金'])
+    if(maps.some(m=>m.sites.some(s=>s[0]==='stone_vein')))legend.push(['#505465','石料'])
+    if(maps.some(m=>m.relics.length))legend.push(['#793192','遗迹'])
+    if(maps.some(m=>m.whales?.length))legend.push(['#07526a','鲸（海上黄金另计）'])
+    if(maps.some(m=>m.gates?.length))legend.push(['#00c0bd','城门'])
+    if(maps.some(m=>m.neutralBuildings?.length))legend.push(['#752f64','中立建筑'])
+  }
   const key=$('cut').value
   $('cutStatus').textContent=key?sides.map((side,i)=>{
     const route=links(side).find(t=>t.origin+'-'+t.target===key)
@@ -386,7 +455,7 @@ function metrics(){
     if(d.whales)lines.push('另有 '+fmt(d.whales.missing)+' 处原图鲸未匹配，生成图多出 '+fmt(d.whales.extra)+' 处。海上黄金未计入可采资源。')
     if(d.wallOffsetsFromBases)lines.push('各席按基地对齐后，有 '+fmt(d.wallOffsetsFromBases.matched)+' 个墙和门匹配。')
     if(d.terrainCountMismatch!=null)lines.push('按地形种类汇总的格数偏差为 '+fmt(d.terrainCountMismatch)+'。')
-    if(d.startShiftBySeat)lines.push('基地偏移（格） '+Object.entries(d.startShiftBySeat).map(([seat,n])=>'P'+seat+' '+fmt(n)).join('，')+'。')
+    if(Object.keys(d.startShiftBySeat||{}).length)lines.push('各席基地偏移（格） '+Object.entries(d.startShiftBySeat).map(([seat,n])=>'P'+seat+' '+fmt(n)).join('，')+'。')
   }
   if(!lines.length)lines.push('没有可比较的完整布局，请查看下方的来源和限制。')
   $('notice').textContent=lines.join(' ')
@@ -404,6 +473,15 @@ function metrics(){
     const {source}=s
     refs.append(el('p',[source.format,source.version,'版本 '+(source.build??'未知')].filter(Boolean).join(' · ')),
                 el('p','文件 SHA-256　'+(source.sha256||'未知')),el('p','布局指纹　'+s.id))
+    if(source.connections){
+      const {groups,routed,failed}=source.connections
+      refs.append(el('p','连接 v'+source.connectionVersion+' · '+fmt(groups)+' 组 · 找到路线 '+fmt(routed)+' 对 · 无路 '+fmt(failed)+
+        ' 对 · '+(source.accumulateConnections?'叠加涂色':'逐格撤回上组最后一次涂色')+'。着色不代表单位可通行。'))
+    }
+    for(const [phase,counts]of Object.entries(source.shore||{})){
+      refs.append(el('p',(phase==='terrain_generation'?'地形处理':'连接处理')+'后新增水格 '+fmt(counts.filled)+
+        '，新增海滩 '+fmt(counts.beaches)+' 格。后续涂色可能覆盖这些格。'))
+    }
     for(const [name,sha]of Object.entries(source.dependencies||{})){
       refs.append(el('p','依赖 '+name+'　'+sha))
     }
@@ -439,6 +517,7 @@ function show(i){
   choice.value=String(index)
   const [entry,a,b]=rows[index]
   meta=entry;sides=[a,b];layers=sides.map(unpack)
+  terrainMenu()
   pickDirection()
   const geo=a?.geometry,seed=entry.settings?.seed??entry.declaredSeed
   const repeat=entry.repeatIdentical
@@ -455,6 +534,8 @@ function show(i){
 choice.onchange=()=>show(Number(choice.value))
 $('back').onclick=()=>show(index-1)
 $('next').onclick=()=>show(index+1)
+terrainPick.onchange=()=>{$('customId').value='';paint()}
+$('customId').oninput=()=>{terrainPick.value='';paint()}
 $('marks').onchange=paint
 $('cut').onchange=paint
 for(const button of controls)button.onclick=()=>{mode=button.dataset.mode;paint()}

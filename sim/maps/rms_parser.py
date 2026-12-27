@@ -17,7 +17,7 @@ MAX_DEPTH = 32
 SIZES_DE = {n: k.replace("-", "_") for k, n in SIZES.items() if n <= 480}
 # Small, documented names only. Numeric IDs and explicit #const aliases work too.
 NAMES = {
-    "grass": 0, "water": 1, "beach": 2, "shallows": 4, "forest": 10,
+    "grass": 0, "water": 1, "beach": 2, "shallow": 4, "shallows": 4, "forest": 10,
     "dirt": 6, "dirt2": 11, "dirt3": 3, "grass2": 12, "grass3": 9,
     "desert": 14, "road": 24, "deep_water": 22, "medium_water": 23, "snow": 32,
     "dirt_snow": 33, "grass_snow": 34,
@@ -25,7 +25,7 @@ NAMES = {
     "town_center": 109, "villager": 83, "scout": 448, "scout_cavalry": 448,
     "mill": 68, "stone_wall": 117, "house": 70, "barracks": 12, "archer": 4, "militia": 74, "dock": 45,
     "gold": 66, "stone": 102, "forage": 59, "forage_bush": 59, "berry_bush": 59, "relic": 285,
-    "outpost": 598, "snow_forest": 21, "leaves": 71,
+    "outpost": 598, "snow_forest": 21, "leaves": 5, "dlc_rock": 40, "dlc_beach2": 51,
     "sheep": 594, "deer": 65, "boar": 48, "wild_boar": 48, "wolf": 126,
     "oak_tree": 349, "tree": 349, "turkey": 833, "cow": 705,
     "fish": 53, "shore_fish": 69, "deep_fish": 457, "transport_ship": 545,
@@ -44,18 +44,21 @@ BLOCKS = {
     "create_connect_all_lands": ("connection_generation", 0),
     "create_connect_all_players_land": ("connection_generation", 0),
     "create_connect_teams_lands": ("connection_generation", 0),
+    "create_connect_land_zones": ("connection_generation", 2),
+    "create_connect_same_land_zones": ("connection_generation", 0),
+    "create_connect_to_nonplayer_land": ("connection_generation", 0),
     "create_object": ("objects_generation", 1),
 }
 LAND = {"terrain_type", "land_percent", "number_of_tiles", "base_size", "land_position",
         "clumping_factor", "left_border", "right_border", "top_border", "bottom_border",
         "assign_to_player", "land_id", "other_zone_avoidance_distance", "zone",
-        "border_fuzziness", "set_circular_base", "set_zone_by_team"}
+        "border_fuzziness", "land_conformity", "base_elevation", "set_circular_base", "set_zone_by_team"}
 TERRAIN = {"base_terrain", "land_percent", "number_of_tiles", "number_of_clumps", "clumping_factor",
            "set_scale_by_size", "set_scale_by_groups", "set_avoid_player_start_areas",
            "spacing_to_other_terrain", "spacing_to_other_terrain_types", "terrain_mask", "height_limits"}
 ATTRS = {
     "land_generation": LAND,
-    "terrain_generation": TERRAIN,
+    "terrain_generation": TERRAIN | {"beach_terrain"},
     "elevation_generation": (TERRAIN - {"spacing_to_other_terrain", "height_limits",
                                         "spacing_to_other_terrain_types", "terrain_mask"}) | {"spacing"},
     "connection_generation": {"replace_terrain", "terrain_cost", "terrain_size", "default_terrain_cost",
@@ -140,6 +143,7 @@ class Token:
     value: str
     symbol: str | None = None
     invalid: bool = False
+    bound: int | float | None = None
 
     @property
     def where(self):
@@ -154,6 +158,7 @@ class Block:
     attributes: dict = field(default_factory=dict)
     repeat: list = field(default_factory=list)
     symbol: str | None = None
+    zones: tuple[int, int] | None = None
 
 
 @dataclass
@@ -164,6 +169,7 @@ class Program:
     behavior_version: int | None = None
     map_id: int | None = None
     balanced: bool = False
+    accumulate: bool = False
     color_correction: str | None = None
     waves: int | None = None
     actor_areas: list = field(default_factory=list)
@@ -264,7 +270,7 @@ class Reader:
             raise ValueError(f"{token.where} · {token.value} 缺少参数")
         return self.stream.popleft()
 
-    def number(self, token, *, constant=False, lookup=False, default=0, object_count=False, defer_half=False):
+    def number(self, token, *, constant=False, lookup=False, default=0, object_count=False, fractional=False):
         if token.invalid:
             return default
         value = token.value
@@ -274,7 +280,9 @@ class Reader:
                 if a > b:
                     raise ValueError("随机范围上下界倒置")
                 return self.rng.randint(_bounded(a), _bounded(b))
-            if value.startswith("(") and value.endswith(")"):
+            if token.bound is not None:
+                number = token.bound
+            elif value.startswith("(") and value.endswith(")"):
                 number = _expression(value, self.constants)
                 self.program.expressions += 1
             else:
@@ -283,15 +291,11 @@ class Reader:
                 number = _operand(value, self.constants if constant or lookup else {})
                 if "." in value:
                     self.program.decimals += 1
-            if constant:
+            if constant or fractional:
                 return number
             # #const retains fractions until a map command consumes the value.
             rounded = round(number)
             if abs(rounded-number) == 0.5:
-                if defer_half:
-                    # Expansion binds symbols before the parser knows the
-                    # attribute. Resolve ties at the consuming instruction.
-                    return number
                 if object_count and number > 0:
                     self.issues.add("review", "rms_count_half",
                                     "对象或组数恰好为正半整数，按编辑器样本向上取整", token.where)
@@ -408,9 +412,10 @@ class Reader:
                 # Bind operands at their original position, even when an
                 # include or a later declaration redefines the same name.
                 if op in self.constants or (op.startswith("(") and op.endswith(")")):
-                    value = self.number(token, lookup=True, default=None, defer_half=True)
+                    # Delay rounding until the consuming command is known.
+                    value = self.number(token, lookup=True, default=None, fractional=True)
                     out.append(Token(name, token.line, op if value is None else str(value),
-                                     op if op in self.constants else None, invalid=value is None))
+                                     op if op in self.constants else None, invalid=value is None, bound=value))
                 else:
                     out.append(token)
             else:
@@ -464,6 +469,10 @@ class Reader:
             elif (op == "avoid_forest_zone" and self.stream
                     and self.stream[0].value in ATTRS[section] | {"}"}):
                 values = (1,)
+            elif op == "terrain_cost":
+                values = self.number(self.take(token)), self.number(self.take(token), fractional=True)
+            elif op == "default_terrain_cost":
+                values = (self.number(self.take(token), fractional=True),)
             elif section == "objects_generation" and op in ("number_of_objects", "number_of_groups"):
                 values = (self.number(self.take(token), object_count=True),)
             else:
@@ -522,6 +531,8 @@ class Reader:
                 operand = self.take(token) if n else None
                 number = self.number(operand, default=None) if operand else None
                 block = Block(op, number, token.where, symbol=operand.symbol if operand else None)
+                if op == "create_connect_land_zones":
+                    block.zones = (number, self.number(self.take(token)))
                 if self.stream and self.stream[0].value == "{":
                     self.stream.popleft()
                     self.attributes(block, expected)
@@ -552,6 +563,11 @@ class Reader:
                 self.map_info(token)
             elif section == "elevation_generation" and op == "enable_balanced_elevation":
                 self.program.balanced = True
+            elif section == "connection_generation" and op == "accumulate_connections":
+                if self.program.accumulate or any(b.name.startswith("create_connect_") for b in self.program.blocks):
+                    self.block(token, "accumulate_connections 仅支持在第一条连接指令前指定一次")
+                else:
+                    self.program.accumulate = True
             elif section == "cliff_generation" and op in CLIFFS:
                 if op in self.program.cliffs:
                     self.block(token, f"重复的悬崖参数 {op}")

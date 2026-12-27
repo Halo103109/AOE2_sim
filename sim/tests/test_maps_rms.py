@@ -218,6 +218,275 @@ class Scatter(unittest.TestCase):
         fail = generate("join.rms", body+b"}", self.profile, size=60)
         self.assertFalse(fail["source"]["generated"])
 
+    def test_connection_radius_and_empty_last_step(self):
+        lands = b"""<LAND_GENERATION> base_terrain GRASS
+            create_land { base_size 0 land_position 10 50 }
+            create_land { base_size 0 land_position 90 50 }
+            <CONNECTION_GENERATION> create_connect_all_lands { default_terrain_replacement ROAD """
+        for spec, radius in ((b"", 1), (b"default_terrain_size 0 0", 0),
+                             (b"default_terrain_size 2 0", 2), (b"terrain_size GRASS 3 0", 3)):
+            doc = generate("r.rms", lands+spec+b" }", self.profile, size=60)
+            self.assertTrue(doc["source"]["generated"], doc["issues"])
+            self.assertEqual(doc["source"]["connectionVersion"], 2)
+            self.assertFalse(doc["source"]["accumulateConnections"])
+            ground = doc["terrainIds"]
+            # The last step departs from x = 53. A radius of 0 draws a one-cell strip.
+            self.assertEqual(sum(row[30] == 24 for row in ground), 2*radius+1)
+            self.assertEqual(sum(r.count(24) for r in ground), (48+2*radius)*(2*radius+1))
+            self.assertEqual(ground[30][54+radius], 0)
+            self.assertEqual(ground[30+radius][53+radius], 24)
+            self.assertEqual(key(doc), key(generate("r.rms", lands+spec+b" }", self.profile, size=60)))
+
+    def test_connection_commands_only_stack_with_the_section_flag(self):
+        land = b"""<LAND_GENERATION> base_terrain GRASS
+            create_land { base_size 0 land_position 10 50 }
+            create_land { base_size 0 land_position 90 50 }
+            <CONNECTION_GENERATION> """
+        one = b"create_connect_all_lands { replace_terrain GRASS ROAD default_terrain_size 1 0 } "
+        two = b"create_connect_all_lands { replace_terrain ROAD SNOW default_terrain_size 0 0 } "
+        flag = b"accumulate_connections "
+        for mode, expected in ((b"", 24), (flag, 32)):
+            doc = generate("layers.rms", land+mode+one+two, self.profile, size=60)
+            self.assertTrue(doc["source"]["generated"], doc["issues"])
+            self.assertEqual(doc["source"]["accumulateConnections"], bool(mode))
+            self.assertEqual(doc["terrainIds"][30][30], expected)
+            self.assertEqual(doc["terrainIds"][29][30], 24)
+            local = two.replace(b"ROAD SNOW", b"GRASS SNOW")
+            inverse = generate("layers.rms", land+mode+one+local, self.profile, size=60)
+            self.assertEqual(inverse["terrainIds"][30][30], 24 if mode else 32)
+        for option in (flag+flag+one, one+flag+two, one+b"accumulate_connection "):
+            bad = generate("reject.rms", land+option, self.profile, size=60)
+            self.assertFalse(bad["source"]["parsed"] or bad["source"]["generated"])
+            self.assertTrue(any("accumulate_connection" in i["message"] for i in bad["issues"]))
+
+    def test_nonpositive_terrain_costs_do_not_become_free_steps(self):
+        text = b"""<LAND_GENERATION> base_terrain GRASS
+            create_land { base_size 0 land_position 10 10 }
+            create_land { base_size 0 land_position 90 90 }
+            <CONNECTION_GENERATION>
+            create_connect_all_lands { default_terrain_replacement ROAD terrain_cost GRASS """
+        for value in (b"0", b"-1"):
+            doc = generate("closed.rms", text+value+b" }", self.profile, size=60)
+            self.assertTrue(doc["source"]["parsed"])
+            self.assertTrue(doc["source"]["generated"])
+            self.assertFalse(doc["trainingEligible"])
+            self.assertEqual(doc["source"]["connections"], {"groups": 1, "routed": 0, "failed": 1})
+            failure, = [x for x in doc["issues"] if x["code"] == "rms_no_route"]
+            self.assertEqual(failure["level"], "block")
+            self.assertIn("连接端点", failure["message"])
+            self.assertIn("(6, 6) → (54, 54)", failure["examples"][0])
+        good = generate("closed.rms", text+b"1 default_terrain_cost 0 }", self.profile, size=60)
+        self.assertTrue(good["source"]["generated"])
+
+    def test_diagonal_connection_costs_and_cliff_corners(self):
+        from sim.maps.rms_connections import route
+
+        tiles = [[0]*8 for _ in range(8)]
+        charge = []
+
+        def path(costs=None, blocked=()):
+            return route(tiles, set(blocked), (0, 1), (6, 5), costs or {}, 1, charge.append)
+
+        self.assertEqual(path(), [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 5), (6, 5)])
+        self.assertTrue(charge)
+        self.assertNotEqual(path(blocked=[(1, 1)])[1], (1, 2))
+        tiles[2][1] = 1
+        for cost in (-3, 0, 1000):
+            self.assertNotIn((1, 2), path({1: cost}))
+        for y in range(8):
+            tiles[y][3] = 1
+        with self.assertRaisesRegex(ValueError, "没有可用连接"):
+            path({1: 0})
+        tiles[6][3] = 0
+        self.assertIn((3, 6), path({1: 0}))
+        with self.assertRaisesRegex(ValueError, "没有可用连接"):
+            path({1: 0}, [(3, 6)])
+
+    def test_connection_variance_can_skip_a_stroke_and_never_paints_cliffs(self):
+        from sim.maps.rms_connections import paint_link
+
+        ground = [[0]*6 for _ in range(6)]
+        draws = iter([1, 1, 1, 1, 0, 0, 0, 0, -1, -1, -1, -1])
+
+        def draw(lo, hi):
+            self.assertEqual((lo, hi), (-2, 2))
+            return next(draws)
+
+        rng = SimpleNamespace(randrange=draw)
+        paint_link(ground, ground, {(3, 1)}, [(0, 0), (1, 0), (2, 0), (3, 0)], {},
+                   (0, 2), {}, 24, rng, lambda _: None)
+        self.assertEqual(ground[0], [0, 24, 24, 24, 0, 0])
+        self.assertEqual(ground[1], [0, 24, 24, 0, 0, 0])
+        self.assertFalse(any(any(row) for row in ground[2:]))
+        self.assertIsNone(next(draws, None))
+
+    def test_fractional_connection_costs_keep_aliases_and_leave_other_rounding_alone(self):
+        from sim.maps.rms_parser import Reader
+
+        script = b"""#const FEE (1 / 5)
+            <LAND_GENERATION> create_player_lands { base_size 3.2 }
+            <CONNECTION_GENERATION>
+            create_connect_land_zones -9 -8 {
+                default_terrain_cost FEE terrain_cost FOREST 2.5 terrain_cost WATER (FEE * 3)
+                replace_terrain LEAVES SHALLOW }
+            #const FEE 27
+        """
+        problems = Issues()
+        program = Reader("dec.rms", script, {}, 1, 2, 60, problems).parse()
+        self.assertFalse(problems.output())
+        land, block = program.blocks
+        self.assertEqual(land.attributes["base_size"], 3)
+        self.assertEqual(block.zones, (-9, -8))
+        self.assertEqual(block.attributes["default_terrain_cost"], .2)
+        self.assertEqual(block.repeat[0], ("terrain_cost", (10, 2.5)))
+        self.assertAlmostEqual(block.repeat[1][1][1], .6)
+        self.assertEqual(block.repeat[2], ("replace_terrain", (5, 4)))
+        for spec in (b"terrain_cost GRASS inf", b"default_terrain_cost 1e5",
+                     b"terrain_size DIRT 1.5 0", b"default_terrain_cost 1000001"):
+            invalid = script.replace(b"default_terrain_cost FEE", spec)
+            doc = generate("bad.rms", invalid, self.profile, size=60)
+            self.assertFalse(doc["source"]["generated"])
+        missing = script.replace(b"-9 -8", b"1")
+        doc = generate("bad.rms", missing, self.profile, size=60)
+        self.assertFalse(doc["source"]["parsed"])
+
+    def test_route_can_depart_closed_terrain_and_budget_errors_are_fatal(self):
+        from sim.maps.rms_connections import NoRoute, route
+
+        tiles = [[0]*5 for _ in range(5)]
+        tiles[0][0] = 14
+        args = {14: 0}, 1, lambda _: None
+        self.assertEqual(route(tiles, set(), (0, 0), (4, 4), *args)[1], (1, 1))
+        with self.assertRaises(NoRoute):
+            route(tiles, set(), (4, 4), (0, 0), *args)
+        with self.assertRaises(NoRoute):
+            route(tiles, {(0, 0)}, (0, 0), (4, 4), *args)
+        script = b"""<LAND_GENERATION> create_player_lands { }
+            <CONNECTION_GENERATION> create_connect_all_players_land { default_terrain_replacement ROAD }"""
+        with patch("sim.maps.rms.route", side_effect=ValueError("budget exceeded")):
+            doc = generate("budget.rms", script, self.profile, size=60)
+            self.assertFalse(doc["source"]["generated"])
+            self.assertIn("rms_generation", {i["code"] for i in doc["issues"]})
+
+    def test_land_order_zone_pairs_allies_and_single_seats(self):
+        from sim.maps.rms_connections import Land, networks
+
+        centres = [(0, 7), (1, 6), (2, 5), (3, 4), (4, 3), (5, 2), (6, 1)]
+        owners = [None, 3, 1, None, 4, 2, 5]
+        zones = [8, -7, -9, 8, -6, -8, -5]
+        lands = [Land(t, z, p) for t, z, p in zip(centres, zones, owners, strict=True)]
+        teams = [2, 2, 1, 1, None]
+
+        def groups(*names):
+            blocks = [SimpleNamespace(name="create_connect_"+name, where="rms", zones=(8, -9))
+                      for name in names]
+            out = networks(blocks, lands, teams, Issues(), lambda _: None)
+            return [[centres.index(p) for p in points] for _, points in out]
+
+        self.assertEqual(groups("land_zones"), [[0, 3, 2]])
+        self.assertEqual(groups("all_players_land"), [[1, 2, 4, 5, 6]])
+        self.assertEqual(groups("all_lands"), groups("same_land_zones"))
+        self.assertEqual(groups("teams_lands", "land_zones"), [[2, 5], [0, 3, 2], [1, 4], [6]])
+        self.assertEqual(groups("to_nonplayer_land"),
+                         [[0, 3], [0, 1, 3], [0, 2, 3], [0, 3, 4], [0, 3, 5], [0, 3, 6]])
+
+    def test_unavailable_neutral_connection_order_always_blocks_play(self):
+        text = b"""<LAND_GENERATION> create_player_lands { }
+            create_land { land_position 50 50 }
+            <CONNECTION_GENERATION> create_connect_to_nonplayer_land { default_terrain_replacement ROAD }
+            create_connect_all_players_land { default_terrain_replacement ICE }
+            create_connect_all_lands { default_terrain_replacement LEAVES }
+            <OBJECTS_GENERATION> create_object TOWN_CENTER { set_place_for_every_player }"""
+        doc = generate("overlap.rms", text, self.profile, size=60)
+        self.assertTrue(doc["source"]["generated"])
+        self.assertEqual(doc["source"]["connections"]["routed"], 2)
+        conflicts = [i for i in doc["issues"] if i["code"] == "rms_connection_conflict"]
+        self.assertEqual(len(conflicts), 2)
+        self.assertTrue(all(i["level"] == "block" and i["examples"] for i in conflicts))
+        with self.assertRaises(ValueError):
+            create(doc, self.profile, seed=1, duration=30)
+
+    def test_shore_stops_at_one_tile_and_preserves_fords_cliffs_and_custom_beaches(self):
+        from sim.maps.rms_land import shore
+
+        grid = [[0]*9 for _ in range(9)]
+        grid[4][4] = 4
+        grid[5][5] = 37
+        grid[4][5] = 35
+        masks = {(3, 3): [1, 0, 6], (8, 8): [1, 0, 6]}
+        args = {(3, 4)}, {(3, 3): 51}, masks, lambda _: None
+        self.assertEqual(shore(grid, *args), dict(filled=0, beaches=6))
+        self.assertEqual(shore(grid, *args), dict(filled=0, beaches=0))
+        self.assertEqual(grid[3][3:6], [51, 2, 2])
+        self.assertEqual(grid[4][3:6], [0, 4, 37])
+        self.assertEqual(grid[5][3:6], [2, 2, 37])
+        self.assertEqual(len(masks), 1)
+        self.assertEqual(masks[8, 8], [1, 0, 6])
+        grid[4][3:6] = [1, 4, 1]
+        grid[2][3:6] = [1, 6, 1]
+        self.assertGreater(shore(grid, *args)["filled"], 0)
+        self.assertEqual(grid[2][4], 1)
+        self.assertEqual(grid[4][4], 4)
+
+    def test_fixed_conformity_preserves_core_shape_and_height(self):
+        from sim.maps.rms_land import border_penalty
+
+        self.assertEqual(border_penalty(20, 20, (10, 10, 50, 50), 60), 0)
+        self.assertGreater(border_penalty(8, 30, (10, 10, 50, 50), 60),
+                           border_penalty(9, 30, (10, 10, 50, 50), 60))
+        prefix = b"""<LAND_GENERATION> base_terrain GRASS
+            create_land { land_position 50 50 base_size 1 terrain_type DIRT
+                          land_conformity 100 number_of_tiles 70 base_elevation 4 """
+        # At this area the c3-conf100 editor exports have 9 circular tiles.
+        for flag, width in ((b"", 81), (b"set_circular_base", 9)):
+            doc = generate("core.rms", prefix + flag + b" }", self.profile, size=60)
+            self.assertTrue(doc["source"]["generated"])
+            self.assertEqual(doc["source"]["landBoundaryVersion"], 1)
+            markers = {(x, y) for y, row in enumerate(doc["terrainIds"]) for x, t in enumerate(row) if t == 6}
+            self.assertEqual(len(markers), width)
+            self.assertEqual(markers, {(x, y) for y, row in enumerate(doc["scenario"]["map"]["heights"])
+                                       for x, z in enumerate(row) if z == 4})
+            self.assertFalse(doc["trainingEligible"])
+
+    def test_unknown_range_fails_without_emitting_a_substitute(self):
+        for field in (b"land_conformity 101", b"base_elevation 17", b"base_elevation -1",
+                      b"border_fuzziness 101", b"base_size -1"):
+            doc = generate("range.rms", b"<LAND_GENERATION> create_land { " + field + b" }",
+                           self.profile, size=60)
+            self.assertFalse(doc["source"]["generated"])
+            self.assertIn("rms_generation", {i["code"] for i in doc["issues"]})
+
+    def test_later_expansion_cannot_erase_an_earlier_allocation(self):
+        prefix = b"""<LAND_GENERATION> base_terrain GRASS
+            create_land { base_size 1 land_position 40 50 number_of_tiles 120 terrain_type DESERT }"""
+        later = b" create_land { base_size 0 land_position 60 50 number_of_tiles 1300 terrain_type DIRT }"
+        before, after = [generate("grow.rms", src, self.profile, size=60)["terrainIds"]
+                         for src in (prefix, prefix+later)]
+        self.assertGreater(sum(row.count(14) for row in before), 100)
+        self.assertTrue(all(t != 14 or after[y][x] == 14
+                            for y, row in enumerate(before) for x, t in enumerate(row)))
+        self.assertGreater(sum(row.count(6) for row in after), 1000)
+
+    def test_route_paint_invalidates_only_replaced_overlays(self):
+        from sim.maps.rms_connections import paint_link
+
+        ground = [[0]*5 for _ in range(5)]
+        ground[0][1] = 14
+        masks = {(x, 0): [1, ground[0][x], 35] for x in range(5)}
+        beaches = {q: 51 for q in masks}
+        paint_link(ground, ground, set(), [(x, 0) for x in range(5)], {}, (0, 0), {0: 24},
+                   None, None, lambda _: None, overlays=(masks, beaches))
+        self.assertEqual(ground[0], [24, 14, 24, 24, 0])
+        self.assertEqual(set(masks), {(1, 0), (4, 0)})
+        self.assertEqual(set(masks), set(beaches))
+
+    def test_unverified_beach_id_never_becomes_the_default(self):
+        text = b"""<LAND_GENERATION> base_terrain WATER create_land { terrain_type WATER }
+            <TERRAIN_GENERATION> create_terrain GRASS { number_of_tiles 12 beach_terrain ROAD }"""
+        doc = generate("unsupported.rms", text, self.profile, size=60)
+        self.assertFalse(doc["source"]["generated"])
+        self.assertIn("beach_terrain", next(i["message"] for i in doc["issues"] if i["code"] == "rms_generation"))
+
     def test_last_object_scale_and_half_counts(self):
         for flags, count in [(b"set_scaling_to_map_size set_scaling_to_player_number", 6),
                              (b"set_scaling_to_player_number set_scaling_to_map_size", 3)]:
