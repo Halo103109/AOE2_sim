@@ -187,8 +187,10 @@ class Library:
         if any(i["level"] == "block" for i in doc["issues"]):
             raise ValueError("地图含阻塞项，无法计算开局村民通路")
         world = create(doc, self.profile, seed=0, duration=1)
-        result = opening_access(world, doc["starts"], doc["scenario"]["nodes"], self.profile.options["worker"])
-        return dict(id=identity, trainingEligible=False, **result)
+        examples = {}
+        result = opening_access(world, doc["starts"], doc["scenario"]["nodes"], self.profile.options["worker"],
+                                examples=examples)
+        return dict(id=identity, trainingEligible=False, clearingExamples=examples, **result)
 
     def describe(self, identity, *, detail=False):
         doc, name = self._read(identity)

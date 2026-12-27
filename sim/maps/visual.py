@@ -39,6 +39,7 @@ def _side(doc, info):
         # DE terrain ids are 16-bit. Keep low and high bytes, even for a
         # currently unknown terrain. Do not project an ungenerated dummy grid.
         out["map"] = dict(resources=len(doc["scenario"]["nodes"]),
+                          clearingExamples=info.get("clearingExamples", {}),
                           terrain=_pack(frame["terrainIds"], "H"), height=_pack(frame["heights"], "B"),
                           **{k: frame[k] for k in ("rows", "forest", "units", "spawns", "relics",
                                                   "terrainLayers", "neutralBuildings", "gates", "whales") if k in frame},

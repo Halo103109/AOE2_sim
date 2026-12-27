@@ -26,6 +26,9 @@ select{min-width:0;width:min(36vw,530px);max-width:100%;overflow:hidden;text-ove
 label{cursor:pointer;white-space:nowrap}input{accent-color:var(--teal);vertical-align:middle}
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 article,section{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:14px;min-width:0}
+#cutPanel{border-left:4px solid #d62f60;background:#fff4ef;border-radius:5px;padding:7px 12px;margin-bottom:10px}
+#cutPanel select{width:auto;font-size:13px;margin-right:8px}
+#cutPanel span{font-size:13px}
 .panelHead{margin-bottom:10px;gap:4px}.view{position:relative}
 canvas{display:block;width:100%;height:auto;border-radius:6px;background:#e5ebe5;cursor:crosshair}
 .empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:14px;color:var(--weak);overflow:auto;overflow-wrap:anywhere}
@@ -65,6 +68,10 @@ footer{margin-top:11px}strong{color:var(--teal)}
     <button data-mode="pass">通行</button><button data-mode="wood">森林</button>
     <label><input id="marks" type="checkbox" checked> 显示对象</label>
   </div>
+</div>
+<div id="cutPanel" hidden>
+  <label for="cut">最少清树格　</label><select id="cut" aria-label="清树示意方向"></select>
+  <span id="cutStatus"></span>
 </div>
 <div id="panels" class="grid"></div>
 <div id="legend"></div>
@@ -189,6 +196,23 @@ function paintObjects(ctx,layer,scale){
   }
   ctx.restore()
 }
+function clearing(side){
+  return side?.map?.clearingExamples?.[$('cut').value]||[]
+}
+function links(side){
+  return side?.workerAccess?.landLinks||[]
+}
+function pickDirection(){
+  const keys=new Set(sides.flatMap(s=>Object.keys(s?.map?.clearingExamples||{})))
+  const list=$('cut')
+  list.replaceChildren()
+  $('cutPanel').hidden=!keys.size
+  for(const key of [...keys].sort())list.add(new Option('P'+key.replace('-',' → P'),key))
+  list.add(new Option('隐藏示意',''))
+}
+function costText(n,exits){
+  return !exits?'无起点':n==null?'仅砍树不通':n?'需清 '+n+' 格':'开局可通'
+}
 function draw(panel,i){
   const {canvas,ctx,missing,msg,note,read}=panel
   const [a,b]=layers,diff=i===2
@@ -239,6 +263,16 @@ function draw(panel,i){
     msg.textContent=d.blocked?'仅预览':'可诊断开局'
     msg.className=d.blocked?'warn':''
     if($('marks').checked)paintObjects(ctx,layer,scale)
+    const trace=clearing(d)
+    if(trace.length){
+      ctx.save()
+      ctx.strokeStyle='#fff5e6';ctx.fillStyle='#e5145d';ctx.lineWidth=Math.max(1,scale*.17)
+      for(const [x,y]of trace){
+        ctx.strokeRect(x*scale,y*scale,scale,scale)
+        ctx.fillRect(x*scale,y*scale,scale,scale)
+      }
+      ctx.restore()
+    }
     note.textContent='阻挡树 '+fmt(geo.forestTiles)+' 格 · 林线 '+fmt(geo.woodlineEdges)+' 边 · 林片 '+fmt(geo.stands)
   }
   panel.image=ctx.getImageData(0,0,canvas.width,canvas.height)
@@ -257,6 +291,7 @@ function cursor(x,y){
     ctx.lineWidth=3;ctx.strokeStyle='#17363b';ctx.stroke()
     const detail=i===2?[layers[0][mode][k]===layers[1][mode][k]?'所选图层相同':'所选图层不同']:
       ['地形 '+layer.terrain[k],'高程 '+layer.height[k],passNames[layer.pass[k]]||'未知',layer.wood[k]?'阻挡树':'',...(layer.notes.get(k)||[])]
+    if(i!==2&&clearing(sides[i]).some(([x,y])=>x===focusX&&y===focusY))detail.push('最少清树示意格')
     read.textContent='('+focusX+', '+focusY+') '+detail.filter(Boolean).join(' · ')
   })
 }
@@ -283,6 +318,12 @@ function paint(){
   if($('marks').checked&&layers.some(l=>l?.m.whales?.length))legend.push(['#07526a','鲸（海上黄金另计）'])
   if($('marks').checked&&layers.some(l=>l?.m.gates?.length))legend.push(['#00c0bd','城门'])
   if($('marks').checked&&layers.some(l=>l?.m.neutralBuildings?.length))legend.push(['#752f64','中立建筑'])
+  const key=$('cut').value
+  $('cutStatus').textContent=key?sides.map((side,i)=>{
+    const route=links(side).find(t=>t.origin+'-'+t.target===key)
+    return (i?'生成图':'原图')+(route?costText(route.exitTrees,route.exits):'未测')
+  }).join('　')+'　只标出从候选格出发的一种方案，原图和差异格数不变。':''
+  if(key)legend.push(['#e5145d','最少清树示意格'])
   $('legend').replaceChildren()
   for(const [shade,name]of legend){
     const line=el('span'),dot=el('i')
@@ -381,7 +422,14 @@ function metrics(){
     }
     table(local,title+' · 距离为直线格数，储量与可达量均限 15 格',['席位','资源','最近','储量','可达'],resources)
     local.append(el('p','可达量仅核对村民从开局位置到树、浆果、金矿和石矿的通路，不能预测派工和交付。','note'))
-    table(local,title+' · 基地之间的陆路',['席位对','直线','路径'],(s.paths||[]).map(p=>[p.seats.join(' / '),p.straight,p.reachable?p.path:'不通']))
+    table(local,title+' · 基地间单一起点查询',['席位对','直线','路径'],(s.paths||[]).map(p=>[p.seats.join(' / '),p.straight,p.reachable?p.path:'不通']))
+    const pairs=links(s)
+    if(pairs.length){
+      table(local,title+' · 从各起点到目标基地',['方向','可通起点','最少清树格','可通村民','村民最少清树格'],
+        pairs.map(p=>['P'+p.origin+' → P'+p.target,p.openExits+' / '+p.exits,costText(p.exitTrees,p.exits),
+          p.workers?p.openWorkers+' / '+p.workers:'无村民',costText(p.workerTrees,p.workers)]))
+      local.append(el('p','候选起点为首座基地 4 格内可走的格心。村民按各自的开局位置单独检查。目标为距另一座基地 3 格内。只考虑移除阻挡树格，未改变建筑或水陆，未模拟砍伐时间。','note'))
+    }
   }
   $('why').textContent='来源与限制　'+warnings+' 项阻塞记录'
   $('more').open=!!meta.error||!b?.map
@@ -391,6 +439,7 @@ function show(i){
   choice.value=String(index)
   const [entry,a,b]=rows[index]
   meta=entry;sides=[a,b];layers=sides.map(unpack)
+  pickDirection()
   const geo=a?.geometry,seed=entry.settings?.seed??entry.declaredSeed
   const repeat=entry.repeatIdentical
   $('seq').textContent=(index+1)+' / '+rows.length
@@ -399,7 +448,7 @@ function show(i){
   $('meta').textContent=[geo?geo.width+' × '+geo.height+' 格　'+geo.players+' 席':'尺寸未知',
     a?.source.format==='aoe2record'?'录像与脚本的对应关系未核验':'',
     b?.source.parsed===true?'已解析':b?.source.parsed===false?'未通过解析':'解析未验证',
-    repeat==null?'确定性未验证':status[Number(repeat)]].join('　·　')
+    repeat==null?'确定性未验证':status[Number(repeat)]].filter(Boolean).join('　·　')
   focusX=Math.floor((geo?.width||1)/2);focusY=Math.floor((geo?.height||1)/2)
   paint();metrics()
 }
@@ -407,6 +456,7 @@ choice.onchange=()=>show(Number(choice.value))
 $('back').onclick=()=>show(index-1)
 $('next').onclick=()=>show(index+1)
 $('marks').onchange=paint
+$('cut').onchange=paint
 for(const button of controls)button.onclick=()=>{mode=button.dataset.mode;paint()}
 show(0)
 </script>

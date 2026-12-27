@@ -114,6 +114,10 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(stats["trainingEligible"])
             self.assertEqual(set(stats["seats"]), {"1", "2"})
             self.assertNotIn("preview", stats)
+            self.assertNotIn("landLinks", result)
+            self.assertNotIn("clearingExamples", doc)
+            self.assertEqual([(k["origin"], k["target"]) for k in stats["landLinks"]], [(1, 2), (2, 1)])
+            self.assertIsInstance(stats["clearingExamples"], dict)
             for row in stats["seats"].values():
                 self.assertGreater(row["workers"], 0)
                 self.assertIn("forest", row["supplyWithin15"])

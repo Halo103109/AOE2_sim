@@ -8,6 +8,7 @@ from __future__ import annotations
 from math import dist, floor, hypot
 
 from ..map import CARDINAL
+from .routes import departures, land_links
 
 
 # No estimates for moving livestock, ships, hunting, farming or future clearings.
@@ -15,7 +16,7 @@ SOURCES = ("berry", "gold_vein", "stone_vein", "forest")
 
 
 def _regions(grid, seeds):
-    """Label only components containing villagers. The grid forbids corner cuts.
+    """Label components containing initial worker cells or candidate exits.
 
     A permitted diagonal can always be replaced by two cardinal steps. This
     proves reachability without running A* once per villager per resource.
@@ -62,7 +63,7 @@ def _targets(grid, labels, point):
     return result
 
 
-def opening_access(world, starts, nodes, worker):
+def opening_access(world, starts, nodes, worker, *, examples=None):
     grid = world.grid
     actors = {k: [] for k in starts}
     for u in world.units.values():
@@ -71,7 +72,9 @@ def opening_access(world, starts, nodes, worker):
                 and grid.allows(u.pos, "land")):
             actors[key].append(tuple(map(floor, u.pos)))
 
-    labels = _regions(grid, {p for group in actors.values() for p in group})
+    exits = departures(grid, starts)
+    seeds = {p for groups in (actors, exits) for group in groups.values() for p in group}
+    labels = _regions(grid, seeds)
     sites = [(row, _targets(grid, labels, row["pos"])) for row in nodes
              if row["source"] in SOURCES and row["medium"] == "land" and row["amount"] > 0]
     seats = {}
@@ -99,4 +102,5 @@ def opening_access(world, starts, nodes, worker):
         for source in SOURCES:
             values = [s["supplyWithin15"][source] for s in seats.values()]
             spread[source] = max(values)-min(values)
-    return dict(seats=seats, supplySpreadWithin15=spread)
+    links = land_links(grid, starts, exits, actors, labels, examples=examples)
+    return dict(seats=seats, supplySpreadWithin15=spread, landLinks=links)

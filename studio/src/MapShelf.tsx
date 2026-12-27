@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react'
 import {AlertTriangle,Check,FilePlus2,FolderOpen,Map as Atlas,Shuffle} from 'lucide-react'
-import type {Catalog,Setup} from './model'
+import type {Catalog,Point,Setup} from './model'
 import {MapCanvas} from './MapPreview'
 import {gateInfo,lotInfo,nearbyIncludes,queryMaps,selectMap,swapControls,whaleInfo,type MapCard,type MapDetail,type MapList} from './mapModel'
 
@@ -23,14 +23,21 @@ export function Swap({cfg,change}:{cfg:Setup;change:(v:Setup)=>void}){
 const resources={forest:'木材',berry:'浆果',gold_vein:'黄金',stone_vein:'石料'}
 type Resource=keyof typeof resources
 type Stock=Record<Resource,number>
+type Clearing={name:string;cells:Point[]}
+type Link={origin:number;target:number;exits:number;openExits:number;workers:number;openWorkers:number
+  exitTrees:number|null;workerTrees:number|null}
 type Access={
+  landLinks:Link[]
+  clearingExamples:Record<string,Point[]>
   id:string
   trainingEligible:false
   seats:Record<string,{workers:number;nearest:Record<Resource,number|null>|null
     supplyWithin15:Stock|null;blockedWithin15:Stock|null}>
 }
 
-function AccessTable({card}:{card:MapDetail}){
+function AccessTable({card,example,highlight}:{
+  card:MapDetail;example?:Clearing;highlight:(route?:Clearing)=>void
+}){
   const [source,select]=useState<Resource>('forest')
   const [data,setData]=useState<Access>()
   const [error,report]=useState('')
@@ -47,10 +54,13 @@ function AccessTable({card}:{card:MapDetail}){
     }finally{loading(false)}
   }
   const pretty=(n:number)=>n.toLocaleString('zh-CN')
-  return <details className="mapAccess" onToggle={e=>{if(e.currentTarget.open)void fetchAccess()}}>
+  const status=busy?<p role="status">正在检查开局通路…</p>:
+    error?<p role="alert">{error} <button className="outline" onClick={fetchAccess}>重试</button></p>:null
+  const needed=(n:number|null,starts:number)=>starts?n===null?'仅砍树不通':pretty(n):'—'
+  return <>
+  <details className="mapAccess" onToggle={e=>{if(e.currentTarget.open)void fetchAccess()}}>
     <summary>比较各席可达资源</summary>
-    {busy&&<p role="status">正在检查开局通路…</p>}
-    {error&&<p role="alert">{error} <button className="outline" onClick={fetchAccess}>重试</button></p>}
+    {status}
     {data&&<>
       <div className="accessChoice" role="group" aria-label="比较资源">
         {(Object.keys(resources) as Resource[]).map(k=>
@@ -76,6 +86,37 @@ function AccessTable({card}:{card:MapDetail}){
       <p>最近可达点按全图直线距离计算。已计入建筑、林线和浅滩。未计入探索、拥堵、砍出新路或送回仓库。</p>
     </>}
   </details>
+  <details className="mapAccess" onToggle={e=>{
+    if(e.currentTarget.open)void fetchAccess()
+    else if(example)highlight()
+  }}>
+    <summary>检查基地间陆路与林线</summary>
+    {status}
+    {data&&<>
+      <p>从首座基地 4 格内的可走格或开局村民所在格出发，检查能否走到目标基地 3 格内。每个方向单独统计。</p>
+      <div className="accessScroll">
+        <table aria-label="基地间陆路"><thead><tr>
+          <th>方向</th><th>可通起点 / 候选格</th><th>最少清树格</th><th>可通村民 / 在场</th><th>村民最少清树格</th>
+        </tr></thead><tbody>{data.landLinks.map(t=>{
+          const id=t.origin+'-'+t.target
+          const path=data.clearingExamples[id]
+          const name='P'+t.origin+' → P'+t.target
+          return <tr key={id}>
+            <th scope="row">{name}</th>
+            <td className={t.openExits?'accessFree':'accessBlocked'}>{t.openExits} / {t.exits}</td>
+            <td>{path?.length?<button className="outline" aria-label={name+' 标出树格'}
+              aria-pressed={example?.name===name} onClick={()=>highlight(example?.name===name?undefined:{name,cells:path})}>
+              {pretty(path.length)} 格 · {example?.name===name?'隐藏':'定位'}
+            </button>:needed(t.exitTrees,t.exits)}</td>
+            <td className={!t.workers?'':t.openWorkers?'accessFree':'accessBlocked'}>{t.workers?t.openWorkers+' / '+t.workers:'无村民'}</td>
+            <td>{needed(t.workerTrees,t.workers)}</td>
+          </tr>
+        })}</tbody></table>
+      </div>
+      <p>0 表示至少一个起点已通。定位只标出从候选格出发的一组最少清树格，地图不变。忽略单位拥堵、工作时间和探索。此结果只供开局检查。</p>
+    </>}
+  </details>
+  </>
 }
 
 function Locator({name,count,at,change,unit="座"}:{
@@ -94,10 +135,19 @@ function Locator({name,count,at,change,unit="座"}:{
 }
 
 function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
+  const figure=useRef<HTMLDivElement>(null)
+  const [example,show]=useState<Clearing>()
+  const highlight=(route?:Clearing)=>{
+    show(route)
+    if(route){
+      setPin({kind:'',index:-1})
+      figure.current?.scrollIntoView({block:'nearest'})
+    }
+  }
   const [pin,setPin]=useState({kind:'',index:-1})
   const {counts:n,supply:s,source}=card
   const selected=(kind:string)=>pin.kind===kind?pin.index:-1
-  const change=(kind:string)=>(index:number)=>setPin({kind,index})
+  const change=(kind:string)=>(index:number)=>{show(undefined);setPin({kind,index})}
   const index=selected('layer'),locate=change('layer')
   const layers=card.preview?.terrainLayers||[],focus=layers[index]
   const lots=card.preview?.neutralBuildings||[],lot=lots[selected('lot')]
@@ -109,9 +159,13 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
     <p>未生成地图。{source.placementFailure?'当前布局无法完成对象投放。请查看下方原因。':'请核对下列指令和依赖，补齐后重新导入。'}</p></div>
   const names=card.slots.map(p=>'P'+p.id+' '+(catalog.civs.find(c=>c.kind===p.civ)?.label||p.civ||'待选')).join('　')
   return <div className="mapFocus">
-    <div className="mapFigure">
-      <MapCanvas land={card.preview} seats={cfg.seats} inspect estimates={estimates}
+    <div className="mapFigure" ref={figure}>
+      <MapCanvas land={card.preview} seats={cfg.seats} inspect estimates={estimates} cut={example?.cells}
           focus={whale?whale.pos:lot?lot.pos:gate?gate.pos:focus?[focus[0]+.5,focus[1]+.5]:undefined}/>
+      {example&&<div className="mapLayer" data-testid="clearing-summary">
+        <span>{example.name} · 玫红色标出 {example.cells.length} 个树格</span>
+        <button className="outline" onClick={()=>show(undefined)}>隐藏树格</button>
+      </div>}
     </div>
     <div className="mapText">
       <div className="mapEyebrow">{labels[source.format]}　{source.build?'Build '+source.build:source.version}</div>
@@ -184,7 +238,7 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
         <p>地图 SHA-256<br/>{card.id}</p>
       </details>
     </div>
-    {!card.blocked&&<AccessTable card={card}/>}
+    {!card.blocked&&<AccessTable card={card} example={example} highlight={highlight}/>}
   </div>
 }
 

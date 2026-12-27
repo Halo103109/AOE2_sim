@@ -8,7 +8,7 @@ import {relief} from './relief'
 const minerals:Record<string,string>={wood:'#244c39',gold:'#ffd362',stone:'#dae0e3',food:'#f28354'}
 const surfaces:Record<string,string>={'~':'深水','#':'障碍','=':'浅滩 / 海岸','.':'陆地'}
 
-function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['seats'],focus?:Point){
+function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['seats'],focus?:Point,cut?:Point[]){
   const span=Math.max(c.canvas.width,c.canvas.height)
   for(const [j,row] of land.rows.entries())for(let i=0;i<row.length;i++){
     const id=land.terrainIds?.[j]?.[i]
@@ -83,6 +83,16 @@ function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['sea
     c.font='bold '+(size+3)+'px sans-serif';c.textAlign='center';c.textBaseline='middle'
     c.fillStyle='#ffffff';c.fillText(owner,p[0]*t,p[1]*t+1)
   }
+  if(cut?.length){
+    c.save()
+    const w=Math.max(5,t),d=(t-w)/2
+    c.strokeStyle='#fff5e6';c.lineWidth=Math.max(1,t*.16);c.fillStyle='#e5145d'
+    for(const [x,y]of cut){
+      c.strokeRect(x*t+d,y*t+d,w,w)
+      c.fillRect(x*t+d,y*t+d,w,w)
+    }
+    c.restore()
+  }
   if(focus){
     // One optional locator ring. Painting every layer hides the underlying map.
     const [x,y]=focus
@@ -93,8 +103,8 @@ function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['sea
   }
 }
 
-export function MapCanvas({land,seats,inspect=false,estimates=false,focus}:{
-  land:Terrain;seats:Setup['seats'];inspect?:boolean;estimates?:boolean;focus?:Point
+export function MapCanvas({land,seats,inspect=false,estimates=false,focus,cut}:{
+  land:Terrain;seats:Setup['seats'];inspect?:boolean;estimates?:boolean;focus?:Point;cut?:Point[]
 }){
   const node=useRef<HTMLCanvasElement>(null)
   const [hover,setHover]=useState('')
@@ -106,9 +116,9 @@ export function MapCanvas({land,seats,inspect=false,estimates=false,focus}:{
   },[inspect,land.terrainLayers,w])
   useEffect(()=>{
     const c=node.current?.getContext('2d')
-    if(c)paint(c,land,t,seats,focus)
+    if(c)paint(c,land,t,seats,focus,cut)
     setHover('')
-  },[land,seats,t,focus])
+  },[land,seats,t,focus,cut])
   function look(event:React.MouseEvent<HTMLCanvasElement>){
     const b=event.currentTarget.getBoundingClientRect()
     const x=Math.floor((event.clientX-b.left)*w/b.width),y=Math.floor((event.clientY-b.top)*h/b.height)
@@ -125,7 +135,7 @@ export function MapCanvas({land,seats,inspect=false,estimates=false,focus}:{
     const unit=land.units?.find(([,,p])=>here(p))
     setHover([x+' , '+y,surfaces[mark]+(terrainId!==undefined?' #'+terrainId:''),
       layer!==undefined?'附加层 #'+layer:'',level!==undefined?'高程 '+level:'',animal?.[0],
-      item?item[0]+' × '+item[1]+(estimates?'（估计）':''):'',
+      cut?.some(here)?'最少清树示意格':'',item?item[0]+' × '+item[1]+(estimates?'（估计）':''):'',
       lot?lotInfo(lot):'',gate?gateInfo(gate):'',whale?whaleInfo(whale)+'（未计入）':'',
       unit?'P'+unit[0]+' '+unit[1]:'',land.relics?.some(here)?'遗迹':''].filter(Boolean).join(' · '))
   }

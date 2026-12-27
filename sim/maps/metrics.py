@@ -214,7 +214,7 @@ def _diff(doc, ref):
                 relicsEqual=sorted(doc["markers"]["relics"]) == sorted(ref["markers"]["relics"]))
 
 
-def measure(doc, reference=None, *, profile):
+def measure(doc, reference=None, *, profile, examples=None):
     blocked = any(i["level"] == "block" for i in doc["issues"])
     layout = doc["source"].get("generated", True)
     info = dict(id=key(doc), source=doc["source"], geometry=_geometry(doc) if layout else None,
@@ -232,7 +232,7 @@ def measure(doc, reference=None, *, profile):
         else:
             info.update(**_resource_metrics(doc), paths=paths)
             info["workerAccess"] = opening_access(world, doc["starts"], doc["scenario"]["nodes"],
-                                                   profile.options["worker"])
+                                                   profile.options["worker"], examples=examples)
     if reference is not None and layout and reference["source"].get("generated", True):
         info["comparison"] = _diff(doc, reference)
     return info
@@ -426,7 +426,8 @@ def _compare(profile, name, data, deps, inputs, read, *, editor, capture):
             raw = read(item) if read is not None else item
             source_data = read_binary(raw, ".aoe2scenario" if editor else ".aoe2record")
             ref = project(source_data, profile)
-            info = measure(ref, profile=profile)
+            original_cuts = {} if capture else None
+            info = measure(ref, profile=profile, examples=original_cuts)
         except (OSError, ValueError, RecursionError) as exc:
             kind = "场景" if editor else "录像"
             row["error"] = f"{kind}读取或转换失败 · {str(exc)[:240]}"
@@ -443,7 +444,7 @@ def _compare(profile, name, data, deps, inputs, read, *, editor, capture):
                 row["editorDiplomacy"] = warnings
         del raw, source_data
         if capture:
-            capture(index, "reference", ref, info)
+            capture(index, "reference", ref, dict(info, clearingExamples=original_cuts))
         if seed is None:
             row["error"] = "录像没有可核对的地图种子"
         elif not 2 <= opts["players"] <= 8:
@@ -459,12 +460,13 @@ def _compare(profile, name, data, deps, inputs, read, *, editor, capture):
             row["error"] = "此尺寸不在 RMS 当前生成范围内"
         else:
             doc = generate(name, data, profile, dependencies=deps, **opts)
-            sample = row["generated"] = measure(doc, ref, profile=profile)
+            generated_cuts = {} if capture else None
+            sample = row["generated"] = measure(doc, ref, profile=profile, examples=generated_cuts)
             if doc["source"]["generated"]:
                 other = generate(name, data, profile, dependencies=deps, **opts)
                 row["repeatIdentical"] = key(doc) == key(other)
             if capture:
-                capture(index, "generated", doc, sample)
+                capture(index, "generated", doc, dict(sample, clearingExamples=generated_cuts))
             row["delta"] = _difference(sample, info)
             if editor:
                 # A .aoe2scenario has neither a verifiable map seed nor observed

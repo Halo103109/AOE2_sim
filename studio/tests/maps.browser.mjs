@@ -138,6 +138,54 @@ try{
   }
   if(process.env.AOE2_MAP_DE_STUDY){
     const root=process.env.AOE2_MAP_DE_STUDY
+    for(const seed of [1009,1010]){
+      const map=await importFile(join(root,'scenarios','RMSTEST_ck-b1-villroute_'+seed+'_n2-brit.aoe2scenario'))
+      assert.ok(!map.blocked&&!map.trainingEligible)
+      const load=p.waitForResponse(r=>r.url().endsWith('/'+map.id+'/access'))
+      await p.getByText('检查基地间陆路与林线',{exact:true}).click()
+      const links=await (await load).json()
+      const rows=label('基地间陆路').locator('tbody tr')
+      await rows.first().waitFor()
+      assert.equal(await rows.count(),2)
+      assert.equal(links.landLinks.length,2)
+      assert.ok(!('clearingExamples' in map.preview))
+      for(const [i,r] of links.landLinks.entries()){
+        const heading='P'+r.origin+' → P'+r.target
+        const values=await rows.nth(i).locator('td').allTextContents()
+        if(seed===1009){
+          assert.deepEqual(values,['0 / 36','15 格 · 定位','0 / 3','15'])
+          const cells=links.clearingExamples[r.origin+'-'+r.target]
+          assert.equal(cells.length,15)
+          const canvas=label('本机地图预览')
+          const count=()=>canvas.evaluate((el,cells)=>{
+            const ctx=el.getContext('2d')
+            return cells.filter(([x,y])=>{
+              const [a,b,c]=ctx.getImageData(Math.floor((x+.5)*el.width/120),Math.floor((y+.5)*el.height/120),1,1).data
+              return a===229&&b===20&&c===93
+            }).length
+          },cells)
+          assert.equal(await count(),0)
+          await hit(heading+' 标出树格')
+          const summary=p.getByTestId('clearing-summary')
+          await summary.waitFor()
+          assert.ok((await summary.innerText()).includes(heading))
+          for(let n=0;n<55&&await count()!==15;n++)await p.waitForTimeout(50)
+          assert.equal(await count(),15)
+          await summary.scrollIntoViewIfNeeded()
+          await shot('clearing-'+r.origin)
+          await hit('隐藏树格')
+          await summary.waitFor({state:'detached'})
+          for(let n=0;n<55&&await count()!==0;n++)await p.waitForTimeout(50)
+          assert.equal(await count(),0)
+        }else{
+          assert.deepEqual(values,['36 / 36','0','3 / 3','0'])
+          assert.deepEqual(links.clearingExamples,{})
+        }
+      }
+      await rows.last().scrollIntoViewIfNeeded()
+      await shot('exits-'+seed)
+      await p.getByText('检查基地间陆路与林线',{exact:true}).click()
+    }
     for(const file of [join(root,'scenarios','RMSTEST_c9-foundation_1004_n2-brit.aoe2scenario'),
                        join(root,'probes','c9-foundation.rms')]){
       const rms=file.endsWith('.rms')

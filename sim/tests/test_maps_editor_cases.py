@@ -491,6 +491,88 @@ class EditorExports(unittest.TestCase):
                     self.assertLessEqual(max(abs(a-b) for a, b in zip(origin, obj["pos"])), 14)
             self.assertNotEqual(got["starts"], ref["starts"])
 
+    def test_illustration_stays_local_and_preserves_the_comparison(self):
+        from sim.maps.visual import ComparisonPage
+
+        script = self.root / "probes" / "ck-b1-villroute.rms"
+        code = script.read_bytes()
+        self.assertEqual(sha256(code).hexdigest(), SCRIPTS[script.stem])
+        name = "ck-b1-villroute_1009_n2-brit"
+        path = self.root / "scenarios" / f"RMSTEST_{name}.aoe2scenario"
+        data = path.read_bytes()
+        self.assertEqual(sha256(data).hexdigest(), HASHES[name])
+        args = self.profile, script.name, code, {}, [(path.name, data, 1009)]
+        plain = compare_scenarios(*args)
+        with TemporaryDirectory() as base:
+            target = Path(base) / "local.html"
+            page = ComparisonPage(target)
+            report = compare_scenarios(*args, capture=page.capture)
+            page.write(report)
+            payload = target.read_text(encoding="utf8").split('id="source" type="application/json">')[1]
+            _, ((meta, left, right),) = json.loads(payload.split("</script>")[0])
+        self.assertEqual(report, plain)
+        self.assertFalse(plain["trainingEligible"])
+        self.assertNotIn("clearingExamples", json.dumps(plain))
+        run, = report["runs"]
+        self.assertTrue(meta["repeatIdentical"])
+        self.assertEqual(meta["diff"], json.loads(json.dumps(run["generated"]["comparison"])))
+        for key_, side in (("reference", left), ("generated", right)):
+            self.assertEqual(side["id"], run[key_]["id"])
+            self.assertEqual(side["workerAccess"]["landLinks"], run[key_]["workerAccess"]["landLinks"])
+        examples = left["map"]["clearingExamples"]
+        self.assertEqual(set(examples), {"1-2", "2-1"})
+        for cells in examples.values():
+            self.assertEqual(len(set(map(tuple, cells))), 15)
+            self.assertLessEqual(set(map(tuple, cells)), set(map(tuple, left["map"]["forest"])))
+        self.assertEqual(right["map"]["clearingExamples"], {})
+
+    def test_all_starting_exits_workers_and_minimal_forest_openings(self):
+        from sim.maps.access import opening_access
+        from sim.maps.library import Library
+
+        for seed in (1009, 1010):
+            ref, got = self.pair(f"ck-b1-villroute_{seed}_n2-brit")
+            for doc in (ref, got):
+                state = create(doc, self.profile, seed=771, duration=5400)
+                grid = state.grid
+                frozen = grid.forest
+                exits = {}
+                report = opening_access(state, doc["starts"], doc["scenario"]["nodes"],
+                                        self.profile.options["worker"], examples=exits)
+                self.assertIs(grid.forest, frozen)
+                observed = doc is ref and seed == 1009
+                self.assertEqual(len(report["landLinks"]), 2)
+                self.assertEqual(len(exits), 2 if observed else 0)
+                for link in report["landLinks"]:
+                    self.assertEqual((link["exits"], link["workers"]), (36, 3))
+                    self.assertEqual((link["openExits"], link["openWorkers"]), (0, 0) if observed else (36, 3))
+                    self.assertEqual([link["exitTrees"], link["workerTrees"]], [15, 15] if observed else [0, 0])
+                    if not observed:
+                        continue
+                    a, b = str(link["origin"]), str(link["target"])
+                    origin = grid.around(doc["starts"][a], 4, "land")
+                    goal = doc["starts"][b]
+                    trees = set(map(tuple, exits[a+"-"+b]))
+                    self.assertEqual(len(trees), 15)
+                    self.assertLessEqual(trees, frozen)
+                    trace = deepcopy(grid)
+                    trace.set_forest(frozen-trees)
+                    self.assertTrue(trace.route(origin[0], goal, "land", 3))
+                    # No marked cell is redundant in this witness.
+                    for left in trees:
+                        trace.set_forest(frozen-(trees-{left}))
+                        self.assertFalse(trace.route(origin[0], goal, "land", 3))
+                with TemporaryDirectory() as temp:
+                    db = Library(self.profile, temp)
+                    card = db.store("opening.aoe2scenario" if doc is ref else "opening.rms", doc)
+                    self.assertNotIn("clearingExamples", card)
+                    self.assertNotIn("landLinks", card)
+                    receipt = db.worker_access(card["id"])
+                    self.assertEqual(receipt["clearingExamples"], exits)
+                    self.assertEqual(receipt["landLinks"], report["landLinks"])
+                    self.assertFalse(receipt["trainingEligible"])
+                    self.assertEqual(key(doc), card["id"])
+
     def test_terrain_only_forest_budget_and_actual_layout_difference(self):
         cases = ((1009, 9158, 9189, 3558), (1010, 9136, 9189, 3168))
         for seed, exported, layout, changed in cases:
