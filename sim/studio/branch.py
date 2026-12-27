@@ -106,6 +106,12 @@ def restore(point, battle):
         world = state["world"]
         require(world.tick == point.tick and world.outcome is None
                 and state["controllers"].keys() == battle.s.controllers.keys(), "内容不完整")
+        # Direct in-memory forks do not pass through the .points header.
+        # Check PER policy options before replacing any part of the new battle.
+        for seat, fresh in _scripts(battle).items():
+            restored = state["controllers"][seat]
+            require(isinstance(restored, HostController) and named_content(restored) == named_content(fresh),
+                    "恢复点的 PER 控制器配置与当前开局不一致")
         fresh_w = battle.world.systems.wildlife if battle.world.systems is not None else None
         restored_w = world.systems.wildlife if world.systems is not None else None
         require((fresh_w is None) == (restored_w is None), "恢复点与当前对局的野生动物启用状态不一致")
