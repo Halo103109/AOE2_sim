@@ -23,12 +23,13 @@ from .rms_draws import MapRandom
 from .rms_elevation import Elevations, smooth
 from .rms_land import fill_gaps, shore
 from .rms_terrain import paint
+from .rms_objects import begin as begin_placement
 from .rms_origins import layout, percent
 from .rms_regions import Expansion, Region
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v8"
+VERSION = "sim.rms.subset.v9"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
 
@@ -213,6 +214,7 @@ class Builder:
         self.catalog = converted.script_catalog(profile)[0]
         self.budget = 14_000_000
         self.areas = ActorAreas(size, self.charge)
+        self.placement = None
         self.at = "RMS"
         self.failure = None
 
@@ -673,9 +675,10 @@ class Builder:
         if tight and a.get("set_loose_grouping"):
             raise ValueError("对象分组模式相互冲突")
         loose = grouped and not tight
+        order = self.placement
         if a.get("find_closest") and not origins[0][1]:
             raise ValueError("find_closest 需要玩家出生点或指定分区")
-        radius = limited(a.get("group_placement_radius", max(3, math.ceil(math.sqrt(number)))), 0, n,
+        radius = limited(a.get("group_placement_radius", 3 if order else max(3, math.ceil(math.sqrt(number)))), 0, n,
                          "group_placement_radius")
         margin = limited(a.get("min_distance_to_map_edge", 0), 0, n//2, "min_distance_to_map_edge")
         low = limited(a.get("min_distance_to_players", 0), 0, 2*n, "min_distance_to_players")
@@ -693,6 +696,10 @@ class Builder:
         gap = limited(a.get("min_distance_group_placement", 0), 0, 2*n, "min_distance_group_placement")
         temporary = limited(a.get("temp_min_distance_group_placement", 0), 0, 2*n,
                             "temp_min_distance_group_placement")
+        # The measured placement pass removes the whole closed square.
+        # Keep the independent layout's historical minimum for other maps.
+        if order and temporary:
+            temporary += 1
         avoid = limited(a.get("avoid_forest_zone", 0), 0, n, "avoid_forest_zone")
         forest_zone = self.exclude(self.forest, avoid) if avoid else set()
         medium = (SOURCES[SOURCE_IDS[oid]][1] if oid in SOURCE_IDS else
@@ -709,19 +716,23 @@ class Builder:
                 self.issues.add("review", f"player_resource_{oid}",
                                 f"对象 {oid} 不能归玩家，按编辑器对照未投放。若需中立资源，请指定 set_gaia_object_only",
                                 block.where)
-                for owner, _ in origins:
+                for owner, origin in origins:
                     self.areas.selection(block, owner, number)
+                    if order:
+                        # The location order is drawn even when no object of
+                        # this type can belong to the requested player.
+                        next(order.frame(self, block, owner, origin, margin, high), None)
                 return
             self.issues.add("review", f"neutral_owner_{oid}",
                             f"对象 {oid} 按玩家分区作中立投放，未确认原版归属", block.where)
 
-        def valid(x, y, *, member=False):
+        def valid(x, y, *, member=False, inside=False):
             # Only the anchor of a tight group has map edge and forest clearance.
             # Every tile still has to be free, in bounds and on the right terrain.
             edge = 0 if member else margin
             if not (edge <= x < n-edge and edge <= y < n-edge):
                 return False
-            if permits is not None and not permits(x, y, member):
+            if not inside and permits is not None and not permits(x, y, member):
                 return False
             tile = self.tiles[y][x]
             if "terrain_to_place_on" in a and tile != a["terrain_to_place_on"]:
@@ -734,7 +745,8 @@ class Builder:
             pos = (x+(dims[0]%2)*.5, y+(dims[1]%2)*.5)
             cells = Grid.footprint(pos, dims)
             member = tight and bool(reserved)
-            if not all((i, j) not in reserved and valid(i, j, member=member) for i, j in cells):
+            if not all((i, j) not in reserved and valid(i, j, member=member, inside=bool(order) and (i, j) != p)
+                       for i, j in cells):
                 return None
             if dims != (1, 1) and any(terrain_symbol(self.tiles[j][i]) == "=" for i, j in cells):
                 return None
@@ -766,26 +778,33 @@ class Builder:
                 distance = min(max(abs(x-i), abs(y-j)) for i, j in destinations)
                 return low <= distance <= high
 
-            # A finite per-origin band is contained in its clipped square.
-            # Preserve row-major order and the exact distance filter before
-            # shuffling. Charge every examined cell, including rejections.
-            if origin:
-                x0, y0 = origin
-                xs = range(max(0, x0-high), min(n, x0+high+1))
-                ys = range(max(0, y0-high), min(n, y0+high+1))
+            removed = set()
+            if order:
+                points = order.frame(self, block, frame, origin, margin, high)
+                choices = [p for p in points if valid(*p) and p not in self.exclusions and in_band(*p)]
+                if not a.get("find_closest"):
+                    choices.reverse()
+                if oid in (83, 448):
+                    order.skip(2)
             else:
-                xs = ys = range(n)
-            self.charge(len(xs)*len(ys))
-            choices = [(x, y) for y in ys for x in xs
-                       if valid(x, y) and (x, y) not in self.exclusions and in_band(x, y)]
+                # A finite per-origin band is contained in its clipped square.
+                if origin:
+                    x0, y0 = origin
+                    xs = range(max(0, x0-high), min(n, x0+high+1))
+                    ys = range(max(0, y0-high), min(n, y0+high+1))
+                else:
+                    xs = ys = range(n)
+                self.charge(len(xs)*len(ys))
+                choices = [(x, y) for y in ys for x in xs
+                           if valid(x, y) and (x, y) not in self.exclusions and in_band(x, y)]
+                self.rng.shuffle(choices)
             centres = len(choices)
             candidates = choices.copy() if groups > 1 and (temporary or gap) else ()
-            self.rng.shuffle(choices)
             if a.get("find_closest"):
                 # Ties retain seeded order. The ordinary distance bands are square.
                 self.charge(len(choices)*max(1, len(choices).bit_length()))
                 choices.sort(key=lambda p: math.dist(p, origin), reverse=True)
-            elif (not anchors and tight and _space_groups(choices, max(temporary, gap), groups, self.charge)):
+            elif (not order and not anchors and tight and _space_groups(choices, max(temporary, gap), groups, self.charge)):
                 self.issues.add("review", "rms_group_search",
                                 f"对象 {oid} 的顺序选点无法满足组距，先搜索 {groups} 个相容中心，再核验所有成员",
                                 self.at)
@@ -794,7 +813,7 @@ class Builder:
                 while choices:
                     self.charge(1+(len(anchors) if temporary else 0))
                     candidate = choices.pop()
-                    if candidate in self.exclusions or not valid(*candidate):
+                    if candidate in removed or candidate in self.exclusions or not valid(*candidate):
                         continue
                     if temporary and any(max(abs(candidate[0]-x), abs(candidate[1]-y)) < temporary
                                          for x, y in anchors):
@@ -805,8 +824,11 @@ class Builder:
                     # leave a partial group behind or top it up somewhere else.
                     tried += 1
                     reserved, planned = set(), []
-                    nearby = self.group_tiles(candidate, radius, reserved, tight=tight,
-                                              square=loose or "group_placement_radius" in a)
+                    if order:
+                        nearby = order.members(candidate, radius, number, n, margin, tight, reserved, removed, footprint)
+                    else:
+                        nearby = self.group_tiles(candidate, radius, reserved, tight=tight,
+                                                  square=loose or "group_placement_radius" in a)
                     for p in nearby:
                         if loose and (not in_band(*p) or p in self.exclusions):
                             continue
@@ -814,7 +836,7 @@ class Builder:
                         if placed:
                             planned.append(placed)
                             reserved.update(placed[1])
-                        if len(planned) == number:
+                        if len(planned) == number and not (order and tight):
                             break
                     if len(planned) == number:
                         break
@@ -830,6 +852,8 @@ class Builder:
                         f"找不到对象 {oid} 的合法位置。第 {group_index+1}/{groups} 组，"
                         f"可试中心 {tried} 个，最多放下 {best}/{number} 个。"
                         f"距分区至少 {low} 格，临时组距 {temporary} 格。{note}。未向其他位置补放")
+                if order and oid in (83, 448):
+                    order.skip(3)
                 anchors.append(candidate)
                 if gap:
                     self.exclusions.update(self.exclude([candidate], gap-1))
@@ -878,9 +902,12 @@ class Builder:
         for x, y, area, radius, location in self.program.actor_areas:
             self.at = location
             self.areas.paint(area, radius, x, y)
+        self.placement = begin_placement(self, source, phases["create_object"])
         for b in phases["create_object"]:
             self.at = b.where
             self.actors(b)
+        if self.placement:
+            self.placement.info["endDraws"] = self.land_rng.draws
         players = [dict(id=i, team=t, age=1, cap=200, civ="", stock=list(self.profile.options["stock"]),
                         diplomacy=[0 if i == j or (t and t == other) else 3
                                    for j, other in enumerate(self.teams, 1)])
@@ -954,7 +981,7 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
     if program.actor_areas or program.area_rules:
         source["actorAreas"] = dict(static=len(program.actor_areas), attributes=program.area_rules)
         issues.add("review", "rms_actor_areas",
-                   "按格心方形近似投放区，同分区同号沿用首次半径。避让取各席并集，紧密组仅中心避让。未复现权重和原版抽样顺序")
+                   "按格心方形近似投放区，同分区同号沿用首次半径。避让取各席并集，紧密组仅中心避让。仅实测平地子集使用叠加权重，其他情况下按独立顺序投放")
     if program.map_id is not None:
         source["mapId"] = program.map_id
     if program.color_correction is not None:

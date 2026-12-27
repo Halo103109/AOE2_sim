@@ -50,6 +50,16 @@ details{border-top:1px solid var(--line);margin-top:12px;padding-top:10px}
 summary{cursor:pointer;color:var(--teal)}details p{margin:6px 0;overflow-wrap:anywhere}
 footer{margin-top:11px}strong{color:var(--teal)}
 @media(max-width:900px){.grid,.split{grid-template-columns:1fr}select{flex:auto;width:100%}main{max-width:620px}.picker{gap:6px}nav{margin:12px 0}.layers{gap:5px}button{padding:6px 9px}article,section{padding:10px}}
+.checks{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:14px}
+.checks>div{padding:8px 12px;background:#f0f5ee;border-left:3px solid var(--teal)}
+.checks>div[data-state="different"]{background:#fbf2e3;border-color:var(--warn)}
+.checks>div[data-state="unknown"]{background:#eff2f0;border-color:#9ca9a5}
+.checks small,.checks strong{display:block}
+.checks strong{font-size:15px}
+.checks [data-state="different"] strong{color:var(--warn)}
+.checks [data-state="unknown"] strong{color:var(--weak)}
+#setup table{margin-top:10px}
+@media(max-width:900px){.checks{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
 <body>
@@ -86,8 +96,10 @@ footer{margin-top:11px}strong{color:var(--teal)}
 <div id="panels" class="grid"></div>
 <div id="legend"></div>
 <section>
+  <div class="checks" id="evidence" role="group" aria-label="四项开局对照"></div>
   <div class="split" id="stats"></div>
   <p id="notice"></p>
+  <details id="setupDetails" hidden><summary id="setupSummary"></summary><div id="setup"></div></details>
   <details><summary>逐席资源与通路</summary><div id="seats" class="split"></div></details>
   <details id="more"><summary id="why"></summary><div class="split" id="issues"></div></details>
 </section>
@@ -415,9 +427,59 @@ function table(target,label,header,data){
 }
 const pct=n=>n==null?null:(n*100).toFixed(2)+'%'
 const routes=d=>d?.paths?.length?d.paths.filter(x=>x.reachable).length+' / '+d.paths.length:null
+function evidence(a,b,d){
+  const target=$('evidence'),detail=$('setup'),section=$('setupDetails')
+  target.replaceChildren();detail.replaceChildren()
+  section.hidden=!d
+  if(!d){
+    const reason=meta.error?'输入未能配对':'缺少一侧布局'
+    target.append(el('p',reason+'，无法比较开局。','weak'))
+    return
+  }
+  const badge=(label,match,yes,no,unknown='无法比较')=>{
+    const box=el('div')
+    box.dataset.state=match==null?'unknown':match?'equal':'different'
+    box.append(el('small',label),el('strong',match==null?unknown:match?yes:no))
+    target.append(box)
+  }
+  const terrain=[d.terrainIdChanged,d.heightChanged,d.passabilityChanged,d.forestChanged]
+  const match=terrain.includes(null)||terrain.includes(undefined)?null:terrain.every(n=>n===0)
+  badge('地形 · 高程 · 通行 · 森林',match,'四层逐格一致','有差异')
+  const overlaps=[d.resources,d.units,d.neutralBuildings,d.gates,d.whales].filter(Boolean)
+  const same=d.startsEqual&&d.relicsEqual&&d.animalPlacementsEqual&&overlaps.every(e=>!e.missing&&!e.extra)
+  badge('已映射对象与基地',d.sameDimensions?same:null,'位置一致','位置或数量不同')
+  const changes=d.slotDifferences||[]
+  badge('席位设置',d.slotsEqual,'一致',changes.length?fmt(changes.length)+' 项差异':'不同')
+  const amounts=d.resourcesWithAmounts
+  badge('资源点位置与储量',amounts?!amounts.extra&&!amounts.missing:null,'与原图记录一致','有差异',
+    a?.source.format==='aoe2scenario'?'原场景未记录':'储量未知')
+  const state=q=>q==null?'未核对':q?'一致':'不同'
+  const seats=rows=>rows?.map(k=>'P'+k).join('、')||'无'
+  const readable=v=>v==null||v===''?'未指定':Array.isArray(v)?v.map(fmt).join(' / '):fmt(v)
+  const field={team:'队伍',civ:'文明',cap:'人口上限',stock:'起始库存',age:'时代'}
+  const diploma='同盟关系'+state(d.teamRelationsEqual)
+  const availability=(!a||!b||a.blocked||b.blocked)?'含仅供预览的布局':'双方可开诊断局'
+  $('setupSummary').textContent='逐席开局差异与核验范围 · '+diploma+' · '+availability
+  if(changes.length){
+    table(detail,'按席位比较，库存依次为食物、木材、黄金、石料',['席位','字段','原图','生成图'],
+      changes.map(c=>['P'+c.seat,field[c.field]||c.field,readable(c.reference),readable(c.value)]))
+  }
+  if(d.missingSeats?.length||d.extraSeats?.length)
+    detail.append(el('p','生成图缺少席位 '+seats(d.missingSeats)+'，新增席位 '+seats(d.extraSeats)+'。'))
+  const counts=[['资源点（含阻挡树）',d.resources],['单位和建筑',d.units],['门位',d.gates],
+    ['中立建筑',d.neutralBuildings],['鲸',d.whales]].filter(([,v])=>v)
+  table(detail,'按位置与种类核对',['对象','原图未匹配','生成图多出'],counts.map(([k,v])=>[k,v.missing,v.extra]))
+  const layers=d.terrainLayersChanged==null?'附加地形缺少可比记录':'附加地形有 '+fmt(d.terrainLayersChanged)+' 格不同'
+  detail.append(el('p','基地位置'+state(d.startsEqual)+'，动物来源和位置'+state(d.animalPlacementsEqual)+
+    '，遗迹位置'+state(d.relicsEqual)+'。'+layers+'。'))
+  if(a?.source.format==='aoe2scenario'&&!amounts)
+    detail.append(el('p','原场景未记录资源点储量。下方的供给量采用模拟器估算值，起始库存来自席位设置。'))
+  detail.append(el('p','位置只核对成功映射的对象。请另查来源、未支持项和规则限制。不能据此认定原版同种子一致。'))
+}
 function metrics(){
   const [a,b]=sides,d=meta.diff,block=$('stats')
   block.replaceChildren()
+  evidence(a,b,d)
   const headers=['指标','原图','生成图']
   const row=(name,f)=>[name,...sides.map(f)]
   const region=[
@@ -473,6 +535,12 @@ function metrics(){
     const {source}=s
     refs.append(el('p',[source.format,source.version,'版本 '+(source.build??'未知')].filter(Boolean).join(' · ')),
                 el('p','文件 SHA-256　'+(source.sha256||'未知')),el('p','布局指纹　'+s.id))
+    const placement=source.objectPlacement
+    if(placement?.method==='independent'){
+      refs.append(el('p','对象位置采用独立顺序估算。'+placement.reason+'。'))
+    }else if(placement?.method==='land_stream'){
+      refs.append(el('p','对象投放沿用分区随机序列。仅对部分平地组合做过对照。'))
+    }
     if(source.connections){
       const {groups,routed,failed}=source.connections
       refs.append(el('p','连接 v'+source.connectionVersion+' · '+fmt(groups)+' 组 · 找到路线 '+fmt(routed)+' 对 · 无路 '+fmt(failed)+

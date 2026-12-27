@@ -390,6 +390,31 @@ class OpeningTest(unittest.TestCase):
         self.assertNotEqual(same["generated"]["id"], other["generated"]["id"])
         self.assertNotIn("seed", ref["source"])
 
+    def test_editor_measurements_distinguish_projection_from_observation(self):
+        from sim.maps.metrics import _diff
+
+        doc = self.opening(7)
+        ref = deepcopy(doc)
+        ref["source"] = dict(format="aoe2scenario", version="1.59", sha256="c"*64)
+        diff = measure(doc, ref, profile=self.profile)["comparison"]
+        self.assertIsNone(diff["resourcesWithAmounts"])
+        self.assertEqual(diff["projectedResourcesWithAmounts"], dict(extra=0, missing=0))
+        self.assertEqual(diff["forestChanged"], 0)
+        trees = [n for n in ref["scenario"]["nodes"] if n["blocks"]]
+        self.assertGreater(len(trees), 1)
+        trees[0]["amount"] += 17
+        diff = _diff(doc, ref)
+        self.assertIsNone(diff["resourcesWithAmounts"])
+        self.assertEqual(diff["projectedResourcesWithAmounts"], dict(extra=1, missing=1))
+        self.assertEqual(diff["resources"], dict(extra=0, missing=0))
+        # Keep the number of trees, change the two physical cells.
+        occupied = {tuple(n["pos"]) for n in trees}
+        pos = next((x+.5, 1.5) for x in range(80) if (x+.5, 1.5) not in occupied)
+        trees[0]["pos"] = pos
+        self.assertEqual(_diff(doc, ref)["forestChanged"], 2)
+        ref["scenario"]["map"]["rows"] = ref["scenario"]["map"]["rows"][:-1]
+        self.assertIsNone(_diff(doc, ref)["forestChanged"])
+
     def test_editor_comparison_rejects_ambiguous_settings_and_preserves_later_inputs(self):
         from sim.maps.metrics import compare_scenarios
 
@@ -462,6 +487,11 @@ class OpeningTest(unittest.TestCase):
         self.assertFalse(header["trainingEligible"] or header["calibrated"])
         self.assertEqual(header["deSeedParity"], "not_verified")
         self.assertEqual(meta["settings"]["seed"], 7)
+        self.assertEqual(meta["diff"]["forestChanged"], 0)
+        self.assertIn('id="evidence"', text)
+        self.assertIn('id="setupDetails"', text)
+        self.assertEqual(generated["source"]["objectPlacement"],
+                         original["runs"][0]["generated"]["source"]["objectPlacement"])
         self.assertEqual(actual["issues"][-1]["message"], markup)
         self.assertTrue(actual["blocked"])
         self.assertEqual(b64decode(actual["map"]["terrain"])[:2], b"\xff\xff")

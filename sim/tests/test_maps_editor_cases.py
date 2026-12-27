@@ -13,7 +13,7 @@ import unittest
 from sim import Order, converted
 from sim.economy import _queue, audit, unlocked
 from sim.maps.binary import read_binary
-from sim.maps.metrics import compare_scenarios, measure
+from sim.maps.metrics import _diff, compare_scenarios, measure
 from sim.maps.projection import Issues, key, project
 from sim.maps.rms import generate
 from sim.maps.rms_areas import ActorAreas
@@ -213,6 +213,14 @@ HASHES = {
         "9bc45dea3ced7044b44a3653ca2dafdd75d11ff8507d72d1ff6b08615a71d119",
     "u1-actor_1005_n2-brit":
         "5fa5d6ce8bf91d8867a12499b9ace0948b59943b965f3d301d2c39669ca63863",
+    "k7-owned_1002_n2":
+        "f851e37a77124bfe91b468b7a862c9fd67d64378277daa51cd6016e1c2fc118f",
+    "k7-owned_1003_n2":
+        "00323150e76f338ad31eaeb5df496881056c548549e7ee80b89235714d9fa996",
+    "ob9-starts_1000_n2-brit":
+        "dcef26b45826b3957d53afd3413bfd95291a1012fbc353f074e453ba76b2edc0",
+    "ob9-starts_1001_n2-brit":
+        "cf2301c374ff6b5cb308d84344a648a56de01ba775bb7ef97c13b58bc2efd13a",
     "k7-owned_1002_n2-brit":
         "c5264e7394a1ee22f974d5646335aa977262616233cfe185294f885ed11fcf2a",
     "k8-civs_1002_n4-brit-azt-inca-gurj":
@@ -561,8 +569,8 @@ class EditorExports(unittest.TestCase):
                          {"1": 79.906, "2": 73.348, "3": 73.498, "4": 73.348})
         self.assertEqual(report["terrainCountMismatch"], 0)
         self.assertEqual(report["terrainIdChanged"], 0)
-        self.assertEqual(report["units"]["missing"], 14)
-        self.assertEqual(report["resources"]["missing"], 12)
+        self.assertEqual(report["units"]["missing"], 0)
+        self.assertEqual(report["resources"]["missing"], 0)
         probe = report["landAtReferenceStarts"]
         self.assertTrue(probe["measured"])
         self.assertEqual(probe["condition"], "observed_town_centres")
@@ -721,6 +729,10 @@ class EditorExports(unittest.TestCase):
                           for x, y in positions)
             self.assertEqual(outside, expected)
             doc = project(raw, self.profile)
+            generated = generate(script.name, code, self.profile, seed=seed, players=2, size=raw["width"])
+            self.assertIn("geometry_only", self.blocked(generated))
+            self.assertIsNone(_diff(generated, doc)["resourcesWithAmounts"])
+            self.assertEqual(_diff(generated, doc)["projectedResourcesWithAmounts"], {"missing": 0, "extra": 0})
             self.assertIn("missing_start", {i["code"] for i in doc["issues"] if i["level"] == "block"})
             self.assertFalse(doc["starts"] or doc["trainingEligible"])
 
@@ -848,9 +860,34 @@ class EditorExports(unittest.TestCase):
                     self.assertFalse(receipt["trainingEligible"])
                     self.assertEqual(key(doc), card["id"])
 
-    def test_terrain_only_forest_matches_but_remaining_objects_differ(self):
-        cases = ((1009, 9158, 49), (1010, 9136, 50))
-        for seed, count, mismatch in cases:
+    def test_generated_openings_match_editor_objects_but_preserve_independent_settings(self):
+        prefixes = ("ck-b1-villroute_", "k7-owned_", "k8-civs_", "ob9-starts_", "u1-actor_")
+        names = sorted(k for k in HASHES if k.startswith(prefixes))
+        self.assertEqual(len(names), 13)
+        for name in names:
+            with self.subTest(name=name):
+                ref, got = self.pair(name)
+                self.assertFalse(self.blocked(ref) | self.blocked(got))
+                placement = got["source"]["objectPlacement"]
+                self.assertEqual(placement["method"], "land_stream")
+                self.assertGreater(placement["endDraws"], placement["startDraws"])
+                diff = _diff(got, ref)
+                for field in ("heightChanged", "terrainIdChanged", "passabilityChanged"):
+                    self.assertEqual(diff[field], 0)
+                self.assertEqual(diff["forestChanged"], 0)
+                self.assertIsNone(diff["resourcesWithAmounts"])
+                for field in ("resources", "projectedResourcesWithAmounts", "units"):
+                    self.assertEqual(diff[field], {"missing": 0, "extra": 0})
+                for field in ("startsEqual", "animalPlacementsEqual", "relicsEqual", "teamRelationsEqual"):
+                    self.assertTrue(diff[field], field)
+                self.assertFalse(diff["slotsEqual"])
+                self.assertTrue({"stock"} <= {e["field"] for e in diff["slotDifferences"]} <= {"stock", "civ"})
+                self.assertFalse(got["trainingEligible"])
+                self.assertEqual(got["source"]["deSeedParity"], "not_verified")
+                audit(create(got, self.profile, seed=771, duration=120))
+
+    def test_forest_cells_and_remaining_objects_match(self):
+        for seed, count in ((1009, 9158), (1010, 9136)):
             ref, got = self.pair(f"ck-b1-villroute_{seed}_n2-brit")
             self.assertFalse(self.blocked(ref) | self.blocked(got))
             self.assertEqual(got["source"]["terrainTrees"], count)
@@ -864,8 +901,8 @@ class EditorExports(unittest.TestCase):
             self.assertEqual({tuple(n["pos"]) for n in got["scenario"]["nodes"] if n["blocks"]},
                              {tuple(n["pos"]) for n in ref["scenario"]["nodes"] if n["blocks"]})
             for part in ("extra", "missing"):
-                self.assertEqual(comparison["resources"][part], mismatch)
-                self.assertEqual(comparison["units"][part], 8)
+                self.assertEqual(comparison["resources"][part], 0)
+                self.assertEqual(comparison["units"][part], 0)
 
     def test_positive_half_counts_agree_but_turkey_capture_stays_blocked(self):
         for seed in (1013, 1014):
@@ -879,6 +916,8 @@ class EditorExports(unittest.TestCase):
         for suffix, expected in (("n2", [4, 8, 6]), ("n4", [8, 8, 12]), ("n2_size-200", [4, 24, 6])):
             ref, got = self.pair(f"ob11-scaling_1000_{suffix}")
             self.assertIn("geometry_only", self.blocked(got))
+            self.assertIsNone(_diff(got, ref)["resourcesWithAmounts"])
+            self.assertEqual(_diff(got, ref)["projectedResourcesWithAmounts"], {"missing": 0, "extra": 0})
             for doc in (ref, got):
                 n = self.counts(doc)
                 self.assertEqual([n[x] for x in (65, 66, 102)], expected)

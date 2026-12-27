@@ -130,6 +130,43 @@ def _record_rejection(row, event, before):
             detail[role].update(buildersNeeded=remaining, capacityUsed=used)
 
 
+class _RequestedPoint:
+    """Reserve one exact CLI checkpoint alongside Studio's periodic samples.
+
+    Studio thins intermediate rows as a replay grows. An off-stride sample
+    requested for a suffix comparison must survive both that thinning and
+    Room.save()'s final capture. Charge its bytes and slot to the same budget.
+    """
+    def __init__(self, points, battle):
+        tick = battle.world.tick
+        if points.rows and points.rows[-1].tick == tick:
+            self.request = points.rows.pop()
+        else:
+            self.request = freeze(battle)
+        self.periodic = points
+        points.budget -= len(self.request.blob)
+        points.limit -= 1
+        if not points.rows or points.limit < 1 or points.budget < len(points.rows[0].blob):
+            raise ValueError(f"第 {tick} 拍的指定恢复点和起点超出保存预算")
+
+    def capture(self, battle, force=False):
+        self.periodic.capture(battle, force)
+
+    @property
+    def rows(self):
+        other = self.periodic
+        rows = other.rows
+        if len(rows) > other.limit or sum(len(p.blob) for p in rows) > other.budget:
+            # The periodic buffer may retain two mandatory endpoints, even
+            # if they alone exceed its budget. Never publish a partial pair.
+            raise ValueError(f"第 {self.request.tick} 拍的指定恢复点与首尾状态超出保存预算")
+        return sorted([*rows, self.request], key=lambda p: p.tick)
+
+    @property
+    def ticks(self):
+        return [p.tick for p in self.rows]
+
+
 def run(maps, scripts, args):
     if not args.ack_diagnostic:
         raise ValueError("仅用于未标定的本机诊断，请查看差异后添加 --ack-diagnostic")
@@ -202,8 +239,8 @@ def run(maps, scripts, args):
         before = current
         interval.update(canonical([w.tick, dict(w.counts)]))
         room.sample(b)
-        if w.tick == args.checkpoint:
-            room.points.capture(b, True)
+        if w.tick == args.checkpoint and not b.closed:
+            room.points = _RequestedPoint(room.points, b)
         w.trace = True
 
     w.trace = True

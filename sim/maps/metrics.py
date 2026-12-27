@@ -10,11 +10,15 @@ from .projection import key, layer_difference, offshore_stock, whale_markers
 from .setup import create, opening_error
 
 
+def _forest(cfg):
+    return {tuple(map(math.floor, n["pos"])) for n in cfg["nodes"] if n["blocks"]}
+
+
 def _woodline(cfg):
     """Count 4-connected stands and edges that border an in-bounds non-tree land tile."""
     rows = cfg["map"]["rows"]
     w, h = len(rows[0]), len(rows)
-    trees = {tuple(map(math.floor, n["pos"])) for n in cfg["nodes"] if n["blocks"]}
+    trees = _forest(cfg)
     seen = set()
     edges = count = largest = 0
     for root in trees:
@@ -201,13 +205,19 @@ def _diff(doc, ref):
         if left is not None and right is not None and doc["starts"].keys() == ref["starts"].keys():
             extra["wallOffsetsFromBases"] = dict(matched=(left & right).total(), extra=(left-right).total(),
                                                  missing=(right-left).total())
+    # A simulated editor opening can use projected amounts. They are not
+    # observations. Only a separately matched recording can supply those.
+    editor = ref["source"]["format"] == "aoe2scenario" and not ref["source"].get("resourceRecord")
+    quantities = errors(amounts)
     return dict(reference=key(ref), referenceBuild=ref["source"].get("build"), referenceSeed=other, **extra,
                 sameDimensions=equal, comparableSeedAndSize=eligible,
                 passabilityChanged=changed(a["rows"], b["rows"]), heightChanged=changed(a["heights"], b["heights"]),
                 terrainIdChanged=changed(doc.get("terrainIds"), ref.get("terrainIds")),
                 terrainLayersChanged=(layer_difference(doc["markers"].get("terrainLayers"),
                                                        ref["markers"].get("terrainLayers")) if equal else None),
-                resources=errors(resources), resourcesWithAmounts=errors(amounts), units=errors(actors),
+                forestChanged=len(_forest(first) ^ _forest(second)) if equal else None,
+                resources=errors(resources), resourcesWithAmounts=None if editor else quantities,
+                projectedResourcesWithAmounts=quantities, units=errors(actors),
                 startsEqual=doc["starts"] == ref["starts"], slotsEqual=first["slots"] == second["slots"],
                 **_slot_delta(first["slots"], second["slots"]),
                 animalPlacementsEqual=animals(doc) == animals(ref),

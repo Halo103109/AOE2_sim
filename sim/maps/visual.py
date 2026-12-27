@@ -33,7 +33,7 @@ def _side(doc, info):
     out = {k: info[k] for k in ("id", "blocked", "geometry", "paths", "seats", "workerAccess",
                                "nearestSpread", "supplySpreadWithin15", "offshoreGold") if k in info}
     marker = ("format", "version", "build", "sha256", "parsed", "generated", "dependencies",
-              "connectionVersion", "accumulateConnections", "connections", "shore", "landBoundaryVersion")
+              "connectionVersion", "accumulateConnections", "connections", "shore", "landBoundaryVersion", "objectPlacement")
     out.update(source={k: source[k] for k in marker if k in source}, issues=info.get("issues", doc["issues"]))
     frame = preview(doc)
     if frame is not None:

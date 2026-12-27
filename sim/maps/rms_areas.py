@@ -14,6 +14,7 @@ class ActorAreas:
         self.zones = {}
         self.context = 0
         self.by_context = {}
+        self.rectangles = {}
         self.combined = [0]*size
 
     def _rows(self, cache, key):
@@ -34,6 +35,7 @@ class ActorAreas:
         # A declaration may be centred outside the board. Clip before shifting.
         if right <= left or high <= low:
             return
+        self.rectangles.setdefault((area, context), []).append((left, right, low, high))
         mask = ((1 << (right-left))-1) << left
         self.charge(high-low)
         for j in range(low, high):
