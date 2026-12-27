@@ -20,7 +20,7 @@ import zlib
 from .. import armies, formations
 from ..per.host_controller import HostController
 from ..per.host_restart import _tree
-from ..per.host_snapshot import CLASSES, DERIVED, engine_digest, named_content, named_inputs
+from ..per.host_snapshot import CLASSES, DERIVED, controller_binding, engine_digest, named_inputs
 from ..session import codec, graph
 from ..session.codec import ReplayError, keys, require
 
@@ -60,7 +60,7 @@ def bindings(battle):
     """Content of everything a point refers to by name, plus the untouched opening."""
     return dict(initial=battle._initial, rules=battle.world.rules.fingerprint,
                 periods={str(k): v for k, v in battle.s.periods.items()},
-                scripts={str(k): codec.digest(_tree(named_content(ai)))
+                scripts={str(k): codec.digest(_tree(controller_binding(ai)))
                          for k, ai in _scripts(battle).items()})
 
 
@@ -110,7 +110,7 @@ def restore(point, battle):
         # Check PER policy options before replacing any part of the new battle.
         for seat, fresh in _scripts(battle).items():
             restored = state["controllers"][seat]
-            require(isinstance(restored, HostController) and named_content(restored) == named_content(fresh),
+            require(isinstance(restored, HostController) and controller_binding(restored) == controller_binding(fresh),
                     "恢复点的 PER 控制器配置与当前开局不一致")
         fresh_w = battle.world.systems.wildlife if battle.world.systems is not None else None
         restored_w = world.systems.wildlife if world.systems is not None else None
