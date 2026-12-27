@@ -24,6 +24,10 @@ SCHEMA = "sim.per.restart.v1"
 
 def _tree(value):
     """Preserve key types, including seat-local (player, handle) pairs."""
+    # Resolved script symbols alone can have tens of thousands of string leaves.
+    # Built-in scalars already have the exact representation the codec requires.
+    if value is None or type(value) in (str, int, float, bool):
+        return value
     if isinstance(value, Mapping):
         return ["dict", [[_tree(k), _tree(v)] for k, v in value.items()]]
     if isinstance(value, (set, frozenset)):

@@ -59,6 +59,16 @@ def named_inputs(seat, ai):
             f"{seat}/rules": ai.catalog.rules}
 
 
+def _controller_settings(ai):
+    """Inputs to future scans. Observations, pending orders and counters belong to the point."""
+    return codec.digest(_tree((
+        ai.seat.owner, ai.seat.ids, ai.seat.civ, ai.seed, sorted(ai.constants.items()), ai.taunts,
+        ai.allow_approximate, ai.auto_gather, ai.shares_only, ai.batch_misses,
+        ai.independent_rally, ai.script_groups, ai.detail, ai.trace, ai.budget, ai.machine.budget,
+        ai.support.gather_access, ai.support.receipts, ai.support.book.get("script_board_after_arrival", False),
+    )))
+
+
 def named_content(ai):
     """What those names stand for. Catalog tables can be edited on a manual fork."""
     tables = dict(vars(ai.catalog))
@@ -69,6 +79,11 @@ def named_content(ai):
     if ai.support.book.get("script_board_after_arrival", False):
         binding = (*binding, "script_board_after_arrival")
     return binding
+
+
+def controller_binding(ai):
+    """Named content plus the actual execution policy for one seat."""
+    return (*named_content(ai), _controller_settings(ai))
 
 
 def _inputs(match):
@@ -85,7 +100,7 @@ def _bindings(match):
     result = {"rules": match._game._world.rules.fingerprint}
     for seat in match._scripts:
         policy = match._policy(seat)
-        result[str(seat)] = codec.digest(_tree((policy.schedule, *named_content(policy.ai))))
+        result[str(seat)] = codec.digest(_tree((policy.schedule, *controller_binding(policy.ai))))
     return result
 
 
@@ -151,6 +166,9 @@ def _restore(template, envelope, expected):
             setattr(game, field, state[name])
         _budget(game, live._limits)
         where = "result"
+        # The header already matches the template. Check the decoded seats
+        # against that same contract, including the schedule used for future scans.
+        require(_bindings(live) == body["bindings"], "snapshot controller settings differ from template")
         # Recompute digests from the rebuilt objects. The recorded log is not executed.
         world = game._world
         fresh_w = template._game._world.systems.wildlife if template._game._world.systems is not None else None
