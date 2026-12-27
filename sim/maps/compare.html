@@ -133,10 +133,14 @@ function unpack(side){
     }
   }
   for(const [src,pos]of m.sites)mark(pos,resourceNames[src]||src)
-  for(const [id,pos,owner,kind]of m.animals)mark(pos,'动物 #'+kind+' · P'+owner)
+  for(const [,pos,owner,kind]of m.animals)if(kind!==2625)mark(pos,'动物 #'+kind+' · P'+owner)
+  for(const w of m.whales||[])mark(w.pos,'鲸 #2625 · '+(w.owner?'P'+w.owner:'中立')+' · 海上黄金 '+(w.gold==null?'未知':fmt(w.gold))+'（未计入）')
   for(const [owner,kind,pos]of m.units)mark(pos,'P'+owner+' '+kind)
   for(const p of m.relics)mark(p,'遗迹')
-  for(const g of m.gates||[])mark(g.pos,'P'+g.owner+' 城门 #'+g.id,g.size||undefined)
+  for(const g of m.gates||[]){
+    mark(g.pos,'P'+g.owner+' 城门 #'+g.id,g.size||undefined)
+    for(const end of g.ends||[])mark(end.pos,'端部 #'+end.id)
+  }
   for(const b of m.neutralBuildings||[])mark(b.pos,'中立建筑 #'+b.id,b.size)
   for(const [x,y,id]of m.terrainLayers)mark([x+.5,y+.5],'附加地形 '+id)
   return {w,h,pass,terrain,height,wood,notes,m}
@@ -170,9 +174,14 @@ function paintObjects(ctx,layer,scale){
   for(const g of map.gates||[]){
     if(g.size)box(g.pos,g.size,'#00c0bd')
     else dot(g.pos,'#00c0bd',5)
+    for(const end of g.ends||[])box(end.pos,[.65,.65],'#063845')
   }
   for(const p of map.relics)dot(p,'#793192',7)
-  for(const [,p]of map.animals)dot(p,'#9a4622',5.5)
+  for(const [,p,,kind]of map.animals)if(kind!==2625)dot(p,'#9a4622',5.5)
+  for(const w of map.whales||[]){
+    dot(w.pos,'#07526a',9)
+    dot(w.pos,w.gold==null?'#91b6ba':'#ffca39',4.5)
+  }
   for(const [seat,p]of map.spawns){
     dot(p,seatColors[seat],21)
     ctx.fillStyle='#fff';ctx.font='bold '+25/scale+'px sans-serif'
@@ -271,6 +280,7 @@ function paint(){
     mode==='height'?[[color(0),'低地'],[color(2),'高程 2'],[color(4),'高程 4 以上'],[blue,'原图较高'],[orange,'生成图较高']]:
     [[color(0),'地形 0'],[color(1),'地形 1'],[color(6),'地形 6'],[color(10),'地形 10'],[orange,'编号不同']]
   if($('marks').checked)legend.push([seatColors[1],'席位号为出生点'],['#9a4622','食物或动物'],['#d39a09','黄金'],['#505465','石料'],['#793192','遗迹'])
+  if($('marks').checked&&layers.some(l=>l?.m.whales?.length))legend.push(['#07526a','鲸（海上黄金另计）'])
   if($('marks').checked&&layers.some(l=>l?.m.gates?.length))legend.push(['#00c0bd','城门'])
   if($('marks').checked&&layers.some(l=>l?.m.neutralBuildings?.length))legend.push(['#752f64','中立建筑'])
   $('legend').replaceChildren()
@@ -309,6 +319,13 @@ function metrics(){
     row('单位和建筑',s=>s?.map?.units.length),row('资源点（含阻挡树）',s=>s?.map?.resources),
     row('动物来源',s=>s?.map?.animals.length),row('遗迹',s=>s?.map?.relics.length),
     row('门位 / 中立建筑',s=>s?.map?(s.map.gates?.length||0)+' / '+(s.map.neutralBuildings?.length||0):null)]
+  if(sides.some(s=>s?.map?.gates?.some(g=>g.ends))){
+    projected.push(row('已关联的城门端部',s=>s?.map?(s.map.gates||[]).reduce((n,g)=>n+(g.ends?.length||0),0):null))
+  }
+  if(sides.some(s=>s?.offshoreGold)){
+    projected.push(row('其中鲸 / 储量未知',s=>s?.map?(s.offshoreGold?.whales||0)+' / '+(s.offshoreGold?.unknown||0):null),
+      row('已知海上黄金（未计入）',s=>s?.map?(s.offshoreGold?s.offshoreGold.knownGold??'未知':0):null))
+  }
   table(block,'地形与可达性',headers,region)
   table(block,'投影数量',headers,projected)
   let lines=[]
@@ -325,6 +342,7 @@ function metrics(){
   }
   if(d){
     lines.push('坐标比较发现 '+fmt(d.resources.missing)+' 个原图资源点（含阻挡树）、'+fmt(d.units.missing)+' 个原图单位或建筑未匹配。')
+    if(d.whales)lines.push('另有 '+fmt(d.whales.missing)+' 处原图鲸未匹配，生成图多出 '+fmt(d.whales.extra)+' 处。海上黄金未计入可采资源。')
     if(d.wallOffsetsFromBases)lines.push('各席按基地对齐后，有 '+fmt(d.wallOffsetsFromBases.matched)+' 个墙和门匹配。')
     if(d.terrainCountMismatch!=null)lines.push('按地形种类汇总的格数偏差为 '+fmt(d.terrainCountMismatch)+'。')
     if(d.startShiftBySeat)lines.push('基地偏移（格） '+Object.entries(d.startShiftBySeat).map(([seat,n])=>'P'+seat+' '+fmt(n)).join('，')+'。')
@@ -379,6 +397,7 @@ function show(i){
   $('title').textContent=report.script+' · '+('declaredSeed'in entry?'声明种子 ':'录像种子 ')+(seed==null?'未知':String(seed))
   const status=['两次生成不一致','两次生成相同']
   $('meta').textContent=[geo?geo.width+' × '+geo.height+' 格　'+geo.players+' 席':'尺寸未知',
+    a?.source.format==='aoe2record'?'录像与脚本的对应关系未核验':'',
     b?.source.parsed===true?'已解析':b?.source.parsed===false?'未通过解析':'解析未验证',
     repeat==null?'确定性未验证':status[Number(repeat)]].join('　·　')
   focusX=Math.floor((geo?.width||1)/2);focusY=Math.floor((geo?.height||1)/2)

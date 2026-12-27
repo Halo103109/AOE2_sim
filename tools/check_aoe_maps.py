@@ -14,7 +14,8 @@ import sys
 
 from sim.maps.__main__ import read_file
 from sim.maps.binary import MAX_BINARY, PACKAGES, read_binary
-from sim.maps.projection import SCENARIO_AMOUNTS, SOURCES, SOURCE_IDS, canonical, layer_difference
+from sim.maps.projection import (SCENARIO_AMOUNTS, SOURCES, SOURCE_IDS, canonical, inactive_wood,
+                                 layer_difference, whale_gold, whale_inventory)
 
 
 def opening(path):
@@ -26,8 +27,16 @@ def opening(path):
 
 def amounts(data):
     """Observed quantities, in simulator resource order. Never fill missing data."""
-    total, missing = Counter(), Counter()
+    total, missing, inactive = Counter(), Counter(), Counter()
+    whales = []
+    format_name = data["source"]["format"]
     for obj in data["objects"]:
+        if obj["id"] == 2625:
+            whales.append(whale_gold(format_name, obj))
+            continue
+        if inactive_wood(format_name, obj):
+            inactive[obj["id"]] += 1
+            continue
         source = SOURCE_IDS.get(obj["id"])
         if source is None:
             continue
@@ -35,7 +44,10 @@ def amounts(data):
             missing[obj["id"]] += 1
         else:
             total[SOURCES[source][0]] += obj["amount"]
-    return dict(measuredOnly=dict(total), objectsWithoutQuantity=dict(missing))
+    extra = whale_inventory(whales)
+    if inactive:
+        extra["excludedInactiveTrees"] = dict(inactive)
+    return dict(measuredOnly=dict(total), objectsWithoutQuantity=dict(missing), **extra)
 
 
 def describe(raw):
@@ -85,6 +97,8 @@ def differences(a, b):
     no_estimate = Counter()
     ambiguous = 0
     for obj in record["objects"]:
+        if inactive_wood("aoe2record", obj):
+            continue
         oid = obj["id"]
         source = SOURCE_IDS.get(oid)
         if source is None or "amount" not in obj:

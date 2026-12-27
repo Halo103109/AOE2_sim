@@ -19,7 +19,9 @@ def opening_error(exc):
 
 def _require_playable(doc):
     markers = doc.get("markers", {})
-    if markers.get("neutralBuildings") or markers.get("gates") or any(i["level"] == "block" for i in doc["issues"]):
+    if (markers.get("neutralBuildings") or markers.get("gates")
+            or any(a[0] == "whale" for a in markers.get("animals", ()))
+            or any(i["level"] == "block" for i in doc["issues"])):
         raise ValueError("该地图只能预览，请检查未支持项")
 
 

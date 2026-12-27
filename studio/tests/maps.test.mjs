@@ -5,6 +5,12 @@ import {build} from 'esbuild'
 const result=await build({bundle:true,stdin:{contents:"export * from './src/model'; export * from './src/mapModel'",
   resolveDir:process.cwd()},format:'esm',write:false})
 const m=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'))
+test('sea gold never turns unknown stock into zero or food',()=>{
+  const w={id:2625,owner:0,resource:3,gold:1000}
+  assert.equal(m.whaleInfo(w),'鲸 #2625 · 中立 · 海上黄金 1,000')
+  assert.equal(m.whaleInfo({...w,gold:0}),'鲸 #2625 · 中立 · 海上黄金 0')
+  assert.equal(m.whaleInfo({...w,owner:1,resource:null,gold:null}),'鲸 #2625 · P1 · 海上黄金 未知')
+})
 const slot=(id,civ)=>({id,civ,age:1,team:id,cap:200,stock:[200,200,100,200]})
 const card={id:'9'.repeat(64),rules:'mock',blocked:false,slots:[slot(1,'celts'),slot(2,'ethiopians')]}
 const catalog={rules:'mock',civs:card.slots.map(({civ})=>({kind:civ})),levels:[{kind:'moderate'}],

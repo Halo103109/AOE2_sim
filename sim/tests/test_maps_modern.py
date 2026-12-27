@@ -17,12 +17,14 @@ import unittest
 from sim import converted
 from sim.economy import audit
 from sim.maps.binary import _de_options, _recent_lobby_seed, read_binary
-from sim.maps.library import Library, preview
+from sim.maps.library import Library, features, preview
+from sim.maps.metrics import measure
 from sim.maps.projection import HERDS, project
 from sim.maps.setup import create, lobby
 from sim.studio.archive import Store
 from sim.studio.branch import freeze
 from sim.studio.room import Room
+from tools.check_aoe_maps import amounts
 
 
 class ModernHeader(unittest.TestCase):
@@ -106,6 +108,139 @@ class RecentRecordings(unittest.TestCase):
                     self.assertIsNotNone(preview(doc))
                 if any(o["id"] == 2625 for o in data["objects"]):
                     self.assertIn("whale_2625", {p["code"] for p in doc["issues"] if p["level"] == "block"})
+
+    def test_recorded_retired_trees_do_not_double_the_preview_stock(self):
+        # The no-opponent recording also contains felled bamboo (1542)
+        # without a live counterpart. Keep that unknown object blocking.
+        data = self.raw.get("de-68.0-no-opponent.aoe2record")
+        if not data:
+            self.skipTest("select the public 68.0 no-opponent recording")
+        doc = project(data, self.profile)
+        card = self.maps.store("de-68.0-no-opponent.aoe2record", doc)
+        self.assertTrue(card["blocked"])
+        self.assertEqual(card["supply"]["wood"], 798300)
+        self.assertEqual(amounts(data)["measuredOnly"]["wood"], card["supply"]["wood"])
+        self.assertEqual(amounts(data)["excludedInactiveTrees"], {1984: 72})
+        retired = [o for o in data["objects"] if o["status"] == 7 and o["resource"] == 1]
+        self.assertEqual(Counter(o["id"] for o in retired), {1984: 72, 1542: 1})
+        self.assertFalse({"o"+str(o["ref"]) for o in retired} &
+                         {n["label"] for n in doc["scenario"]["nodes"]})
+        self.assertIn("object_1542", {i["code"] for i in doc["issues"] if i["level"] == "block"})
+
+    def test_recorded_gates_and_wood_in_paired_raw_headers(self):
+        folder = os.getenv("AOE2_MAP_SAMPLES")
+        cases = {
+            "de-63.0.aoe2record": ("dc9650a158641fcf02a248b04a561c0b933d16b63edd2cae6144b641fd378e26",
+                                   1331900, 151, 0, {64: 13, 88: 10}, 349),
+            "de-66.6.aoe2record": ("dc1a630ea33b197703f70fab0386b476d02b5bdd43916ec012f971ef580d3985",
+                                   718800, 55, 25, {64: 3, 88: 2}, 98),
+        }
+        if not folder or not all((Path(folder)/name).is_file() for name in cases):
+            self.skipTest("select 63.0 and 66.6 public recordings")
+        for name, (checksum, wood, count, replaced, gates, walls) in cases.items():
+            with self.subTest(name=name):
+                b = (Path(folder)/name).read_bytes()
+                self.assertEqual(sha256(b).hexdigest(), checksum)
+                raw = read_binary(b, ".aoe2record")
+                doc = project(raw, self.profile)
+                card = self.maps.store(name, doc)
+                self.assertTrue(card["blocked"])
+                self.assertFalse(card["trainingEligible"])
+                self.assertEqual(card["supply"]["wood"], wood)
+                items = raw["objects"]
+                self.assertEqual(doc["original"]["objects"], items)
+                stale = [o for o in items if o["resource"] == 1 and o["status"] == 7]
+                live = {(*o["pos"], o["z"]): o for o in items if o["resource"] == 1 and o["status"] == 2}
+                self.assertEqual(len(stale), count)
+                self.assertEqual(sum(live[(*o["pos"], o["z"])]["id"] != o["id"] for o in stale), replaced)
+                self.assertEqual(sum(n["amount"] for n in live.values()), wood)
+                self.assertEqual(amounts(raw)["measuredOnly"]["wood"], wood)
+                self.assertEqual(amounts(raw)["excludedInactiveTrees"], Counter(o["id"] for o in stale))
+                self.assertEqual(sum(i["count"] for i in card["issues"] if i["code"] == "object_state"), count)
+                trees = {n["label"] for n in doc["scenario"]["nodes"] if n["source"] == "forest"}
+                self.assertEqual(trees, {"o"+str(a["ref"]) for a in live.values()})
+                view = preview(doc)
+                self.assertEqual(len(view["forest"]), len(live))
+                self.assertEqual(Counter(g["id"] for g in view["gates"]), gates)
+                self.assertEqual(sum(1 for _, k, _ in view["units"] if k == "wall"), walls)
+                reserved = set()
+                for g in view["gates"]:
+                    x, y = g["pos"]
+                    along = g["id"] == 64
+                    self.assertEqual(g["size"], [4, 1] if along else [1, 4])
+                    self.assertEqual([e["pos"] for e in g["ends"]],
+                                     [[x+d, y] if along else [x, y+d] for d in (-1.5, 1.5)])
+                    for e in g["ends"]:
+                        self.assertEqual(e["id"], 81 if along else 95)
+                        self.assertNotIn(e["ref"], reserved)
+                        reserved.add(e["ref"])
+                self.assertEqual(reserved, {o["ref"] for o in items if o["id"] in (81, 95)})
+                with self.assertRaisesRegex(ValueError, "只能预览"):
+                    create(doc, self.profile, seed=0, duration=1)
+
+    def test_whale_header_inventory_is_separate_from_the_opening(self):
+        cases = {"1v1-RM-sample.aoe2record": 10, "deletions-sample.aoe2record": 9, "de-68.0.aoe2record": 10}
+        if cases.keys() - self.raw.keys():
+            self.skipTest("select the three recordings with sea gold")
+        for name, count in cases.items():
+            with self.subTest(name=name):
+                raw = self.raw[name]
+                doc = project(raw, self.profile)
+                card = self.maps.store(name, doc)
+                original = [o for o in raw["objects"] if o["id"] == 2625]
+                self.assertTrue(card["blocked"])
+                self.assertFalse(card["trainingEligible"])
+                self.assertEqual(len(original), count)
+                self.assertEqual(card["offshoreGold"], dict(whales=count, unknown=0, knownGold=1000*count,
+                                                           includedInSupply=False))
+                info = measure(doc, doc, profile=self.profile)
+                self.assertEqual(info["offshoreGold"], card["offshoreGold"])
+                self.assertEqual(amounts(raw)["offshoreGold"], card["offshoreGold"])
+                self.assertEqual(amounts(raw)["measuredOnly"]["gold"], card["supply"]["gold"])
+                self.assertEqual(info["comparison"]["whales"], dict(extra=0, missing=0, goldEqual=True))
+                self.assertNotIn("workerAccess", info)
+                layer = self.maps.describe(card["id"], detail=True)["preview"]
+                self.assertEqual(layer["whales"], [dict(id=2625, ref=o["ref"], owner=0, pos=o["pos"],
+                                                       gold=1000, resource=3) for o in original])
+                self.assertEqual(features(doc, True)["whales"],
+                                 [dict(o, pos=[raw["width"]-o["pos"][0], o["pos"][1]]) for o in layer["whales"]])
+                self.assertTrue(all(o["resource"] == 3 and o["amount"] == 1000 for o in original))
+                self.assertEqual(card["supply"]["gold"], sum(n for s, n, _ in layer["sites"] if s == "gold_vein"))
+                self.assertFalse({"o"+str(o["ref"]) for o in original} &
+                                 {n["label"] for n in doc["scenario"]["nodes"]})
+                for test in (doc, dict(doc, issues=[])):
+                    with self.assertRaisesRegex(ValueError, "只能预览"):
+                        create(test, self.profile, seed=0, duration=1)
+        if PRIMARY in self.raw:
+            land = project(self.raw[PRIMARY], self.profile)
+            self.assertNotIn("whales", preview(land))
+            self.assertNotIn("offshoreGold", self.maps.store(PRIMARY, land))
+
+    def test_whale_stock_uses_observed_resource_type_and_zero(self):
+        raw = self.raw.get("1v1-RM-sample.aoe2record")
+        if not raw:
+            self.skipTest("select 1v1-RM-sample")
+        ref = project(raw, self.profile)
+        one = next(o for o in raw["objects"] if o["id"] == 2625)
+        def replace_whale(objects):
+            others = [o for o in raw["objects"] if o["id"] != 2625]
+            return project(dict(raw, objects=others+objects), self.profile)
+
+        one_ref = replace_whale([one])
+        zero = replace_whale([dict(one, amount=0)])
+        info = measure(zero, one_ref, profile=self.profile)
+        self.assertEqual(info["offshoreGold"]["knownGold"], 0)
+        self.assertEqual(info["comparison"]["whales"], dict(extra=0, missing=0, goldEqual=False))
+        for unknown in (dict(one, resource=0), dict(one, amount=-1), dict(one, amount=2.75),
+                        {k: v for k, v in one.items() if k not in ("resource", "amount")}):
+            doc = replace_whale([unknown])
+            info = measure(doc, ref, profile=self.profile)
+            self.assertIsNone(preview(doc)["whales"][0]["gold"])
+            self.assertEqual(info["offshoreGold"], dict(whales=1, unknown=1, knownGold=None, includedInSupply=False))
+            self.assertEqual(info["comparison"]["whales"], dict(extra=0, missing=9, goldEqual=None))
+        mixed = replace_whale([one, dict(one, ref=123456789, resource=0)])
+        self.assertEqual(measure(mixed, profile=self.profile)["offshoreGold"],
+                         dict(whales=2, unknown=1, knownGold=1000, includedInSupply=False))
 
     def test_both_cliff_styles_and_actual_health(self):
         other = "game2-fast-pauses.aoe2record"

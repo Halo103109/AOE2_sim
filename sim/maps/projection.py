@@ -380,6 +380,62 @@ def _editor_lots(catalog, actors, cells, ids, issues):
                            [actor["label"], x, y])
 
 
+def inactive_wood(format_name, obj):
+    """The recorded value survives in these non-active tree headers."""
+    return (format_name == "aoe2record" and obj["id"] in TREES and not obj["owner"]
+            and obj.get("status") == 7 and obj.get("classId") == 10 and obj.get("resource") == 1
+            and obj.get("hp") == 0 and obj.get("group") == 0 and obj.get("garrison") == -1)
+
+
+def _recorded_gates(raw, seats):
+    """Match two recorded end objects to a single centre. Never infer collision."""
+    if raw["source"]["format"] != "aoe2record":
+        return {}, {}
+    if not any(o["id"] in GATE_FORMS for o in raw["objects"]):
+        return {}, {}
+    candidates = defaultdict(list)
+    refs = Counter(o["ref"] for o in raw["objects"])
+    # Match observed headers only. Positions do not get rounded onto a wall.
+    for obj in raw["objects"]:
+        if obj["id"] not in (64, 88, 81, 95):
+            continue
+        hp = obj.get("hp")
+        if (not obj["owner"] or obj["owner"] not in seats or obj.get("classId") != 80 or obj.get("status") != 2
+                or obj.get("garrison") != -1 or obj.get("resource") != -1 or obj.get("amount") != 0
+                or obj.get("group") != 0 or obj.get("facet") != 7
+                or type(hp) not in (int, float) or not 0 < hp < math.inf):
+            continue
+        try:
+            x, y = point(obj["pos"], raw["width"], raw["height"])
+        except ValueError:
+            continue
+        candidates[obj["id"], obj["owner"], hp, x, y].append(obj)
+    linked, ends = {}, {}
+    uses = Counter()
+    for (oid, owner, hp, x, y), entries in candidates.items():
+        if oid not in GATE_FORMS or len(entries) != 1:
+            continue
+        gate = entries[0]["ref"]
+        if refs[gate] != 1:
+            continue
+        pieces = []
+        for delta in (-1.5, 1.5):
+            key = (81, owner, hp, x+delta, y) if oid == 64 else (95, owner, hp, x, y+delta)
+            rows = candidates.get(key, ())
+            if len(rows) == 1 and refs[rows[0]["ref"]] == 1:
+                piece = rows[0]
+                pieces.append(dict(id=piece["id"], ref=piece["ref"], pos=list(piece["pos"])))
+        if len(pieces) == 2:
+            linked[gate] = pieces
+            uses.update(p["ref"] for p in pieces)
+    # A shared end may not be assigned by input order.
+    linked = {k: v for k, v in linked.items() if all(uses[p["ref"]] == 1 for p in v)}
+    for gate, pieces in linked.items():
+        for p in pieces:
+            ends[p["ref"]] = gate
+    return linked, ends
+
+
 def _gate_spans(gates, units, width, height, issues):
     """Measure wall gaps, never make a gate passable or infer lock state."""
     # The two editor forms align to different grid axes. An isolated
@@ -540,6 +596,7 @@ def project(raw, profile, *, base_terrain=False):
         annotations["terrainLayers"] = _editor_layers(raw, w, h, issues)
     editor = src["format"] == "aoe2scenario" and src.get("version") == "1.59"
     enclosures = src["format"] == "rms" and src.get("wallEnclosurePreview") == 1
+    recorded_gates, gate_ends = _recorded_gates(raw, mapping)
     live_trees = set()
     bases = defaultdict(set)
     for obj in raw["objects"]:
@@ -577,6 +634,13 @@ def project(raw, profile, *, base_terrain=False):
         except ValueError:
             issues.add("block", "position", f"对象 {oid} 的坐标越界", obj["ref"])
             continue
+        # A recorded inactive tree may still carry its old wood value, even
+        # when a *different* tree is active at this coordinate. It cannot give
+        # the preview inventory or forest a second entry. Keep it blocking.
+        if inactive_wood(src["format"], obj):
+            issues.add("block", "object_state", f"录像树木 {oid} 状态 7，零生命，仅保留原始记录，不计入木材和林线",
+                       [obj["ref"], *pos])
+            continue
         # A retired editor object has no stock field. Keep its source but
         # never allocate a second wood inventory at a confirmed live tree.
         if (editor and obj.get("status") == 7 and not owner and obj.get("garrison", -1) == -1
@@ -610,10 +674,16 @@ def project(raw, profile, *, base_terrain=False):
                 annotations.setdefault("placedScouts", {})["o"+str(obj["ref"])] = owner
                 issues.add("review", "placed_scout_448",
                            "保留编辑器预放的侦察兵 448，不解锁本文明生产或替换兵种，原版开局变化待校准", obj["ref"])
-        if (owner and oid in GATE_FORMS and (enclosures or editor and obj.get("status") == 2)
+        if owner and oid in (81, 95) and obj["ref"] in gate_ends:
+            issues.add("block", f"object_{oid}", f"城门端部 {oid} 与同席城门位置吻合，未模拟独立通行或受击",
+                       [obj["ref"], gate_ends[obj["ref"]], *pos])
+            continue
+        recorded = recorded_gates.get(obj["ref"]) if oid in GATE_FORMS else None
+        if (owner and oid in GATE_FORMS and (enclosures or recorded or editor and obj.get("status") == 2)
                 and obj.get("garrison", -1) == -1 and catalog.objects.get(oid) not in catalog.rules.types):
             annotations.setdefault("gates", []).append(
-                dict(id=oid, ref=obj["ref"], owner=owner, pos=pos, size=None, capture=obj.get("captureFlag")))
+                dict(id=oid, ref=obj["ref"], owner=owner, pos=pos, size=None, capture=obj.get("captureFlag"),
+                     **({"ends": recorded} if recorded else {})))
             issues.add("block", f"object_{oid}", f"城门 {oid} 仅预览位置，转换档未提供可用的通行规则",
                        [obj["ref"], *pos])
             continue
@@ -651,6 +721,50 @@ def project(raw, profile, *, base_terrain=False):
     return assemble(profile, src, scenario, issues, terrainIds=ids, markers=annotations,
                     **({"townCenterCore": 618} if courtyard else {}),
                     original=dict(players=raw["players"], objects=raw["objects"]), **correction)
+
+
+def whale_gold(format_name, obj):
+    # Do not infer standard stock from other maps. Editor placements can
+    # lack both quantity and kind. Measured zero is distinct from missing.
+    value = obj.get("amount")
+    if (format_name == "aoe2record" and obj["id"] == 2625 and obj.get("resource") == 3
+            and type(value) in (int, float) and 0 <= value <= 10**7 and int(value) == value):
+        return int(value)
+    return None
+
+
+def whale_markers(doc):
+    """Read diagnostic stock from the original header, leaving saved map keys intact."""
+    if not any(a[0] == "whale" for a in doc["markers"]["animals"]):
+        return []
+    raw = doc["original"]
+    seats = {p["id"]: i for i, p in enumerate(raw["players"], 1)}
+    seats[0] = 0
+    rows = doc["scenario"]["map"]["rows"]
+    marks = []
+    for obj in raw["objects"]:
+        if obj["id"] != 2625 or obj["owner"] not in seats:
+            continue
+        try:
+            pos = point(obj["pos"], len(rows[0]), len(rows))
+        except ValueError:
+            continue  # same off-map exclusion as project()
+        marks.append(dict(id=2625, ref=obj["ref"], owner=seats[obj["owner"]], pos=pos,
+                          resource=obj.get("resource"), gold=whale_gold(doc["source"]["format"], obj)))
+    return marks
+
+
+def offshore_stock(doc):
+    """Optional inventory, never mixed with supply, player stock or worker access."""
+    return whale_inventory([obj["gold"] for obj in whale_markers(doc)])
+
+
+def whale_inventory(values):
+    if not values:
+        return {}
+    known = [v for v in values if v is not None]
+    return dict(offshoreGold=dict(whales=len(values), unknown=len(values) - len(known),
+                                  knownGold=sum(known) if known else None, includedInSupply=False))
 
 
 def dense_terrain(count, seats, side):

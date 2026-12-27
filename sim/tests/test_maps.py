@@ -35,6 +35,27 @@ def parse(data, deps=None, seed=1):
 
 
 class ReaderTest(unittest.TestCase):
+    def test_home_receipt_omits_inactive_wood_and_separates_whales(self):
+        from tools.check_aoe_maps import amounts, differences
+        old = dict(id=1054, ref=140, pos=[5.5, 4.5], owner=0, classId=10, resource=1, amount=100,
+                   status=7, hp=0, group=0, garrison=-1)
+        live = dict(old, id=1250, ref=141, status=2, hp=20, group=1)
+        whale = dict(old, id=2625, ref=142, resource=3, amount=0, classId=30, status=2)
+        unknown = dict(whale, ref=143, resource=0, amount=1000)
+        raw = dict(source=dict(format="aoe2record"), width=12, height=12, tiles=[[1, 0]]*144,
+                   objects=[old, live, whale, unknown])
+        self.assertEqual(amounts(raw), dict(measuredOnly=dict(wood=100), objectsWithoutQuantity={},
+                                            excludedInactiveTrees={1054: 1}, offshoreGold=dict(
+                                                whales=2, unknown=1, knownGold=0, includedInSupply=False)))
+        scene = dict(raw, source=dict(format="aoe2scenario"), objects=[
+            {k: v for k, v in o.items() if k not in ("amount", "resource", "status")} for o in raw["objects"]])
+        self.assertEqual(amounts(scene)["objectsWithoutQuantity"], {1054: 1, 1250: 1})
+        self.assertEqual(amounts(scene)["offshoreGold"]["knownGold"], None)
+        for a, b in ((raw, scene), (scene, raw)):
+            diff = differences(a, b)
+            self.assertEqual(diff["sharedExactPlacements"], 4)
+            self.assertEqual(diff["editorQuantityCheck"]["compared"], 1)
+
     def test_explicit_custom_type(self):
         program, rows = parse(b"<PLAYER_SETUP> ai_info_map_type CUSTOM_MAP 0 0 0 "
                               b"<LAND_GENERATION> create_player_lands { base_size 6 }")
@@ -851,6 +872,49 @@ class OpeningTest(unittest.TestCase):
         self.assertIsNone(describe(legacy)["terrainLayerCounts"])
         self.assertIsNone(measure(doc, project(legacy, self.profile),
                                   profile=self.profile)["comparison"]["terrainLayersChanged"])
+
+    def test_recorded_gate_parts_need_unique_compatible_owners_pose_and_state(self):
+        from sim.maps.projection import project
+        source = self.opening()["original"]
+        raw = dict(source=dict(format="aoe2record", version="66.6"), width=80, height=80,
+                   players=source["players"], tiles=[[0, 0]] * 6400)
+        centre = dict(id=64, ref=60300, pos=[30, 20.5], owner=1, classId=80, status=2, hp=1650,
+                      facet=7, resource=-1, amount=0, group=0, garrison=-1)
+        a = dict(centre, id=81, ref=60301, pos=[28.5, 20.5])
+        b = dict(centre, id=81, ref=60302, pos=[31.5, 20.5])
+        self.catalog.objects[117] = "wall"
+
+        def marks(items):
+            doc = project(dict(raw, objects=source["objects"]+items), self.profile)
+            self.assertTrue(any(i["level"] == "block" for i in doc["issues"]))
+            return doc["markers"].get("gates", [])
+        for seq in ([centre, a, b], [b, centre, a]):
+            gate, = marks(seq)
+            self.assertEqual([p["ref"] for p in gate["ends"]], [a["ref"], b["ref"]])
+            self.assertIsNone(gate["size"])  # no flanking walls
+        for diff in (dict(owner=2), dict(status=7), dict(garrison=34), dict(amount=3), dict(resource=1),
+                     dict(id=95), dict(facet=3), dict(pos=[28.501, 20.5]), dict(group=1), dict(hp=100),
+                     dict(classId=70), dict(ref=b["ref"])):
+            self.assertEqual(marks([centre, dict(a, **diff), b]), [], diff)
+        self.assertEqual(marks([centre, a, b, dict(b, ref=60303)]), [])
+        # Centres in different positions must not share an end by iteration order.
+        self.assertEqual(marks([centre, a, b, dict(centre, ref=60304, pos=[33, 20.5]),
+                                dict(b, ref=60305, pos=[34.5, 20.5])]), [])
+
+    def test_recorded_inactive_wood_never_supplies_an_extra_tree(self):
+        from sim.maps.projection import project
+        sample = self.opening()["original"]
+        raw = dict(source=dict(format="aoe2record", version="66.6"), width=80, height=80,
+                   players=sample["players"], tiles=[[0, 0]] * 6400)
+        old = dict(id=1054, ref=60100, pos=[3.5, 3.5], owner=0, classId=10, status=7, hp=0,
+                   resource=1, amount=100, group=0, garrison=-1)
+        live = dict(old, id=1250, ref=60101, status=2, hp=20, group=1)
+        for entries in ([old], [old, live], [live, old], [old, dict(live, id=1054)]):
+            doc = project(dict(raw, objects=sample["objects"]+entries), self.profile)
+            self.assertEqual(doc["original"]["objects"][-len(entries):], entries)
+            self.assertIn("object_state", {i["code"] for i in doc["issues"] if i["level"] == "block"})
+            amounts = {n["label"]: n["amount"] for n in doc["scenario"]["nodes"] if n["label"] in ("o60100", "o60101")}
+            self.assertEqual(amounts, {} if len(entries) == 1 else {"o60101": 100})
 
     def test_editor_gate_labels_unconfirmed_centres_without_moving_them(self):
         from sim.maps.projection import project

@@ -1,6 +1,6 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react'
 import {drawBeast} from './art/animals'
-import {gateInfo,lotAt,lotInfo,requestConfig} from './mapModel'
+import {gateInfo,lotAt,lotInfo,requestConfig,whaleInfo} from './mapModel'
 import type {Terrain} from './mapModel'
 import {colors, type Point, type Setup} from './model'
 import {relief} from './relief'
@@ -62,8 +62,16 @@ function paint(c:CanvasRenderingContext2D,land:Terrain,t:number,seats:Setup['sea
     c.stroke()
     c.restore()
   }
+  for(const g of land.gates||[])for(const end of g.ends||[]){
+    const [x,y]=end.pos
+    c.fillStyle='#063845';c.fillRect((x-.32)*t,(y-.32)*t,t*.64,t*.64)
+  }
   for(const [species,,[a,b]] of land.wildlife||[])drawBeast(c,species,a*t,b*t,span*.031)
-  for(const [,p] of land.animals||[])dot(p,r*.87,'#ffdbaf','#a54524')
+  for(const [kind,p] of land.animals||[])if(kind!=='whale')dot(p,r*.87,'#ffdbaf','#a54524')
+  for(const w of land.whales||[]){
+    dot(w.pos,r*1.4,'#07526a','#b3f4fb')
+    dot(w.pos,r*.73,w.gold===null?'#91b6ba':'#ffca39','#07526a')
+  }
   for(const [a,b] of land.relics||[]){
     c.save();c.translate(a*t,b*t);c.rotate(Math.PI/4);c.fillStyle='#fff6b8'
     c.strokeStyle='#8c561c';c.lineWidth=2;c.fillRect(-r,-r,r*2,r*2);c.strokeRect(-r,-r,r*2,r*2);c.restore()
@@ -112,12 +120,13 @@ export function MapCanvas({land,seats,inspect=false,estimates=false,focus}:{
     const lot=lotAt(land.neutralBuildings,x,y)
     const gate=lotAt(land.gates,x,y)
     const item=land.sites?.find(([,,p])=>here(p))
-    const animal=land.animals?.find(([,p])=>here(p))
+    const animal=land.animals?.find(([kind,p])=>kind!=='whale'&&here(p))
+    const whale=land.whales?.find(w=>here(w.pos))
     const unit=land.units?.find(([,,p])=>here(p))
     setHover([x+' , '+y,surfaces[mark]+(terrainId!==undefined?' #'+terrainId:''),
       layer!==undefined?'附加层 #'+layer:'',level!==undefined?'高程 '+level:'',animal?.[0],
       item?item[0]+' × '+item[1]+(estimates?'（估计）':''):'',
-      lot?lotInfo(lot):'',gate?gateInfo(gate):'',
+      lot?lotInfo(lot):'',gate?gateInfo(gate):'',whale?whaleInfo(whale)+'（未计入）':'',
       unit?'P'+unit[0]+' '+unit[1]:'',land.relics?.some(here)?'遗迹':''].filter(Boolean).join(' · '))
   }
   return <>

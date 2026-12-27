@@ -9,11 +9,13 @@ export function lotName(lot:NeutralLot){
 export function lotInfo(lot:NeutralLot){
   return lotName(lot)+' · '+lot.size.join(' × ')+' · 俘获标记 '+(lot.capture??'未知')
 }
-export type GateMarker = {id:64|88;ref:number;owner:number;pos:Point;size:Point|null;capture:number|null}
+export type GateMarker = {id:64|88;ref:number;owner:number;pos:Point;size:Point|null;capture:number|null
+  ends?:{id:81|95;ref:number;pos:Point}[]}
 
 export function gateInfo(gate:GateMarker){
   const span=gate.size?'墙间 '+gate.size.join(' × '):'跨度未知'
-  return 'P'+gate.owner+' 城门 #'+gate.id+' · '+span+' · 通行未知'
+  const ends=gate.ends?.length?' · 端部 #'+gate.ends[0].id+' × '+gate.ends.length:''
+  return 'P'+gate.owner+' 城门 #'+gate.id+' · '+span+ends+' · 通行未知'
 }
 
 export function lotAt<T extends NeutralLot|GateMarker>(lots:T[]|undefined,x:number,y:number){
@@ -24,7 +26,16 @@ export function lotAt<T extends NeutralLot|GateMarker>(lots:T[]|undefined,x:numb
   })
 }
 
+export type Whale = {id:2625;ref:number;owner:number;pos:Point;resource:number|null;gold:number|null}
+export type OffshoreGold = {whales:number;knownGold:number|null;unknown:number;includedInSupply:false}
+
+export function whaleInfo(w:Whale){
+  const amount=w.gold===null?'未知':w.gold.toLocaleString('zh-CN')
+  return '鲸 #2625 · '+(w.owner?'P'+w.owner:'中立')+' · 海上黄金 '+amount
+}
+
 export type Terrain = {
+  whales?:Whale[]
   neutralBuildings?:NeutralLot[]
   gates?:GateMarker[]
   rules:string; rows:string[]; forest:Point[]; heights?:number[][]; terrainIds?:number[][]
@@ -38,7 +49,7 @@ type Issue = {level:'info'|'review'|'block';code:string;message:string;count:num
 export type MapCard = {
   id:string;name:string;players:number;slots:Slot[];width:number;height:number;levels:[number,number]
   issues:Issue[];blocked:boolean;tags:[string,string|null];rules:string
-  counts:Record<string,number>;supply:Record<string,number>;trainingEligible:false
+  counts:Record<string,number>;supply:Record<string,number>;trainingEligible:false;offshoreGold?:OffshoreGold
   source:{format:string;version:string;build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
     resourceRecord?:{mapKey:string;sha256:string;version:string;build:number;matched:number;different:number
       changes:{id:number;count:number;estimate:number|null;measured:number}[]}

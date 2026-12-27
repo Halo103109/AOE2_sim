@@ -6,7 +6,7 @@ from itertools import combinations, product
 import math
 
 from .access import opening_access
-from .projection import key, layer_difference
+from .projection import key, layer_difference, offshore_stock, whale_markers
 from .setup import create, opening_error
 
 
@@ -182,6 +182,19 @@ def _diff(doc, ref):
             # dimensions, never inferred lock state or capture behavior.
             extra[field] = dict(generated=counts(placed), reference=counts(observed),
                                 extra=sum((placed-observed).values()), missing=sum((observed-placed).values()))
+    lhs, rhs = whale_markers(doc), whale_markers(ref)
+    if lhs or rhs:
+        def offshore(items):
+            return Counter((a["owner"], *a["pos"]) for a in items)
+        left, right = offshore(lhs), offshore(rhs)
+        # Absence and unknown quantity are different outcomes. Do not treat
+        # two editor maps with no measured stock as a successful gold match.
+        same = None
+        if all(a["gold"] is not None for a in lhs + rhs):
+            def inventory(items):
+                return Counter((a["owner"], *a["pos"], a["gold"]) for a in items)
+            same = inventory(lhs) == inventory(rhs)
+        extra["whales"] = dict(missing=(right-left).total(), extra=(left-right).total(), goldEqual=same)
     if "gates" in extra:
         left, right = _wall_offsets(doc), _wall_offsets(ref)
         extra["wallOffsetsFromBases"] = None
@@ -205,7 +218,7 @@ def measure(doc, reference=None, *, profile):
     blocked = any(i["level"] == "block" for i in doc["issues"])
     layout = doc["source"].get("generated", True)
     info = dict(id=key(doc), source=doc["source"], geometry=_geometry(doc) if layout else None,
-                trainingEligible=False, deSeedParity="not_verified", blocked=blocked)
+                trainingEligible=False, deSeedParity="not_verified", blocked=blocked, **offshore_stock(doc))
     if blocked:
         info["issues"] = doc["issues"]
     else:

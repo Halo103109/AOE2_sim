@@ -191,6 +191,60 @@ try{
       await label('定位城门').uncheck()
     }
   }
+  const legacy=process.env.AOE2_MAP_SAMPLES
+  if(legacy){
+    for(const [file,n,wood] of [['de-63.0.aoe2record',23,1331900],['de-66.6.aoe2record',5,718800]]){
+      if(!existsSync(join(legacy,file)))continue
+      const card=await importFile(join(legacy,file))
+      assert.equal(card.supply.wood,wood)
+      assert.ok(card.blocked&&!card.trainingEligible)
+      assert.ok(await button('使用这张地图').isDisabled())
+      const gates=card.preview.gates
+      assert.equal(gates.length,n)
+      await label('定位城门').check()
+      const info=p.getByTestId('gate-marker')
+      for(const [i,g]of gates.entries()){
+        if(i)await hit('下一个城门')
+        const text=g.id===64?'4 × 1 · 端部 #81 × 2':'1 × 4 · 端部 #95 × 2'
+        const value='P'+g.owner+' 城门 #'+g.id+' · 墙间 '+text+' · 通行未知 · ('+g.pos.join(', ')+')'
+        await p.getByText(value,{exact:true}).waitFor()
+        assert.equal(await info.innerText(),value)
+      }
+      await info.scrollIntoViewIfNeeded()
+      await shot(n===23?'gates-23':'gates-5')
+      await label('定位城门').uncheck()
+    }
+  }
+  const recent=process.env.AOE2_MAP_RECENT
+  if(recent){
+    for(const [name,count] of [['1v1-RM-sample',10],['deletions-sample',9],['de-68.0',10]]){
+      const file=join(recent,name+'.aoe2record')
+      if(!existsSync(file))continue
+      const sea=await importFile(file)
+      assert.ok(sea.blocked&&!sea.trainingEligible)
+      assert.ok(await button('使用这张地图').isDisabled())
+      assert.deepEqual(sea.offshoreGold,{whales:count,unknown:0,knownGold:count*1000,includedInSupply:false})
+      assert.equal(sea.preview.whales.length,count)
+      assert.equal(sea.supply.gold,sea.preview.sites.reduce((a,[s,n])=>s==='gold_vein'?a+n:a,0))
+      await label('定位鲸').check()
+      const info=p.getByTestId('whale-marker')
+      const text=w=>'鲸 #2625 · 中立 · 海上黄金 1,000 · ('+w.pos.join(', ')+')'
+      for(const [i,w]of sea.preview.whales.entries()){
+        if(i)await hit('下一个鲸')
+        assert.equal(w.resource,3)
+        assert.equal(w.gold,1000)
+        await p.getByText(text(w),{exact:true}).waitFor()
+        assert.equal(await info.innerText(),text(w))
+      }
+      await hit('下一个鲸')
+      await p.getByText(text(sea.preview.whales[0]),{exact:true}).waitFor()
+      await hit('上一个鲸')
+      await p.getByText(text(sea.preview.whales.at(-1)),{exact:true}).waitFor()
+      await info.scrollIntoViewIfNeeded()
+      await shot('whales-'+name)
+      await label('定位鲸').uncheck()
+    }
+  }
   if(process.env.AOE2_MAP_SOURCES){
     await label('扫描地图目录').setInputFiles(process.env.AOE2_MAP_SOURCES)
     await label('候选地图').waitFor()

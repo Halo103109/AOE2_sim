@@ -15,7 +15,7 @@ from threading import RLock
 
 from ..output import base_directory
 from .binary import MAX_BINARY, PACKAGES, read_binary
-from .projection import SCHEMA, PROJECTION, canonical, key, project
+from .projection import SCHEMA, PROJECTION, canonical, key, offshore_stock, project, whale_markers
 from .setup import create, opening_error, tag_map
 
 EXTENSIONS = (*PACKAGES, ".rms")
@@ -63,7 +63,11 @@ def features(doc, reverse=False):
     def point(p):
         return [w - p[0], p[1]] if reverse else p
 
-    return dict(heights=[row[::-1] if reverse else row for row in layout["heights"]],
+    extra = {}
+    whales = whale_markers(doc)
+    if whales:
+        extra["whales"] = [dict(a, pos=point(a["pos"])) for a in whales]
+    return dict(**extra, heights=[row[::-1] if reverse else row for row in layout["heights"]],
                 terrainIds=[row[::-1] if reverse else row for row in doc.get("terrainIds", [])],
                 terrainLayers=[[w - 1 - x if reverse else x, y, k] for x, y, k in marks.get("terrainLayers", [])],
                 relics=[point(p) for p in marks["relics"]],
@@ -98,7 +102,7 @@ def summary(doc, identity, name):
     return dict(id=identity, name=name, width=len(rows[0]), height=len(rows), source=doc["source"],
                 levels=[min(map(min, heights)), max(map(max, heights))],
                 players=doc["source"].get("players", len(cfg["slots"])), slots=cfg["slots"],
-                counts=counts, supply=dict(supply),
+                counts=counts, supply=dict(supply), **offshore_stock(doc),
                 blocked=any(i["level"] == "block" for i in doc["issues"]), issues=doc["issues"],
                 tags=tag_map(doc), trainingEligible=False, rules=doc["rules"],
                 **({"effectiveRules": doc["effectiveRules"]} if "effectiveRules" in doc else {}))

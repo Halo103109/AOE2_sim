@@ -31,7 +31,7 @@ def _side(doc, info):
     """Save projections, omit raw inputs, player names and controller state."""
     source = doc["source"]
     out = {k: info[k] for k in ("id", "blocked", "geometry", "paths", "seats", "workerAccess",
-                               "nearestSpread", "supplySpreadWithin15") if k in info}
+                               "nearestSpread", "supplySpreadWithin15", "offshoreGold") if k in info}
     marker = ("format", "version", "build", "sha256", "parsed", "generated", "dependencies")
     out.update(source={k: source[k] for k in marker if k in source}, issues=info.get("issues", doc["issues"]))
     frame = preview(doc)
@@ -41,7 +41,7 @@ def _side(doc, info):
         out["map"] = dict(resources=len(doc["scenario"]["nodes"]),
                           terrain=_pack(frame["terrainIds"], "H"), height=_pack(frame["heights"], "B"),
                           **{k: frame[k] for k in ("rows", "forest", "units", "spawns", "relics",
-                                                  "terrainLayers", "neutralBuildings", "gates") if k in frame},
+                                                  "terrainLayers", "neutralBuildings", "gates", "whales") if k in frame},
                           animals=[a[:4] for a in doc["markers"]["animals"]],
                           sites=[[n["source"], n["pos"]] for n in doc["scenario"]["nodes"] if not n["blocks"]])
     return out
