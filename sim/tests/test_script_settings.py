@@ -129,12 +129,18 @@ class ScriptSettings(TestCase):
         def changed(*args, **kw):
             state = unpack(*args, **kw)
             policy = state["policies"][1]
-            policy.ai.auto_gather = not policy.ai.auto_gather
+            if field == "period":
+                policy.schedule = replace(policy.schedule, every=policy.schedule.every + 1)
+            else:
+                policy.ai.auto_gather = not policy.ai.auto_gather
             return state
 
-        with patch.object(host_snapshot.graph, "load", changed), self.assertRaisesRegex(ReplayError, "controller"):
-            host_snapshot.loads(game, raw)
-        self.assertEqual(host_snapshot.dumps(game), raw)
+        for field in ("auto_gather", "period"):
+            with self.subTest(field=field):
+                with patch.object(host_snapshot.graph, "load", changed), self.assertRaisesRegex(ReplayError, "controller"):
+                    host_snapshot.loads(game, raw)
+                self.assertEqual(host_snapshot.dumps(game), raw)
+        self.assertEqual(host_snapshot.dumps(host_snapshot.loads(game, raw)), raw)
 
     def test_runtime_options_are_bound_even_with_equal_initial_state(self):
         for key in ("allow_approximate", "auto_gather", "shares_only", "batch_misses", "independent_rally"):

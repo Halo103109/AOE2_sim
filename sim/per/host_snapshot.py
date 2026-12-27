@@ -166,10 +166,9 @@ def _restore(template, envelope, expected):
             setattr(game, field, state[name])
         _budget(game, live._limits)
         where = "result"
-        # Header bindings cover the template. Check the controllers decoded from
-        # the point as well, before returning the private copy to the caller.
-        require(all(_controller_settings(live._policy(k).ai) == _controller_settings(template._policy(k).ai)
-                    for k in live._scripts), "snapshot controller settings differ from template")
+        # The header already matches the template. Check the decoded seats
+        # against that same contract, including the schedule used for future scans.
+        require(_bindings(live) == body["bindings"], "snapshot controller settings differ from template")
         # Recompute digests from the rebuilt objects. The recorded log is not executed.
         world = game._world
         fresh_w = template._game._world.systems.wildlife if template._game._world.systems is not None else None
