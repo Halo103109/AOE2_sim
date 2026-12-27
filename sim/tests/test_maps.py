@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -593,6 +594,76 @@ class OpeningTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "指纹"):
             self.library.get(card["id"])
         self.assertEqual(len(self.library.listing()["errors"]), 1)
+
+    def test_listing_reuses_validated_summaries_only(self):
+        db = self.library
+        uid = db.store("sample.rms", self.opening())["id"]
+        expected = db.describe(uid)
+        with patch.object(db, "_decode", wraps=db._decode) as decode:
+            for _ in range(3):
+                listed, = db.listing()["maps"]
+                self.assertEqual(listed, expected)
+                listed["slots"].clear()
+                listed["source"]["format"] = "poison"
+                listed["trainingEligible"] = True
+            self.assertEqual(decode.call_count, 1)
+            self.assertIn("scenario", db.get(uid))
+            self.assertIn("preview", db.describe(uid, detail=True))
+            self.assertEqual(decode.call_count, 3)
+        with patch.object(db, "profile", SimpleNamespace(rules=SimpleNamespace(fingerprint="other"))):
+            result = db.listing()
+            self.assertEqual(result["maps"], [])
+            self.assertIn("另一转换档", result["errors"][0]["message"])
+        path = db.root / (uid + ".json")
+        original = path.read_bytes()
+        info = path.stat()
+        for source, changed in [(b"sample.rms", b"second.rms"), (b'"trainingEligible":false', b'"trainingEligible":true ')]:
+            with self.subTest(changed=changed):
+                self.assertIn(source, original)
+                path.write_bytes(original.replace(source, changed))
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+                self.assertEqual(path.stat().st_size, info.st_size)
+                self.assertEqual(path.stat().st_mtime_ns, info.st_mtime_ns)
+                result = db.listing()
+                if changed.endswith(b".rms"):
+                    self.assertEqual(result["maps"], [dict(expected, name="second.rms")])
+                else:
+                    self.assertEqual(result["maps"], [])
+                    self.assertIn("指纹", result["errors"][0]["message"])
+        path.write_bytes(original)
+        self.assertEqual(db.listing()["maps"], [expected])
+        path.rename(db.root / ("0"*64 + ".json"))
+        self.assertEqual(db.listing()["maps"], [])
+        self.assertIn("指纹", db.listing()["errors"][0]["message"])
+
+    def test_large_or_evicted_cards_are_read_again(self):
+        db = self.library
+        for seed in (1, 2):
+            db.store("sample.rms", self.opening(seed))
+        with patch("sim.maps.library.MAX_CARDS", 1), patch.object(db, "_decode", wraps=db._decode) as decode:
+            first = db.listing()
+            self.assertEqual(len(first["maps"]), 2)
+            self.assertEqual(db.listing(), first)
+            self.assertEqual(decode.call_count, 3)
+        db = Library(self.profile, db.root.parent)
+        with patch("sim.maps.library.MAX_CARD", 1), patch.object(db, "_decode", wraps=db._decode) as decode:
+            self.assertEqual(db.listing(), first)
+            self.assertEqual(db.listing(), first)
+            self.assertEqual(decode.call_count, 4)
+
+    def test_listing_checks_size_limit_before_using_a_cached_card(self):
+        db = self.library
+        uid = db.store("sample.rms", self.opening())["id"]
+        self.assertEqual(db.listing()["maps"][0]["id"], uid)
+        size = (db.root / (uid + ".json")).stat().st_size
+        with patch("sim.maps.library.MAX_DOC", size-1):
+            self.assertIn("超出限制", db.listing()["errors"][0]["message"])
+            with self.assertRaisesRegex(ValueError, "超出限制"):
+                db.get(uid)
+        with patch("sim.maps.library.MAX_DOC", size):
+            self.assertEqual(db.listing()["maps"][0]["id"], uid)
+        with patch("sim.maps.library.os.fstat", return_value=SimpleNamespace(st_size=size-1)):
+            self.assertIn("发生变化", db.listing()["errors"][0]["message"])
 
     def test_missing_start_never_synthesized(self):
         source = SAMPLE.replace(b"create_object TOWN_CENTER { set_place_for_every_player max_distance_to_players 0 }", b"")

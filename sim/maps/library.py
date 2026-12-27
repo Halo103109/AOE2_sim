@@ -1,7 +1,9 @@
 """Content-addressed, local diagnostic openings. The server accepts bytes and keys only."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
+from copy import deepcopy
+import hashlib
 import json
 import math
 import os
@@ -18,6 +20,8 @@ from .setup import create, opening_error, tag_map
 
 EXTENSIONS = (*PACKAGES, ".rms")
 MAX_DOC = 48 * 1024**2
+MAX_CARDS = 128
+MAX_CARD = 64 * 1024
 IDENTITY = re.compile(r"[0-9a-f]{64}")
 
 
@@ -105,6 +109,7 @@ class Library:
         self.profile = profile
         self.root = base_directory(data_dir).absolute() / "maps"
         self._lock = RLock()
+        self._cards = OrderedDict()
 
     def _path(self, identity):
         if not isinstance(identity, str) or not IDENTITY.fullmatch(identity):
@@ -114,13 +119,23 @@ class Library:
             raise ValueError("地图库不接受链接")
         return path
 
-    def _read(self, identity):
+    def _bytes(self, identity):
         path = self._path(identity)
         try:
             with path.open("rb") as stream:
-                data = stream.read(MAX_DOC + 1)
-            if len(data) > MAX_DOC:
-                raise ValueError("地图文件超出限制")
+                size = os.fstat(stream.fileno()).st_size
+                if size > MAX_DOC:
+                    raise ValueError("地图文件超出限制")
+                # Bound allocations to the open file, not the maximum map size.
+                data = stream.read(size + 1)
+                if len(data) != size:
+                    raise ValueError("读取时地图大小发生变化，请重试")
+            return data
+        except FileNotFoundError:
+            raise ValueError("缺少已绑定的地图，请导入原文件并核对指纹") from None
+
+    def _decode(self, identity, data):
+        try:
             record = json.loads(data)
             doc = record["document"]
             if (key(doc) != identity or doc["schema"] != SCHEMA or doc["revision"] != PROJECTION
@@ -129,10 +144,34 @@ class Library:
             if doc["rules"] != self.profile.rules.fingerprint:
                 raise ValueError("地图使用了另一转换档，请使用原档或重新导入")
             return doc, filename(record["name"])
-        except FileNotFoundError:
-            raise ValueError("缺少已绑定的地图，请导入原文件并核对指纹") from None
         except (TypeError, KeyError, RecursionError, json.JSONDecodeError):
             raise ValueError("地图记录不完整，不能使用") from None
+
+    def _read(self, identity):
+        return self._decode(identity, self._bytes(identity))
+
+    def _card(self, identity):
+        """Cache small list summaries only. Even equal-length rewrites with
+        restored timestamps must be noticed. Detail and play always decode."""
+        data = self._bytes(identity)
+        revision = (self.profile.rules.fingerprint, hashlib.sha256(data).digest())
+        with self._lock:
+            known = self._cards.get(identity)
+            if known and known[0] == revision:
+                self._cards.move_to_end(identity)
+            else:
+                known = None
+        if known:
+            return deepcopy(known[1])
+        doc, name = self._decode(identity, data)
+        card = summary(doc, identity, name)
+        if len(canonical(card)) <= MAX_CARD:
+            with self._lock:
+                self._cards[identity] = (revision, deepcopy(card))
+                self._cards.move_to_end(identity)
+                while len(self._cards) > MAX_CARDS:
+                    self._cards.popitem(last=False)
+        return card
 
     def get(self, identity):
         return self._read(identity)[0]
@@ -161,7 +200,9 @@ class Library:
         for path in sorted(self.root.glob("*.json")):
             if IDENTITY.fullmatch(path.stem):
                 try:
-                    maps.append(self.describe(path.stem))
+                    # Do not let a long scan evict its own hot prefix every time.
+                    read = self._card if len(maps) < MAX_CARDS else self.describe
+                    maps.append(read(path.stem))
                 except (OSError, ValueError) as exc:
                     errors.append(dict(id=path.stem, message=str(exc)[:240]))
         return dict(maps=maps, errors=errors, formats=EXTENSIONS)
