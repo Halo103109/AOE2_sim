@@ -90,6 +90,12 @@ class LocalAI:
 
     def bind(self, cfg, owner, difficulty, rules, **settings):
         script = self.load(cfg, owner, difficulty)
+        # Studio supplies a shared opening. Only opt this seat into arbitration,
+        # preserving an explicit legacy setting and the original profile.
+        book = settings.get("book")
+        if (self.approximate and self.gather and isinstance(book, dict)
+                and "script_board_after_arrival" not in book):
+            settings["book"] = dict(book, script_board_after_arrival=True)
         civ = cfg.civs[owner-1] if cfg.civs else ""
         ai = for_match(script, cfg, owner, catalog=self.catalog or Catalog(rules=rules),
                        allow_approximate=self.approximate, auto_gather=self.labor,

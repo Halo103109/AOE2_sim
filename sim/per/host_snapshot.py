@@ -65,7 +65,10 @@ def named_content(ai):
     # Immutable and derived from the index that Catalog.digest covers.
     tables.pop("inventory")
     tables["rules"] = tables["rules"].fingerprint
-    return ai.script.digest, ai.machine.resolved, tables
+    binding = ai.script.digest, ai.machine.resolved, tables
+    if ai.support.book.get("script_board_after_arrival", False):
+        binding = (*binding, "script_board_after_arrival")
+    return binding
 
 
 def _inputs(match):

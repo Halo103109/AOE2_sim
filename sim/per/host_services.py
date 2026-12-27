@@ -50,6 +50,9 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         # Books with gather_access, and auto_gather="shares" on any book, direct workers by receipts.
         # Legacy books with auto_gather=True/False keep their old bookkeeping.
         self.receipts = controller.labor_receipts
+        # Only a direct point move from this scan can surrender its reservation.
+        retry_board = controller.support.book.get("script_board_after_arrival", False)
+        self._point_moves = {} if retry_board and self.allow_approximate else None
         systems = controller.support.book.get("systems")
         self.arrival = (Arrival({} if systems["arrival"] is None else systems["arrival"])
                         if isinstance(systems, dict) and "arrival" in systems else None)
