@@ -247,16 +247,19 @@ class Grid:
         frontier = [(0., 0., sx*facing, sy)]
         via = {(sx, sy): None}
         costs = {(sx, sy): 0.}
+        steps = CARDINAL + DIAGONAL
+        inf = float("inf")
         while frontier:
             _, score, oriented, y = heapq.heappop(frontier)
             x = oriented*facing
             if costs[x, y] < score:
                 continue
-            # A short melee reach can extend into a free tile without touching
-            # its center. Approach the nearest interior point on that tile.
-            final = (min(x+.999999, max(x+.000001, end[0])),
-                     min(y+.999999, max(y+.000001, end[1])))
-            if (x == ex and y == ey) or hypot(end[0]-final[0], end[1]-final[1]) <= radius:
+            # Only ranged goals need to measure the gap to the cell
+            # interior. A zero-radius order must reach its actual tile.
+            if radius:
+                final = (min(x+.999999, max(x+.000001, end[0])),
+                         min(y+.999999, max(y+.000001, end[1])))
+            if (x == ex and y == ey) or (radius and hypot(end[0]-final[0], end[1]-final[1]) <= radius):
                 cell = (x, y)
                 path = []
                 while via[cell] is not None:
@@ -272,14 +275,14 @@ class Grid:
                     # isn't necessarily there yet. An empty path would mean blocked.
                     path.append((x+.5, y+.5))
                 return path
-            for dx, dy in CARDINAL + DIAGONAL:
+            for dx, dy in steps:
                 nx, ny = x + dx, y + dy
+                next_cost = score + (1.41421356237 if dx and dy else 1)
+                if next_cost >= costs.get((nx, ny), inf):
+                    continue
                 if not self.open(nx, ny, medium):
                     continue
-                if dx and dy and not (self.open(x+dx, y, medium) and self.open(x, y+dy, medium)):
-                    continue
-                next_cost = score + (1.41421356237 if dx and dy else 1)
-                if next_cost >= costs.get((nx, ny), float("inf")):
+                if dx and dy and not (self.open(nx, y, medium) and self.open(x, ny, medium)):
                     continue
                 costs[nx, ny] = next_cost
                 via[nx, ny] = (x, y)

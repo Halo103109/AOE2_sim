@@ -1,5 +1,6 @@
 """A fixed opening can carry a public tree target through a TC production queue."""
 from copy import deepcopy
+from math import dist
 from unittest import TestCase
 
 from sim import Grid, Order, Slot, World
@@ -15,6 +16,95 @@ POINT = (10.5, 9.5)
 WOOD = "(up-find-resource c: wood c: 1) (up-target-objects 0 action-gather -1 -1)"
 GROUND = ("(set-strategic-number 292 5) (set-goal 11 10) (set-goal 12 9) "
           "(up-target-point 11 action-gather -1 -1)")
+
+
+class MapTreeMoveTest(TestCase):
+    """Point movement must not manufacture a harvest order from a tree cell."""
+
+    def scene(self, *, fixed=True, action="1", trees=((12, 9),), origin=(9.5, 9.5),
+              kind="villager", target=None, facing=1, scout=None):
+        grid = Grid.plain(32, 24)
+        target = target or (12, 9)
+        w = World(grid, [Slot(1, facing=facing), Slot(2)], hz=2, limit_s=90)
+        home, away = (6, 8), (28, 19)
+        uid = w.spawn(1, kind, origin)
+        if scout is not None:
+            w.spawn(1, "scout", scout)
+        for i, j in trees:
+            w.resource("wood", (i+.5, j+.5), 130, blocks=True)
+        seat = Seat(1, grid.rows, {1: home, 2: away}, facing=facing)
+        if fixed:
+            seat.grid = fog.empty(w)
+        body = (f"(defrule (true) => (up-full-reset-search) (up-find-local c: {kind} c: 1) "
+                f"(set-strategic-number 292 5) (set-goal 11 {target[0]}) (set-goal 12 {target[1]}) "
+                f"(up-target-point 11 {action} -1 -1) (disable-self))")
+        policy = HostController(script(body), seat, rules=w.rules, allow_approximate=True)
+        self.addCleanup(audit, w)
+        view = w.observe(1)
+        if fixed:
+            fog.refresh(w, {1: policy})
+        return w, uid, policy, policy(view)
+
+    def test_idle_worker_walks_to_known_edge_and_does_not_chop(self):
+        w, uid, ai, orders = self.scene()
+        self.assertEqual(orders, (Order(uid, "move", point=(11.5, 9.5)),))
+        self.assertIn("order:fixed-tree-edge", ai.state.approximations)
+        w.step({1: orders})
+        w.advance(until=30)
+        self.assertEqual(w.units[uid].order.verb, "idle")
+        self.assertLessEqual(dist(w.units[uid].pos, (11.5, 9.5)), 1e-8)
+        self.assertFalse(w.units[uid].cargo)
+        self.assertFalse(any(w.players[1].totals.get("collected", ())))
+        self.assertIn((12, 9), w.grid.forest)
+
+    def test_thick_wood_stops_at_seen_rim_within_sight(self):
+        trees = [(x, y) for x in range(11, 14) for y in range(8, 11)]
+        w, uid, ai, orders = self.scene(trees=trees)
+        self.assertEqual(orders, (Order(uid, "move", point=(10.5, 9.5)),))
+        goal = orders[0].point
+        self.assertEqual(ai.seat.grid.explored[9][10], "1")
+        self.assertLessEqual(dist(goal, (12.5, 9.5)), w.rules.types["villager"].sight)
+        w.step({1: orders})
+        w.advance(until=30)
+        self.assertEqual(w.units[uid].order.verb, "idle")
+        self.assertLessEqual(dist(w.units[uid].pos, goal), 1e-8)
+        self.assertFalse(any(w.players[1].totals.get("collected", ())))
+
+    def test_only_fixed_land_worker_point_movement_changes(self):
+        for opts in (dict(fixed=False), dict(origin=(2.5, 2.5)), dict(trees=()),
+                     dict(kind="militia"), dict(action="0")):
+            with self.subTest(options=opts):
+                _, uid, ai, orders = self.scene(**opts)
+                self.assertEqual(orders, (Order(uid, "move", point=(12.5, 9.5)),))
+                self.assertNotIn("order:fixed-tree-edge", ai.state.approximations)
+
+    def test_no_known_route_is_reported_without_redirecting_to_harvest(self):
+        ring = [(x, y) for x in range(1, 4) for y in range(8, 11) if (x, y) != (2, 9)]
+        w, uid, ai, orders = self.scene(origin=(2.5, 9.5), scout=(13.5, 12.5),
+                                        trees=[(12, 9), *ring])
+        self.assertIn((12, 9), ai.seat.grid.forest)
+        self.assertIn("order:fixed-tree-edge", ai.state.approximations)
+        self.assertIn(("up-target-point", "1", "no_eligible_direct_order"), ai.blocked)
+        self.assertFalse(orders)
+        self.assertEqual(w.units[uid].order.verb, "idle")
+
+    def test_blocked_approach_is_walkable_and_mirrored(self):
+        for face in (1, -1):
+            with self.subTest(facing=face):
+                x = 12 if face == 1 else 19
+                origin = (x+.5-3*face, 9.5)
+                w, uid, ai, orders = self.scene(facing=face, origin=origin, target=(x, 9),
+                                               trees=((x, 9), (x-face, 9)))
+                order, = orders
+                self.assertEqual(order.verb, "move")
+                a, b = map(int, order.point)
+                self.assertNotIn((a, b), w.grid.forest)
+                self.assertEqual(ai.seat.grid.explored[b][a], "1")
+                self.assertTrue(w.routes[1].route(origin, order.point, "land", 0))
+                if face == 1:
+                    expected = (32-order.point[0], order.point[1])
+                else:
+                    self.assertEqual(order.point, expected)
 
 
 class MapRallyTest(TestCase):

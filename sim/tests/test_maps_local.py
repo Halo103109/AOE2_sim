@@ -86,6 +86,69 @@ def assert_ai_pair(self, root, card):
 
 @unittest.skipUnless(os.getenv("AOE2_MAP_EDITOR") and PROFILES, "needs the public eight-seat DE editor fixture")
 class RealEditorOpening(unittest.TestCase):
+    def test_black_sea_worker_approaches_known_tree_without_harvesting(self):
+        """Replay two observed P8 coordinates on the public opening with a scout."""
+        from math import dist
+
+        from sim import Order, scenario
+        from sim.economy import audit
+        from sim.maps import fog
+        from sim.per import Seat
+        from sim.per.host_controller import HostController
+        from sim.tests.test_host_vm import script
+
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        profile = converted.load("match", Path(PROFILES))
+        library = Library(profile, folder)
+        path = Path(os.environ["AOE2_MAP_EDITOR"])
+        card = library.add(path.name, path.read_bytes(), base_terrain=True)
+        self.assertEqual(card["source"]["sha256"],
+                         "83f94bb1c76a300f7ea4bd74e8a29bfee2d5501d10cfddd240dd2756724c796b")
+        doc = library.get(card["id"])
+        original = doc["scenario"]
+        # Stand in for the original seat's vision with a scout off the path.
+        # Tick 10294 has a free neighbour. At 10308 all eight are blocked.
+        for origin, target, edge in (
+                ((213.86301798000932, 37.03098452091217), (212, 43), (212.5, 42.5)),
+                ((212.5, 42.5), (211, 46), (213.5, 44.5))):
+            with self.subTest(target=target):
+                beacon = (215.5, max(44.5, target[1]+.5))
+                config = dict(schema="sim.scenario.v1", map=original["map"], nodes=original["nodes"],
+                              hz=2, systems={"construction": {}, "harvest": {}},
+                              units=[dict(label="worker", kind="villager", owner=1, pos=origin),
+                                     dict(label="scout", kind="scout", owner=1, pos=beacon)],
+                              slots=[dict(id=1, age=3), dict(id=2)])
+                w = scenario.reset(config, rules=profile.rules)
+                self.addCleanup(audit, w)
+                uid, = (u.id for u in w.units.values() if u.kind == "villager")
+                seat = Seat(1, w.grid.rows, {1: doc["starts"]["8"], 2: doc["starts"]["1"]}, facing=-1)
+                seat.grid = fog.empty(w)
+                x, y = target
+                ai = HostController(script(f"""
+                    (defrule (true) =>
+                      (up-full-reset-search)
+                      (up-find-local c: villager c: 1)
+                      (set-strategic-number 292 5)
+                      (set-goal 11 {x}) (set-goal 12 {y})
+                      (up-target-point 11 1 -1 -1)
+                      (disable-self))
+                """), seat, rules=w.rules, allow_approximate=True)
+                view = w.observe(1)
+                fog.refresh(w, {1: ai})
+                self.assertIn(target, seat.grid.forest)
+                self.assertFalse(w.routes[1].route(origin, (x+.5, y+.5), "land", 0, -1))
+                orders = ai(view)
+                self.assertEqual(orders, (Order(uid, "move", point=edge),))
+                self.assertIn("order:fixed-tree-edge", ai.state.approximations)
+                self.assertEqual(seat.grid.explored[int(edge[1])][int(edge[0])], "1")
+                w.step({1: orders})
+                w.advance(until=70)
+                self.assertEqual(w.units[uid].order.verb, "idle")
+                self.assertLessEqual(dist(w.units[uid].pos, edge), 1e-8)
+                self.assertFalse(any(w.players[1].totals.get("collected", ())))
+                self.assertFalse(w.units[uid].cargo)
+                self.assertIn(target, w.grid.forest)
+
     def test_strict_and_explicit_terrain_match_the_same_original_file(self):
         from sim.economy import audit
         path = Path(os.environ["AOE2_MAP_EDITOR"])

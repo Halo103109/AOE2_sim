@@ -256,6 +256,18 @@ $a.orderedEvents -eq $r.orderedEvents
 & $py -B -m unittest sim.tests.test_maps_rally sim.tests.test_maps_pair sim.tests.test_host_rally
 ```
 
+### 村民收到走向树格的点移动
+
+从固定地图开局，PER 发出动作号 1 的 `up-target-point`。如果目标格在本席的地图记忆中有树，陆地采集者会尝试走到离该格中心最近的已探索空地，范围以该单位的视野为限。这个近似会记录 `order:fixed-tree-edge`。若没有本席已知且能到达的落脚格，保留失败原因 `no_eligible_direct_order`。本席尚未发现的树、采集命令、建筑集结点和普通士兵走原有逻辑。抵达空地不会给工人添加伐木任务。脚本需要另行下达采集指令。
+
+本次也调整了纯 Python 路径计算的检查顺序。请在新目录保存对照局，继续用原程序读取历史恢复点。实图测试只读取本地持有的上述黑海编辑器文件。缺少游戏材料时，末项会跳过。
+
+```powershell
+$env:AOE2_TEST_PROFILES = $env:AOE2_PROFILE_DIR
+$env:AOE2_MAP_EDITOR = 'D:\Private\Black Sea__s000.aoe2scenario'
+& $py -B -X utf8 -m unittest -v sim.tests.test_maps_rally.MapTreeMoveTest sim.tests.test_path_invalidation.InvalidationTests sim.tests.test_maps_local.RealEditorOpening.test_black_sea_worker_approaches_known_tree_without_harvesting
+```
+
 ## 复测入口
 
 ```powershell

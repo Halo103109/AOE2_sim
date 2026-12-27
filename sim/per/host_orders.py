@@ -1,6 +1,7 @@
 """Bridge explicit DUC targets to real Orders with no authority over other seats."""
 from __future__ import annotations
 
+from copy import copy
 from math import dist
 
 from ..model import Order
@@ -165,6 +166,27 @@ class Orders:
             return False
         return b.send(u, "gather", rid)
 
+    def _tree_edge(self, u, point):
+        # An explicit point move is not a resource order. Only the seat's
+        # own observed terrain and blockers can supply a walkable endpoint.
+        routes = self._public_routes()
+        grid = copy(routes.grid)
+        grid.walkable = routes.gates  # queries may have opened their destinations
+        x, y = tile(self._canonical_dest(point))
+        center = x+.5, y+.5
+        facing = self.seat.facing
+        # Some coordinates are several cells inside a forest. Approach only
+        # close enough to inspect this cell, using this worker's own sight.
+        radius = self.bank.types[u.kind].sight
+        near = grid.around(center, radius, "land", facing=facing)
+        for goal in sorted(near, key=lambda p: (dist(center, p), dist(u.pos, p))):
+            a, b = tile(goal)
+            if self.grid.explored[b][a] != "1":
+                continue
+            if grid.straight(u.pos, goal, "land") or grid.route(u.pos, goal, "land", 0, facing):
+                return goal
+        return None
+
     def target(self, f, u, target, point, action):
         b = self.bank
         if isinstance(u, Node):
@@ -267,6 +289,13 @@ class Orders:
                     return (b.sent.get(u.id) == Order(u.id, "patrol", point=point)
                             or b.send(u, "patrol", point=point))
                 f.approximate("order:patrol-outbound")
+            if (action == 1 and target is None and spec.gathers and spec.medium == "land"
+                    and getattr(self.grid, "explored", None)
+                    and tile(self._canonical_dest(point)) in self.grid.forest):
+                f.approximate("order:fixed-tree-edge")
+                point = self._tree_edge(u, point)
+                if point is None:
+                    return False
             verb = "assault" if action in (2, 19) else "move"
             return (self.posture and b.sent.get(u.id) == Order(u.id, verb, point=point)
                     or b.send(u, verb, point=point))
