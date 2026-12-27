@@ -37,7 +37,8 @@ def _target(w, ids, owner, verb, ref):
     return handle
 
 
-def reset(scenario, seed=None, slots=None, *, rules=None, trace=True, town_center_core=None):
+def reset(scenario, seed=None, slots=None, *, rules=None, trace=True, town_center_core=None,
+          preplaced_mobiles=()):
     """Reset from a dict or JSON path. Return a fresh world with no caller-owned state."""
     if isinstance(scenario, (str, Path)):
         scenario = json.loads(Path(scenario).read_text(encoding="utf8"))
@@ -71,6 +72,9 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True, town_cente
               seed=scenario.get("seed", 0) if seed is None else seed, hz=scenario.get("hz", 4),
               victory=scenario.get("victory", "sandbox"), limit_s=scenario.get("limit_s", 300),
               systems=scenario.get("systems"))
+    # Only an importer can supply this argument. There is no switch in the
+    # scenario schema or the unit record that can disable a production rule.
+    existing = dict(preplaced_mobiles)
     ids = {}
     for row, spawn in [(row, w.spawn) for row in scenario.get("units", [])] + [
             (row, w.resource) for row in scenario.get("nodes", [])]:
@@ -78,7 +82,17 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True, town_cente
         name = data.pop("label")
         if not isinstance(name, str) or not name or name in ids:
             raise ValueError("scenario requires unique entity labels")
+        if name in existing:
+            owner, kind = existing.pop(name)
+            p = w.players[owner]
+            if (spawn != w.spawn or data.keys() - {"owner", "kind", "pos", "hp"}
+                    or (data["owner"], data["kind"]) != (owner, kind)
+                    or kind not in p.disabled or kind in p.aliases or p.types[kind].footprint):
+                raise ValueError("invalid preplaced mobile")
+            spawn = w._place_unit
         ids[name] = spawn(**data)
+    if existing:
+        raise ValueError("missing preplaced mobile")
     orders = {}
     for row in scenario.get("orders", []):
         data = row.copy()

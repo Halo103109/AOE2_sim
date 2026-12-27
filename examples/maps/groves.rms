@@ -48,6 +48,7 @@ create_object SHEEP {
 }
 create_object GOLD {
   set_place_for_every_player
+  set_gaia_object_only
   number_of_objects 5
   set_tight_grouping
   min_distance_to_players 7
@@ -55,12 +56,14 @@ create_object GOLD {
 }
 create_object STONE {
   set_place_for_every_player
+  set_gaia_object_only
   number_of_objects 3
   min_distance_to_players 7
   max_distance_to_players 11
 }
 create_object FORAGE {
   set_place_for_every_player
+  set_gaia_object_only
   number_of_objects 6
   min_distance_to_players 6
   max_distance_to_players 9

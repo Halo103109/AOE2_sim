@@ -155,6 +155,11 @@ class World:
         kind = p.aliases.get(kind, kind)
         if kind in p.disabled:
             raise ValueError(f"disabled unit or structure {kind}")
+        return self._place_unit(owner, kind, pos, hp=hp, garrison=garrison, foundation=foundation, _producer=_producer)
+
+    def _place_unit(self, owner, kind, pos, *, hp=None, garrison=0, foundation=False, _producer=None):
+        """Place an already resolved type. Purchase and ordinary spawn still enforce civilization rules."""
+        p = self.players[owner]
         spec = p.types[kind]
         if not self.grid.contains(pos) or p.defeated:
             raise ValueError("invalid spawn")

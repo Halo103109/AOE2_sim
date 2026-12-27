@@ -234,31 +234,74 @@ def compare_recordings(profile, name, data, deps, recordings, *, read=None):
     Each input must be paired by the user. An RMS map ID or a numeric seed does
     not prove that a recording was created with these script and dependency bytes.
     """
+    inputs = ((label, item, None) for label, item in recordings)
+    return _compare(profile, name, data, deps, inputs, read, editor=False)
+
+
+def _editor_placements(doc, ref):
+    """Compare multiplicities independently of coordinates, using the same physical seats."""
+    def counts(map_doc):
+        cfg = map_doc["scenario"]
+        return {
+            "terrain": Counter(k for row in map_doc["terrainIds"] for k in row),
+            "units": Counter(f"{u['owner']}/{u['kind']}" for u in cfg["units"]),
+            "resources": Counter(n["source"] for n in cfg["nodes"]),
+            "animals": Counter(f"{a[2]}/{a[3]}" for a in map_doc["markers"]["animals"]),
+            "relics": Counter({"relic": len(map_doc["markers"]["relics"])}),
+        }
+
+    first, second = counts(doc), counts(ref)
+    totals = {}
+    for label, values in first.items():
+        recorded = second[label]
+        totals[label] = {str(k): dict(generated=values[k], reference=recorded[k], delta=values[k]-recorded[k])
+                         for k in sorted(values.keys() | recorded.keys())}
+    starts, original = doc["starts"], ref["starts"]
+    shifts = {s: round(math.dist(starts[s], original[s]), 3) if s in starts and s in original else None
+              for s in sorted(starts.keys() | original.keys())}
+    return dict(projectedCounts=totals, startShiftBySeat=shifts)
+
+
+def compare_scenarios(profile, name, data, deps, scenes, *, read=None):
+    """Compare editor exports against declared RMS seeds, without guessing file provenance."""
+    return _compare(profile, name, data, deps, scenes, read, editor=True)
+
+
+def _compare(profile, name, data, deps, inputs, read, *, editor):
     from .binary import read_binary
     from .projection import project
     from .rms import generate
     rows = []
-    for label, item in recordings:
+    for label, item, declared in inputs:
         row = dict(file=label, settings=None, reference=None, scriptMatch="not_verified",
                    deSeedParity="not_verified", repeatIdentical=None, generated=None, delta=None)
         rows.append(row)
+        if editor:
+            row.update(seedSource="declared", declaredSeed=declared, referenceAmounts="not_observed")
+            if type(declared) is not int or not -(2**31) <= declared < 2**31:
+                row["error"] = "请为每个场景提供有符号 32 位整数地图种子"
+                continue
         try:
             raw = read(item) if read is not None else item
-            ref = project(read_binary(raw, ".aoe2record"), profile)
+            ref = project(read_binary(raw, ".aoe2scenario" if editor else ".aoe2record"), profile)
             info = measure(ref, profile=profile)
         except (OSError, ValueError, RecursionError) as exc:
-            row["error"] = f"录像读取或转换失败 · {str(exc)[:240]}"
+            kind = "场景" if editor else "录像"
+            row["error"] = f"{kind}读取或转换失败 · {str(exc)[:240]}"
             continue
         source = ref["source"]
         width, height = info["geometry"]["width"], info["geometry"]["height"]
-        opts = dict(seed=source["seed"], players=info["geometry"]["players"], size=width,
+        seed = declared if editor else source["seed"]
+        opts = dict(seed=seed, players=info["geometry"]["players"], size=width,
                     teams=[s["team"] for s in ref["scenario"]["slots"]])
         row.update(settings=opts, reference=info)
-        if source["seed"] is None:
+        if seed is None:
             row["error"] = "录像没有可核对的地图种子"
+        elif not 2 <= opts["players"] <= 8:
+            row["error"] = "比较需要 2 到 8 个活动席位"
         elif any(i["code"] in ("diplomacy", "asymmetric_teams", "team_conflict", "no_opponent")
                  for i in ref["issues"]):
-            row["error"] = "原录像的外交无法映射到生成席位"
+            row["error"] = ("原场景" if editor else "原录像")+"的外交无法映射到生成席位"
         elif width != height or not 40 <= width <= 480:
             row["error"] = "此尺寸不在 RMS 当前生成范围内"
         else:
@@ -268,5 +311,13 @@ def compare_recordings(profile, name, data, deps, recordings, *, read=None):
                 other = generate(name, data, profile, dependencies=deps, **opts)
                 row["repeatIdentical"] = key(doc) == key(other)
             row["delta"] = _difference(sample, info)
+            if editor:
+                # A .aoe2scenario has neither a verifiable map seed nor observed
+                # resource amounts. Preserve raw source flags and keep omissions
+                # visible even if both projected layouts are otherwise equal.
+                comparison = sample.get("comparison")
+                if comparison is not None:
+                    comparison["resourcesWithAmounts"] = None
+                    comparison.update(_editor_placements(doc, ref))
     return dict(script=name, runs=rows, failedInputs=sum("error" in row for row in rows),
                 trainingEligible=False, calibrated=False)

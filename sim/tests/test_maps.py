@@ -240,6 +240,81 @@ class OpeningTest(unittest.TestCase):
         self.assertEqual(check["issues"][-1]["code"], "opening")
         self.assertNotIn("paths", check)
 
+    def test_editor_report_distinguishes_declared_seed_and_estimated_quantities(self):
+        from sim.maps.metrics import compare_scenarios
+
+        ref = self.opening(7)
+        ref["source"] = dict(format="aoe2scenario", version="1.59", build=None, sha256="a"*64)
+        with patch("sim.maps.binary.read_binary", return_value={}) as reader, \
+                patch("sim.maps.projection.project", return_value=ref):
+            result = compare_scenarios(self.profile, "groves.rms", SAMPLE, DEPENDENCY,
+                                       [("given", b"one", 7), ("other", b"two", -12)])
+        self.assertFalse(result["trainingEligible"] or result["calibrated"] or result["failedInputs"])
+        self.assertEqual([c.args[1] for c in reader.call_args_list], [".aoe2scenario"]*2)
+        same, other = result["runs"]
+        self.assertEqual([same["declaredSeed"], other["declaredSeed"]], [7, -12])
+        self.assertEqual(same["settings"]["size"], 80)
+        self.assertEqual(same["settings"]["players"], 2)
+        for row in (same, other):
+            self.assertEqual(row["seedSource"], "declared")
+            self.assertEqual(row["referenceAmounts"], "not_observed")
+            self.assertTrue(row["repeatIdentical"])
+            self.assertFalse(row["reference"]["blocked"])
+            self.assertNotIn("seed", row["reference"]["source"])
+            diff = row["generated"]["comparison"]
+            self.assertFalse(diff["comparableSeedAndSize"])
+            self.assertIsNone(diff["referenceSeed"])
+            self.assertIsNone(diff["resourcesWithAmounts"])
+            self.assertEqual(row["deSeedParity"], "not_verified")
+        self.assertEqual(same["generated"]["comparison"]["terrainIdChanged"], 0)
+        self.assertEqual(same["delta"]["geometry"]["forestTiles"], 0)
+        counts = same["generated"]["comparison"]["projectedCounts"]
+        self.assertEqual(sum(row["reference"] for row in counts["terrain"].values()), 6400)
+        self.assertEqual(sum(row["reference"] for row in counts["units"].values()), 10)
+        self.assertEqual(counts["relics"]["relic"]["generated"], 5)
+        self.assertTrue(all(row["delta"] == 0 for group in counts.values() for row in group.values()))
+        self.assertEqual(same["generated"]["comparison"]["startShiftBySeat"], {"1": 0, "2": 0})
+        self.assertTrue(max(other["generated"]["comparison"]["startShiftBySeat"].values()) > 0)
+        self.assertNotEqual(same["generated"]["id"], other["generated"]["id"])
+        self.assertNotIn("seed", ref["source"])
+
+    def test_editor_comparison_rejects_ambiguous_settings_and_preserves_later_inputs(self):
+        from sim.maps.metrics import compare_scenarios
+
+        bad = self.opening()
+        bad["issues"].append(dict(code="asymmetric_teams", level="block", message="invalid"))
+        good = self.opening()
+        for doc in (bad, good):
+            doc["source"] = {"format": "aoe2scenario", "version": "1.59", "build": None}
+        scenes = [(str(i), b"x", i) for i in (None, True, 2**31, -(2**31)-1, 1, 2, 3)]
+        with patch("sim.maps.binary.read_binary", side_effect=[ValueError("corrupt"), {}, {}]), \
+                patch("sim.maps.projection.project", side_effect=[bad, good]):
+            rows = compare_scenarios(self.profile, "groves.rms", SAMPLE, DEPENDENCY, scenes)
+        self.assertEqual(rows["failedInputs"], 6)
+        self.assertIn("corrupt", rows["runs"][4]["error"])
+        self.assertIn("外交", rows["runs"][5]["error"])
+        self.assertTrue(rows["runs"][-1]["repeatIdentical"])
+        for row in rows["runs"][:6]:
+            self.assertIsNone(row["generated"])
+            self.assertIsNone(row["repeatIdentical"])
+
+    def test_compare_editor_cli_validates_format_and_batch_limit(self):
+        from sim.maps.__main__ import dispatch, parser
+
+        parser0 = parser()
+        with patch("sim.maps.__main__.converted.load", return_value=self.profile), \
+                patch("sim.maps.binary.read_binary") as binary:
+            for answers in (["--scene", "5", "wrong.aoe2record"], ["--scene", "0", "s.aoe2scenario"]*33):
+                with self.assertRaisesRegex(ValueError, "32"):
+                    dispatch(parser0.parse_args(["compare-editor", str(ROOT / "groves.rms"), *answers]))
+            items = dispatch(parser0.parse_args(["compare-editor", str(ROOT / "groves.rms"),
+                                                  "--scene", "auto", "folder/hidden.aoe2scenario",
+                                                  "--scene", "-7", "folder/missing.aoe2scenario"]))
+        self.assertEqual(items["failedInputs"], 2)
+        self.assertNotIn("folder", json.dumps(items))
+        self.assertEqual(items["runs"][1]["declaredSeed"], -7)
+        binary.assert_not_called()
+
     def test_broken_reference_does_not_skip_next(self):
         def load(item):
             if not item:
@@ -534,6 +609,79 @@ class OpeningTest(unittest.TestCase):
         for layers in ([[1, 7, 32], [1, 7, 32]], [[80, 0, 32]], [[0, 1.5, 32]], [[0, 0, -1]]):
             with self.subTest(layers=layers), self.assertRaisesRegex(ValueError, "附加地形"):
                 project(dict(raw, terrainLayers=layers), self.profile)
+
+    def test_preplaced_units_cannot_be_enabled_from_scenario_json(self):
+        from sim.scenario import reset
+
+        data = dict(self.opening()["scenario"], nodes=[])
+        actor = data["units"][0]
+        with self.assertRaisesRegex(ValueError, "unknown scenario options"):
+            reset(dict(data, preplaced_mobiles={actor["label"]: [1, "scout"]}), rules=self.profile.rules)
+        with self.assertRaisesRegex(ValueError, "missing preplaced"):
+            reset(data, rules=self.profile.rules, preplaced_mobiles={"missing": (1, "scout")})
+        with self.assertRaisesRegex(ValueError, "invalid preplaced"):
+            reset(data, rules=self.profile.rules,
+                  preplaced_mobiles={actor["label"]: (actor["owner"], actor["kind"])})
+
+    def test_editor_159_capture_flags_need_a_specific_target_and_are_not_monk_immunity(self):
+        from sim.maps.projection import project
+        source = self.opening()["original"]
+        tc = next(o for o in source["objects"] if o["id"] == 109)
+        tc.update(status=2, captureFlag=0)
+        raw = dict(source=dict(format="aoe2scenario", version="1.59"), width=80, height=80,
+                   tiles=[[0, 0]] * 6400, terrainLayers=[], **source)
+
+        def codes(expected):
+            result = project(raw, self.profile)
+            self.assertFalse(result["trainingEligible"])
+            self.assertEqual(result["original"]["objects"], raw["objects"])
+            self.assertIn(expected, {i["code"] for i in result["issues"]})
+            return {i["code"] for i in result["issues"] if i["level"] == "block"}
+
+        self.assertNotIn("capture_0", codes("capture_off"))
+        for flag in (False, 0.0, 1, 2, 3, 9):
+            tc["captureFlag"] = flag
+            self.assertIn(f"capture_{flag}", codes(f"capture_{flag}"))
+        tc["captureFlag"] = 0
+        for fmt, v in (("aoe2scenario", "1.58"), ("aoe2scenario", "1.60"), ("aoe2record", "1.59")):
+            raw["source"].update(format=fmt, version=v)
+            self.assertIn("capture_0", codes("capture_0"))
+        raw["source"].update(format="aoe2scenario", version="1.59")
+        obj = dict(id=594, ref=99991, owner=1, pos=[1.5, 2.5], status=2, captureFlag=0)
+        raw["objects"].append(obj)
+        self.assertNotIn("capture_0", codes("capture_sheep_0"))
+        obj["captureFlag"] = 2
+        self.assertNotIn("capture_2", codes("capture_sheep_2"))
+        obj.update(captureFlag=0, owner=0, id=833)
+        self.assertIn("capture_0", codes("capture_0"))
+        obj["id"] = 65
+        self.assertNotIn("capture_0", codes("animal_food"))
+        obj["id"] = 64000
+        self.assertTrue({"capture_0", "object_64000"} <= codes("capture_0"))
+
+    def test_editor_159_retired_tree_must_have_an_exact_live_counterpart(self):
+        from sim.maps.projection import project
+        source = self.opening()["original"]
+        dead = dict(id=411, ref=99998, owner=0, pos=[3.5, 3.5], status=7)
+        live = dict(dead, ref=99999, status=2)
+        raw = dict(source=dict(format="aoe2scenario", version="1.59"), width=80, height=80,
+                   tiles=[[0, 0]] * 6400, terrainLayers=[], **source)
+        raw["objects"].extend([dead, live])
+        for objects in ([dead, live], [live, dead]):
+            raw["objects"][-2:] = objects
+            doc = project(raw, self.profile)
+            self.assertIn("retired_tree_411", {i["code"] for i in doc["issues"]})
+            nodes = [n for n in doc["scenario"]["nodes"] if n["label"] in ("o99998", "o99999")]
+            self.assertEqual([(n["label"], n["amount"], n["blocks"]) for n in nodes], [("o99999", 100, True)])
+            self.assertEqual(doc["original"]["objects"][-2:], objects)
+        for changes in (dict(pos=[3.6, 3.5]), dict(owner=1), dict(garrison=9), dict(resource=1),
+                        dict(captureFlag=0), dict(amount=10), dict(status=5), dict(id=410)):
+            raw["objects"][-1] = dict(dead, **changes)
+            doc = project(raw, self.profile)
+            self.assertIn("object_state", {i["code"] for i in doc["issues"] if i["level"] == "block"})
+        raw["objects"][-2:] = [dead]
+        doc = project(raw, self.profile)
+        self.assertIn("object_state", {i["code"] for i in doc["issues"] if i["level"] == "block"})
 
     def test_editor_base_terrain_is_explicit_local_and_still_blocks_unknown_tiles(self):
         from sim.maps.projection import project

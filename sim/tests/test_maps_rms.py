@@ -86,9 +86,9 @@ class Scatter(unittest.TestCase):
 
     @staticmethod
     def stone_group(**options):
-        attrs = dict(set_place_for_every_player=True, number_of_objects=2,
+        attrs = dict(set_place_for_every_player=True, set_gaia_object_only=True, number_of_objects=2,
                      group_placement_radius=2, find_closest=True)
-        return SimpleNamespace(number=102, attributes={**attrs, **options})
+        return SimpleNamespace(number=102, attributes={**attrs, **options}, repeat=[])
 
     def test_failed_placement_distinguishes_geometry_from_greedy_failure(self):
         builder = self.grouped_builder([(1, 1), (1, 2), (2, 1), (2, 2)])
@@ -194,7 +194,8 @@ class Scatter(unittest.TestCase):
         self.assertGreaterEqual(dist(gold[0], gold[3]), 9)
         for anchor in gold[::3]:
             self.assertTrue(all(dist(anchor, p) >= 9 for p in stone))
-        tile = b" { set_place_for_every_player min_distance_to_players 5 max_distance_to_players 5 "
+        tile = (b" { set_place_for_every_player set_gaia_object_only "
+                b"min_distance_to_players 5 max_distance_to_players 5 ")
         self.run_map(b"create_object GOLD"+tile+b"temp_min_distance_group_placement 20 } "
                      b"create_object STONE"+tile+b"}")
         self.run_map(b"create_object GOLD"+tile+b"min_distance_group_placement 20 } "
@@ -217,6 +218,139 @@ class Scatter(unittest.TestCase):
             self.assertEqual(self.run_map(b"", b"base_terrain "+symbol)["scenario"],
                              self.run_map(b"", b"base_terrain "+number)["scenario"])
             self.assertIn(int(number), self.run_map(b"", b"base_terrain "+symbol)["terrainIds"][0])
+
+    def test_omitted_gaia_owner_does_not_create_extra_neutral_resources(self):
+        params = b" { set_place_for_every_player min_distance_to_players 6 max_distance_to_players 14 }\n"
+        for kind, number in ((b"GOLD", 66), (b"STONE", 102), (b"BOAR", 48), (b"FORAGE", 59),
+                             (b"DEER", 65), (b"OAKTREE", 349), (b"RELIC", 285)):
+            with self.subTest(kind=kind):
+                text = b"create_object "+kind+params
+                no = self.run_map(text)
+                self.assertIn(f"player_resource_{number}", {i["code"] for i in no["issues"]})
+                self.assertFalse(no["scenario"]["nodes"] or no["markers"]["relics"])
+                yes = self.run_map(text.replace(b"{ ", b"{ set_gaia_object_only "))
+                self.assertEqual(len(yes["scenario"]["nodes"] or yes["markers"]["relics"]), 2)
+                free = self.run_map(text.replace(b"set_place_for_every_player", b""))
+                self.assertEqual(len(free["scenario"]["nodes"] or free["markers"]["relics"]), 1)
+        livestock = {"livestock": {"speed": .7, "capture_radius": 7}}
+        with patch.dict(self.profile.options["systems"], livestock):
+            sheep = self.run_map(b"create_object SHEEP"+params)
+        self.assertEqual(sorted(sheep["markers"]["herdOwners"].values()), [1, 2])
+
+    def before_centres(self, data, ok=True):
+        return self.run_map(b"", b"<OBJECTS_GENERATION>\n"+data, ok=ok)
+
+    def test_same_number_obeys_first_radius_per_context_and_global_lookup_keeps_last_land(self):
+        from sim.maps.rms_areas import ActorAreas
+        zones = ActorAreas(60, lambda n: None)
+        positive = SimpleNamespace(attributes={"actor_area_to_place_in": 4}, repeat=[])
+        zones.paint(4, 3, 8, 8)
+        zones.paint(4, 1, 24, 24)
+        first = zones.selection(positive, None, 1)
+        self.assertTrue(first(21, 27, False))
+        self.assertFalse(first(20, 21, False))
+        self.assertTrue(zones.selection(positive, 1, 1)(21, 27, False))
+        with self.assertRaisesRegex(ValueError, "投放区 4"):
+            zones.selection(positive, None, 1)
+        zones.paint(4, 0, 15, 15, 1)
+        after = zones.selection(positive, None, 1)
+        self.assertTrue(after(15, 15, False))
+        self.assertFalse(after(16, 15, False))
+        self.assertFalse(after(8, 8, False))
+        self.assertTrue(zones.selection(positive, 2, 1)(8, 8, False))
+        self.assertTrue(zones.selection(positive, 0, 1)(8, 8, False))
+        self.assertTrue(zones.selection(positive, None, 1)(8, 8, False))
+        after_tc = self.run_map(b"create_actor_area 30 25 8 1 create_object GOLD { actor_area_to_place_in 8 }",
+                                ok=False)
+        self.assertIn("投放区 8", next(i["message"] for i in after_tc["issues"] if i["level"] == "block"))
+
+    def test_declared_areas_use_tile_coordinates_and_precede_objects(self):
+        # Declarations intentionally follow the only consumers. Each is a single tile.
+        data = b"""
+          create_object GOLD { number_of_objects 2 actor_area_to_place_in 20 }
+          create_actor_area 43 45 20 0
+          create_actor_area 50 55 20 0
+        """
+        doc = self.before_centres(data)
+        self.assertEqual(doc["source"]["actorAreas"], {"static": 2, "attributes": 1})
+        self.assertEqual(key(self.before_centres(data)), key(doc))
+        gold = [n["pos"] for n in doc["scenario"]["nodes"] if n["kind"] == "gold"]
+        self.assertEqual(sorted(map(tuple, gold)), [(43.5, 45.5), (50.5, 55.5)])
+        self.assertIn("rms_actor_areas", {i["code"] for i in doc["issues"]})
+        bad = self.before_centres(data.replace(b"objects 2", b"objects 3"), ok=False)
+        self.assertTrue(bad["source"]["parsed"])
+        self.assertFalse(bad["source"]["generated"])
+        self.assertEqual(bad["source"]["placementFailure"]["group"], 3)
+
+    def test_offboard_centres_clip_before_painting_and_multiple_avoidances_accumulate(self):
+        data = b"""
+          create_actor_area -1 5 200 1
+          create_actor_area 0 5 201 0
+          create_actor_area 0 6 202 0
+          create_actor_area 2147483647 2147483647 203 1
+          create_object STONE { actor_area_to_place_in 200
+              avoid_actor_area 201 avoid_actor_area 202 avoid_actor_area 203 }
+        """
+        d = self.before_centres(data)
+        self.assertEqual([tuple(n["pos"]) for n in d["scenario"]["nodes"] if n["kind"] == "stone"],
+                         [(.5, 4.5)])
+        self.assertEqual(d["source"]["actorAreas"]["attributes"], 4)
+        self.before_centres(data.replace(b"avoid_actor_area 203", b"avoid_all_actor_areas"), ok=False)
+
+    def test_visible_objects_create_square_clearance_in_order(self):
+        data = b"""
+          create_actor_area 44 48 1 0
+          create_object GOLD { actor_area_to_place_in 1 actor_area 2 }
+          create_object STONE { actor_area_to_place_in 2 number_of_objects 8 }
+        """
+        d = self.before_centres(data)
+        expected = {(x, y) for x in range(43, 46) for y in range(47, 50)}-{(44, 48)}
+        stone = {tuple(map(floor, n["pos"])) for n in d["scenario"]["nodes"] if n["kind"] == "stone"}
+        self.assertEqual(stone, expected)
+        other = self.run_map(b"create_object GOLD { number_of_objects 15 "
+                             b"actor_area 3 actor_area_radius 5 avoid_actor_area 3 }")
+        pos = [n["pos"] for n in other["scenario"]["nodes"] if n["kind"] == "gold"]
+        self.assertEqual(len(pos), 15)
+        self.assertTrue(all(max(abs(i-x), abs(j-y)) > 5 for (x, y), (i, j) in combinations(pos, 2)))
+
+    def test_actor_areas_follow_the_placement_origin_and_never_move_other_seats(self):
+        b = self.grouped_builder([(2, 2), (6, 6), (2, 3), (6, 7)])
+        b.homes = {1: (2, 2), 2: (6, 6)}
+        b.actors(self.stone_group(number_of_objects=1, actor_area=7))
+        # Reverse the origins after creating the areas. Filtering the union would
+        # assign both jobs to the wrong player with find_closest.
+        b.homes = {2: (2, 2), 1: (6, 6)}
+        b.actors(self.stone_group(number_of_objects=1, actor_area_to_place_in=7))
+        self.assertEqual([o["pos"] for o in b.objects], [[2.5, 2.5], [6.5, 6.5], [6.5, 7.5], [2.5, 3.5]])
+
+    def test_tight_group_avoidance_checks_only_the_centre_and_failed_groups_do_not_publish(self):
+        for tight in (True, False):
+            with self.subTest(tight=tight):
+                b = self.grouped_builder([(4, 4), (5, 4)])
+                b.areas.paint(2, 0, 5, 4)
+                block = self.stone_group(actor_area=8, set_tight_grouping=tight, avoid_all_actor_areas=True)
+                if tight:
+                    b.actors(block)
+                    self.assertEqual(len(b.objects), 2)
+                    self.assertIn(8, b.areas.zones)
+                else:
+                    with self.assertRaisesRegex(ValueError, "102"):
+                        b.actors(block)
+                    self.assertFalse(b.objects)
+                    self.assertNotIn(8, b.areas.zones)
+
+    def test_invalid_area_parameters_conflicts_and_missing_producers_do_not_fall_back(self):
+        for operation in (b"create_actor_area 10 10 0 0", b"create_actor_area 10 10 1 481",
+                          b"create_actor_area 10 10 1", b"create_object GOLD { actor_area_radius 2 }",
+                          b"create_object GOLD { actor_area 0 }", b"create_object GOLD { avoid_actor_area 99 }",
+                          b"create_object GOLD { actor_area_to_place_in 99 }",
+                          b"create_object GOLD { actor_area_to_place_in 2 avoid_actor_area 2 }",
+                          b"create_object GOLD { actor_area 1 actor_area_radius -1 }",
+                          b"create_object GOLD { actor_area 1 actor_area 2 }",
+                          b"create_object GOLD { number_of_objects 0 actor_area 1 } "
+                          b"create_object STONE { actor_area_to_place_in 1 }"):
+            with self.subTest(operation=operation):
+                self.assertFalse(self.run_map(operation, ok=False)["source"]["generated"])
 
     def test_de_terrain_clearance_consumes_one_optional_number(self):
         from sim.maps.rms_parser import Reader
@@ -320,6 +454,8 @@ class ExplicitTerrainDistance(unittest.TestCase):
         self.assertFalse(any(i["message"].endswith(" 12") for i in problems))
         self.assertTrue(any("force_placement" in i["message"] for i in problems))
         self.assertIn("object_304", {i["code"] for i in problems})
+        self.assertEqual(doc["source"]["actorAreas"], {"static": 0, "attributes": 201})
+        self.assertFalse(any("actor_area" in v["message"] for v in problems))
 
 
 @unittest.skipUnless(os.getenv("AOE2_MAP_TRIG") and os.getenv("AOE2_TEST_PROFILES"),
@@ -343,6 +479,10 @@ class CommunityMath(unittest.TestCase):
                 program, numbers = read()
                 self.assertEqual(read(), (program, numbers))
                 self.assertEqual(program.expressions, 14)
+                x, y, area, radius, where = program.actor_areas[1]
+                self.assertEqual((x, y), (round(numbers["x"]), round(numbers["y"])))
+                self.assertEqual((area, radius), (2, 0))
+                self.assertTrue(where.endswith("L64"))
                 angle = radians(numbers["degrees"])
                 for label, function in (("cos", cos), ("sin", sin)):
                     self.assertAlmostEqual(numbers[label], function(angle), delta=.0017)
@@ -355,7 +495,9 @@ class CommunityMath(unittest.TestCase):
         self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
         errors = [v for v in doc["issues"] if v["level"] == "block"]
         self.assertNotIn("object_0", {v["code"] for v in errors})
-        for name in ("effect_amount", "create_actor_area", "actor_area_to_place_in", "flag_a"):
+        self.assertEqual(doc["source"]["actorAreas"], {"static": 2, "attributes": 2})
+        self.assertFalse(any("actor_area" in v["message"] for v in errors))
+        for name in ("effect_amount", "flag_a"):
             self.assertTrue(any(name in v["message"] and v["examples"] for v in errors), name)
 
 

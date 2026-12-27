@@ -102,6 +102,25 @@ def _opening_herds(w, rows, owners):
         raise ValueError("开局家畜缺少对应食物源")
 
 
+def _placed_scouts(doc):
+    """Resolve exact editor references only. Generated maps have no exception."""
+    placed = doc["markers"].get("placedScouts")
+    if not placed:
+        return {}
+    src = doc["source"]
+    if src["format"] != "aoe2scenario" or src.get("version") != "1.59":
+        raise ValueError("预放侦察兵与场景版本不符")
+    seats = {p["id"]: i for i, p in enumerate(doc["original"]["players"], 1)}
+    rows = {"o"+str(o["ref"]): o for o in doc["original"]["objects"] if o["id"] == 448}
+    units = {u["label"]: u for u in doc["scenario"]["units"]}
+    for label, seat in placed.items():
+        o = rows.get(label)
+        if (not o or o.get("status") != 2 or o.get("captureFlag") != 0 or o.get("garrison") != -1
+                or seats.get(o["owner"]) != seat or label not in units or units[label]["pos"] != o["pos"]):
+            raise ValueError("预放侦察兵缺少对应场景对象")
+    return {label: (seat, "scout") for label, seat in placed.items()}
+
+
 def create(doc, profile, *, seed, duration, reverse=False, civs=()):
     cfg = deepcopy(doc["scenario"])
     layout = cfg["map"]
@@ -130,7 +149,7 @@ def create(doc, profile, *, seed, duration, reverse=False, civs=()):
         cfg["units"].sort(key=lambda u: u["kind"] != core[0])
     w = scenario.reset(dict(cfg, systems=systems, hz=2, victory="conquest",
                             limit_s=duration), seed=seed, rules=rules, trace=False,
-                       town_center_core=core)
+                       town_center_core=core, preplaced_mobiles=_placed_scouts(doc))
     if len(w.units) != len(cfg["units"]) or len(w.nodes) != len(cfg["nodes"]):
         raise ValueError("创建的对象数与地图不一致")
     if w.construction:

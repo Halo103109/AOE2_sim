@@ -117,6 +117,8 @@ $first.players | ConvertTo-Json -Depth 8
 
 每次在 `%LOCALAPPDATA%\AOE2Sim\map-duels` 新建目录，也可用 `--output-root` 指定父目录。默认每局跑 240 拍，各起新进程从第 120 拍恢复，检查地图、初始世界、各席文明和队伍、控制器交换、恢复后事件顺序、状态与账本。成功后写出 `verified.json` 和 `seats.csv`。若先于恢复点终局或无法保留指定恢复点，请检查结果，按需选更早的 `--checkpoint`。相同的布局和换边不会消除文明与位置对胜负的影响，短局用于诊断。保留两场回放、同名 `.points` 及原版程序，结果不可用于训练。
 
+CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、库存、携带和损失。携带量取自终点时各单位的实际载货。尚未发生的交易在原始 JSON 的 `totals` 中没有条目，只在展示和导出时计为 0。校验使用两次运行的原始账本、实际载货和事件顺序。采集应等于交付加携带加损失。支出、退款和贸易等另行影响库存。
+
 ### 固定地图上的寻林实验
 
 内置 AI 有时会用尽视野内的树，保留守卫命令，随后因为缺木而停止发展。固定地图可在内置 AI 所在席位勾选「缺木时派侦察骑兵找树林」，默认关闭。命令行将 `--wood-scout 2` 加在 `play` 后，多个席位用逗号分隔。指定的是换边前的控制器，`--swap` 交换控制器时连同这个选择一起交换。该开关随回放和恢复点保存，外部 AI 与普通随机对局都不使用它。
@@ -135,6 +137,20 @@ $first.players | ConvertTo-Json -Depth 8
 - **生成和可复现性**。检查 `source.generated`、`blocked` 和 `repeatIdentical`。未生成时重复性为 `null`。`sweep` 最多 128 个组合，每个组合独立生成两次。选择 `--teams` 时在单次 `import` 使用，每席一项，0 代表独立，默认全部独立。数值种子可为有符号 32 位整数，尺寸为 40 到 480。负种子列表可写成 `--seeds=-123,-456`。
 - **和原版比较**。`compare` 只读配对 1 至 32 份 DE 录像，用录像的地图种子、尺寸、人数和队伍设置生成。不会写入地图库。缺种子、无法映射外交或生成失败时明确提示。若要比较两张已导入的图，使用 `metrics 当前ID --reference 参考ID`。工具无法由录像自动证明脚本和依赖版本相同，所以 `deSeedParity` 保持 `not_verified`。即使两次模拟器生成相同，也需另核原版。
 - **指标含义**。`slopeFraction` 是水平与垂直相邻格中高程不同的比例。`woodlineEdges` 统计有树格与图内无树陆地或浅滩的共边，`stands` 和 `largestStand` 使用四邻连通。距离按城镇中心到资源点的直线距离，`nearestSpread` 是最远席与最近席的差。`supplySpreadWithin15` 比较 15 格内供给极差。通路利用真实 Grid 阻挡，从首方基地最近的空闲陆地查询到另一方基地 3 格内的路线。它不代表所有兵种、登陆路线或多人通行。配对 `delta` 为生成值减实录值，只有双方都能启动时才计算。请结合多局、换边和交付率评估公平性，单一差值不决定胜负。
+
+### 配对决定版编辑器导出
+
+在原游戏中使用所选脚本和依赖，记录地图种子、人数、队伍、尺寸、文明和客户端版本。生成后直接保存成场景。不要用改过地形、对象或席位的副本代替。每个 `--scene` 后依次给出此次生成的地图种子和对应文件，可重复 1 至 32 次。
+
+```powershell
+& $py -B -X utf8 -m sim.maps --builtin-only compare-editor 'D:\Private\MyMap.rms' `
+  --scene 1000 'D:\Private\Seed1000.aoe2scenario' `
+  --scene 1001 'D:\Private\Seed1001.aoe2scenario'
+```
+
+使用依赖时加 `--dependency "逻辑名=本地路径"`。该命令只读选中的输入，不入图库。场景本身不能证明种子或脚本来源。结果保留 `declaredSeed`、`seedSource=declared`、`referenceSeed=null` 和 `deSeedParity=not_verified`。缺少原始储量时 `referenceAmounts=not_observed`，不计算 `resourcesWithAmounts`。其余供给量仍为投影估计。
+
+先看 `failedInputs` 和每行的 `error`，再看 `reference.blocked`、`generated.source.parsed`、`generated.source.generated` 与 `generated.blocked`。读取成功的行仍可能只有预览。比较时先核对 `generated.comparison.projectedCounts` 中的地形格、单位、资源点、动物归属和遗迹数量，再看 `startShiftBySeat`、具体坐标差异和 `delta` 中的资源距离与通路。出生点偏移是同席两座开局城镇中心间的直线格数，缺少对应点时不作距离推断。布局能重复只代表模拟器内的确定性。见[实测范围和差异](maps-validation.md#决定版编辑器配对)。
 
 ### 附近有资源，村民能到吗
 
@@ -156,7 +172,9 @@ $first.players | ConvertTo-Json -Depth 8
 
 在本机有权使用的 [arabia_extra_gold.rms 社区示例](https://github.com/kroffske/aoe2-rms-with-llm/blob/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps/arabia_extra_gold.rms) 上，可用地图种子 771、两人、120 格复查脚本。它并非官方阿拉伯。地图种子、分区算法和依赖决定布局，导入后不会因更换控制器再次生成。
 
-- `sim.rms.subset.v3` 解析 `ai_info_map_type`、高程均衡、悬崖和分组间距等参数。方形距离、最近点、森林避让、分组缩放、资源储量和悬崖阻挡均需以同版游戏核对。仅当脚本要求给每名玩家放置村民、未指定人数时按每席 3 人估算，特殊文明例外未标定。未要求生成村民的地图会提示 `no_workers`。不会给任意脚本补村民或补城镇中心。
+- `sim.rms.subset.v4` 解析 `ai_info_map_type`、高程均衡、悬崖和分组间距等参数。方形距离、最近点、森林避让、分组缩放、资源储量和悬崖阻挡均需以同版游戏核对。仅当脚本要求给每名玩家放置村民、未指定人数时按每席 3 人估算，特殊文明例外未标定。未要求生成村民的地图会提示 `no_workers`。不会给任意脚本补村民或补城镇中心。
+- v4 区分玩家所有与中立资源。按公开编辑器导出，在 `set_place_for_every_player` 下，金矿、石矿、果丛、鹿、野猪、橡树和遗迹需要显式 `set_gaia_object_only` 才作为中立对象投放。未指定时列出 `player_resource_编号`，不额外补资源。绵羊仍可归玩家所有。示例 [groves.rms](../examples/maps/groves.rms) 已显式标注中立资源。重新生成会产生新指纹，原有 v3 文件和配对恢复点请继续用原快照。
+- 支持独立 `create_actor_area`，以及对象属性 `actor_area`、`actor_area_radius`、`actor_area_to_place_in`、可重复的 `avoid_actor_area` 和 `avoid_all_actor_areas`。编号为正，半径 0 到 480。先登记独立区。玩家、分区和无分区命令分别按所在上下文解释。同一上下文同号沿用第一次登记的半径。进入按格心方形判断，避让使用各席并集。紧密组只有中心检查避让。没有有效目标区、相互矛盾、组内自避让等情况会阻止生成。区域叠加权重和原版抽样次序尚未复现。
 - 对 `set_tight_grouping`，地图边距和 `avoid_forest_zone` 约束组中心。每个成员仍须满足地图边界、地形、水陆和空位条件。单格成员按八邻接连续投放，不跳过中间障碍。紧密组不支持多格建筑。显式 `group_placement_radius` 按方形范围处理，未设紧密组时采用松散投放，逐个检查边距和避林条件。没有明确半径时，紧密组沿用本机有界搜索。组放不全时仍阻止开局，并列出对象编号、组序号和可试中心数。原版是否少放对象、相邻格优先顺序和随机流需实机核验。
 - 对照上述社区脚本，地图种子 1、6 人 120 格和 8 人 144 格原先在第 391 行未能放齐石矿。修正后分别实测 62 和 88 个石矿对象，末批为 2 和 4 组，每组 4 块。种子 771、6 人 120 格仍受间距限制。该脚本的两人 120 格和六人 120 格是不同的测试条件。新生成的布局具有新指纹。保留 v2 地图库、旧运行副本和同名回放与恢复点，不能跨版本重推。
 - `patch_shortfall` 表示可涂绘的基础地形或连通面积不足，报告目标与实际数量。没有满足硬性距离限制的对象位置时，整次生成失败并标出指令位置。不要把稳定失败当成重复性已通过。
@@ -213,6 +231,12 @@ $a.orderedEvents -eq $r.orderedEvents
 | ZIP、RMS2、战役容器、旧版地图、整包模组 | 采集工具可登记部分候选文件 | 不自动解包、下载或执行。请选择可读的单个地图文件和明确的依赖 |
 
 解析器在临时目录的独立 Python 子进程中读取二进制，设有超时和解压上限。审计钩子拒绝从读取器启动外部进程或发起网络连接，场景引用外部 XS 会阻塞开局。子进程隔离无法替代系统级沙盒，请使用可信来源的合法样本。RMS 仅由受限语法读取器解释数据，不执行 Python、XS、外部脚本、动态库或系统命令。格式参考 [RMS 区段](https://docs.racket-lang.org/aoe2-rms/sections.html)、[代码块](https://docs.racket-lang.org/aoe2-rms/blocks.html)、[参数](https://docs.racket-lang.org/aoe2-rms/attributes.html) 和 [DE 地图脚本功能](https://www.forgottenempires.net/age-of-empires-ii-definitive-edition/rms-features)。
+
+### 场景 1.59 的归属、预放与失效对象
+
+- 俘获标记决定接近时的自动易主规则，不能据此判断僧侣转换。对已完成、具备映射的玩家单位和建筑，以及中立猎物和遗迹，记录标记 0。按[官方更新说明](https://www.ageofempires.com/news/age-of-empires-ii-definitive-edition-update-185872/)，绵羊可能另有自动易主任务。编号 594 的标记 0 和 2 均保留文件中的初始主人，之后按模拟器家畜模块近似。标记 1、3 以及尚未支持的组合会阻止开局。
+- 场景中已有的 448 号侦察兵即使受原席文明禁用，也只按原标签、原席位和坐标预放。生产、普通生成和科技限制不变。仅支持已确认的 1.59 组合。编辑器和原版开局时的兵种替换仍需另行校准。
+- 1.59 中已失效的中立装饰 1358 只保留来源。无驻军、无储量和额外规则的失效 411 号树，仅在同一坐标有对应活树时排除重复木材和阻挡。不能用这一例外忽略其他树或单位。
 
 ### DE 188329 实录复测
 

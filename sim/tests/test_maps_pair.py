@@ -95,6 +95,7 @@ class MapComparisonTests(TestCase):
             woodScout=False,
             stock=[30],
             totals={"delivered": [50]},
+            cargo=[0],
             explored=21,
             knownTrees=3,
             rejected=0,
@@ -123,9 +124,29 @@ class MapComparisonTests(TestCase):
         for key in ("fromTick", "orderedEvents", "state", "trainingEligible", "simulationSeed", "effectiveRules"):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 duel.verify_recovery(a, {**b, key: "different"}, "forward")
-        for key in ("rejected", "orders", "stock", "totals", "woodScout"):
+        for key in ("rejected", "orders", "stock", "totals", "cargo", "woodScout"):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 duel.verify_recovery(a, {**b, "players": {"1": {**actor, key: "different"}}}, "forward")
+
+    def test_empty_and_partial_ledgers_keep_cargo_separate(self):
+        empty = [0] * 4
+        for totals, held in (({}, 0), ({"collected": [85, 0, 0, 0]}, 85)):
+            row = {"totals": totals, "cargo": [held, 0, 0, 0]}
+            original = deepcopy(row)
+            columns = duel.ledger_columns(row)
+            self.assertEqual(columns["collected"], row["cargo"])
+            self.assertEqual(columns["delivered"], empty)
+            self.assertEqual(columns["spent"], empty)
+            self.assertEqual(columns["lost"], empty)
+            self.assertEqual(row, original)
+        posted = dict(collected=[15, 0, 0, 0], delivered=[10, 0, 0, 0], lost=[2, 0, 0, 0])
+        self.assertEqual(duel.ledger_columns(dict(totals=posted, cargo=[3, 0, 0, 0]))["lost"][0], 2)
+        for held in (empty, [3], None, [3, 0, 0, True], [3, -1, 0, 0]):
+            with self.subTest(held=held), self.assertRaises(ValueError):
+                duel.ledger_columns(dict(totals=posted, cargo=held))
+        for bad in (None, [], {"spent": None}, {"collected": []}, {"delivered": [1, 0, 0, 0]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                duel.ledger_columns(dict(totals=bad, cargo=empty))
 
     def test_untrusted_display_fields_are_escaped_in_csv(self):
         for v in ("=1+2", " +1", "@Sheet", "\t-formula"):

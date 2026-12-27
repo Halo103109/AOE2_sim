@@ -15,10 +15,11 @@ from .. import converted
 from ..map import Grid
 from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, SOURCE_IDS, SOURCES,
                          Issues, assemble, capacity_error, project, terrain_symbol)
+from .rms_areas import ActorAreas
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v3"
+VERSION = "sim.rms.subset.v4"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
 CARDINAL = ((0, -1), (-1, 0), (1, 0), (0, 1))
@@ -102,6 +103,7 @@ class Builder:
         self.levels = [[0] * size for _ in range(size)]
         self.homes = {}
         self.land_ids = {}
+        self.land_context = {}
         self.zones = {}
         self.masks = {}
         self.occupied = set()
@@ -112,6 +114,7 @@ class Builder:
         self.objects = []
         self.catalog = converted.script_catalog(profile)[0]
         self.budget = 14_000_000
+        self.areas = ActorAreas(size, self.charge)
         self.at = "RMS"
         self.failure = None
 
@@ -211,6 +214,7 @@ class Builder:
                 if a["land_id"] in self.land_ids:
                     raise ValueError("重复 land_id")
                 self.land_ids[a["land_id"]] = (x, y)
+                self.land_context[a["land_id"]] = owner or 0
 
             zone = a.get("zone", owner-10 if player_lands else -10)
             if a.get("set_zone_by_team"):
@@ -599,6 +603,19 @@ class Builder:
         dims = spec.dimensions if spec and spec.footprint and not neutral else (1, 1)
         if tight and dims != (1, 1):
             raise ValueError(f"紧密组不支持多格对象 {oid}")
+        # In the measured editor exports, these resources don't exist
+        # when requested as player possessions. Do not silently give them
+        # to Gaia. A later region lookup must still see the last land frame.
+        if origins[0][0] and neutral and oid not in HERDS and not a.get("set_gaia_object_only"):
+            if oid in (48, 59, 65, 66, 102, 285, 349):
+                self.issues.add("review", f"player_resource_{oid}",
+                                f"对象 {oid} 不能归玩家，按编辑器对照未投放。若需中立资源，请指定 set_gaia_object_only",
+                                block.where)
+                for owner, _ in origins:
+                    self.areas.selection(block, owner, number)
+                return
+            self.issues.add("review", f"neutral_owner_{oid}",
+                            f"对象 {oid} 按玩家分区作中立投放，未确认原版归属", block.where)
         self.charge(n*n*len(origins))
 
         def valid(x, y, *, member=False):
@@ -606,6 +623,8 @@ class Builder:
             # Every tile still has to be free, in bounds and on the right terrain.
             edge = 0 if member else margin
             if not (edge <= x < n-edge and edge <= y < n-edge):
+                return False
+            if permits is not None and not permits(x, y, member):
                 return False
             tile = self.tiles[y][x]
             if "terrain_to_place_on" in a and tile != a["terrain_to_place_on"]:
@@ -626,6 +645,8 @@ class Builder:
 
         anchors = []
         for owner, origin in origins:
+            frame = owner or self.land_context.get(a.get("place_on_specific_land_id"))
+            permits = self.areas.selection(block, frame, number)
             destinations = [origin] if origin else self.homes.values()
 
             def in_band(x, y):
@@ -685,6 +706,9 @@ class Builder:
                 player = owner if not neutral or oid in HERDS and not a.get("set_gaia_object_only") else 0
                 for placed in planned:
                     self.place(oid, player, *placed)
+                    if "actor_area" in a:
+                        x, y = map(math.floor, placed[0])
+                        self.areas.paint(a["actor_area"], a.get("actor_area_radius", 1), x, y, self.areas.context)
 
     def build(self, source):
         phases = defaultdict(list)
@@ -707,6 +731,11 @@ class Builder:
                 self.at = b.where
                 self.connect(b)
         self.populate_forest()
+        # Standalone declarations exist before object placement regardless
+        # of their order among create_object instructions.
+        for x, y, area, radius, location in self.program.actor_areas:
+            self.at = location
+            self.areas.paint(area, radius, x, y)
         for b in phases["create_object"]:
             self.at = b.where
             self.actors(b)
@@ -758,6 +787,10 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
         source["expressions"] = program.expressions
         note = f"从左到右计算了 {program.expressions} 个算式" if program.expressions else "使用了小数"
         issues.add("review", "rms_math", note + "，常量保留小数。浮点精度与原版尚未校准")
+    if program.actor_areas or program.area_rules:
+        source["actorAreas"] = dict(static=len(program.actor_areas), attributes=program.area_rules)
+        issues.add("review", "rms_actor_areas",
+                   "按格心方形近似投放区，同分区同号沿用首次半径。避让取各席并集，紧密组仅中心避让。未复现权重和原版抽样顺序")
     if program.map_id is not None:
         source["mapId"] = program.map_id
     if program.color_correction is not None:

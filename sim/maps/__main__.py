@@ -27,7 +27,7 @@ def parser():
         item.add_argument("identity", help="full content id")
         if name == "metrics":
             item.add_argument("--reference", help="another imported map id")
-    for name in ("import", "sweep", "compare"):
+    for name in ("import", "sweep", "compare", "compare-editor"):
         item = cmd.add_parser(name)
         item.add_argument("file", type=Path)
         item.add_argument("--dependency", action="append", default=[], metavar="NAME=FILE",
@@ -40,6 +40,9 @@ def parser():
             item.add_argument("--teams", help="RMS team per seat, e.g. 1,1,2,2 (0 for independent)")
             for field in ("seed", "players", "size"):
                 item.add_argument("--"+field, type=int)
+        elif name == "compare-editor":
+            item.add_argument("--scene", required=True, nargs=2, action="append", metavar=("SEED", "FILE"),
+                              help="declared map seed and DE scenario, one pair per export (up to 32)")
         elif name == "compare":
             item.add_argument("recordings", type=Path, nargs="+",
                               help="local DE openings, one or more, with the same RMS and dependencies")
@@ -106,9 +109,23 @@ def dispatch(args):
         from .metrics import measure
         return measure(maps.get(args.identity), maps.get(args.reference) if args.reference else None,
                        profile=profile)
-    if op in ("import", "sweep", "compare"):
+    if op in ("import", "sweep", "compare", "compare-editor"):
         data = read_file(args.file, MAX_BINARY)
         deps = dependencies(args.dependency)
+        if op == "compare-editor":
+            from .metrics import compare_scenarios
+            if (args.file.suffix.lower() != ".rms" or len(args.scene) > 32
+                    or any(Path(path).suffix.lower() != ".aoe2scenario" for _, path in args.scene)):
+                raise ValueError("请先指定一个 .rms 文件，再指定 1 至 32 组 --scene 种子 场景.aoe2scenario")
+            refs = []
+            for seed, path in args.scene:
+                try:
+                    declared = int(seed, 10)
+                except ValueError:
+                    declared = None
+                refs.append((Path(path).name, Path(path), declared))
+            return compare_scenarios(profile, args.file.name, data, deps, refs,
+                                     read=lambda path: read_file(path, MAX_BINARY))
         if op == "compare":
             from .metrics import compare_recordings
             if (args.file.suffix.lower() != ".rms" or len(args.recordings) > 32

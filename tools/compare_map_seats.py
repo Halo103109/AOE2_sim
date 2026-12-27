@@ -143,6 +143,20 @@ def verify_swap(a, b, identity, ai_order, seats, u, v):
     )
 
 
+def ledger_columns(player):
+    """Player.totals contains only posted transactions. Preserve the raw ledger for replay checks."""
+    totals = player["totals"]
+    require(isinstance(totals, dict), "缺少资源账本")
+    data = {k: totals.get(k, [0] * 4) for k in ("collected", "delivered", "spent", "lost")}
+    data["cargo"] = player["cargo"]
+    for label, values in data.items():
+        require(isinstance(values, list) and len(values) == 4
+                and all(type(v) is int and v >= 0 for v in values), "资源记录无效 " + label)
+    for c, d, h, lost in zip(data["collected"], data["delivered"], data["cargo"], data["lost"]):
+        require(c == d + h + lost, "采集、交付、携带和损失不平衡")
+    return data
+
+
 def verify_recovery(first, again, label):
     require(first["trainingEligible"] is False and again["trainingEligible"] is False, "检测到用途不一致")
     require(first.get("effectiveRules") == again.get("effectiveRules"), label + " 恢复后生效规则不同")
@@ -178,6 +192,7 @@ def verify_recovery(first, again, label):
             "woodScout",
             "stock",
             "totals",
+            "cargo",
             "explored",
             "knownTrees",
             "rejected",
@@ -301,7 +316,7 @@ def run(args):
         )
         verify_recovery(first, again, label)
         for seat, player in first["players"].items():
-            data = player["totals"]
+            data = ledger_columns(player)
             rows.append(
                 [
                     label,
@@ -320,6 +335,8 @@ def run(args):
                     *data["delivered"],
                     *data["spent"],
                     *player["stock"],
+                    *data["cargo"],
+                    *data["lost"],
                     first["replay"],
                     first["eventsChecked"],
                     first["orderedEvents"],
@@ -349,7 +366,7 @@ def run(args):
         "移动实体",
         "移动距离",
         "探索格",
-        *[t + r for t in ("采集", "交付", "支出", "库存") for r in ("食物", "木材", "黄金", "石料")],
+        *[t + r for t in ("采集", "交付", "支出", "库存", "携带", "损失") for r in ("食物", "木材", "黄金", "石料")],
         "回放",
         "复算事件数",
         "事件顺序摘要",
@@ -386,7 +403,7 @@ def run(args):
         for k in (u, v):
             info = game["players"][str(k)]
             print(
-                tag, k, info["ai"], info["civ"], "交付", info["totals"]["delivered"], "拒绝", info["rejected"]
+                tag, k, info["ai"], info["civ"], "交付", ledger_columns(info)["delivered"], "拒绝", info["rejected"]
             )
     print("两局均通过跨进程重推。相同开局的账本见 seats.csv。仅诊断，禁止训练")
     print("回放可使用原版本 Studio 的 --data-dir 打开", dest)

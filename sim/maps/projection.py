@@ -399,6 +399,27 @@ def layer_difference(a, b):
     return sum(left.get(p) != right.get(p) for p in left.keys() | right.keys())
 
 
+def _capture(obj, editor, catalog, issues):
+    """Classify automatic ownership changes separately from commanded conversion."""
+    flag, oid, ref = obj["captureFlag"], obj["id"], obj["ref"]
+    if (editor and type(flag) is int and obj.get("status") == 2
+            and obj.get("garrison", -1) == -1):
+        if flag == 0:
+            name = "villager" if oid == 293 else catalog.objects.get(oid)
+            owned = (obj["owner"] and name in catalog.rules.types and oid not in ANIMALS
+                     and oid not in SOURCE_IDS and oid not in TC_PARTS)
+            if owned or not obj["owner"] and (oid in GAME or oid == 285):
+                issues.add("info", "capture_off", "保留俘获标记 0，未启用靠近自动易主", ref)
+                return
+        if oid == 594 and flag in (0, 2):
+            # DE update 185872: sheep can still transfer via their own task
+            # even when the editor's generic capture flag is Never.
+            issues.add("review", f"capture_sheep_{flag}",
+                       f"绵羊俘获标记 {flag}，保留初始归属，后续按家畜认领规则近似", ref)
+            return
+    issues.add("block", f"capture_{flag}", f"对象设置了尚未支持的俘获规则 {flag}", ref)
+
+
 def project(raw, profile, *, base_terrain=False):
     """Build a map and a coverage report without dropping unknown entries from the source."""
     w, h = raw["width"], raw["height"]
@@ -478,8 +499,14 @@ def project(raw, profile, *, base_terrain=False):
     annotations = dict(animals=[], relics=[])
     if "terrainLayers" in raw:
         annotations["terrainLayers"] = _editor_layers(raw, w, h, issues)
+    editor = src["format"] == "aoe2scenario" and src.get("version") == "1.59"
+    live_trees = set()
     bases = defaultdict(set)
     for obj in raw["objects"]:
+        if (editor and obj["id"] == 411 and not obj["owner"] and obj.get("status") == 2
+                and obj.get("garrison", -1) == -1 and "amount" not in obj and "resource" not in obj
+                and "captureFlag" not in obj):
+            live_trees.add(tuple(obj["pos"]))
         if obj["id"] == 109:
             x, y = obj["pos"]
             # A 4x4 base must have an integral centre. Invalid bases still
@@ -489,13 +516,13 @@ def project(raw, profile, *, base_terrain=False):
     courtyard = _courtyard(raw, bases, issues)
     refs = set()
     cliff_parts = []
+    disabled = {}
     for obj in raw["objects"]:
         oid = obj["id"]
         if obj.get("initialFrame"):
             issues.add("info", "editor_frame", "已记录非零初始动画帧，未驱动模拟器动作", obj["ref"])
         if "captureFlag" in obj:
-            flag = obj["captureFlag"]
-            issues.add("block", f"capture_{flag}", f"对象设置了尚未支持的俘获规则 {flag}", obj["ref"])
+            _capture(obj, editor, catalog, issues)
         if obj.get("hasCaption"):
             issues.add("info", "editor_caption", "对象有自定义标题，仅记录存在标记，不读取为界面内容", obj["ref"])
         owner = mapping.get(obj["owner"], 0)
@@ -510,6 +537,17 @@ def project(raw, profile, *, base_terrain=False):
         except ValueError:
             issues.add("block", "position", f"对象 {oid} 的坐标越界", obj["ref"])
             continue
+        # A retired editor object has no stock field. Keep its source but
+        # never allocate a second wood inventory at a confirmed live tree.
+        if (editor and obj.get("status") == 7 and not owner and obj.get("garrison", -1) == -1
+                and "amount" not in obj and "resource" not in obj and "classId" not in obj
+                and "captureFlag" not in obj):
+            if oid == 1358:
+                issues.add("info", "decoration_state_1358", "编辑器中立装饰 1358 状态 7，仅记录来源", obj["ref"])
+                continue
+            if oid == 411 and tuple(pos) in live_trees:
+                issues.add("review", "retired_tree_411", "树木 411 状态 7 与活树同位，仅为活树分配木材和阻挡", obj["ref"])
+                continue
         if owner and oid in TC_PARTS:
             # A mod may repeat thousands of parts. Check only nearby
             # integer positions, independent of the total number of bases.
@@ -519,6 +557,19 @@ def project(raw, profile, *, base_terrain=False):
                    for j in range(math.ceil(y-2.5), math.floor(y+2.5)+1)):
                 issues.add("info", "tc_parts", "城镇中心附属部件已归入主建筑", obj["ref"])
                 continue
+        # DE editor exports may contain a placed scout even if this
+        # civilization cannot train one. Never substitute an eagle or
+        # grant access to the production line.
+        if (editor and oid == 448 and owner and obj.get("status") == 2
+                and obj.get("captureFlag") == 0 and obj.get("garrison", -1) == -1
+                and catalog.objects.get(oid) == "scout"):
+            civ = slots[owner-1]["civ"]
+            if civ and civ not in disabled:
+                disabled[civ] = profile.rules.profile(civ)[-1]
+            if civ and "scout" in disabled[civ]:
+                annotations.setdefault("placedScouts", {})["o"+str(obj["ref"])] = owner
+                issues.add("review", "placed_scout_448",
+                           "保留编辑器预放的侦察兵 448，不解锁本文明生产或替换兵种，原版开局变化待校准", obj["ref"])
         if _project_object(obj, pos, owner, catalog, scenario, issues, annotations, caps.get(owner, {})) == "#":
             cells[int(pos[1])][int(pos[0])] = "#"
             if src["format"] == "aoe2record":

@@ -66,11 +66,13 @@ ATTRS = {
         "terrain_to_place_on", "set_gaia_object_only", "place_on_specific_land_id", "find_closest",
         "temp_min_distance_group_placement", "avoid_forest_zone",
         "set_scaling_to_map_size", "set_scaling_to_player_number",
+        "actor_area", "actor_area_radius", "actor_area_to_place_in", "avoid_actor_area", "avoid_all_actor_areas",
     },
 }
 FLAGS = {k for group in ATTRS.values() for k in group if k.startswith("set_")}
-ARITY = {**dict.fromkeys(FLAGS, 0), "find_closest": 0, "land_position": 2, "height_limits": 2,
-         "replace_terrain": 2, "terrain_cost": 2, "terrain_size": 3, "default_terrain_size": 2}
+ARITY = {**dict.fromkeys(FLAGS, 0), "find_closest": 0, "avoid_all_actor_areas": 0,
+         "land_position": 2, "height_limits": 2, "replace_terrain": 2,
+         "terrain_cost": 2, "terrain_size": 3, "default_terrain_size": 2}
 RND = re.compile(r"rnd\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)", re.I)
 DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 
@@ -161,6 +163,8 @@ class Program:
     balanced: bool = False
     color_correction: str | None = None
     waves: int | None = None
+    actor_areas: list = field(default_factory=list)
+    area_rules: int = 0
     cliffs: dict = field(default_factory=dict)
     cliff_origin: str = ""
     dependencies: dict = field(default_factory=dict)
@@ -446,7 +450,14 @@ class Reader:
                 values = (1,)
             else:
                 values = tuple(self.number(self.take(token)) for _ in range(ARITY.get(op, 1)))
-            if op in ("replace_terrain", "terrain_cost", "terrain_size"):
+            if "actor_area" in op:
+                self.program.area_rules += 1
+                if op == "actor_area_radius":
+                    if not 0 <= values[0] <= 480:
+                        self.block(token, "对象投放区半径应为 0 至 480 格")
+                elif values and values[0] <= 0:
+                    self.block(token, "对象投放区需要正整数编号")
+            if op in ("replace_terrain", "terrain_cost", "terrain_size", "avoid_actor_area"):
                 block.repeat.append((op, values))
                 continue
             if op in block.attributes:
@@ -496,9 +507,18 @@ class Reader:
                 if self.stream and self.stream[0].value == "{":
                     self.stream.popleft()
                     self.attributes(block, expected)
+                if "actor_area_radius" in block.attributes and "actor_area" not in block.attributes:
+                    self.block(token, "actor_area_radius 缺少 actor_area 编号")
                 if len(self.program.blocks) >= MAX_BLOCKS:
                     raise ValueError("RMS 代码块数量超过上限")
                 self.program.blocks.append(block)
+            elif section == "objects_generation" and op == "create_actor_area":
+                x, y, area, radius = (self.number(self.take(token)) for _ in range(4))
+                if area <= 0 or not 0 <= radius <= 480:
+                    self.block(token, "对象投放区需要正整数编号和 0 至 480 格半径")
+                if len(self.program.actor_areas) >= MAX_BLOCKS:
+                    raise ValueError("RMS 对象投放区数量超过上限")
+                self.program.actor_areas.append((x, y, area, radius, token.where))
             elif section == "player_setup" and op == "ai_info_map_type":
                 self.map_info(token)
             elif section == "elevation_generation" and op == "enable_balanced_elevation":

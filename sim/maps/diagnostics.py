@@ -6,6 +6,7 @@ from hashlib import sha256
 from math import dist
 
 from ..economy import audit
+from ..rules import RESOURCES
 from ..studio.archive import Store
 from ..studio.branch import freeze
 from ..studio.room import Room
@@ -165,6 +166,8 @@ def run(maps, scripts, args):
                        initialView=contact[k], interval=scans[k],
                        moved=sum(1 for owner, _ in moved if owner == k),
                        distance=round(distance[k], 3), stock=p.stock, totals=p.totals,
+                       cargo=[sum(u.cargo for u in w.units.values() if u.owner == k and u.cargo_kind == kind)
+                              for kind in RESOURCES],
                        explored=explored(k), knownTrees=len(terrain(battle.s.controllers[k]).forest),
                        orders=battle.orders[k], rejected=battle.failed[k],
                        approximateCalls=battle.approximations[k], decisions=battle.decisions[k])
@@ -174,5 +177,5 @@ def run(maps, scripts, args):
                 outcome=w.outcome, events=dict(w.counts), eventCountsByTick=interval.hexdigest(),
                 eventsAfterTick=after, eventsChecked=checked, orderedEvents=event_log.hexdigest(),
                 checksum=w.checksum(), state=freeze(battle).state, players=rows,
-                resourceOrder=["food", "wood", "gold", "stone"], replay=room.saved,
+                resourceOrder=list(RESOURCES), replay=room.saved,
                 points=room.points.ticks, parent=battle.run["parent"])
