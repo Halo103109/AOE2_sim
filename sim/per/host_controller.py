@@ -66,6 +66,8 @@ class HostController:
             raise ValueError("controller and catalog must use the same rules")
         self.rules = self.catalog.rules
         config = deepcopy(openings(book))
+        if type(config.get("script_board_after_arrival", False)) is not bool:
+            raise ValueError("expected boolean script_board_after_arrival")
         if type(config.get("script_farm_counts", False)) is not bool:
             raise ValueError("expected boolean script_farm_counts")
         self.script_groups = config.get("script_groups", False)

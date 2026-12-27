@@ -1,5 +1,6 @@
 """Farm counts are optional seat-local PER approximations, never referee facts."""
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest import TestCase
 
 from sim import Grid, Order, Rules, Slot, World
@@ -10,6 +11,8 @@ from sim.per.host_controller import HostController
 from sim.per.host_match import ScriptMatch
 from sim.per.language import ScriptError
 from sim.session import ReplayError
+from sim.studio import branch
+from sim.studio.battle import Battle
 from sim.tests.test_host_match import local
 from sim.tests.test_host_vm import script
 
@@ -148,3 +151,20 @@ class FarmCounts(TestCase):
         with self.assertRaises(ReplayError):
             host_restart.loads(changed, raw)
         self.assertEqual(host_restart.loads(original, raw).report(), original.report())
+
+    def test_memory_point_binds_script_farm_counts_before_install(self):
+        def session(enabled):
+            world, ai = self.w.fork(), self.host(enabled=enabled)
+            return Battle(SimpleNamespace(world=world, controllers={1: ai}, periods={1: 2}))
+
+        self.assertEqual(branch.bindings(session(False)), branch.bindings(session(None)))
+        for enabled, other in ((True, False), (False, True)):
+            source = session(enabled)
+            point = branch.freeze(source)
+            wrong = session(other)
+            before = branch.freeze(wrong).state
+            with self.assertRaisesRegex(ReplayError, "PER"):
+                branch.restore(point, wrong)
+            self.assertEqual(before, branch.freeze(wrong).state)
+            fresh = branch.restore(point, session(enabled))
+            self.assertEqual(fresh.s.controllers[1].support.book["script_farm_counts"], enabled)

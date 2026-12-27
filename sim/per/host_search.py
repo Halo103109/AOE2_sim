@@ -5,11 +5,13 @@ from math import dist
 
 from .host_objects import Node, status
 from .language import ScriptError
+from .register_ops import _TESTS
 
 _FIND = {name: 4 for name in ("up-find-local", "up-find-remote", "up-find-resource",
                               "up-find-status-local", "up-find-status-remote")}
 _BOTH = {**_FIND, "up-add-object-by-id": 3}
 _CAP = 240
+_POOL_LIMIT = 256  # Bound the number of distinct queries held for one seat observation.
 
 
 def within(value, limits):
@@ -30,6 +32,10 @@ class Search:
     }
 
     def prepare_search(self, f):
+        # Only candidate order is stable for the lifetime of this View.
+        # Cursors, flags, distance filters and result lists remain live.
+        self._unit_pools = {}
+        self._node_pools = {}
         self.entries = self.mem.setdefault("lists", {1: [], 2: []})
         self.last = self.mem.setdefault("last", {1: 0, 2: 0})
         self.cursors = self.mem.setdefault("cursors", {})
@@ -116,9 +122,13 @@ class Search:
         focus = self.view.owner if side == 1 else self.focus(f)
         if resources or (side == 2 and f.sn.get(251) == 0):
             focus = 0
-            candidates = [u for u in self.nodes if (
-                u.resource(code) and u.owner in (0, self.view.owner) if resources else
-                u.owner == 0 and (code == -1 or code in self.object_type(u)))]
+            candidates = self._node_pools.get((code, resources))
+            if candidates is None:
+                candidates = tuple(u for u in self.nodes if (
+                    u.resource(code) and u.owner in (0, self.view.owner) if resources else
+                    u.owner == 0 and (code == -1 or code in self.object_type(u))))
+                if f._fast and len(self._node_pools) < _POOL_LIMIT:
+                    self._node_pools[code, resources] = candidates
         else:
             candidates = self.search_objects(f, code, focus)
         key = (focus, code, resources)
@@ -149,8 +159,26 @@ class Search:
             return True
         field = f.num(a[1])
         if op == "up-remove-objects":
-            ids[:] = [h for i, h in enumerate(ids) if not f.test(
-                self.field(f, field, self.objects[h], i), *a[2:])]
+            # A filter reads the same scalar right operand for every object.
+            # Only hoist validated literal/register reads with no diagnostics.
+            spec, raw = a[2:]
+            mode, _, sign = spec.partition(":")
+            test = _TESTS.get(sign)
+            rhs = f._literals.get(raw) if f._fast else None
+            if mode == "g" and rhs is not None and 1 <= rhs <= 16000:
+                rhs = f.goals.get(rhs, -1)
+            elif mode != "c":
+                rhs = None
+            if rhs is None or test is None:
+                ids[:] = [h for i, h in enumerate(ids) if not f.test(
+                    self.field(f, field, self.objects[h], i), spec, raw)]
+            elif field == -1:
+                ids[:] = [h for i, h in enumerate(ids) if not test(i, rhs)]
+            elif field == 73:
+                ids[:] = [h for h in ids if not test(self.flags.get(h, -2), rhs)]
+            else:
+                ids[:] = [h for i, h in enumerate(ids) if not test(
+                    self.field(f, field, self.objects[h], i), rhs)]
         else:
             how = f.num(a[2])
             if field == -1:

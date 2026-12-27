@@ -109,7 +109,7 @@ pub struct Script {
 
 pub struct Start<'a> {
     pub ms: i64, pub seconds: i64, pub roll: i64, pub pc: i64, pub stop: i64, pub left: i64,
-    pub fast: bool, pub calls: i64,
+    pub fast: bool, pub calls: i64, pub players: u32,
     pub goals: &'a [i32], pub strategic: &'a [i32], pub timers: &'a [i64], pub disabled: &'a [u8],
     pub random: Option<Twister>, pub script: Option<Script>, pub script_random: Option<Twister>,
 }
@@ -123,6 +123,7 @@ pub struct Machine<'a> {
     pub left: i64,
     stop: i64,
     fast: bool,
+    players: u32,
     pub goals: Registers,
     pub strategic: Registers,
     timers: HashMap<i64, i64>,
@@ -156,10 +157,11 @@ impl<'a> Machine<'a> {
     pub fn new(program: &'a Program, s: Start) -> Self {
         Self {
             program, ms: s.ms, seconds: s.seconds, roll: s.roll, calls: s.calls, left: s.left,
-            stop: s.stop, fast: s.fast, goals: Registers::new(s.goals), strategic: Registers::new(s.strategic),
+            stop: s.stop, fast: s.fast, players: s.players,
+            goals: Registers::new(s.goals), strategic: Registers::new(s.strategic),
             timers: s.timers.chunks_exact(2).map(|t| (t[0], t[1])).collect(), timer_log: Vec::new(),
             disabled: s.disabled.to_vec(), newly_disabled: Vec::new(), fired: Vec::new(),
-            counts: vec![0; program.strings.len()], count_order: Vec::new(), pending: Vec::new(),
+            counts: vec![0; program.operations], count_order: Vec::new(), pending: Vec::new(),
             events: Vec::new(), loops: Vec::new(), loop_index: HashMap::new(), undo: Vec::new(),
             random: s.random, script_random: s.script_random, saved: [None, None], drew: [false; 2],
             script: s.script, ran: 0, cause: -1, op: -1, last: -1, visited: 0, next: s.pc, jumped: false,
@@ -167,7 +169,7 @@ impl<'a> Machine<'a> {
     }
 
     pub fn counted(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
-        self.count_order.iter().map(|&op| (i64::from(op), self.counts[op as usize]))
+        self.count_order.iter().map(|&op| (i64::from(op), self.counts[self.program.slots[op as usize]]))
     }
 
     fn marks(&self) -> Marks {
@@ -289,6 +291,26 @@ impl<'a> Machine<'a> {
                 self.cause = i64::from(c.op);
                 return Err(Stop::Foreign);
             }
+            Code::PlayerQuery(who, test) => {
+                use super::program::PlayerCheck;
+                // Resolve focus and target anew. Groups, absent register
+                // sentinels and custom numbers retain the full owner walk.
+                let n = match who {
+                    -206 => i64::from(self.strategic.values[251]),
+                    -207 => i64::from(self.strategic.values[249]),
+                    _ => who,
+                };
+                if !(1..=8).contains(&n) {
+                    self.cause = i64::from(c.op);
+                    return Err(Stop::Foreign);
+                }
+                let bits = (self.players >> (4 * (n - 1))) & 15;
+                bits & 1 != 0 && match test {
+                    PlayerCheck::Valid => true,
+                    PlayerCheck::Active => bits & 2 != 0,
+                    PlayerCheck::Stance(s) => s == i64::from(bits >> 2),
+                }
+            }
             Code::Bool(b) => b,
             Code::Nothing => true,
             Code::DisableSelf => {
@@ -320,6 +342,32 @@ impl<'a> Machine<'a> {
                 } else {
                     self.write(bank, key, arithmetic(old, op, rhs));
                 }
+                true
+            }
+            Code::PointDistance(p, q, dest) => {
+                let regs = &self.goals.values;
+                let x = i64::from(regs[p]) - i64::from(regs[q]);
+                let y = i64::from(regs[p + 1]) - i64::from(regs[q + 1]);
+                // Keep the sum of squares exact. In this range the distance
+                // to a half-integer is at least .25 / (2*sqrt(2)*2^20+1),
+                // over 100 double ulps. Larger coordinates stay in Python.
+                if x.abs() > 1 << 20 || y.abs() > 1 << 20 {
+                    return Err(Stop::Refused);
+                }
+                let square = x * x + y * y;
+                let result = ((square as f64).sqrt() + 0.5) as i32;
+                self.write(Bank::Goal, dest, result);
+                true
+            }
+            Code::AddPoint(dest, src, scale) => {
+                // Read both coordinates and the factor before either write:
+                // source and destination can overlap by one register.
+                let regs = &self.goals.values;
+                let k = self.value(scale);
+                let x = i64::from(regs[dest]) + k * i64::from(regs[src]);
+                let y = i64::from(regs[dest + 1]) + k * i64::from(regs[src + 1]);
+                self.write(Bank::Goal, dest, wrap(x));
+                self.write(Bank::Goal, dest + 1, wrap(y));
                 true
             }
             Code::ModifyFlag(key, add, rhs) => {
@@ -451,10 +499,11 @@ impl<'a> Machine<'a> {
             self.op = i64::from(op);
         }
         for op in self.pending.drain(..) {
-            if self.counts[op as usize] == 0 {
+            let slot = self.program.slots[op as usize];
+            if self.counts[slot] == 0 {
                 self.count_order.push(op);
             }
-            self.counts[op as usize] += 1;
+            self.counts[slot] += 1;
         }
         for which in 0..2 {
             self.drew[which] |= self.saved[which].take().is_some();
