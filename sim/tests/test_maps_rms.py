@@ -218,6 +218,42 @@ class Scatter(unittest.TestCase):
                              self.run_map(b"", b"base_terrain "+number)["scenario"])
             self.assertIn(int(number), self.run_map(b"", b"base_terrain "+symbol)["terrainIds"][0])
 
+    def test_de_terrain_clearance_consumes_one_optional_number(self):
+        from sim.maps.rms_parser import Reader
+
+        def terrain(suffix):
+            data = (b"#const GAP 7\n<TERRAIN_GENERATION>\n"
+                    b"create_terrain DIRT { number_of_tiles 4096 number_of_clumps 4096 "
+                    b"set_avoid_player_start_areas "+suffix+b" clumping_factor 20 }")
+            issues = Issues()
+            program = Reader("clear.rms", data, {}, 771, 2, 64, issues).parse()
+            self.assertFalse([i for i in issues.output() if i["level"] == "block"])
+            builder = Builder(program, 64, 2, 771, self.profile, issues, [None, None])
+            builder.homes = {1: (16, 16), 2: (47, 47)}
+            block, = program.blocks
+            self.assertEqual(block.attributes["clumping_factor"], 20)
+            builder.patches(block)
+            return {(x, y) for y, row in enumerate(builder.tiles) for x, t in enumerate(row) if t == 6}
+
+        homes = [(16, 16), (47, 47)]
+        for suffix, radius in [(b"", 12), (b"12", 12), (b"0", 0), (b"1", 1), (b"GAP", 7),
+                               (b"(GAP + 2)", 9), (b"rnd(3,3)", 3)]:
+            with self.subTest(distance=suffix):
+                expected = {(x, y) for x in range(64) for y in range(64)
+                            if min(dist((x, y), h) for h in homes) >= radius}
+                self.assertEqual(terrain(suffix), expected)
+
+    def test_terrain_clearance_rejects_bad_inputs_without_skipping_new_commands(self):
+        for bad in (b"-1", b"481", b"1.5", b"new_opcode", b"1 2", b"3 set_avoid_player_start_areas"):
+            with self.subTest(bad=bad):
+                middle = b"<TERRAIN_GENERATION> create_terrain DIRT { set_avoid_player_start_areas "+bad+b" }"
+                doc = self.run_map(b"", middle, ok=False)
+                self.assertFalse(doc["source"]["parsed"] or doc["source"]["generated"])
+                blocks = [i for i in doc["issues"] if i["level"] == "block"]
+                self.assertTrue(blocks)
+                if bad == b"new_opcode":
+                    self.assertTrue(any("new_opcode" in row["message"] for row in blocks))
+
     def test_cliffs_hills_and_forests(self):
         middle = b"""
           <ELEVATION_GENERATION> enable_balanced_elevation
@@ -260,6 +296,30 @@ class Scatter(unittest.TestCase):
             self.assertFalse(doc["source"]["generated"])
         self.run_map(b"", b"<CLIFF_GENERATION> min_number_of_cliffs 10 max_number_of_cliffs 1", ok=False)
         self.run_map(b"", b"<PLAYER_SETUP> ai_info_map_type COASTAL 1 0 0", ok=False)
+
+
+@unittest.skipUnless(os.getenv("AOE2_MAP_SAMPLES") and os.getenv("AOE2_TEST_PROFILES"),
+                     "requires a public script and converted profile")
+class ExplicitTerrainDistance(unittest.TestCase):
+    def test_distance_in_real_block_and_unsupported_features_remain_separate(self):
+        path = Path(os.environ["AOE2_MAP_SAMPLES"]) / "Charybdis.rms"
+        if not path.is_file():
+            self.skipTest("community distance sample not selected")
+        raw = path.read_bytes()
+        self.assertEqual(sha256(raw).hexdigest(),
+                         "83b9fca8f309515cbaee64ec839509da5f8af36ac5addaaea4cca9efb1733870")
+        profile = converted.load("match", Path(os.environ["AOE2_TEST_PROFILES"]))
+        doc = generate(path.name, raw, profile, players=2, seed=771, size=120)
+        self.assertFalse(doc["source"]["parsed"] or doc["source"]["generated"] or doc["trainingEligible"])
+        self.assertFalse(doc["scenario"]["nodes"])
+        radius = [r for r in doc["issues"] if r["code"] == "rms_terrain_avoidance"]
+        self.assertEqual(len(radius), 1)
+        self.assertEqual(radius[0]["count"], 2)
+        self.assertEqual([s.split(" · ")[-1] for s in radius[0]["examples"]], ["L5297", "L5332"])
+        problems = [i for i in doc["issues"] if i["level"] == "block"]
+        self.assertFalse(any(i["message"].endswith(" 12") for i in problems))
+        self.assertTrue(any("force_placement" in i["message"] for i in problems))
+        self.assertIn("object_304", {i["code"] for i in problems})
 
 
 @unittest.skipUnless(os.getenv("AOE2_MAP_TRIG") and os.getenv("AOE2_TEST_PROFILES"),

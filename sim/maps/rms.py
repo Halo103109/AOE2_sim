@@ -349,7 +349,11 @@ class Builder:
             raise ValueError("无效的 height_limits")
         gap = limited(a.get("spacing_to_other_terrain", 0), 0, 12, "spacing_to_other_terrain")
         spacing = limited(a.get("spacing", 0), 0, n, "spacing")
-        avoid = 12 if a.get("set_avoid_player_start_areas") else 0
+        # Bare flags keep v3's 12-cell approximation and existing map keys.
+        # An explicit 1 is an integer, not the bare flag True.
+        avoid = a.get("set_avoid_player_start_areas", 0)
+        if avoid is True:
+            avoid = 12
         self.charge(n*n*(1+4*gap*gap))
         mask = limited(a.get("terrain_mask", 0), 0, 2, "terrain_mask")
         choices = []

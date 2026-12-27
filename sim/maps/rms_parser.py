@@ -429,7 +429,19 @@ class Reader:
                 for name in ("set_scale_by_size", "set_scale_by_groups"):
                     block.attributes.pop(name, None)
             self.program.statements += 1
-            if (op == "avoid_forest_zone" and self.stream
+            if (op == "set_avoid_player_start_areas" and section == "terrain_generation"
+                    and self.stream and (DECIMAL.fullmatch(self.stream[0].value)
+                                         or RND.fullmatch(self.stream[0].value))):
+                # DE permits a distance after this flag. A bare flag must not
+                # consume the next instruction, including an unknown one.
+                distance = self.number(self.take(token))
+                if not 0 <= distance <= 480:
+                    self.block(token, "set_avoid_player_start_areas 支持的距离为 0 到 480 格")
+                else:
+                    self.issues.add("review", "rms_terrain_avoidance",
+                                    f"避开玩家分区中心 {distance} 格，按格心直线距离近似", token.where)
+                values = (distance,)
+            elif (op == "avoid_forest_zone" and self.stream
                     and self.stream[0].value in ATTRS[section] | {"}"}):
                 values = (1,)
             else:
