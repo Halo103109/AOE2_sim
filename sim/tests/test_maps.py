@@ -91,8 +91,57 @@ class ReaderTest(unittest.TestCase):
         self.assertIn("54000", rows[0]["message"])
         self.assertIn("L1", rows[0]["examples"][0])
         with patch("builtins.eval", side_effect=AssertionError("must never evaluate text")):
-            _, issues = parse(b"#const BAD (1 + 2) <OBJECTS_GENERATION> create_object BAD {}")
-            self.assertEqual(issues[0]["code"], "rms_value")
+            program, rows = parse(b"#const N (1 + 2) <OBJECTS_GENERATION> create_object N {}")
+            self.assertFalse(rows)
+            self.assertEqual(program.blocks[0].number, 3)
+            for value in ("(a.__class__ + 1)", "(1 + value())", "(__import__ + 3)", "(22 ** 3)"):
+                with self.subTest(value=value):
+                    _, rows = parse(f"#const BAD {value} <OBJECTS_GENERATION> create_object BAD {{}}".encode())
+                    self.assertIn("rms_value", {r["code"] for r in rows})
+
+    def test_arithmetic_binds_across_files_before_rounding(self):
+        # Equal precedence. A #const is defined even when its value is zero.
+        program, rows = parse(b"""
+          #const COUNT 0
+          #include tune.inc
+          <LAND_GENERATION>
+          if COUNT
+            create_player_lands { base_size (COUNT + 2 * 3) land_position X (30.25 - 4) }
+          endif
+          #const COUNT 9
+          create_land { base_size COUNT number_of_tiles (SCALE * 21) }
+        """, {"tune.inc": b"#const SCALE (1 / 3) #const X (SCALE * 7 + 2)"})
+        self.assertFalse(rows)
+        self.assertEqual(program.expressions, 5)
+        self.assertEqual([b.attributes for b in program.blocks],
+                         [dict(base_size=6, land_position=(4, 26)), dict(base_size=9, number_of_tiles=7)])
+
+    def test_integer_remainders_and_skipped_expressions(self):
+        program, rows = parse(b"""
+          if ABSENT #const UNKNOWN (THING / 0) endif
+          #const CHANCE (25 * 4)
+          <LAND_GENERATION> start_random percent_chance CHANCE
+          create_land { base_size (-8.7 % -3.1 + 4) land_position (12.1 % .9) (4 % 0) }
+          end_random
+        """)
+        self.assertFalse([r for r in rows if r["level"] == "block"])
+        self.assertEqual(program.expressions, 4)
+        self.assertEqual(program.blocks[0].attributes, dict(base_size=2, land_position=(12, 4)))
+
+    def test_bad_arithmetic_reports_origin_and_blocks(self):
+        for value in ("(2 +)", "(1 / 0)", "(1 + 2 * 2147483647 / 2)", "1e300", "INF", "NaN",
+                      "(3 + MISSING)", "(3+4)", "(X & 1)", "((1 + 5) / 3)"):
+            with self.subTest(value=value):
+                _, rows = parse(b'#include params.inc\n<LAND_GENERATION> create_land { base_size N }',
+                                {"params.inc": ("\n#const N "+value).encode()})
+                item = next(v for v in rows if v["level"] == "block")
+                self.assertEqual((item["code"], item["examples"][0]), ("rms_value", "params.inc · L2"))
+        _, rows = parse(b"<LAND_GENERATION> create_land { base_size NO_FORWARD } #const NO_FORWARD 1")
+        self.assertEqual(rows[0]["code"], "rms_value")
+        _, rows = parse(b"#const V (9 / 2) <LAND_GENERATION> create_land { base_size V }")
+        self.assertEqual(rows[0]["code"], "rms_rounding")
+        _, rows = parse(b"if (1 + 2) endif <LAND_GENERATION> create_player_lands {}")
+        self.assertEqual(rows[0]["code"], "rms_condition")
 
     def test_no_filesystem_includes_or_recursion(self):
         for name in ('../outside', 'C:\\local', '/absolute', 'nested/../../escape', '\\\\server\\share'):

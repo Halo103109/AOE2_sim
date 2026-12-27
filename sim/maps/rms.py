@@ -750,6 +750,10 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
         program = reader.program
     source.update(sections=program.sections, statements=program.statements, blocks=len(program.blocks),
                   dependencies=program.dependencies, branches=program.branches)
+    if program.expressions or program.decimals:
+        source["expressions"] = program.expressions
+        note = f"从左到右计算了 {program.expressions} 个算式" if program.expressions else "使用了小数"
+        issues.add("review", "rms_math", note + "，常量保留小数。浮点精度与原版尚未校准")
     if program.map_id is not None:
         source["mapId"] = program.map_id
     if program.color_correction is not None:
@@ -763,7 +767,7 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
     catalog, _ = converted.script_catalog(profile)
     inventory = None
     for b in program.blocks:
-        if (b.name == "create_object" and b.number not in {285, 293}
+        if (b.name == "create_object" and b.number not in {None, 285, 293}
                 and b.number not in SOURCE_IDS and b.number not in ANIMALS and b.number not in DECORATION
                 and catalog.objects.get(b.number) not in profile.rules.types):
             # Aliases come from the script, never from the validated catalog.

@@ -47,6 +47,34 @@ class Scatter(unittest.TestCase):
         self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
         return doc
 
+    def test_unresolved_object_does_not_become_a_numeric_id(self):
+        for header, obj in [(b"", b"UNKNOWN"), (b"#const BAD (1 / 0)", b"BAD"), (b"", b"(3 / 0)")]:
+            with self.subTest(obj=obj):
+                row = self.run_map(b"create_object "+obj+b" { }", middle=header+b"\n", ok=False)
+                errors = {v["code"] for v in row["issues"] if v["level"] == "block"}
+                self.assertIn("rms_value", errors)
+                self.assertNotIn("object_0", errors)
+        literal = self.run_map(b"create_object 0 {}", ok=False)
+        self.assertIn("object_0", {i["code"] for i in literal["issues"]})
+
+    def test_expression_map_matches_integer_layout_and_fails_closed(self):
+        start = b"create_object VILLAGER { set_place_for_every_player number_of_objects "
+        plain = self.run_map(start + b"3 }")
+        calc = self.run_map(start + b"(1 + 2) }")
+        self.assertEqual(calc["source"]["expressions"], 1)
+        self.assertIn("rms_math", {i["code"] for i in calc["issues"] if i["level"] == "review"})
+        self.assertNotIn("expressions", plain["source"])
+        decimal = self.run_map(start + b"2.8 }")
+        self.assertEqual(decimal["scenario"], plain["scenario"])
+        self.assertIn("rms_math", {i["code"] for i in decimal["issues"]})
+        self.assertEqual(plain["scenario"], calc["scenario"])
+        self.assertNotEqual(key(plain), key(calc))
+        self.assertEqual(key(calc), key(self.run_map(start + b"(1 + 2) }")))
+        blocked = self.run_map(start + b"(1 / 0) }", ok=False)
+        self.assertFalse(blocked["source"]["generated"])
+        self.assertFalse(blocked["scenario"]["units"])
+        self.assertFalse(blocked["source"]["parsed"])
+
     def grouped_builder(self, cells, home=(4, 4), trees=()):
         # Force a small set of possible member positions without choosing a random seed
         # that happens to put the first object next to a particular obstacle.
@@ -232,6 +260,43 @@ class Scatter(unittest.TestCase):
             self.assertFalse(doc["source"]["generated"])
         self.run_map(b"", b"<CLIFF_GENERATION> min_number_of_cliffs 10 max_number_of_cliffs 1", ok=False)
         self.run_map(b"", b"<PLAYER_SETUP> ai_info_map_type COASTAL 1 0 0", ok=False)
+
+
+@unittest.skipUnless(os.getenv("AOE2_MAP_TRIG") and os.getenv("AOE2_TEST_PROFILES"),
+                     "needs the public T-West July 2026 sample and live-v1")
+class CommunityMath(unittest.TestCase):
+    def test_script_math_is_reproducible_but_missing_effects_still_block(self):
+        from math import cos, radians, sin
+        from sim.maps.rms_parser import Reader
+
+        path = Path(os.environ["AOE2_MAP_TRIG"])
+        data = path.read_bytes()
+        self.assertEqual(sha256(data).hexdigest(),
+                         "5fa0e7a9e0e8e1d5c63afbd71c56af7037ff94d6718bf1c6b17b8bf68bdce747")
+        profile = converted.load("match", Path(os.environ["AOE2_TEST_PROFILES"]))
+        for seed in (0, 1, 15, 771):
+            with self.subTest(seed=seed):
+                def read():
+                    obj = Reader(path.name, data, {}, seed, 2, 120, Issues())
+                    return obj.parse(), obj.constants
+
+                program, numbers = read()
+                self.assertEqual(read(), (program, numbers))
+                self.assertEqual(program.expressions, 14)
+                angle = radians(numbers["degrees"])
+                for label, function in (("cos", cos), ("sin", sin)):
+                    self.assertAlmostEqual(numbers[label], function(angle), delta=.0017)
+                self.assertAlmostEqual(numbers["x"], 59 + 20*numbers["cos"])
+                self.assertAlmostEqual(numbers["y"], 59 + 20*numbers["sin"])
+        doc = generate(path.name, data, profile, seed=771, players=2, size=120)
+        self.assertEqual(doc["source"]["expressions"], 14)
+        self.assertFalse(doc["source"]["generated"])
+        self.assertFalse(doc["trainingEligible"])
+        self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
+        errors = [v for v in doc["issues"] if v["level"] == "block"]
+        self.assertNotIn("object_0", {v["code"] for v in errors})
+        for name in ("effect_amount", "create_actor_area", "actor_area_to_place_in", "flag_a"):
+            self.assertTrue(any(name in v["message"] and v["examples"] for v in errors), name)
 
 
 @unittest.skipUnless(os.getenv("AOE2_MAP_RMS_CASES") and os.getenv("AOE2_TEST_PROFILES"),

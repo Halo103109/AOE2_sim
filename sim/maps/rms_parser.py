@@ -72,6 +72,57 @@ FLAGS = {k for group in ATTRS.values() for k in group if k.startswith("set_")}
 ARITY = {**dict.fromkeys(FLAGS, 0), "find_closest": 0, "land_position": 2, "height_limits": 2,
          "replace_terrain": 2, "terrain_cost": 2, "terrain_size": 3, "default_terrain_size": 2}
 RND = re.compile(r"rnd\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)", re.I)
+DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+
+
+def _bounded(number):
+    # Reject non-finite values and large intermediates before taking another step.
+    if not -(2**31) <= number <= 2**31 - 1:
+        raise ValueError("数值或中间结果超过有符号 32 位范围")
+    return number
+
+
+def _operand(word, constants):
+    if word in constants:
+        if constants[word] is None:
+            raise ValueError(f"常量 {word} 没有有效的值")
+        return constants[word]
+    if not DECIMAL.fullmatch(word):
+        raise ValueError(f"未知数值或常量 {word}")
+    return _bounded(float(word) if "." in word else int(word))
+
+
+def _expression(value, constants):
+    """A single bounded token. Equal precedence, no nesting or function calls."""
+    parts = value[1:-1].split()
+    if len(parts) < 3 or not len(parts) % 2:
+        raise ValueError("表达式需要以空白分隔的数值和运算符")
+    acc = _operand(parts[0], constants)
+    for i in range(1, len(parts), 2):
+        op = parts[i]
+        n = _operand(parts[i+1], constants)
+        if op == "+":
+            acc += n
+        elif op == "-":
+            acc -= n
+        elif op == "*":
+            acc *= n
+        elif op == "/":
+            if not n:
+                raise ValueError("除数为零")
+            acc /= n
+        elif op == "%":
+            # Both operands truncate toward zero. As of DE 153015 a zero
+            # integer divisor returns the truncated left side unchanged.
+            acc, divisor = int(acc), abs(int(n))
+            if divisor:
+                acc = acc % divisor if acc >= 0 else -(-acc % divisor)
+        else:
+            raise ValueError(f"不支持的运算符 {op}")
+        _bounded(acc)
+    return acc
+
+
 # An unquoted include path may contain single slashes. A comment delimiter
 # still ends the current word even without separating whitespace.
 WORD = r'(?:[^\s{}()"/<>*]|/(?![/*])|\*(?!/))+'
@@ -84,6 +135,7 @@ class Token:
     line: int
     value: str
     symbol: str | None = None
+    invalid: bool = False
 
     @property
     def where(self):
@@ -116,6 +168,8 @@ class Program:
     sections: list = field(default_factory=list)
     statements: int = 0
     inactive: int = 0
+    expressions: int = 0
+    decimals: int = 0
 
 
 def logical(name):
@@ -203,20 +257,43 @@ class Reader:
             raise ValueError(f"{token.where} · {token.value} 缺少参数")
         return self.stream.popleft()
 
-    def number(self, token):
+    def number(self, token, *, constant=False, lookup=False, default=0):
+        if token.invalid:
+            return default
         value = token.value
-        if value in self.constants:
-            return self.constants[value]
-        if match := RND.fullmatch(value):
-            a, b = map(int, match.groups())
-            if -(2**31) <= a <= b <= 2**31-1:
-                return self.rng.randint(a, b)
-        elif re.fullmatch(r"[+-]?\d+", value):
-            n = int(value)
-            if -(2**31) <= n < 2**31:
-                return n
-        self.block(token, f"未解析的数值、常量或表达式 {value}", "rms_value")
-        return 0  # Syntax recovery only. An invalid program cannot be generated.
+        try:
+            if match := RND.fullmatch(value):
+                a, b = map(int, match.groups())
+                if a > b:
+                    raise ValueError("随机范围上下界倒置")
+                return self.rng.randint(_bounded(a), _bounded(b))
+            if value.startswith("(") and value.endswith(")"):
+                number = _expression(value, self.constants)
+                self.program.expressions += 1
+            else:
+                # Unresolved names encountered before a later #const must
+                # not be bound retroactively when parsing the expanded stream.
+                number = _operand(value, self.constants if constant or lookup else {})
+                if "." in value:
+                    self.program.decimals += 1
+            if constant:
+                return number
+            # #const retains fractions until a map command consumes the value.
+            rounded = round(number)
+            if abs(rounded-number) == 0.5:
+                self.block(token, "数值恰好在两个整数之间，原版取整方向未核实", "rms_rounding")
+                return default
+            return rounded
+        except ValueError as exc:
+            self.block(token, f"无法解析数值 {value} · {exc}", "rms_value")
+            return default  # Blocked programs cannot generate maps.
+
+    def _test_symbol(self, token, active):
+        arg = self.take(token)
+        if active and not re.fullmatch(r"[\w-]+", arg.value):
+            self.block(arg, "条件需要名称，不能用表达式作比较", "rms_condition")
+            return False
+        return arg.value in self.symbols
 
     def condition(self, token):
         op, args = token.value, self.program
@@ -226,7 +303,7 @@ class Reader:
             state = dict(kind=op, parent=self.active, matched=False, final=False, total=0)
             self.stack.append(state)
             if op == "if":
-                test = self.take(token).value in self.symbols
+                test = self._test_symbol(token, self.active)
                 self.active = self.active and test
                 state["matched"] = test
             else:
@@ -244,7 +321,7 @@ class Reader:
             weight = self.take(token)
             if not state["parent"]:
                 return
-            chance = self.number(weight)
+            chance = self.number(weight, lookup=True)
             total = state["total"]
             if not 0 <= chance <= 100-total:
                 self.block(token, "随机分支的概率为负或合计超过 100")
@@ -255,7 +332,7 @@ class Reader:
             return
         if state["final"]:
             raise ValueError(f"{token.where} · else 之后仍有分支")
-        test = op == "else" or self.take(token).value in self.symbols
+        test = op == "else" or self._test_symbol(token, state["parent"] and not state["matched"])
         self.active = state["parent"] and not state["matched"] and test
         state["matched"] |= test
         state["final"] = op == "else"
@@ -303,14 +380,24 @@ class Reader:
                     if not re.fullmatch(r"[\w-]+", key):
                         self.block(token, f"无效的标识符 {key}")
                     elif value is not None:
-                        self.constants[key] = self.number(value)
+                        if DECIMAL.fullmatch(key):
+                            self.block(token, f"数值不能作为常量名称 {key}")
+                            continue
+                        self.constants[key] = self.number(value, constant=True, default=None)
+                        self.symbols.add(key)
                     elif op == "#define":
                         self.symbols.add(key)
                     else:
                         self.symbols.discard(key)
             elif self.active:
-                v = str(self.constants[op]) if op in self.constants else op
-                out.append(Token(name, token.line, v, op if v != op else None))
+                # Bind operands at their original position, even when an
+                # include or a later declaration redefines the same name.
+                if op in self.constants or (op.startswith("(") and op.endswith(")")):
+                    value = self.number(token, lookup=True, default=None)
+                    out.append(Token(name, token.line, op if value is None else str(value),
+                                     op if op in self.constants else None, invalid=value is None))
+                else:
+                    out.append(token)
             else:
                 self.program.inactive += 1
         if len(self.stack) != nesting:
@@ -392,7 +479,7 @@ class Reader:
                 if section != expected:
                     self.block(token, f"{op} 必须位于 {expected} 段")
                 operand = self.take(token) if n else None
-                number = self.number(operand) if operand else None
+                number = self.number(operand, default=None) if operand else None
                 block = Block(op, number, token.where, symbol=operand.symbol if operand else None)
                 if self.stream and self.stream[0].value == "{":
                     self.stream.popleft()

@@ -145,6 +145,12 @@ $first.players | ConvertTo-Json -Depth 8
 - `nearest` 是从出生点到最近可达资源的直线距离，单位为格，查找范围为全图。全图没有可达点时为 `null`。没有在场村民时该席整体不可测，此时不推算跨席供给极差。配对的 `delta.reachableSpreadWithin15` 仅在两侧都可计算时输出数值。效果会随探索、派工、消耗、建造和单位拥堵变化。必须另看实际交付与回存点。
 - 配对的 `comparison.slotDifferences` 按席位列出队伍、文明、时代、初始库存和人口上限之间的差异。`teamRelationsEqual` 单独比较每对玩家是否互为盟友，独立玩家互不结盟。席位有缺失时返回 `null`，查看 `missingSeats` 和 `extraSeats`。
 
+### RMS 数值与算式
+
+- 在生效分支中按定义顺序绑定数值常量和依赖。例如 `#const SCALE (1 / 3)` 和 `number_of_tiles (SCALE * 21)` 得到 7。在 `if` 或 `elseif` 内只检查名称是否定义，不把数值表达式当成比较条件。
+- 一对括号内按从左到右计算，数值和运算符之间需要空白。支持十进制数、常量、`+`、`-`、`*`、`/` 和 `%`。例如 `(1 + 2 * 3)` 得到 9。余数运算先向零截断两侧，截断后右侧为 0 时取左侧的截断值。其他除零、未知名称、嵌套、越界和未支持运算符阻止生成。现有 `rnd(下限,上限)` 仍单独使用，不在括号内调用函数。
+- 命令需要整数时取最近整数，恰在两个整数中间时报告 `rms_rounding` 并阻止生成。中间值和结果限制在有符号 32 位数值范围。看到 `rms_math` 时检查 `source.expressions`，它只统计成功计算的算式数，不能证明整个脚本可用。输入只交给受限解析器，不作为程序执行。见[公开示例的实测记录](maps-validation.md#rms-算式和未知对象)。
+
 ### 社区脚本与生成限制
 
 在本机有权使用的 [arabia_extra_gold.rms 社区示例](https://github.com/kroffske/aoe2-rms-with-llm/blob/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps/arabia_extra_gold.rms) 上，可用地图种子 771、两人、120 格复查脚本。它并非官方阿拉伯。地图种子、分区算法和依赖决定布局，导入后不会因更换控制器再次生成。
@@ -202,7 +208,7 @@ $a.orderedEvents -eq $r.orderedEvents
 | --- | --- | --- |
 | `.aoe2record` | 从 DE 录像头提取地形格、高程、对象、真实资源量、库存、外交和可读取的种子 | [mgz 1.8.51](https://pypi.org/project/mgz/1.8.51/)，只尝试 37 至 66.x 和已识别的 67.2、68.0、68.9 格式。新版本先拒绝读取。拒绝续存开局，不播放原版操作流，不运行录制时的模组 |
 | `.aoe2scenario` | 读取固定场景的地形、单位、原始位置、阵营和开局设置 | [AoE2ScenarioParser 0.9.9](https://pypi.org/project/AoE2ScenarioParser/0.9.9/)，只尝试 1.36、1.37、1.40–1.49、1.51、1.53–1.59。1.54 另要求触发器数据版本至少为 4.1。建筑占地未对齐时报告对象编号和原始位置，不吸附到附近格。场景缺储量时逐项列出假定值。触发器、开局驻军、自定义禁用项、不对称外交等只允许检查 |
-| `.rms` | 条件、随机分支、数值常量、显式依赖、玩家分区、地形、高程、连接、分组投放等子集 | 使用独立生成算法。未实现完整 DE 随机数流、所有参数或所有官方和工坊脚本。未自动读取 DRS。超出能力的脚本不会回退到预设图 |
+| `.rms` | 条件、随机分支、数值常量、单层算式、显式依赖、玩家分区、地形、高程、连接、分组投放等子集 | 使用独立生成算法。未实现完整 DE 随机数流、所有参数或所有官方和工坊脚本。未自动读取 DRS。超出能力的脚本不会回退到预设图 |
 | ZIP、RMS2、战役容器、旧版地图、整包模组 | 采集工具可登记部分候选文件 | 不自动解包、下载或执行。请选择可读的单个地图文件和明确的依赖 |
 
 解析器在临时目录的独立 Python 子进程中读取二进制，设有超时和解压上限。审计钩子拒绝从读取器启动外部进程或发起网络连接，场景引用外部 XS 会阻塞开局。子进程隔离无法替代系统级沙盒，请使用可信来源的合法样本。RMS 仅由受限语法读取器解释数据，不执行 Python、XS、外部脚本、动态库或系统命令。格式参考 [RMS 区段](https://docs.racket-lang.org/aoe2-rms/sections.html)、[代码块](https://docs.racket-lang.org/aoe2-rms/blocks.html)、[参数](https://docs.racket-lang.org/aoe2-rms/attributes.html) 和 [DE 地图脚本功能](https://www.forgottenempires.net/age-of-empires-ii-definitive-edition/rms-features)。
@@ -260,6 +266,7 @@ $env:AOE2_MAP_SAMPLES = 'D:\Private\map-fixtures'
 $env:AOE2_MAP_RECENT = 'D:\Private\recent-recordings'
 & $py -B -m unittest sim.tests.test_maps_modern
 $env:AOE2_MAP_RMS_CASES = 'D:\Private\community-rms'
+$env:AOE2_MAP_TRIG = 'D:\Private\Math Trig July 2026.rms'
 & $py -B -m unittest sim.tests.test_maps_rms
 ```
 
