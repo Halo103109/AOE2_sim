@@ -1,7 +1,8 @@
 """A fixed opening can carry a public tree target through a TC production queue."""
+from collections import Counter
 from copy import deepcopy
 from math import dist
-from unittest import TestCase
+from unittest import TestCase, mock
 
 from sim import Grid, Order, Slot, World
 from sim.economy import audit
@@ -16,6 +17,30 @@ POINT = (10.5, 9.5)
 WOOD = "(up-find-resource c: wood c: 1) (up-target-objects 0 action-gather -1 -1)"
 GROUND = ("(set-strategic-number 292 5) (set-goal 11 10) (set-goal 12 9) "
           "(up-target-point 11 action-gather -1 -1)")
+
+
+class DeliveryEvents(TestCase):
+    def test_repeating_drop_is_not_a_second_physical_deposit(self):
+        from sim.maps.diagnostics import _record_economy
+
+        row = dict(acceptedByVerb=Counter(), deliveryEvents=Counter(), dropsAlreadyReturning=0,
+                   firstDelivery=None, lastDeliveryTick=None, delivered=[0]*4)
+        scans = {2: row}
+        order = dict(event="accepted", owner=2, actor=9, verb="drop")
+        _record_economy(scans, order, {9: (2, (4, 9), False)})
+        _record_economy(scans, order, {9: (2, (3, 9), True)})
+        _record_economy(scans, dict(order, event="rejected"), {9: (2, (3, 9), True)})
+        self.assertEqual(row["acceptedByVerb"], {"drop": 2})
+        self.assertEqual(row["dropsAlreadyReturning"], 1)
+        self.assertIsNone(row["firstDelivery"])
+        self.assertFalse(any(row["delivered"]))
+        for tick, amount in ((15, 4), (95, 20)):
+            event = dict(event="delivery", actor=9, tick=tick, resource="food", amount=amount)
+            _record_economy(scans, event, {9: (2, (2, 9), True)})
+        self.assertEqual(row["firstDelivery"], dict(tick=15, resource="food", amount=4))
+        self.assertEqual(row["lastDeliveryTick"], 95)
+        self.assertEqual(row["delivered"], [24, 0, 0, 0])
+        self.assertEqual(row["deliveryEvents"], {"food": 2})
 
 
 class MapTreeMoveTest(TestCase):
@@ -44,6 +69,153 @@ class MapTreeMoveTest(TestCase):
         if fixed:
             fog.refresh(w, {1: policy})
         return w, uid, policy, policy(view)
+
+    def tracked_scene(self, *, receipt="real", **args):
+        w, uid, policy, orders = self.scene(**args)
+        rows = w.issue({1: orders})
+        if receipt == "legacy":
+            rows = [tuple(row) for row in rows]
+        if receipt != "missing":
+            policy.acknowledge(w.tick, rows)
+        return w, uid, policy, orders
+
+    def track(self, w, policy, until):
+        extra = []
+        while w.tick < until:
+            w.step()
+            if w.tick % 2:
+                continue
+            view = w.observe(1)
+            fog.refresh(w, {1: policy})
+            orders = policy(view)
+            policy.acknowledge(w.tick, w.issue({1: orders}))
+            extra += [(w.tick, o) for o in orders]
+        return extra
+
+    def test_blind_order_reaches_revealed_tree_edge_without_harvesting(self):
+        for face in (1, -1):
+            x = 12 if face == 1 else 19
+            origin = x+.5-9*face, 9.5
+            w, uid, policy, initial = self.tracked_scene(facing=face, origin=origin, target=(x, 9),
+                                                         trees=((x, 9),))
+            self.assertNotIn((x, 9), policy.seat.grid.forest)
+            self.assertEqual(initial, (Order(uid, "move", point=(x+.5, 9.5)),))
+            self.assertFalse(self.track(w, policy, 6))
+            self.assertNotEqual(w.units[uid].pos, origin)
+            branch, copy_ai = deepcopy((w, policy))
+            extra = self.track(w, policy, 56)
+            self.assertEqual(extra, self.track(branch, copy_ai, 56))
+            self.assertEqual(w.checksum(), branch.checksum())
+            tick, order = extra[0]
+            self.assertGreaterEqual(tick, 12)
+            self.assertEqual(order, Order(uid, "move", point=(x+.5-face, 9.5)))
+            self.assertEqual(len(extra), 1)
+            self.assertEqual(w.units[uid].pos, order.point)
+            self.assertEqual(w.units[uid].order.verb, "idle")
+            self.assertNotIn("point_moves", policy.state.memory)
+            self.assertIn("order:fixed-tree-stall", policy.state.approximations)
+            self.assertFalse(w.players[1].totals.get("collected"))
+
+    def test_no_ownership_from_missing_serial_or_reissued_identical_client_move(self):
+        for receipt in ("legacy", "missing", "real"):
+            w, uid, policy, orders = self.tracked_scene(receipt=receipt, origin=(3.5, 9.5))
+            if receipt == "real":
+                w.step()
+                w.issue({1: orders})
+            self.assertFalse(self.track(w, policy, 44))
+            self.assertNotIn("point_moves", policy.state.memory)
+            self.assertNotIn("order:fixed-tree-stall", policy.state.approximations)
+            self.assertEqual(w.units[uid].order, orders[0])
+
+    def test_public_forest_cut_releases_move_to_empty_ground(self):
+        # The empty point only becomes surrounded after the scout sees all eight trees.
+        trees = [(x, y) for x in range(19, 22) for y in range(8, 11) if (x, y) != (20, 9)]
+        w, uid, policy, _ = self.tracked_scene(origin=(3.5, 9.5), target=(20, 9), trees=trees)
+        self.assertFalse(self.track(w, policy, 6))
+        w.spawn(1, "scout", (22.5, 9.5))
+        extra = self.track(w, policy, 40)
+        self.assertEqual([o for _, o in extra], [Order(uid, "idle")])
+        self.assertFalse(w.units[uid].cargo)
+        self.assertNotIn("point_moves", policy.state.memory)
+
+    def test_known_cut_can_release_an_unseen_goal_without_reading_its_cell(self):
+        traces = []
+        for surprise in ([], [(25, 9)]):
+            trees = [(11, y) for y in range(24)] + surprise
+            w, uid, policy, _ = self.tracked_scene(origin=(3.5, 9.5), target=(25, 9), trees=trees)
+            self.assertFalse(self.track(w, policy, 6))
+            for y in (2.5, 8.5, 14.5, 20.5):
+                w.spawn(1, "scout", (9.5, y))
+            trace = self.track(w, policy, 36)
+            self.assertEqual([o for _, o in trace], [Order(uid, "idle")])
+            self.assertEqual(policy.seat.grid.explored[9][25], "0")
+            self.assertNotIn((25, 9), policy.seat.grid.forest)
+            self.assertEqual(w.units[uid].order.verb, "idle")
+            traces.append((trace, w.observe(1)))
+        self.assertEqual(*traces)
+
+    def test_a_missing_last_gap_in_the_observed_forest_is_not_a_proven_cut(self):
+        # The worker has seen a local wall. Unknown ground could contain a route.
+        trees = [(11, y) for y in range(24)]
+        w, uid, policy, _ = self.tracked_scene(origin=(3.5, 9.5), target=(25, 9), trees=trees)
+        self.assertFalse(self.track(w, policy, 20))
+        self.assertEqual(policy.seat.grid.explored[9][25], "0")
+        self.assertLess(len(policy.seat.grid.forest), 24)
+        self.assertNotIn("order:fixed-tree-stall", policy.state.approximations)
+        self.assertEqual(w.units[uid].order.verb, "move")
+
+    def test_short_blind_task_drifting_away_along_a_forest_returns_to_script(self):
+        traces = []
+        for unseen in ([], [(16, 5)]):
+            trees = [(11, y) for y in range(23)] + unseen
+            w, uid, ai, moves = self.tracked_scene(origin=(9.5, 5.5), target=(16, 5), trees=trees)
+            self.assertFalse(self.track(w, ai, 26))
+            self.assertIn(uid, ai.state.memory["point_moves"])
+            self.assertEqual(w.units[uid].order, moves[0])
+            prior = w.units[uid].pos
+            other, fork = deepcopy((w, ai))
+            orders = self.track(w, ai, 60)
+            self.assertEqual([o for _, o in orders], [Order(uid, "idle")])
+            self.assertNotEqual(prior, w.units[uid].pos)
+            self.assertGreater(dist(w.units[uid].pos, moves[0].point), 12)
+            self.assertEqual(ai.seat.grid.explored[5][16], "0")
+            self.assertNotIn("point_moves", ai.state.memory)
+            self.assertIn("order:fixed-forest-detour", ai.state.approximations)
+            self.assertNotIn("order:fixed-tree-stall", ai.state.approximations)
+            self.assertFalse(w.players[1].totals.get("collected"))
+            self.assertEqual(orders, self.track(other, fork, 60))
+            self.assertEqual(w.checksum(), other.checksum())
+            traces.append((orders, w.observe(1)))
+        self.assertEqual(*traces)
+
+    def test_long_exploration_and_identical_client_reissue_keep_the_detour(self):
+        for x, reissue in ((20, False), (16, True)):
+            w, uid, ai, moves = self.tracked_scene(origin=(9.5, 5.5), target=(x, 5),
+                                                    trees=[(11, y) for y in range(23)])
+            self.assertFalse(self.track(w, ai, 12))
+            if reissue:
+                w.issue({1: moves})
+            self.assertFalse(self.track(w, ai, 58))
+            self.assertEqual(w.units[uid].order, moves[0])
+            self.assertNotIn("order:fixed-forest-detour", ai.state.approximations)
+            self.assertEqual(ai.seat.grid.explored[5][x], "0")
+            self.assertEqual(uid in ai.state.memory.get("point_moves", {}), not reissue)
+
+    def test_revealed_goal_keeps_the_long_way_round(self):
+        w, uid, ai, moves = self.tracked_scene(origin=(9.5, 5.5), target=(16, 5),
+                                               trees=[(11, y) for y in range(23)])
+        self.assertFalse(self.track(w, ai, 12))
+        w.spawn(1, "scout", (17.5, 5.5))
+        self.assertFalse(self.track(w, ai, 58))
+        self.assertEqual(ai.seat.grid.explored[5][16], "1")
+        self.assertNotIn("order:fixed-forest-detour", ai.state.approximations)
+        self.assertEqual(w.units[uid].order, moves[0])
+
+    def test_unrelated_known_trees_do_not_cancel_a_valid_route(self):
+        w, uid, policy, _ = self.tracked_scene(origin=(3.5, 9.5), trees=((3, 10),))
+        self.assertFalse(self.track(w, policy, 50))
+        self.assertEqual(w.units[uid].pos, (12.5, 9.5))
+        self.assertNotIn("point_moves", policy.state.memory)
 
     def test_idle_worker_walks_to_known_edge_and_does_not_chop(self):
         w, uid, ai, orders = self.scene()
@@ -217,3 +389,102 @@ class MapRallyTest(TestCase):
         latest, = (v for v in w.observe(1).own if v.kind == "villager" and v.id != cutter)
         self.assertEqual(latest.order.verb, "idle")
         self.assertEqual(w.players[1].totals["collected"][1], 1)
+
+
+class PointPaths(TestCase):
+    def test_same_cell_exact_endpoint_and_independent_mutable_lists(self):
+        g = Grid([".......", "..###..", "......."])
+        paths = {}
+        with mock.patch.object(g, "route", wraps=g.route) as route:
+            # Integer and float tuples compare equal but serialize differently.
+            a = g.point_route((.1, 1.4), (6., 1.), "land", 1, paths)
+            self.assertTrue(a)
+            a.clear()
+            end = (6, 1)
+            b = g.point_route((.6, 1.1), end, "land", 1, paths)
+            self.assertIs(b[-1], end)
+            self.assertIs(type(b[-1][0]), int)
+            self.assertEqual(route.call_count, 1)
+            b.pop(0)
+            self.assertEqual(g.point_route((.6, 1.1), end, "land", 1, paths),
+                             Grid.route(g, (.6, 1.1), end, "land", 0., 1))
+            self.assertEqual(route.call_count, 1)
+            # A legal one-node path in the starting cell is not a cache miss.
+            first = g.point_route((.1, 1.4), (.4, 1.7), "land", 1, paths)
+            second = g.point_route((.6, 1.1), (.4, 1.7), "land", 1, paths)
+            self.assertEqual(first, [(.4, 1.7)])
+            self.assertEqual(first, second)
+            self.assertIsNot(first, second)
+            self.assertEqual(route.call_count, 2)
+
+    def test_blocked_results_do_not_cross_layer_revision_or_movement_type(self):
+        a, b = Grid.plain(5, 1), Grid.plain(5, 1)
+        a.set_forest({(2, 0)})
+        b.set_forest({(0, 0)})
+        self.assertEqual(a.revision, b.revision)
+        paths = {}
+        start, end = (1.5, .5), (4.5, .5)
+        with mock.patch.object(a, "route", wraps=a.route) as route:
+            self.assertEqual(a.point_route(start, end, "land", 1, paths), [])
+            self.assertEqual(a.point_route(start, end, "land", 1, paths), [])
+            self.assertEqual(route.call_count, 1)
+            self.assertTrue(b.point_route(start, end, "land", 1, paths))
+            a.set_forest(())
+            self.assertTrue(a.point_route(start, end, "land", 1, paths))
+            self.assertFalse(a.point_route(start, end, "water", 1, paths))
+            self.assertTrue(a.point_route(start, end, "land", -1, paths))
+            self.assertTrue(a.point_route((2.1, .2), end, "land", 1, paths))
+            self.assertTrue(a.point_route(start, (4.6, .5), "land", 1, paths))
+            self.assertEqual(route.call_count, 6)
+            self.assertTrue(a.point_route(start, list(end), "land", 1, paths))
+            self.assertEqual(route.call_count, 7)
+
+    def test_cache_bound_keeps_later_queries_exact(self):
+        g = Grid.plain(7, 7)
+        paths = {}
+        for i in range(156):
+            start = (.55, .25)
+            end = (5+i/200, 6.75)
+            self.assertEqual(g.point_route(start, end, "land", 1, paths), g.route(start, end, "land", 0.))
+        self.assertEqual(len(paths), 128)
+        g = Grid.plain(530, 1)
+        start, end = (.25, .25), (520.75, .5)
+        paths = {}
+        self.assertEqual(g.point_route(start, end, "land", 1, paths), g.route(start, end, "land", 0.))
+        self.assertFalse(paths)
+
+    def test_only_one_planning_pass_and_no_native_interception(self):
+        g = Grid(["..........", "..........", "..#.......", "..........", ".........."])
+        g.set_forest({(8, 3)})
+        w = World(g, [Slot(1), Slot(2)])
+        ids = [w.spawn(1, "villager", pos) for pos in ((.4, 2.4), (.6, 2.6))]
+        w.spawn(2, "villager", (9.5, .5))
+        layer = w.routes[1]
+        orders = {1: [Order(uid, "move", point=(9., 2.5)) for uid in ids]}
+        old = []
+        def collect(*args):
+            old.append(args[-1])
+            return Grid.point_route(layer, *args)
+        with mock.patch.object(layer, "point_route", side_effect=collect), \
+                mock.patch.object(layer, "route", wraps=layer.route) as route:
+            w.step(orders)
+            self.assertEqual(len(old), 2)
+            self.assertIs(old[0], old[1])
+            self.assertEqual(route.call_count, 1)
+            self.assertIsNot(w.units[ids[0]].path, w.units[ids[1]].path)
+            for uid in ids:
+                w.units[uid].path.clear()
+            w.step()
+            self.assertGreaterEqual(len(old), 3)
+            self.assertIsNot(old[0], old[-1])
+            for uid in ids:
+                w.units[uid].path.clear()
+            previous = len(old)
+            before = route.call_count
+            # Gate only the planning-pass optimisation, leaving the route
+            # implementation untouched. This does not exercise a native DLL.
+            with mock.patch.object(w, "_visibility", return_value=w._visibility()), \
+                    mock.patch("sim.world.accelerator", return_value=object()):
+                w.step()
+            self.assertEqual(len(old), previous)
+            self.assertGreater(route.call_count, before)

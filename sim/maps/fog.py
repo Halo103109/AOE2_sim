@@ -6,6 +6,7 @@ The mask, observations and known forest all live on a branchable policy Grid.
 """
 from __future__ import annotations
 
+from itertools import islice
 from math import ceil, floor, sqrt
 
 from ..map import Grid
@@ -19,6 +20,8 @@ def empty(w):
     if getattr(w, "construction", None) and w.construction.wood_rallies is not None:
         grid.wood_rally = True
     grid.explored = ("0"*grid.width,) * grid.height
+    grid.observed_prey = {}
+    grid.observed_sites = 0
     return grid
 
 
@@ -73,6 +76,19 @@ def terrain(controller):
     return controller.seat.grid if hasattr(controller, "seat") else controller.grid
 
 
+def _remember_prey(grid, known, prey):
+    # World._observe assigns -1, -2, ... in discovery order. Read just the
+    # newly appended suffix, not the referee's list of undiscovered objects.
+    count = len(known)
+    if count == grid.observed_sites:
+        return
+    if prey:
+        for offset, uid in enumerate(islice(reversed(known), count-grid.observed_sites)):
+            if uid in prey:
+                grid.observed_prey[offset-count] = prey[uid]
+    grid.observed_sites = count
+
+
 def refresh(w, controllers):
     """Called even between two decisions, so a scout cannot miss a strip of ground."""
     w._refresh()
@@ -90,6 +106,7 @@ def refresh(w, controllers):
         forest = w.routes[k].forest
         if forest != grid.forest:
             grid.set_forest(forest)
+        _remember_prey(grid, w.players[k].resources, getattr(w, "fixed_prey", None))
         helper = getattr(policy, "support", policy)
         if grid is not helper.grid:
             if grid.town_center_core:

@@ -166,6 +166,101 @@ class Orders:
             return False
         return b.send(u, "gather", rid)
 
+    @staticmethod
+    def accept_point_moves(memory, tick, orders, accepted, executed):
+        """Only a real receipt can transfer a move to the forest watcher."""
+        proposed = memory.pop("point_pending", None)
+        if not proposed or proposed[0] != tick:
+            return
+        for order, ok, serial in zip(orders, accepted, executed, strict=True):
+            if not (ok and serial and order.verb == "move"):
+                continue
+            if proposal := proposed[1].get(order.actor):
+                command, pos = proposal
+                if order is command:
+                    memory.setdefault("point_moves", {})[order.actor] = (order.point, serial, pos, tick, pos)
+
+    def _forest_detour(self, u, goal, start):
+        """Bound a short exploration task only while the target remains unknown.
+
+        A worker running along the outside of a forest can keep moving but
+        never reach the next few tiles. Both tests are on the seat's map.
+        A known target, long trip, obstacle other than trees or a clear
+        approach from either point leaves the original command in control.
+        """
+        sight = self.bank.types[u.kind].sight
+        gap = dist(start, goal)
+        if not self.grid.forest or gap > 2 * sight or dist(u.pos, goal) <= gap + sight:
+            return False
+        x, y = tile(goal)
+        if self.grid.explored[y][x] == "1":
+            return False
+        routes = self._public_routes()
+        grid = copy(routes.grid)
+        grid.walkable = routes.gates
+        if grid.straight(start, goal, "land") or grid.straight(u.pos, goal, "land"):
+            return False
+        grid.set_forest(())
+        return grid.straight(start, goal, "land") and grid.straight(u.pos, goal, "land")
+
+    def reconsider_point_moves(self, f):
+        """A blind point may turn out to be in or behind observed trees.
+
+        Check stagnation or a diverging short trip on the public grid.
+        Preserve new orders. Never infer harvesting from movement.
+        """
+        watch = self.mem.get("point_moves")
+        if not watch:
+            return
+        serials = {uid: (n, tick) for uid, n, tick in self.view.commands}
+        tick = self.view.tick
+        reserved = (self.approaches | self.scout_orders | self.retreat_orders | self.builder_orders
+                    | self.group_orders.keys() | self.reaction_orders.keys())
+        for uid, (point, serial, pos, since, start) in list(watch.items()):
+            u = self.own.get(uid)
+            if (u is None or not u.finished or u.inside or uid in reserved
+                    or serials.get(uid) != serial or u.order.verb != "move" or u.order.point != point):
+                del watch[uid]
+                continue
+            if u.pos != pos:
+                watch[uid] = (point, serial, u.pos, tick, start)
+                if (uid not in self.bank.sent and not u.cargo and tick - serial[1] >= 3 * self.view.hz
+                        and self._forest_detour(u, self._canonical_dest(point), start)):
+                    f.approximate("order:fixed-forest-detour")
+                    self.bank.send(u, "idle")
+                    del watch[uid]
+                continue
+            if tick - since < 3 * self.view.hz or uid in self.bank.sent:
+                continue
+            # Bound the cost even if other units are temporarily occupying the path.
+            watch[uid] = (point, serial, pos, tick, start)
+            if not self.grid.forest:
+                continue
+            dest = self._canonical_dest(point)
+            if tile(dest) in self.grid.forest:
+                goal = self._tree_edge(u, point)
+            else:
+                routes = self._public_routes()
+                grid = copy(routes.grid)
+                grid.walkable = routes.gates
+                facing = self.seat.facing
+                if grid.straight(pos, dest, "land") or grid.route(pos, dest, "land", 0, facing):
+                    continue
+                # Release a cut-off destination only if the same observed
+                # grid would permit the trip without the forest layer.
+                grid.set_forest(())
+                if not (grid.straight(pos, dest, "land") or grid.route(pos, dest, "land", 0, facing)):
+                    continue
+                goal = None
+            f.approximate("order:fixed-tree-stall")
+            if goal is not None and dist(goal, pos) > 1e-6:
+                self.bank.send(u, "move", point=goal)
+            else:
+                self.bank.send(u, "idle")
+            del watch[uid]
+        if not watch:
+            self.mem.pop("point_moves", None)
+
     def _tree_edge(self, u, point):
         # An explicit point move is not a resource order. Only the seat's
         # own observed terrain and blockers can supply a walkable endpoint.
@@ -289,16 +384,24 @@ class Orders:
                     return (b.sent.get(u.id) == Order(u.id, "patrol", point=point)
                             or b.send(u, "patrol", point=point))
                 f.approximate("order:patrol-outbound")
-            if (action == 1 and target is None and spec.gathers and spec.medium == "land"
-                    and getattr(self.grid, "explored", None)
-                    and tile(self._canonical_dest(point)) in self.grid.forest):
+            fixed = (action == 1 and target is None and spec.gathers and spec.medium == "land"
+                     and getattr(self.grid, "explored", None))
+            if fixed:
+                x, y = tile(self._canonical_dest(point))
+            if fixed and (x, y) in self.grid.forest:
                 f.approximate("order:fixed-tree-edge")
                 point = self._tree_edge(u, point)
                 if point is None:
                     return False
             verb = "assault" if action in (2, 19) else "move"
-            return (self.posture and b.sent.get(u.id) == Order(u.id, verb, point=point)
-                    or b.send(u, verb, point=point))
+            if self.posture and b.sent.get(u.id) == Order(u.id, verb, point=point):
+                return True
+            sent = b.send(u, verb, point=point)
+            if (sent and fixed and b.sent.get(u.id) is not None and self.allow_approximate
+                    and self.grid.explored[y][x] != "1"):
+                pending = self.mem.setdefault("point_pending", (self.view.tick, {}))
+                pending[1][u.id] = (b.sent[u.id], u.pos)
+            return sent
         raise ScriptError(f"unsupported direct action {action}")
 
     def set_stance(self, u, stance):

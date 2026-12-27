@@ -202,6 +202,12 @@ class Placement:
         self.held_cost = [0]*4
         pending = self.mem.get("approaches", {})
         stamps = self.mem.pop("approach_serials", {})
+        watches = self.mem.pop("approach_watches", {})
+        for key, retry in list(self.mem.get("deferred_sites", {}).items()):
+            if f.ms >= retry[0] or self._explored(retry[1]):
+                del self.mem["deferred_sites"][key]
+        if not self.mem.get("deferred_sites"):
+            self.mem.pop("deferred_sites", None)
         for uid, (name, site, goal, expires, escrow) in list(pending.items()):
             worker = self.own.get(uid)
             b = self.bank
@@ -209,6 +215,8 @@ class Placement:
             del pending[uid]
             failure = None
             owned = uid in stamps and self._site_command(uid) == stamps[uid]
+            watch = watches.get(uid)
+            probing = bool(watch and watch[2])
             if worker is None or worker.inside or not worker.finished:
                 failure = "builder_unavailable"
             elif uid in stamps and not owned:
@@ -222,6 +230,15 @@ class Placement:
                 failure = "reservation_unavailable"
             elif self.buildable_tile(spec, site) is None:
                 failure = "site_obstructed"
+            elif (dist(worker.pos, site) <= b.types[worker.kind].sight
+                  and (unseen := self._unseen_footprint(spec, site))):
+                route = self._survey_goal(worker, spec, site, unseen, goal) if owned else None
+                if route is None:
+                    failure = "approach_unreachable"
+                else:
+                    goal, _ = route
+                    self.hold_site(worker, spec, site, goal, expires, escrow)
+                    f.event("survey-site", actor=self.handle(worker), item=name)
             elif dist(worker.pos, site) <= b.types[worker.kind].sight:
                 b.ranked_sites[name] = worker, "build", site
                 b.request("build", name)
@@ -229,20 +246,34 @@ class Placement:
                 self.approaches.add(uid)
                 self.scheduled_cells.update(self.grid.footprint(site, spec.dimensions))
                 f.event("arrived-at-site", actor=self.handle(worker), item=name)
-            elif worker.order.verb == "move":
+            elif probing and not self._within_deadline(worker, site, expires - f.ms):
+                failure = "approach_too_far"
+            elif worker.order.verb == "move" or (owned and probing):
                 if owned:
                     grid = self._approach_grid()
-                    if not grid.allows(goal, b.types[worker.kind].medium):
-                        # A scout may have uncovered the destination since the order.
-                        # Keep the original deadline, escrow and exact building site.
-                        route = self._stage(grid, worker, spec, site)
-                        if route is None:
+                    # A move into fog may be accepted without moving at all.
+                    # Use only our own position and receipt, never World routes.
+                    stuck = (watch is not None and watch[0] == worker.pos
+                             and self.view.tick - watch[1] >= 3*self.view.hz)
+                    if stuck or worker.order.verb == "idle" or not grid.allows(goal, b.types[worker.kind].medium):
+                        step = self._restage(grid, worker, spec, site, probing or stuck)
+                        if step is None or (stuck and step[0] == goal):
                             failure = "approach_unreachable"
+                        elif step[1] is not None and dist(step[0], site) > min(watch[3], dist(worker.pos, site)) + 1:
+                            # Allow a one-tile sidestep. Do not successively
+                            # extend that allowance on an unknown coastline.
+                            failure = "approach_diverging"
+                            best = min(watch[3], dist(worker.pos, site))
+                            deferred = self.mem.setdefault("deferred_sites", {})
+                            deferred[name, site] = (expires, step[1], self._unseen_footprint(spec, site), best)
+                            if len(deferred) > 32:
+                                del deferred[min(deferred, key=lambda k: (deferred[k][0], k))]
                         else:
-                            goal, _ = route
+                            goal, frontier = step
+                            probing = frontier is not None
                             f.event("reroute-site", actor=self.handle(worker), item=name)
                 if not failure:
-                    self.hold_site(worker, spec, site, goal, expires, escrow)
+                    self.hold_site(worker, spec, site, goal, expires, escrow, watch=watch, probing=probing)
             else:
                 failure = "approach_interrupted"
             if failure:
@@ -256,7 +287,7 @@ class Placement:
         if not pending:
             self.mem.pop("approaches", None)
 
-    def hold_site(self, worker, spec, site, goal, expires, escrow):
+    def hold_site(self, worker, spec, site, goal, expires, escrow, *, watch=None, probing=False):
         b = self.bank
         b.send(worker, "move", point=goal)
         if getattr(self.grid, "explored", None):
@@ -264,6 +295,13 @@ class Placement:
             if b.sent[worker.id] is not None:
                 serial = serial[0]+1, self.view.tick
             self.mem.setdefault("approach_serials", {})[worker.id] = serial
+            if probing or not self._explored(goal):
+                if not watch or worker.pos != watch[0] or b.sent[worker.id] is not None:
+                    nearest = dist(worker.pos, site)
+                    if watch and watch[2]:
+                        nearest = min(nearest, watch[3])
+                    watch = worker.pos, self.view.tick, probing, nearest
+                self.mem.setdefault("approach_watches", {})[worker.id] = watch
         self.approaches.add(worker.id)
         self.mem.setdefault("approaches", {})[worker.id] = (spec.name, site, goal, expires, escrow)
         self.occupied.update(self.grid.footprint(site, spec.dimensions))
@@ -286,6 +324,39 @@ class Placement:
         grid.solid = grid.solid | self.bank.gov.grid.solid
         return grid
 
+    def _unseen_footprint(self, spec, site):
+        """Unknown tile centres of a legal fixed-map land site, in the seat's view."""
+        seen = getattr(self.grid, "explored", None)
+        if not seen or spec.medium != "land":
+            return ()
+        return tuple((x+.5, y+.5) for x, y in self.grid.footprint(site, spec.dimensions)
+                     if seen[y][x] != "1")
+
+    def _survey_goal(self, worker, spec, site, unseen, current=None):
+        # Seeing the centre is not enough. Take a short step on known ground
+        # with sight of at least one additional cell. Large lots may need more
+        # than one such step. Do not replace a site or extend its reservation.
+        grid = self._approach_grid()
+        unit = self.bank.types[worker.kind]
+        seen = self.grid.explored
+        cells = frozenset(grid.footprint(site, spec.dimensions))
+        near = grid.around(site, unit.sight, unit.medium, cells, self.seat.facing)
+        options = []
+        for goal in near:
+            d = dist(worker.pos, goal)
+            if not 0 < d <= unit.sight or seen[floor(goal[1])][floor(goal[0])] != "1":
+                continue
+            reveal = sum(dist(goal, p) <= unit.sight for p in unseen)
+            if reveal:
+                options.append((goal, reveal, d))
+        # If the existing move will reveal a missing cell, let it finish.
+        options.sort(key=lambda row: (row[0] != current, -row[1], row[2]))
+        for goal, _, _ in options[:8]:
+            path = grid.route(worker.pos, goal, unit.medium, 0, self.seat.facing)
+            if path and all(seen[floor(y)][floor(x)] == "1" for x, y in path):
+                return goal, path
+        return None
+
     def _stage(self, grid, worker, spec, site):
         unit = self.bank.types[worker.kind]
         cells = frozenset(grid.footprint(site, spec.dimensions))
@@ -296,14 +367,57 @@ class Placement:
                 return goal, path
         return None
 
+    def _within_deadline(self, worker, site, remaining_ms):
+        # Stop a coastal detour once even a straight walk at the current
+        # speed cannot bring the requested site into sight before expiry.
+        unit = self.bank.types[worker.kind]
+        return dist(worker.pos, site) <= unit.sight + unit.speed*remaining_ms/1000
+
+    def _explored(self, point):
+        x, y = map(floor, point)
+        return self.grid.explored[y][x] == "1"
+
+    def _restage(self, grid, worker, spec, site, probing):
+        route = self._stage(grid, worker, spec, site)
+        if route is None:
+            return None
+        goal, path = route
+        if not probing:
+            return goal, None
+        # A distant scout can have seen the far bank without a crossing.
+        # A fully explored route needs no probing. Otherwise take at most
+        # one local sight radius along its explored prefix before replanning.
+        frontier = next((p for p in path if not self._explored(p)), None)
+        if frontier is None:
+            return goal, None
+        unit = self.bank.types[worker.kind]
+        last = None
+        for point in path:
+            if not self._explored(point) or dist(worker.pos, point) > unit.sight:
+                break
+            last = point
+        if last is None:
+            return None
+        return last, frontier
+
     def approach_site(self, f, spec, point, escrow, *, check=False):
         b = self.bank
         site = self.buildable_tile(spec, point)
         if site is None or spec.medium != "land":
             return None
+        unseen = self._unseen_footprint(spec, site)
         workers = [u for u in b.workers if u.id not in b.sent and not u.inside and u.finished
                    and u.order.verb in ("idle", "gather", "guard")
-                   and dist(u.pos, site) > b.types[u.kind].sight]
+                   and (unseen or dist(u.pos, site) > b.types[u.kind].sight)]
+        # A script may repeat the same request every scan. After a detour
+        # fails, defer that site until the original deadline or new evidence
+        # (the first unseen route cell, the lot or a closer worker). No escrow.
+        retry = self.mem.get("deferred_sites", {}).get((spec.name, site))
+        if workers and retry and unseen == retry[2]:
+            workers = [u for u in workers if dist(u.pos, site) + 1 < retry[3]]
+            if not workers and not check:
+                f.approximate("manager:defer-building")
+                f.event("defer-site", item=spec.name, x=floor(site[0]), y=floor(site[1]))
         if not workers:
             return None
         grid = self._approach_grid()
@@ -311,7 +425,8 @@ class Placement:
             unit = b.types[u.kind]
             if unit.speed <= 0 or unit.medium != "land":
                 continue
-            route = self._stage(grid, u, spec, site)
+            route = (self._survey_goal(u, spec, site, unseen) if dist(u.pos, site) <= unit.sight
+                     else self._stage(grid, u, spec, site))
             if route is None:
                 continue
             if check:

@@ -11,7 +11,7 @@ import unittest
 from sim import Order, converted
 from sim.economy import _queue, audit, unlocked
 from sim.maps.binary import read_binary
-from sim.maps.metrics import measure
+from sim.maps.metrics import compare_scenarios, measure
 from sim.maps.projection import Issues, key, project
 from sim.maps.rms import generate
 from sim.maps.rms_areas import ActorAreas
@@ -67,6 +67,12 @@ HASHES = {
         "4a92ef399c54a65877bb6f4f036e8ad1d1b969df14cb6d3bd186b36a2fcb5bd3",
 }
 SCRIPTS = {
+    "k7-owned":
+        "f640502f04f7e98815dc21246dd73cb5c39e705ecd2f28317ef6dbfc538f3d38",
+    "k8-civs":
+        "a08d97e4a035974435c2e05438d9b709aa9238fec13985d3e646621b07bbd1a7",
+    "ob9-starts":
+        "18794a90f28630afb64e2f83226e52eeb26513cc715d2ac00b66d786704a7f7a",
     "ck-b1-villroute":
         "12871c38e3096c0b8ce5937f716b78418d2c741153c4fbaf8bbdb9627ca2c961",
     "cm-q3-fractions":
@@ -98,6 +104,62 @@ class EditorExports(unittest.TestCase):
         raw = read_binary(data, ".aoe2scenario")
         self.assertEqual(raw["source"]["version"], "1.59")
         return raw
+
+    def test_starting_land_sizes_against_unmodified_editor_exports(self):
+        # Check count errors, not shape or DE random number parity.
+        cases = (("k7-owned_1002_n2-brit", 2, 1002, 2150, 1800),
+                 ("k8-civs_1002_n4-brit-azt-inca-gurj", 4, 1002, 913, 484),
+                 ("u1-actor_1002_n2-brit", 2, 1002, 540, 300),
+                 ("ob9-starts_1000_n2-brit-azt", 2, 1000, 6705, 5760),
+                 ("ck-b1-villroute_1009_n2-brit", 2, 1009, 722, 352),
+                 ("ck-b1-villroute_1010_n2-brit", 2, 1010, 722, 314))
+        for name, players, seed, actual, previous in cases:
+            probe = name.split("_")[0]
+            ref = project(self.scene(name), self.profile)
+            path = self.root / "probes" / (probe + ".rms")
+            data = path.read_bytes()
+            self.assertEqual(sha256(data).hexdigest(), SCRIPTS[probe])
+            def run():
+                return generate(path.name, data, self.profile, seed=seed, players=players, size=120)
+            projected = run()
+            self.assertEqual(key(projected), key(run()))
+            self.assertFalse([i for i in projected["issues"] if i["level"] == "block"])
+            self.assertEqual(projected["source"]["behaviorVersion"], 0)
+            self.assertEqual(projected["source"]["deSeedParity"], "not_verified")
+            self.assertFalse(projected["trainingEligible"])
+            self.assertEqual(sum(row.count(6) for row in ref["terrainIds"]), actual)
+            count = sum(row.count(6) for row in projected["terrainIds"])
+            self.assertLess(abs(count-actual), abs(previous-actual), name)
+            audit(create(projected, self.profile, seed=771, duration=120))
+
+    def test_conditional_land_measurement_does_not_replace_the_actual_seed_result(self):
+        name = "k8-civs_1002_n4-brit-azt-inca-gurj"
+        path = self.root / "probes" / "k8-civs.rms"
+        scene = self.root / "scenarios" / f"RMSTEST_{name}.aoe2scenario"
+        code, raw = path.read_bytes(), scene.read_bytes()
+        self.assertEqual(sha256(code).hexdigest(), SCRIPTS["k8-civs"])
+        self.assertEqual(sha256(raw).hexdigest(), HASHES[name])
+        result = compare_scenarios(self.profile, path.name, code, {}, [(name, raw, 1002)])
+        row, = result["runs"]
+        self.assertTrue(row["repeatIdentical"])
+        self.assertEqual(row["scriptMatch"], "not_verified")
+        self.assertEqual(row["deSeedParity"], "not_verified")
+        report = row["generated"]["comparison"]
+        self.assertFalse(report["startsEqual"])
+        self.assertEqual(report["nearestStartBySeat"]["generated"], dict.fromkeys("1234", 51.923))
+        self.assertEqual(report["nearestStartBySeat"]["reference"],
+                         {"1": 79.906, "2": 73.348, "3": 73.498, "4": 73.348})
+        self.assertEqual(report["terrainCountMismatch"], 29)
+        self.assertEqual(report["terrainIdChanged"], 1797)
+        probe = report["landAtReferenceStarts"]
+        self.assertTrue(probe["measured"])
+        self.assertEqual(probe["condition"], "observed_town_centres")
+        self.assertFalse(probe["trainingEligible"])
+        self.assertEqual(probe["terrainIdChanged"], 283)
+        self.assertEqual(probe["terrainCountMismatch"], 29)
+        self.assertNotIn("terrainIds", probe)
+        self.assertNotIn("scenario", probe)
+        self.assertFalse(result["trainingEligible"] or result["calibrated"])
 
     def test_owned_opening_has_sheep_without_extra_neutral_resources_or_relics(self):
         raw = self.scene("k7-owned_1002_n2-brit")
@@ -162,6 +224,36 @@ class EditorExports(unittest.TestCase):
             other["markers"]["placedScouts"]["arbitrary"] = 2
             with self.assertRaisesRegex(ValueError, "预放侦察兵"):
                 create(other, self.profile, seed=771, duration=90)
+
+    def test_original_game_animals_follow_seen_handles_without_a_second_food_source(self):
+        from sim.maps import fog
+        for name in ("u1-actor_1002_n2-brit", "k8-civs_1002_n4-brit-azt-inca-gurj"):
+            raw = self.scene(name)
+            doc = project(raw, self.profile)
+            species = {48: "boar", 65: "deer"}
+            animals = [o for o in raw["objects"] if o["id"] in species]
+            expected = Counter(species[o["id"]] for o in animals)
+            self.assertGreater(expected["deer"], 0)
+            if name.startswith("u1"):
+                self.assertGreater(expected["boar"], 0)
+            for reverse in (False, True):
+                w = create(doc, self.profile, seed=771, duration=120, reverse=reverse)
+                audit(w)
+                self.assertEqual(len(w.nodes), len(doc["scenario"]["nodes"]))
+                self.assertEqual(Counter(w.fixed_prey.values()), expected)
+                self.assertEqual(Counter((w.nodes[uid].pos, s) for uid, s in w.fixed_prey.items()),
+                                 Counter(((raw["width"]-o["pos"][0] if reverse else o["pos"][0],
+                                           o["pos"][1]), species[o["id"]]) for o in animals))
+                bots = {i: SimpleNamespace(grid=fog.empty(w), home=(0, 0)) for i in w.players}
+                fog.refresh(w, bots)
+                for i, bot in bots.items():
+                    visible = {-j: w.fixed_prey[uid] for j, uid in enumerate(w.players[i].resources, 1)
+                               if uid in w.fixed_prey}
+                    self.assertEqual(bot.grid.observed_prey, visible)
+                    self.assertLess(len(visible), len(animals))
+                    self.assertEqual({h for h, source in w.observe(i).harvest_sources if source == "hunt"},
+                                     set(visible))
+                self.assertFalse(doc["trainingEligible"])
 
     def test_retired_wood_does_not_add_food_wood_or_obstacles(self):
         raw = self.scene("ck-b1-villroute_1009_n2-brit")
@@ -252,7 +344,7 @@ class EditorExports(unittest.TestCase):
             self.assertNotEqual(got["starts"], ref["starts"])
 
     def test_terrain_only_forest_budget_and_actual_layout_difference(self):
-        cases = ((1009, 9158, 9728, 3387), (1010, 9136, 9766, 2740))
+        cases = ((1009, 9158, 9189, 3558), (1010, 9136, 9189, 3168))
         for seed, exported, layout, changed in cases:
             ref, got = self.pair(f"ck-b1-villroute_{seed}_n2-brit")
             self.assertFalse(self.blocked(ref) | self.blocked(got))

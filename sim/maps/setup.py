@@ -9,6 +9,7 @@ from ..per.host_map import SIZES, TYPE_TAGS
 from ..progression import prepare
 from ..settlement import Governor
 from . import fog, health
+from .projection import GAME
 
 
 def opening_error(exc):
@@ -106,6 +107,31 @@ def _opening_herds(w, rows, owners):
         raise ValueError("开局家畜缺少对应食物源")
 
 
+def _opening_prey(w, doc, rows, reverse):
+    """Identify individual hunting sites without changing the harvest rules.
+
+    Retain only species understood by the PER host. Labels carry the original
+    object reference, including when animals overlap or a map is mirrored.
+    """
+    original = {"o"+str(o["ref"]): o for o in doc.get("original", {}).get("objects", ())
+                if o["id"] in (48, 65) and o["owner"] == 0 and o.get("status", 2) == 2
+                and o.get("garrison", -1) == -1}
+    w.fixed_prey = {}
+    if not original:
+        return
+    for row, (uid, node) in zip(rows, w.nodes.items(), strict=True):
+        if row.get("source") != "hunt":
+            continue
+        obj = original.get(row["label"])
+        if not obj:
+            continue
+        if (node.kind != "food" or node.medium != "land"
+                or _mirror(obj["pos"], w.grid.width, reverse) != node.pos
+                or obj.get("amount", row["amount"]) != node.amount):
+            raise ValueError("猎物标签、位置或食物量与原始对象不符")
+        w.fixed_prey[uid] = GAME[obj["id"]]
+
+
 def _placed_scouts(doc):
     """Resolve exact editor references only. Generated maps have no exception."""
     placed = doc["markers"].get("placedScouts")
@@ -161,6 +187,7 @@ def create(doc, profile, *, seed, duration, reverse=False, civs=()):
         # Only imported matches advertise resource-aware TC settings.
         w.construction.wood_rallies = {}
     _opening_herds(w, cfg["nodes"], doc["markers"].get("herdOwners"))
+    _opening_prey(w, doc, cfg["nodes"], reverse)
     return w
 
 

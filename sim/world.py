@@ -697,6 +697,9 @@ class World:
             p.work_seen.clear()
         if self.systems is not None and self.systems.navigation:
             self.systems.navigation.update(self)
+        # Exact moves around forests often share a route after a tree falls.
+        # Drop the cache with this planning pass. No native calls are skipped.
+        point_paths = {} if self.grid.forest and accelerator() is None else None
         moves = {}
         committed = []
         for u in list(self.units.values()):
@@ -708,7 +711,7 @@ class World:
                 self.systems.plan(self, u, moves)
             elif (u.order.verb != "idle"
                   or self.systems and self.systems.posture and posture.eligible(self.spec(u))):
-                combat.plan(self, u, moves, committed)
+                combat.plan(self, u, moves, committed, point_paths=point_paths)
         combat.move(self, moves)
         combat.release(self, committed)
         combat.resolve(self)

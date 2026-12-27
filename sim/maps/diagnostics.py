@@ -70,9 +70,35 @@ def _record_policy(row, policy, tick):
             row["firstPolicyBlock"] = dict(tick=tick, op=op, item=item, reason=reason)
     if policy.approximation_counts:
         row["approximateCalls"] += sum(policy.approximation_counts.values())
+        for code in ("order:fixed-tree-edge", "order:fixed-tree-stall",
+                     "order:fixed-tree-rally", "order:fixed-forest-detour"):
+            if code in policy.approximation_counts:
+                row["forestMoves"][code] += policy.approximation_counts[code]
         if row["firstApproximation"] is None:
             code = next(iter(policy.approximation_counts))
             row["firstApproximation"] = dict(tick=tick, code=code, rule=policy.first_approximation[code])
+
+
+def _record_economy(scans, event, before):
+    """Separate requests from physical deposits. Only the local referee sees this.
+
+    Work happens before casualties and conversions in the same tick. Read the
+    worker's seat and return flag at the beginning of the tick, including on
+    the first tick after restoring a branch. A drop request is not a credit.
+    """
+    if event["event"] == "accepted":
+        row = scans[event["owner"]]
+        row["acceptedByVerb"][event["verb"]] += 1
+        if event["verb"] == "drop" and before[event["actor"]][2]:
+            row["dropsAlreadyReturning"] += 1
+    elif event["event"] == "delivery":
+        row = scans[before[event["actor"]][0]]
+        kind, amount = event["resource"], event["amount"]
+        row["deliveryEvents"][kind] += 1
+        row["delivered"][RESOURCES.index(kind)] += amount
+        if row["firstDelivery"] is None:
+            row["firstDelivery"] = dict(tick=event["tick"], resource=kind, amount=amount)
+        row["lastDeliveryTick"] = event["tick"]
 
 
 def run(maps, scripts, args):
@@ -94,7 +120,8 @@ def run(maps, scripts, args):
     at = w.tick
     if args.checkpoint is not None and not at < args.checkpoint < at+args.ticks:
         raise ValueError("恢复点必须在此次运行的起止拍之间")
-    positions = {k: u.pos for k, u in w.units.items()}
+    before = {k: (u.owner, u.pos, u.returning) for k, u in w.units.items()}
+    opening = {k: tuple(p.totals.get("delivered", (0,) * len(RESOURCES))) for k, p in w.players.items()}
     moved, distance = set(), Counter()
     interval = sha256()
     # Hash the exact ordered events *after* the optional checkpoint. A separate
@@ -112,16 +139,20 @@ def run(maps, scripts, args):
     # Only this invocation. Cumulative decisions, orders, rejected commands and
     # approximations below also include the prefix of a resumed match.
     scans = {k: dict(approximateCalls=0, policyBlocks=0, firstPolicyBlock=None,
-                     firstApproximation=None, rejected=0, firstRejection=None)
+                     firstApproximation=None, rejected=0, firstRejection=None,
+                     acceptedByVerb=Counter(), dropsAlreadyReturning=0, firstDelivery=None,
+                     lastDeliveryTick=None, deliveryEvents=Counter(), delivered=[0] * len(RESOURCES),
+                     forestMoves=Counter())
              for k in w.players}
 
     def sample(b):
-        nonlocal checked
+        nonlocal checked, before
         batch = w.events[prefix:]
         for k in b.s.scripts:
             if b.latest.get(k, {}).get("tick") == w.tick-1:
                 _record_policy(scans[k], b.s.controllers[k], w.tick-1)
         for event in batch:
+            _record_economy(scans, event, before)
             if event["event"] == "rejected":
                 row = scans[event["owner"]]
                 row["rejected"] += 1
@@ -135,12 +166,14 @@ def run(maps, scripts, args):
         # Studio replay. Keep memory bounded by one tick, even for long games.
         del w.events[prefix:]
         w.trace = traced
+        current = {}
         for uid, unit in w.units.items():
-            step = dist(unit.pos, positions.get(uid, unit.pos))
+            step = dist(unit.pos, before[uid][1]) if uid in before else 0
             if step > 0 and not unit.inside:
                 moved.add((unit.owner, uid))
                 distance[unit.owner] += step
-            positions[uid] = unit.pos
+            current[uid] = (unit.owner, unit.pos, unit.returning)
+        before = current
         interval.update(canonical([w.tick, dict(w.counts)]))
         room.sample(b)
         if w.tick == args.checkpoint:
@@ -162,6 +195,9 @@ def run(maps, scripts, args):
             raise ValueError(room.save_error)
     rows = {}
     for k, p in w.players.items():
+        total = p.totals.get("delivered", (0,) * len(RESOURCES))
+        if scans[k]["delivered"] != [v - u for v, u in zip(total, opening[k], strict=True)]:
+            raise ValueError(f"席位 {k} 的交付事件与本段入账不一致")
         seat = battle.s.seats[k-1]
         rows[k] = dict(ai=seat["ai"], strategy=seat["strategy"], civ=seat["civ"], team=seat["team"],
                        age=p.age, units=dict(Counter(u.kind for u in w.units.values() if u.owner == k)),

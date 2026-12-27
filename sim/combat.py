@@ -241,11 +241,11 @@ def _pursue(w, u, target, spec, them, previous, d, moves):
         travel(w, u, goal, stop, moves)
 
 
-def plan(w, u, moves, committed):
+def plan(w, u, moves, committed, *, point_paths=None):
     spec = w.spec(u)
     order = u.order
     if order.verb == "move":
-        travel(w, u, order.point, 0., moves)
+        travel(w, u, order.point, 0., moves, point_paths=point_paths)
         return
     systems = getattr(w, "systems", None)
     reactions = systems.posture if systems and order.verb != "attack" else None
@@ -307,7 +307,7 @@ def plan(w, u, moves, committed):
             _pursue(w, u, target, spec, them, previous, d, moves)
 
 
-def travel(w, u, dest, stop, moves, *, post=False):
+def travel(w, u, dest, stop, moves, *, post=False, point_paths=None):
     """Plan movement, applying no state change to other units until the barrier."""
     spec = w.spec(u)
     routes = w.routes[u.owner]
@@ -352,6 +352,8 @@ def travel(w, u, dest, stop, moves, *, post=False):
         end = (u.x + (dest[0]-u.x)*ratio, u.y + (dest[1]-u.y)*ratio)
         if routes.straight(u.pos, end, spec.medium):
             u.path = [end]
+        elif point_paths is not None and not stop:
+            u.path = routes.point_route(u.pos, dest, spec.medium, facing, point_paths)
         else:
             u.path = routes.route(u.pos, dest, spec.medium, stop, facing)
         if not u.path:

@@ -228,6 +228,29 @@ class Grid:
                 return False
         return True
 
+    def point_route(self, start, end, medium, facing, cache):
+        """Ordinary point moves in one planning pass, after the straight-line test.
+
+        Python A* reads only the start tile. Its last node, however, is the
+        exact order coordinate, including number types in saved replays.
+        Each owner has a distinct Grid. Keep the actual layer revision even
+        when optional path invalidation normalises a unit's path version.
+        """
+        if not isinstance(end, tuple):
+            return self.route(start, end, medium, 0., facing)
+        key = self, self.revision, floor(start[0]), floor(start[1]), end, medium, facing
+        path = cache.get(key)
+        if path is not None:
+            # Unit paths are mutable. [] is a valid cached failure.
+            result = list(path)
+            if result:
+                result[-1] = end
+            return result
+        path = self.route(start, end, medium, 0., facing)
+        if len(cache) < 128 and len(path) <= 512:
+            cache[key] = tuple(path)
+        return path
+
     def route(self, start, end, medium, radius, facing=1):
         """A* to any valid cell within reach, including the shore of a water tile."""
         if (api := accelerator()) is not None:

@@ -349,10 +349,13 @@ class OpeningTest(unittest.TestCase):
             self.assertFalse(row["reference"]["blocked"])
             self.assertNotIn("seed", row["reference"]["source"])
             diff = row["generated"]["comparison"]
+            self.assertEqual(diff["landAtReferenceStarts"],
+                             dict(measured=False, reason="other_terrain_passes"))
             self.assertFalse(diff["comparableSeedAndSize"])
             self.assertIsNone(diff["referenceSeed"])
             self.assertIsNone(diff["resourcesWithAmounts"])
             self.assertEqual(row["deSeedParity"], "not_verified")
+        self.assertEqual(same["generated"]["comparison"]["terrainCountMismatch"], 0)
         self.assertEqual(same["generated"]["comparison"]["terrainIdChanged"], 0)
         self.assertEqual(same["delta"]["geometry"]["forestTiles"], 0)
         counts = same["generated"]["comparison"]["projectedCounts"]
@@ -831,6 +834,71 @@ class OpeningTest(unittest.TestCase):
         reasons = {i["code"] for i in result["issues"] if i["level"] == "block"}
         self.assertTrue({"external_xs", "object_60001"} <= reasons)
         self.assertEqual(result["scenario"]["nodes"], [])
+
+    def test_prey_binding_uses_the_file_reference_not_the_position_or_stock(self):
+        from sim.maps.projection import project
+        doc = self.opening()
+        p = [3.5, 4.5]
+        game = dict(owner=0, pos=p, amount=67, status=2, resource=0, garrison=-1)
+        raw = dict(source=dict(format="aoe2scenario", version="1.59"), width=80, height=80,
+                   players=doc["original"]["players"], tiles=[[0, 0]]*6400,
+                   objects=[*doc["original"]["objects"], dict(game, ref=90001, id=65),
+                            dict(game, ref=90002, id=48), dict(game, ref=90003, id=2340)])
+        result = project(raw, self.profile)
+        result["scenario"]["nodes"].reverse()
+        for reverse in (False, True):
+            w = create(result, self.profile, seed=2, duration=120, reverse=reverse)
+            sites = {n["label"]: u for n, u in zip(result["scenario"]["nodes"], w.nodes, strict=True)}
+            self.assertEqual(w.fixed_prey[sites["o90001"]], "deer")
+            self.assertEqual(w.fixed_prey[sites["o90002"]], "boar")
+            self.assertNotIn(sites["o90003"], w.fixed_prey)
+            for label in ("o90001", "o90002", "o90003"):
+                node = w.nodes[sites[label]]
+                self.assertEqual(node.pos, (76.5 if reverse else 3.5, 4.5))
+                self.assertEqual(node.amount, 67)
+        raw["objects"][-2]["amount"] = 88
+        with self.assertRaisesRegex(ValueError, "猎物标签"):
+            create(result, self.profile, seed=2, duration=120)
+
+    def test_prey_memory_is_local_by_handle_and_search_sees_only_current_food(self):
+        from sim.per.host_objects import Objects
+        from sim.per.host_search import Search
+
+        class PublicSearch(Objects, Search):
+            def focus(self, f):
+                return 0
+
+        prey = {50: "boar", 90: "deer", 30: "deer"}
+        grid = SimpleNamespace(observed_sites=0, observed_prey={})
+        known = {60: None}
+        fog._remember_prey(grid, known, prey)
+        self.assertEqual(grid.observed_prey, {})
+        known.update({90: None, 50: None})
+        fog._remember_prey(grid, known, prey)
+        self.assertEqual(grid.observed_prey, {-2: "deer", -3: "boar"})
+        host = PublicSearch()
+        host.grid, host.mem = grid, {}
+        host.view = SimpleNamespace(
+            owner=1, tick=12, own=(), visible=(),
+            resources=tuple((i, "food", (3.5, 4.5), 67, "land", seen)
+                            for i, seen in ((-1, 12), (-2, 12), (-3, 11))),
+            harvest_sources=((-1, "hunt"), (-2, "hunt"), (-3, "hunt")))
+        frame = SimpleNamespace(value=lambda _, x: x)
+        host.prepare_objects(frame)
+        host.prepare_search(frame)
+        self.assertEqual(host.supply[-1].shape, (-1, -1))
+        self.assertEqual(host.supply[-2].shape, (65, 909))
+        self.assertEqual(host.supply[-3].shape, (48, 910))
+        for code, present in ((909, True), (6, True), (910, False), (5, False), (7, False)):
+            self.assertEqual(host.find(frame, "up-find-resource", (None, code, None, 20)), present)
+        self.assertEqual([host.objects[h].id for h in host.entries[2]], [-2, -2])
+        host.view.tick = 13
+        host.view.resources = tuple((*row[:-1], 13 if row[0] == -3 else row[-1]) for row in host.view.resources)
+        host.prepare_objects(frame)
+        host.prepare_search(frame)
+        for code, present in ((909, False), (6, False), (910, True), (5, True), (7, True)):
+            self.assertEqual(host.find(frame, "up-find-resource", (None, code, None, 20)), present)
+        self.assertEqual([host.objects[h].id for h in host.entries[2]], [-3]*3)
 
     def test_hunting_quantity_unknown_and_coastal_lots_are_reported_separately(self):
         from sim.maps.projection import project

@@ -47,6 +47,65 @@ class Scatter(unittest.TestCase):
         self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
         return doc
 
+    def test_legacy_base_and_opt_in_total_land_differ_even_with_identical_seed(self):
+        for setting, areas in ((b"number_of_tiles 100", (362, 200)), (b"land_percent 4", (562, 400)),
+                               (b"number_of_tiles 10", (182, 162)), (b"number_of_tiles 0", (162, 162))):
+            maps = []
+            for setup, v in ((b"", 0), (b"behavior_version 0", 0), (b"behavior_version 1", 1)):
+                source = (b"<PLAYER_SETUP> " + setup + b" <LAND_GENERATION> "
+                          b"create_player_lands { base_size 4 terrain_type DIRT " + setting + b" }")
+                doc = generate("lands.rms", source + OBJECTS, self.profile, size=100, seed=1)
+                self.assertTrue(doc["source"]["parsed"] and doc["source"]["generated"], doc["issues"])
+                self.assertFalse(doc["trainingEligible"])
+                self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
+                self.assertEqual(doc["source"]["behaviorVersion"], v)
+                self.assertEqual(sum(row.count(6) for row in doc["terrainIds"]), areas[v])
+                maps.append(doc)
+            for key in ("terrainIds", "scenario", "starts"):
+                self.assertEqual(maps[0][key], maps[1][key])
+
+    def test_land_audit_does_not_guess_ambiguous_starting_positions(self):
+        from copy import deepcopy
+        from sim.maps.metrics import _land_at_reference_starts
+
+        opts = dict(seed=771, size=100, players=2, teams=[0, 0])
+        placed = OBJECTS.replace(b"every_player", b"every_player max_distance_to_players 0")
+        ref = generate("land.rms", LAND+placed, self.profile, **opts)
+        self.assertEqual(len(ref["starts"]), 2)
+
+        def probe(ref, script=LAND+placed):
+            return _land_at_reference_starts(self.profile, "land.rms", script, {}, opts, ref)
+
+        self.assertEqual(probe(ref)["terrainIdChanged"], 0)
+        self.assertEqual(probe(ref, LAND+OBJECTS)["reason"], "unspecified_centre")
+        for coordinate in (-1, 3.5, 100):
+            altered = deepcopy(ref)
+            altered["scenario"]["units"][0]["pos"][0] = coordinate
+            self.assertEqual(probe(altered), dict(measured=False, reason="ambiguous_reference"))
+        multiple = deepcopy(ref)
+        multiple["scenario"]["units"].append(deepcopy(multiple["scenario"]["units"][0]))
+        self.assertEqual(probe(multiple)["reason"], "ambiguous_reference")
+        overlapping = deepcopy(ref)
+        actors = overlapping["scenario"]["units"]
+        actors[0]["pos"] = actors[1]["pos"]
+        self.assertEqual(probe(overlapping)["reason"], "invalid_reference_placement")
+
+    def test_bad_behavior_version_or_redeclaration_must_block_the_script(self):
+        for code in (b"2", b"3", b"-1", b"1 behavior_version 0", b"0 behavior_version 0", b"bad"):
+            doc = self.run_map(b"", b"<PLAYER_SETUP> behavior_version " + code, ok=False)
+            self.assertFalse(doc["source"]["parsed"] or doc["source"]["generated"])
+            self.assertTrue(any("behavior_version" in i["message"] for i in doc["issues"]))
+
+    def test_later_growth_respects_the_starting_square(self):
+        # A large patch would otherwise consume the two specific starting areas.
+        data = (b"<LAND_GENERATION> base_terrain FOREST "
+                b"create_player_lands { terrain_type DIRT number_of_tiles 0 base_size 4 } "
+                b"create_land { land_position 50 50 terrain_type GRASS base_size 2 land_percent 80 }")
+        doc = generate("cores.rms", data + OBJECTS, self.profile, size=100)
+        self.assertTrue(doc["source"]["generated"], doc["issues"])
+        self.assertEqual(sum(row.count(6) for row in doc["terrainIds"]), 162)
+        self.assertEqual(sum(row.count(0) for row in doc["terrainIds"]), 8025)
+
     def test_global_land_geometry_is_blocked_for_a_match_even_when_generated(self):
         base = b"""<LAND_GENERATION> base_terrain GRASS
             create_land { terrain_type DIRT number_of_tiles 0 base_size 2 land_position 50 50 }

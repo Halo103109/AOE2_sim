@@ -48,6 +48,14 @@ class Economy(Placement, Walls):
                 self.occupied.update(self.grid.footprint(u.pos, spec.dimensions))
             else:
                 self.occupied.add((floor(u.pos[0]), floor(u.pos[1])))
+        if getattr(self.grid, "explored", None):
+            # Fixed-map pathfinding already accounts for last-seen buildings.
+            # A clear view of a vanished building's centre drops the contact.
+            # Never reserve tiles for the remembered position of a mobile.
+            for u in self.view.memory:
+                spec = self.bank.public_types[u.kind]
+                if spec.footprint:
+                    self.occupied.update(self.grid.footprint(u.pos, spec.dimensions))
         self.occupied.update((floor(x), floor(y)) for _, _, (x, y), n, *_ in self.view.resources if n)
         prior = self.mem.get("remaining", self.view.stock)
         for i, amount in enumerate(self.view.stock):
@@ -196,7 +204,7 @@ class Economy(Placement, Walls):
 
     def placement(self, f, spec, point):
         point = self.buildable_tile(spec, point)
-        if point is None:
+        if point is None or self._unseen_footprint(spec, point):
             return None
         b = self.bank
         workers = [u for u in b.workers if u.id not in b.sent and u.finished

@@ -164,6 +164,7 @@ class HostController:
             raise ValueError("expected receipts for the pending scan")
         accepted = decisions(self.seat.owner, self.orders, receipts)
         executed = serials(tick, receipts)
+        Services.accept_point_moves(self.state.memory, tick, self.orders, accepted, executed)
         self._pending.settle(self.state.memory, accepted)
         answers = self._employ(tick, self.orders, accepted, executed)
         if self.auto_gather:

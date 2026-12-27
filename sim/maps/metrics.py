@@ -259,7 +259,80 @@ def _editor_placements(doc, ref):
     starts, original = doc["starts"], ref["starts"]
     shifts = {s: round(math.dist(starts[s], original[s]), 3) if s in starts and s in original else None
               for s in sorted(starts.keys() | original.keys())}
-    return dict(projectedCounts=totals, startShiftBySeat=shifts)
+    # Translation and whole-map rotation may move every start without changing
+    # the spacing between bases. A peer can be an ally. Never infer a missing TC.
+    def nearest(doc):
+        seats = doc["starts"]
+        if (len(seats) < 2 or len(seats) != len(doc["scenario"]["slots"])
+                or any(i["code"] == "many_bases" for i in doc["issues"])):
+            return None
+        return {s: round(min(math.dist(p, q) for t, q in seats.items() if t != s), 3)
+                for s, p in seats.items()}
+
+    gap = dict(generated=nearest(doc), reference=nearest(ref))
+    # Same dimensions. Moving one cell between terrain types changes two bins.
+    mismatch = sum((first["terrain"]-second["terrain"]).values())
+    return dict(projectedCounts=totals, startShiftBySeat=shifts, nearestStartBySeat=gap,
+                terrainCountMismatch=mismatch)
+
+
+def _land_at_reference_starts(profile, name, data, deps, opts, ref):
+    """Measure only the land pass, conditional on the observed TC coordinates.
+
+    Do not let reference data enter generate(), object placement, map storage
+    or the ordinary same-seed comparison. The start draw is still consumed.
+    """
+    from .projection import Issues
+    from .rms import Builder
+    from .rms_parser import Reader
+
+    size, count, seed = opts["size"], opts["players"], opts["seed"]
+    issues = Issues()
+    program = Reader(name, data, deps or {}, seed & 0xffffffff, count, size, issues).parse()
+    if any(i["level"] == "block" for i in issues.output()):
+        return dict(measured=False, reason="blocked_script")
+    terrain = [b for b in program.blocks if b.name != "create_object"]
+    if (program.cliffs or sum(b.name == "create_player_lands" for b in terrain) != 1
+            or any(b.name != "create_player_lands" and
+                   (b.name != "create_land" or "land_position" not in b.attributes
+                    or "assign_to_player" in b.attributes) for b in terrain)):
+        return dict(measured=False, reason="other_terrain_passes")
+    homes = [b.attributes for b in program.blocks if b.name == "create_object" and b.number == 109]
+    allowed = {"set_place_for_every_player", "max_distance_to_players", "actor_area", "actor_area_radius",
+               "number_of_objects"}
+    if (len(homes) != 1 or homes[0].keys() - allowed or not homes[0].get("set_place_for_every_player")
+            or homes[0].get("max_distance_to_players") != 0 or homes[0].get("number_of_objects", 1) != 1):
+        return dict(measured=False, reason="unspecified_centre")
+    # Use the mapped seats. Reject alternate base types, garrisons, missing,
+    # off-grid or multiple anchors rather than guessing which one is a home.
+    bases = [u for u in ref["scenario"]["units"] if u["kind"] == profile.options["base"]]
+    labels = {"o"+str(o["ref"]) for o in ref["original"]["objects"]
+              if o["id"] == 109 and o["owner"] and o.get("status", 2) == 2 and o.get("garrison", -1) == -1}
+    if (len(bases) != count or len(labels) != count
+            or {u["owner"] for u in bases} != set(range(1, count+1))
+            or {u["label"] for u in bases} != labels
+            or any(not float(v).is_integer() or not 0 <= v < size for u in bases for v in u["pos"])):
+        return dict(measured=False, reason="ambiguous_reference")
+    centres = {u["owner"]: tuple(map(int, u["pos"])) for u in bases}
+
+    class LandProbe(Builder):
+        def player_centres(self, order, start, bounds):
+            return centres
+
+    trial = LandProbe(program, size, count, seed, profile, issues, opts["teams"])
+    try:
+        for block in terrain:
+            trial.at = block.where
+            trial.land(block)
+    except ValueError as exc:
+        return dict(measured=False, reason="invalid_reference_placement", detail=str(exc)[:200])
+    tiles = ref["terrainIds"]
+    measured = Counter(k for row in tiles for k in row)
+    placed = Counter(k for row in trial.tiles for k in row)
+    changed = sum(a != b for p, q in zip(trial.tiles, tiles, strict=True) for a, b in zip(p, q, strict=True))
+    return dict(measured=True, condition="observed_town_centres", terrainIdChanged=changed,
+                terrainCountMismatch=sum((measured-placed).values()), deSeedParity="not_verified",
+                trainingEligible=False)
 
 
 def compare_scenarios(profile, name, data, deps, scenes, *, read=None):
@@ -319,5 +392,7 @@ def _compare(profile, name, data, deps, inputs, read, *, editor):
                 if comparison is not None:
                     comparison["resourcesWithAmounts"] = None
                     comparison.update(_editor_placements(doc, ref))
+                    comparison["landAtReferenceStarts"] = _land_at_reference_starts(
+                        profile, name, data, deps, opts, ref)
     return dict(script=name, runs=rows, failedInputs=sum("error" in row for row in rows),
                 trainingEligible=False, calibrated=False)

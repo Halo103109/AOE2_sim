@@ -82,10 +82,166 @@ def assert_ai_pair(self, root, card):
             self.assertGreater(seat["orders"] - seat["rejected"], 0)
             self.assertGreater(seat["moved"], 0)
             self.assertGreater(sum(seat["totals"]["delivered"]), 0)
+            self.assertEqual(scans["delivered"], seat["totals"]["delivered"])
+            self.assertEqual(sum(scans["acceptedByVerb"].values()), seat["orders"]-seat["rejected"])
+            self.assertGreater(sum(scans["deliveryEvents"].values()), 0)
+            self.assertLessEqual(scans["firstDelivery"]["tick"], scans["lastDeliveryTick"])
+            self.assertLessEqual(scans["dropsAlreadyReturning"], scans["acceptedByVerb"].get("drop", 0))
+            if since:
+                self.assertTrue(all(0 <= x <= y for x, y in zip(since["delivered"], scans["delivered"])))
+                if since["firstDelivery"]:
+                    self.assertGreaterEqual(since["firstDelivery"]["tick"], resume["fromTick"])
 
 
 @unittest.skipUnless(os.getenv("AOE2_MAP_EDITOR") and PROFILES, "needs the public eight-seat DE editor fixture")
 class RealEditorOpening(unittest.TestCase):
+    def test_black_sea_builder_reaches_mill_via_land_without_a_scout(self):
+        """Recreate a single decision on the real terrain, not the entire match."""
+        from sim import scenario
+        from sim.economy import audit
+        from sim.maps import fog
+        from sim.per import Seat
+        from sim.per.host_controller import HostController
+        from sim.tests.test_host_vm import script
+
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        profile = converted.load("match", Path(PROFILES))
+        library = Library(profile, folder)
+        path = Path(os.environ["AOE2_MAP_EDITOR"])
+        card = library.add(path.name, path.read_bytes(), base_terrain=True)
+        self.assertEqual(card["source"]["sha256"],
+                         "83f94bb1c76a300f7ea4bd74e8a29bfee2d5501d10cfddd240dd2756724c796b")
+        doc = library.get(card["id"])
+        original = doc["scenario"]
+        # Isolate the mill request from tick 5,046, player one, seed 771.
+        # Retain all real terrain, elevations and resource blockers.
+        origin = (114.18887301534414, 209.81112698465586)
+        config = dict(schema="sim.scenario.v1", map=original["map"], nodes=original["nodes"],
+                      hz=2, systems={"construction": {}, "harvest": {}},
+                      units=[dict(label="worker", kind="villager", owner=1, pos=origin)],
+                      slots=[dict(id=1, age=3, stock=(0, 200, 0, 650)), dict(id=2)])
+        w = scenario.reset(config, rules=profile.rules)
+        self.addCleanup(audit, w)
+        uid, = w.units
+        seat = Seat(1, w.grid.rows, {1: doc["starts"]["1"], 2: (120, 120)})
+        seat.grid = fog.empty(w)
+        ai = HostController(script("""
+            (defrule (true) =>
+              (set-goal 43 105) (set-goal 44 226)
+              (up-build-line 43 43 c: mill)
+              (disable-self))
+        """), seat, rules=w.rules, allow_approximate=True)
+        first = None
+        deadlines = set()
+        legs, builds = [], []
+        for _ in range(140):
+            view = w.observe(1)
+            fog.refresh(w, {1: ai})
+            orders = ai(view) if w.tick % 2 == 0 else ()
+            pending = ai.state.memory.get("approaches", {}).get(uid)
+            if pending:
+                self.assertEqual(pending[:2], ("mill", (105, 226)))
+                deadlines.add(pending[3])
+            for o in orders:
+                if o.verb == "build":
+                    builds.append((o.actor, o.item, o.point))
+                if o.verb != "move":
+                    continue
+                x, y = map(int, o.point)
+                if first is None:
+                    first = o.point
+                    self.assertEqual(first, (106.5, 222.5))
+                    self.assertEqual(w.grid.rows[y][x], "~")
+                    self.assertEqual(seat.grid.explored[y][x], "0")
+                else:
+                    legs.append(o.point)
+                    self.assertEqual(seat.grid.explored[y][x], "1")
+                    self.assertTrue(w.routes[1].allows(o.point, "land"))
+            w.step({1: orders})
+            if not pending:
+                break
+        self.assertTrue(legs)
+        self.assertNotEqual(w.units[uid].pos, origin)
+        self.assertEqual(len(deadlines), 1)
+        self.assertLess((w.tick-1)*500, min(deadlines))
+        self.assertEqual(builds, [(uid, "mill", (105, 226))])
+        self.assertEqual(w.observe(1).stock, (0, 100, 0, 650))
+        self.assertEqual(w.units[uid].order.verb, "finish")
+        self.assertNotIn("approach_watches", ai.state.memory)
+        self.assertFalse(ai.blocked)
+        w.advance(until=200)
+        self.assertEqual(sum(u.kind == "mill" and u.finished for u in w.observe(1).own), 1)
+        self.assertEqual(w.observe(1).stock, (0, 100, 0, 650))
+
+    def test_black_sea_mining_camp_waits_for_the_hidden_corner(self):
+        """Use the public opening with an actual tick-5324 worker position."""
+        from math import floor
+        from sim import scenario
+        from sim.economy import audit
+        from sim.maps import fog
+        from sim.per import Seat
+        from sim.per.host_controller import HostController
+        from sim.tests.test_host_vm import script
+
+        profile = converted.load("match", Path(PROFILES))
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        library = Library(profile, folder)
+        path = Path(os.environ["AOE2_MAP_EDITOR"])
+        card = library.add(path.name, path.read_bytes(), base_terrain=True)
+        self.assertEqual(card["source"]["sha256"],
+                         "83f94bb1c76a300f7ea4bd74e8a29bfee2d5501d10cfddd240dd2756724c796b")
+        doc = library.get(card["id"])
+        base = doc["scenario"]
+        origin = (192.93356565758586, 231.465621560812)
+        body = script("""
+            (defrule (true) =>
+              (set-goal 43 189) (set-goal 44 232)
+              (up-build-line 43 43 c: mining-camp)
+              (disable-self))
+        """)
+        starts = []
+        for tree in (True, False):
+            nodes = [n for n in base["nodes"] if tree or tuple(map(floor, n["pos"])) != (188, 231)]
+            self.assertEqual(len(nodes), 6953-int(not tree))
+            cfg = dict(schema="sim.scenario.v1", map=base["map"], nodes=nodes, hz=2,
+                       systems={"construction": {}, "harvest": {}},
+                       units=[dict(label="builder", kind="villager", owner=1, pos=origin)],
+                       slots=[dict(id=1, age=3, stock=(21, 885, 84, 79)), dict(id=2)])
+            w = scenario.reset(cfg, rules=profile.rules)
+            uid, = w.units
+            seat = Seat(1, w.grid.rows, {1: doc["starts"]["1"], 2: (120, 120)})
+            seat.grid = fog.empty(w)
+            ai = HostController(body, seat, rules=w.rules, allow_approximate=True)
+            fog.refresh(w, {1: ai})
+            fp = sorted(w.grid.footprint((189, 232), 2))
+            self.assertEqual([seat.grid.explored[y][x] for x, y in fp], list("0011"))
+            self.assertNotIn((188, 231), seat.grid.forest)
+            move, = ai(w.observe(1))
+            starts.append(move)
+            self.assertEqual((move.actor, move.verb), (uid, "move"))
+            self.assertEqual(seat.grid.explored[int(move.point[1])][int(move.point[0])], "1")
+            w.step({1: [move]})
+            fog.refresh(w, {1: ai})
+            w.step()
+            fog.refresh(w, {1: ai})
+            self.assertEqual(w.observe(1).stock[1], 885)
+            self.assertEqual((188, 231) in seat.grid.forest, tree)
+            orders = ai(w.observe(1))
+            if tree:
+                self.assertIn(("build", "mining_camp", "site_obstructed"), ai.blocked)
+                self.assertFalse(any(o.verb == "build" for o in orders))
+            else:
+                self.assertTrue(all(seat.grid.explored[y][x] == "1" for x, y in fp))
+                self.assertEqual([(o.verb, o.item, o.point) for o in orders], [("build", "mining_camp", (189, 232))])
+            w.step({1: orders})
+            w.advance(until=110)
+            self.assertFalse(any(e["event"] == "rejected" for e in w.events))
+            self.assertEqual(sum(u.kind == "mining_camp" and u.finished for u in w.observe(1).own),
+                             int(not tree))
+            self.assertEqual(w.observe(1).stock, (21, 885 if tree else 785, 84, 79))
+            audit(w)
+        self.assertEqual(*starts)
+
     def test_black_sea_worker_approaches_known_tree_without_harvesting(self):
         """Replay two observed P8 coordinates on the public opening with a scout."""
         from math import dist

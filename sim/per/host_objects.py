@@ -93,10 +93,13 @@ class Objects:
         fields = {u.resource_id: u.kind for u in self.view.own if u.resource_id}
         self.has_livestock = hasattr(self.view, "livestock")
         livestock = {i: (who, alive, point) for i, who, alive, point in getattr(self.view, "livestock", ())}
+        prey = getattr(getattr(self, "grid", None), "observed_prey", {})
         self.supply = {}
         for i, kind, pos, amount, medium, seen in self.view.resources:
             who, live, point = livestock.get(i, (0, None, None))
             source = "herd" if i in livestock else fields.get(i, sources.get(i, ""))
+            if source == "hunt":
+                source = prey.get(i, source)
             self.supply[i] = Node(i, "fish" if medium == "water" else kind, pos, amount, owner=who,
                                   source=source, seen=seen, live=live, destination=point)
         # The final resource field is a last-seen timestamp, not a boolean.

@@ -161,6 +161,7 @@ class Program:
     blocks: list = field(default_factory=list)
     base: int = 0
     placement: str = "random_placement"
+    behavior_version: int | None = None
     map_id: int | None = None
     balanced: bool = False
     color_correction: str | None = None
@@ -539,6 +540,14 @@ class Reader:
                 if len(self.program.actor_areas) >= MAX_BLOCKS:
                     raise ValueError("RMS 对象投放区数量超过上限")
                 self.program.actor_areas.append((x, y, area, radius, token.where))
+            elif section == "player_setup" and op == "behavior_version":
+                value = self.take(token)
+                if self.program.behavior_version is not None:
+                    self.block(token, "重复的 behavior_version")
+                elif value.value not in ("0", "1"):
+                    self.block(value, f"未支持 behavior_version {value.value}，只识别整数 0 和 1")
+                else:
+                    self.program.behavior_version = int(value.value)
             elif section == "player_setup" and op == "ai_info_map_type":
                 self.map_info(token)
             elif section == "elevation_generation" and op == "enable_balanced_elevation":

@@ -84,6 +84,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
 
     def begin(self, f):
         self.mem = f.state.memory
+        self.mem.pop("point_pending", None)
         self.mem.setdefault("point", tuple(self.seat.home))
         if self.mem.get("age") != self.view.age:
             self.mem.update(age=self.view.age, age_since=f.seconds)
@@ -574,6 +575,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                 self.mem["helper_orders"] = retained | claims
         assign(self, f)
         self.reaction_orders = react(self, f)
+        self.reconsider_point_moves(f)
         if self.receipts:
             # Nothing is the helper's before the World has accepted it. An order that the script
             # repeated and that was never issued (None) takes nothing away from it either.

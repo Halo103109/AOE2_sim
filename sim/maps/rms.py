@@ -20,7 +20,7 @@ from .rms_areas import ActorAreas
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v5"
+VERSION = "sim.rms.subset.v6"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
 CARDINAL = ((0, -1), (-1, 0), (1, 0), (0, 1))
@@ -104,6 +104,7 @@ class Builder:
         self.levels = [[0] * size for _ in range(size)]
         self.homes = {}
         self.land_centres = []
+        self.land_bases = set()
         self.land_ids = {}
         self.land_context = {}
         self.zones = {}
@@ -171,6 +172,16 @@ class Builder:
             raise ValueError("陆地区域边界相交")
         return left, top, n-right, n-bottom
 
+    def player_centres(self, order, start, bounds):
+        left, top, right, bottom = bounds
+        radius_x, radius_y = (right-left)*.31, (bottom-top)*.31
+        centres = {}
+        for index, owner in enumerate(order):
+            angle = start + index*math.tau/len(order)
+            centres[owner] = (round((left+right)/2 + math.cos(angle)*radius_x),
+                              round((top+bottom)/2 + math.sin(angle)*radius_y))
+        return centres
+
     def land(self, block):
         a, size = block.attributes, self.size
         player_lands = block.name == "create_player_lands"
@@ -190,13 +201,12 @@ class Builder:
         if player_lands and self.program.placement == "grouped_by_team":
             order.sort(key=lambda pid: self.teams[pid-1] or -pid)
             self.issues.add("review", "grouped_by_team", "同队席位在出生环上相邻，组序未经实机校准", self.at)
+        if player_lands:
+            centres = self.player_centres(order, start, (left, top, right, bottom))
         for index in range(count):
             owner = order[index] if player_lands else a.get("assign_to_player")
             if player_lands:
-                angle = start + index*math.tau/count
-                radius_x, radius_y = (right-left)*.31, (bottom-top)*.31
-                x = round((left+right)/2 + math.cos(angle)*radius_x)
-                y = round((top+bottom)/2 + math.sin(angle)*radius_y)
+                x, y = centres[owner]
             elif "land_position" in a:
                 x, y = (min(size-1, round(size*limited(v, 0, 100, "land_position")/100))
                         for v in a["land_position"])
@@ -247,10 +257,24 @@ class Builder:
             bases = [(i, j) for j in range(y-radius, y+radius+1)
                      for i in range(x-radius, x+radius+1) if eligible(i, j)
                      and (not a.get("set_circular_base") or (i-x)**2+(j-y)**2 <= radius**2)]
-            quota = max(len(bases), self.quota(a, 0, count))
-            for i, j in self.grow(bases, eligible, quota, a.get("clumping_factor", 42)):
+            # Do not let later expansion repaint a previously placed starting
+            # square. An explicit overlapping base is still painted in file order.
+            core = set(bases)
+
+            def extend(i, j):
+                return ((i, j) in core or (i, j) not in self.land_bases) and eligible(i, j)
+
+            target = self.quota(a, 0, count)
+            # Legacy maps request additional land outside the initial base.
+            # A full-map percentage already distributes the entire area.
+            if self.program.behavior_version == 1 or a.get("land_percent") == 100:
+                quota = max(len(bases), target)
+            else:
+                quota = min(size*size, len(bases) + target)
+            for i, j in self.grow(bases, extend, quota, a.get("clumping_factor", 42)):
                 self.tiles[j][i] = ground
                 self.zones[i, j] = zone
+            self.land_bases.update(core)
 
     def balanced_order(self, choices, count):
         """Prefer one hill centre per square before revisiting any square."""
@@ -844,6 +868,13 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
         program = reader.program
     source.update(sections=program.sections, statements=program.statements, blocks=len(program.blocks),
                   dependencies=program.dependencies, branches=program.branches)
+    source["behaviorVersion"] = program.behavior_version or 0
+    if any(b.name in ("create_land", "create_player_lands")
+           and ("number_of_tiles" in b.attributes or "land_percent" in b.attributes)
+           for b in program.blocks):
+        issues.add("review", "rms_land",
+                   "初始分区计入扩张目标" if program.behavior_version == 1
+                   else "初始分区外另计扩张格，全图百分比按整图分配。边界和扩张顺序为近似")
     if program.expressions or program.decimals:
         source["expressions"] = program.expressions
         note = f"从左到右计算了 {program.expressions} 个算式" if program.expressions else "使用了小数"
