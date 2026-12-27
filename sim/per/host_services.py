@@ -18,7 +18,7 @@ from .host_objects import Objects
 from .host_search import Search
 from .host_orders import Orders
 from .host_scout import Scouts
-from . import host_labor
+from . import host_labor, idle_cargo
 from .host_diplomacy import Diplomacy
 from .language import ScriptError
 
@@ -46,6 +46,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.allow_approximate = controller.allow_approximate
         self.auto_gather = controller.auto_gather
         self.shares_only = controller.shares_only
+        self.cargo_view = controller.last_view if controller.support.book.get("script_return_idle_cargo") else None
         self.batch_misses = controller.batch_misses
         # Books with gather_access, and auto_gather="shares" on any book, direct workers by receipts.
         # Legacy books with auto_gather=True/False keep their old bookkeeping.
@@ -558,6 +559,8 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
                     # The shares are the script's. Which worker takes which site is ours.
                     f.approximate("labor:gatherer-shares")
                 self.bank.gather_unassigned()
+                if weights and self.cargo_view is not None:
+                    idle_cargo.return_loads(self, f, self.cargo_view, reserved_roles | released.keys())
             for actor in blocked:
                 # Never cancel a live order just because the helper found no gather site.
                 proposal = sent.get(actor)
