@@ -48,10 +48,13 @@ class Scatter(unittest.TestCase):
         return doc
 
     def test_legacy_base_and_opt_in_total_land_differ_even_with_identical_seed(self):
-        for setting, areas in ((b"number_of_tiles 100", (362, 200)), (b"land_percent 4", (562, 400)),
-                               (b"number_of_tiles 10", (182, 162)), (b"number_of_tiles 0", (162, 162))):
+        # Counts after the claim, leftover and boundary passes (not just the
+        # declared quota). Real editor counts are checked in test_maps_layout.
+        for setting, areas in ((b"number_of_tiles 100", (377, 230)), (b"land_percent 4", (566, 420)),
+                               (b"number_of_tiles 10", (196, 162)), (b"number_of_tiles 0", (162, 162))):
             maps = []
-            for setup, v in ((b"", 0), (b"behavior_version 0", 0), (b"behavior_version 1", 1)):
+            for setup, v in ((b"", 0), (b"behavior_version 0", 0),
+                             (b"behavior_version 1", 1), (b"behavior_version 2", 2)):
                 source = (b"<PLAYER_SETUP> " + setup + b" <LAND_GENERATION> "
                           b"create_player_lands { base_size 4 terrain_type DIRT " + setting + b" }")
                 doc = generate("lands.rms", source + OBJECTS, self.profile, size=100, seed=1)
@@ -59,10 +62,11 @@ class Scatter(unittest.TestCase):
                 self.assertFalse(doc["trainingEligible"])
                 self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
                 self.assertEqual(doc["source"]["behaviorVersion"], v)
-                self.assertEqual(sum(row.count(6) for row in doc["terrainIds"]), areas[v])
+                self.assertEqual(sum(row.count(6) for row in doc["terrainIds"]), areas[int(v > 0)])
                 maps.append(doc)
             for key in ("terrainIds", "scenario", "starts"):
                 self.assertEqual(maps[0][key], maps[1][key])
+                self.assertEqual(maps[2][key], maps[3][key])
 
     def test_land_audit_does_not_guess_ambiguous_starting_positions(self):
         from copy import deepcopy
@@ -91,7 +95,7 @@ class Scatter(unittest.TestCase):
         self.assertEqual(probe(overlapping)["reason"], "invalid_reference_placement")
 
     def test_bad_behavior_version_or_redeclaration_must_block_the_script(self):
-        for code in (b"2", b"3", b"-1", b"1 behavior_version 0", b"0 behavior_version 0", b"bad"):
+        for code in (b"3", b"-1", b"2 behavior_version 1", b"1 behavior_version 0", b"0 behavior_version 0", b"bad"):
             doc = self.run_map(b"", b"<PLAYER_SETUP> behavior_version " + code, ok=False)
             self.assertFalse(doc["source"]["parsed"] or doc["source"]["generated"])
             self.assertTrue(any("behavior_version" in i["message"] for i in doc["issues"]))
@@ -104,7 +108,10 @@ class Scatter(unittest.TestCase):
         doc = generate("cores.rms", data + OBJECTS, self.profile, size=100)
         self.assertTrue(doc["source"]["generated"], doc["issues"])
         self.assertEqual(sum(row.count(6) for row in doc["terrainIds"]), 162)
-        self.assertEqual(sum(row.count(0) for row in doc["terrainIds"]), 8025)
+        self.assertEqual(sum(row.count(0) for row in doc["terrainIds"]), 8120)
+        for x, y in doc["starts"].values():
+            self.assertTrue(all(doc["terrainIds"][j][i] == 6
+                                for i in range(int(x)-4, int(x)+5) for j in range(int(y)-4, int(y)+5)))
 
     def test_square_enclosure_reserves_gates_and_wall_before_later_resources(self):
         catalog, _ = converted.script_catalog(self.profile)
@@ -205,8 +212,8 @@ class Scatter(unittest.TestCase):
 
     def test_global_connections_keep_the_order_of_replacements(self):
         body = b"""<LAND_GENERATION> base_terrain GRASS
-            create_land { terrain_type DIRT base_size 1 land_position 10 50 }
-            create_land { terrain_type DIRT base_size 1 land_position 90 50 }
+            create_land { terrain_type DIRT base_size 1 land_position 10 50 number_of_tiles 0 }
+            create_land { terrain_type DIRT base_size 1 land_position 90 50 number_of_tiles 0 }
             <CONNECTION_GENERATION> create_connect_all_lands { default_terrain_size 0 0 """
         for options, expected in [(b"default_terrain_replacement ROAD replace_terrain DIRT DIRT", 6),
                                   (b"replace_terrain DIRT DIRT default_terrain_replacement ROAD", 24)]:
@@ -441,11 +448,13 @@ class Scatter(unittest.TestCase):
         for flag, width in ((b"", 81), (b"set_circular_base", 9)):
             doc = generate("core.rms", prefix + flag + b" }", self.profile, size=60)
             self.assertTrue(doc["source"]["generated"])
-            self.assertEqual(doc["source"]["landBoundaryVersion"], 1)
+            self.assertEqual(doc["source"]["landBoundaryVersion"], 2)
             markers = {(x, y) for y, row in enumerate(doc["terrainIds"]) for x, t in enumerate(row) if t == 6}
             self.assertEqual(len(markers), width)
-            self.assertEqual(markers, {(x, y) for y, row in enumerate(doc["scenario"]["map"]["heights"])
-                                       for x, z in enumerate(row) if z == 4})
+            raised = {(x, y) for y, row in enumerate(doc["scenario"]["map"]["heights"])
+                      for x, z in enumerate(row) if z == 4}
+            self.assertLessEqual(markers, raised)
+            self.assertEqual(len(raised), 13 if flag else 81)
             self.assertFalse(doc["trainingEligible"])
 
     def test_unknown_range_fails_without_emitting_a_substitute(self):
@@ -456,16 +465,19 @@ class Scatter(unittest.TestCase):
             self.assertFalse(doc["source"]["generated"])
             self.assertIn("rms_generation", {i["code"] for i in doc["issues"]})
 
-    def test_later_expansion_cannot_erase_an_earlier_allocation(self):
+    def test_interleaved_expansion_preserves_both_initial_stamps(self):
         prefix = b"""<LAND_GENERATION> base_terrain GRASS
             create_land { base_size 1 land_position 40 50 number_of_tiles 120 terrain_type DESERT }"""
         later = b" create_land { base_size 0 land_position 60 50 number_of_tiles 1300 terrain_type DIRT }"
         before, after = [generate("grow.rms", src, self.profile, size=60)["terrainIds"]
                          for src in (prefix, prefix+later)]
         self.assertGreater(sum(row.count(14) for row in before), 100)
-        self.assertTrue(all(t != 14 or after[y][x] == 14
-                            for y, row in enumerate(before) for x, t in enumerate(row)))
-        self.assertGreater(sum(row.count(6) for row in after), 1000)
+        # Blocks now take turns. Only the explicit starting square is a
+        # reservation. The fringe of the first land competes for cells.
+        self.assertTrue(all(after[y][x] == 14 for y in range(29, 32) for x in range(23, 26)))
+        self.assertEqual(after[30][36], 6)
+        self.assertEqual(sum(row.count(14) for row in after), 130)
+        self.assertEqual(sum(row.count(6) for row in after), 1329)
 
     def test_route_paint_invalidates_only_replaced_overlays(self):
         from sim.maps.rms_connections import paint_link
@@ -689,7 +701,11 @@ class Scatter(unittest.TestCase):
         for symbol, number in [(b"DIRT_SNOW", b"33"), (b"GRASS_SNOW", b"34")]:
             self.assertEqual(self.run_map(b"", b"base_terrain "+symbol)["scenario"],
                              self.run_map(b"", b"base_terrain "+number)["scenario"])
-            self.assertIn(int(number), self.run_map(b"", b"base_terrain "+symbol)["terrainIds"][0])
+            # Omitted land amount now targets the full map. Isolate aliases
+            # with a bounded initial stamp so the snowy base remains visible.
+            code = LAND.replace(b"base_size 6", b"base_size 6 number_of_tiles 0")
+            doc = generate("snow.rms", code + b"base_terrain " + symbol + OBJECTS, self.profile, size=100)
+            self.assertEqual(sum(row.count(int(number)) for row in doc["terrainIds"]), 9662)
 
     def test_omitted_gaia_owner_does_not_create_extra_neutral_resources(self):
         params = b" { set_place_for_every_player min_distance_to_players 6 max_distance_to_players 14 }\n"
@@ -847,7 +863,7 @@ class Scatter(unittest.TestCase):
 
         homes = [(16, 16), (47, 47)]
         for suffix, radius in [(b"", 12), (b"12", 12), (b"0", 0), (b"1", 1), (b"GAP", 7),
-                               (b"(GAP + 2)", 9), (b"rnd(3,3)", 3)]:
+                               (b"(GAP + 2)", 9), (b"rnd(3,3)", 3), (b"(1 / 1000000)", 0)]:
             with self.subTest(distance=suffix):
                 expected = {(x, y) for x in range(64) for y in range(64)
                             if min(dist((x, y), h) for h in homes) >= radius}
@@ -987,9 +1003,10 @@ class Community(unittest.TestCase):
         self.assertEqual(sha256(raw).hexdigest(),
                          "5d95fae8f53ca8d0ccda5f1580f436b945581f98c96cb11a55b1acd718f100f9")
         profile = converted.load("match", Path(os.environ["AOE2_TEST_PROFILES"]))
-        for players, size, total, extra in ((6, 120, 62, 8), (8, 144, 88, 16)):
-            with self.subTest(players=players, size=size):
-                doc = generate(path.name, raw, profile, players=players, size=size, seed=1)
+        for players, size, seed, total, extra in ((6, 120, 1, 62, 8), (6, 120, 771, 62, 8),
+                                                  (8, 144, 771, 88, 16)):
+            with self.subTest(players=players, size=size, seed=seed):
+                doc = generate(path.name, raw, profile, players=players, size=size, seed=seed)
                 self.assertTrue(doc["source"]["generated"], doc["issues"][-1:])
                 self.assertFalse(doc["trainingEligible"])
                 self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
@@ -1006,9 +1023,11 @@ class Community(unittest.TestCase):
                     self.assertTrue(all(max(abs(i-x), abs(j-y)) > 3 for i, j in world.grid.forest))
                     for idx, (x, y) in enumerate(group[1:], 1):
                         self.assertTrue(any(max(abs(x-i), abs(y-j)) == 1 for i, j in group[:idx]))
-        for seed, players, number in ((1, 4, 126), (1, 8, 126), (771, 6, 102)):
-            with self.subTest(seed=seed, players=players):
-                doc = generate(path.name, raw, profile, players=players, size=120, seed=seed)
+        for seed, players, size, number, centres, upper, spacing_capacity in (
+                (1, 4, 120, 102, 2, 42, None), (1, 8, 120, 126, 0, 34, None),
+                (7, 8, 120, 126, 0, 39, None), (1, 8, 144, 102, 86, 42, 3), (7, 8, 144, 102, 267, 48, 2)):
+            with self.subTest(seed=seed, players=players, size=size):
+                doc = generate(path.name, raw, profile, players=players, size=size, seed=seed)
                 self.assertTrue(doc["source"]["parsed"])
                 self.assertFalse(doc["source"]["generated"])
                 self.assertFalse(doc["scenario"]["nodes"])
@@ -1020,13 +1039,19 @@ class Community(unittest.TestCase):
                 self.assertEqual(data["line"], problem["examples"][0])
                 self.assertEqual(data["objectId"], number)
                 self.assertEqual(data["minimumDistance"], 40)
+                self.assertEqual(data["initialCenters"], centres)
+                self.assertEqual(data["mapDistanceUpper"], upper)
                 if number == 126:
                     self.assertEqual(data["limit"], "distance")
-                    self.assertEqual((data["mapDistanceUpper"], data["initialCenters"]), (38, 0))
                 else:
                     self.assertEqual(data["limit"], "spacing")
-                    self.assertEqual(data["initialCenters"], 98)
-                    self.assertEqual((data["centerSpan"], data["minimumSpacing"]), (13, 24))
+                    self.assertEqual(data["minimumSpacing"], 24)
+                    if spacing_capacity is None:
+                        self.assertEqual(data["centerSpan"], 1)
+                    else:
+                        self.assertEqual(data["maxCompatibleCenters"], spacing_capacity)
+                        self.assertIn(f"最多同时选择 {spacing_capacity} 个", problem["message"])
+                        self.assertEqual(data["groups"], 4)
                 self.assertFalse(doc["trainingEligible"])
 
     def test_community_winter_aliases_do_not_change_object_ids(self):

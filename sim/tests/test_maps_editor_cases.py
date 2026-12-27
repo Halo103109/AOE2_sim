@@ -89,6 +89,8 @@ HASHES = {
         "84c9db251c99f5d8a9480ad28cf0c2577a32dc2f644fac0d83a425983aba67f7",
     "wc1-water_1001_n2":
         "c069e38bcb0c18dd72fc8d34b21040c7959573e2995984dce464f1013208615a",
+    "p4-players_1000_n4":
+        "6bf9954a241d47e80b49dbd5046a547e65cf9aff1192357cfee824d5de19d612",
     "p4-players_1000_n4r":
         "ce061f6acfb3ccb1a77e463d8a6e25f389a88d78582cea35ea20a17d7608b94b",
     "p4-players_1000_n5t11022":
@@ -364,6 +366,34 @@ class EditorExports(unittest.TestCase):
         self.assertIsNone(first[2])
         self.assertEqual(second[2]["id"], four["generated"]["id"])
 
+    def test_lobby_position_setting_changes_generated_land_but_never_read_back_from_scene(self):
+        script = self.root / "probes" / "p4-players.rms"
+        code = script.read_bytes()
+        self.assertEqual(sha256(code).hexdigest(), SCRIPTS[script.stem])
+        cases = []
+        for suffix in ("n4", "n4r"):
+            name = "p4-players_1000_" + suffix
+            scene = self.root / "scenarios" / f"RMSTEST_{name}.aoe2scenario"
+            data = scene.read_bytes()
+            self.assertEqual(sha256(data).hexdigest(), HASHES[name])
+            cases.append((scene.name, data, 1000))
+        generated = []
+        for fixed, expected in ((True, [0, 798]), (False, [798, 0])):
+            result = compare_scenarios(self.profile, script.name, code, {}, cases, team_positions=fixed)
+            self.assertEqual(result["failedInputs"], 0)
+            self.assertEqual([row["generated"]["comparison"]["terrainIdChanged"]
+                              for row in result["runs"]], expected)
+            a, b = result["runs"]
+            self.assertEqual(a["generated"]["id"], b["generated"]["id"])
+            generated.append(a["generated"]["id"])
+            for row in result["runs"]:
+                self.assertTrue(row["repeatIdentical"])
+                self.assertIs(row["settings"]["team_positions"], fixed)
+                self.assertIs(row["generated"]["source"]["teamPositions"], fixed)
+                self.assertEqual(row["settings"]["teams"], [None]*4)
+                self.assertFalse(result["trainingEligible"])
+        self.assertNotEqual(*generated)
+
     def test_neutral_houses_and_barracks_keep_footprints_outside_player_slots(self):
         from sim.map import Grid
         from sim.maps.library import features, preview
@@ -453,14 +483,18 @@ class EditorExports(unittest.TestCase):
                         self.assertTrue(all(max(abs(x-i), abs(y-j)) >= 2 for i, j in wall_cells))
             summary = measure(got, ref, profile=self.profile)["comparison"]
             self.assertEqual(summary["gates"], dict(generated={"64": 4, "88": 4},
-                                                     reference={"64": 4, "88": 4}, extra=8, missing=8))
+                                                     reference={"64": 4, "88": 4}, extra=0, missing=0))
             self.assertEqual(summary["wallOffsetsFromBases"], dict(matched=128, extra=0, missing=0))
-            self.assertFalse(summary["startsEqual"])
-            # Moving the bases still moves their land, even with identical walls.
-            self.assertEqual(summary["terrainIdChanged"], {1013: 1688, 1014: 1118}[seed])
+            self.assertTrue(summary["startsEqual"])
+            self.assertEqual(summary["terrainIdChanged"], 0)
+            self.assertEqual(summary["units"]["extra"], 0)
+            self.assertEqual(summary["units"]["missing"], 0)
+            # A matching perimeter does not establish equal opening objects.
+            for part in ("extra", "missing"):
+                self.assertEqual(summary["resources"][part], {1013: 74, 1014: 72}[seed])
 
     def test_starting_land_sizes_against_unmodified_editor_exports(self):
-        # Check count errors, not shape or DE random number parity.
+        # Keep the old count baseline and also compare the full masks and seats.
         cases = (("k7-owned_1002_n2-brit", 2, 1002, 2150, 1800),
                  ("k8-civs_1002_n4-brit-azt-inca-gurj", 4, 1002, 913, 484),
                  ("u1-actor_1002_n2-brit", 2, 1002, 540, 300),
@@ -484,6 +518,8 @@ class EditorExports(unittest.TestCase):
             self.assertEqual(sum(row.count(6) for row in ref["terrainIds"]), actual)
             count = sum(row.count(6) for row in projected["terrainIds"])
             self.assertLess(abs(count-actual), abs(previous-actual), name)
+            self.assertEqual(projected["terrainIds"], ref["terrainIds"], name)
+            self.assertEqual(projected["starts"], ref["starts"], name)
             audit(create(projected, self.profile, seed=771, duration=120))
 
     def test_conditional_land_measurement_does_not_replace_the_actual_seed_result(self):
@@ -499,21 +535,34 @@ class EditorExports(unittest.TestCase):
         self.assertEqual(row["scriptMatch"], "not_verified")
         self.assertEqual(row["deSeedParity"], "not_verified")
         report = row["generated"]["comparison"]
-        self.assertFalse(report["startsEqual"])
-        self.assertEqual(report["nearestStartBySeat"]["generated"], dict.fromkeys("1234", 51.923))
+        self.assertTrue(report["startsEqual"])
+        self.assertEqual(report["nearestStartBySeat"]["generated"], report["nearestStartBySeat"]["reference"])
         self.assertEqual(report["nearestStartBySeat"]["reference"],
                          {"1": 79.906, "2": 73.348, "3": 73.498, "4": 73.348})
-        self.assertEqual(report["terrainCountMismatch"], 29)
-        self.assertEqual(report["terrainIdChanged"], 1797)
+        self.assertEqual(report["terrainCountMismatch"], 0)
+        self.assertEqual(report["terrainIdChanged"], 0)
+        self.assertEqual(report["units"]["missing"], 14)
+        self.assertEqual(report["resources"]["missing"], 12)
         probe = report["landAtReferenceStarts"]
         self.assertTrue(probe["measured"])
         self.assertEqual(probe["condition"], "observed_town_centres")
         self.assertFalse(probe["trainingEligible"])
-        self.assertEqual(probe["terrainIdChanged"], 283)
-        self.assertEqual(probe["terrainCountMismatch"], 29)
+        self.assertEqual(probe["terrainIdChanged"], 0)
+        self.assertEqual(probe["terrainCountMismatch"], 0)
         self.assertNotIn("terrainIds", probe)
         self.assertNotIn("scenario", probe)
         self.assertFalse(result["trainingEligible"] or result["calibrated"])
+
+        # Negative control. The same reference cannot fix the wrong seed or
+        # replace the primary measurement with one anchored at measured TCs.
+        other, = compare_scenarios(self.profile, path.name, code, {}, [(name, raw, 1003)])["runs"]
+        self.assertEqual(other["reference"]["id"], row["reference"]["id"])
+        self.assertNotEqual(other["generated"]["id"], row["generated"]["id"])
+        drift = other["generated"]["comparison"]
+        self.assertFalse(drift["startsEqual"])
+        self.assertEqual(drift["terrainIdChanged"], 932)
+        self.assertEqual(drift["landAtReferenceStarts"]["terrainIdChanged"], 209)
+        self.assertEqual(other["deSeedParity"], "not_verified")
 
     def test_owned_opening_has_sheep_without_extra_neutral_resources_or_relics(self):
         raw = self.scene("k7-owned_1002_n2-brit")
@@ -535,7 +584,7 @@ class EditorExports(unittest.TestCase):
             self.assertEqual(len(w.nodes), 4)
             self.assertEqual(Counter(a.keeper for a in w.livestock.animals.values()), {1: 2, 2: 2})
         self.assertEqual(len([i for i in sample["issues"] if i["code"].startswith("player_resource_")]), 7)
-        self.assertNotEqual(sample["starts"], ref["starts"])
+        self.assertEqual(sample["starts"], ref["starts"])
         self.assertEqual(sample["source"]["deSeedParity"], "not_verified")
 
     def test_scout_exists_only_at_the_recorded_opening_and_is_not_unlocked(self):
@@ -695,7 +744,7 @@ class EditorExports(unittest.TestCase):
                 for obj in houses:
                     origin = homes[str(obj["owner"])]
                     self.assertLessEqual(max(abs(a-b) for a, b in zip(origin, obj["pos"])), 14)
-            self.assertNotEqual(got["starts"], ref["starts"])
+            self.assertEqual(got["starts"], ref["starts"])
 
     def test_illustration_stays_local_and_preserves_the_comparison(self):
         from sim.maps.visual import ComparisonPage
@@ -730,7 +779,7 @@ class EditorExports(unittest.TestCase):
         for cells in examples.values():
             self.assertEqual(len(set(map(tuple, cells))), 15)
             self.assertLessEqual(set(map(tuple, cells)), set(map(tuple, left["map"]["forest"])))
-        self.assertEqual(right["map"]["clearingExamples"], {})
+        self.assertEqual(right["map"]["clearingExamples"], examples)
 
     def test_all_starting_exits_workers_and_minimal_forest_openings(self):
         from sim.maps.access import opening_access
@@ -746,7 +795,7 @@ class EditorExports(unittest.TestCase):
                 report = opening_access(state, doc["starts"], doc["scenario"]["nodes"],
                                         self.profile.options["worker"], examples=exits)
                 self.assertIs(grid.forest, frozen)
-                observed = doc is ref and seed == 1009
+                observed = seed == 1009
                 self.assertEqual(len(report["landLinks"]), 2)
                 self.assertEqual(len(exits), 2 if observed else 0)
                 for link in report["landLinks"]:
@@ -779,20 +828,24 @@ class EditorExports(unittest.TestCase):
                     self.assertFalse(receipt["trainingEligible"])
                     self.assertEqual(key(doc), card["id"])
 
-    def test_terrain_only_forest_budget_and_actual_layout_difference(self):
-        cases = ((1009, 9158, 9189, 3558), (1010, 9136, 9189, 3168))
-        for seed, exported, layout, changed in cases:
+    def test_terrain_only_forest_matches_but_remaining_objects_differ(self):
+        cases = ((1009, 9158, 49), (1010, 9136, 50))
+        for seed, count, mismatch in cases:
             ref, got = self.pair(f"ck-b1-villroute_{seed}_n2-brit")
             self.assertFalse(self.blocked(ref) | self.blocked(got))
-            self.assertEqual(got["source"]["terrainTrees"], layout)
-            for doc, count in ((ref, exported), (got, layout)):
+            self.assertEqual(got["source"]["terrainTrees"], count)
+            for doc in (ref, got):
                 self.assertEqual(sum(n["blocks"] for n in doc["scenario"]["nodes"]), count)
                 self.assertIn("large_forest", {i["code"] for i in doc["issues"]})
             comparison = measure(got, ref, profile=self.profile)["comparison"]
-            self.assertEqual(comparison["terrainIdChanged"], changed)
-            self.assertFalse(comparison["startsEqual"])
-            self.assertEqual(comparison["resources"]["extra"]-comparison["resources"]["missing"],
-                             layout-exported)
+            self.assertEqual(comparison["terrainIdChanged"], 0)
+            self.assertEqual(comparison["passabilityChanged"], 0)
+            self.assertTrue(comparison["startsEqual"])
+            self.assertEqual({tuple(n["pos"]) for n in got["scenario"]["nodes"] if n["blocks"]},
+                             {tuple(n["pos"]) for n in ref["scenario"]["nodes"] if n["blocks"]})
+            for part in ("extra", "missing"):
+                self.assertEqual(comparison["resources"][part], mismatch)
+                self.assertEqual(comparison["units"][part], 8)
 
     def test_positive_half_counts_agree_but_turkey_capture_stays_blocked(self):
         for seed in (1013, 1014):
@@ -880,7 +933,11 @@ class EditorExports(unittest.TestCase):
                     self.assertEqual(source["shore"]["connection_generation"], dict(filled=0, beaches=240))
                 if name.startswith("cn8b-"):
                     self.assertEqual(sum(row.count(4) for row in expected), 115)
-                    self.assertGreater(sum(row.count(4) for row in actual), 0)
+                    self.assertEqual(sum(row.count(4) for row in actual), 115)
+                    pairs = Counter((i, j) for a, b in zip(actual, expected, strict=True)
+                                    for i, j in zip(a, b, strict=True))
+                    self.assertEqual(pairs[4, 4], 115)
+                    self.assertEqual(sum(n for (i, j), n in pairs.items() if i != j), 8)
                 if name.startswith("cn8c-"):
                     self.assertEqual(sum(row.count(51) for row in expected), 557)
                     self.assertGreater(sum(row.count(51) for row in actual), 0)
@@ -905,5 +962,5 @@ class EditorExports(unittest.TestCase):
             self.assertEqual(freq[6, 6], 9)
             self.assertEqual(measure(got, ref, profile=self.profile)["comparison"]["terrainIdChanged"], 0)
         ref, got = self.pair("ge3-many_1000_n2_size-240")
-        self.assertEqual(measure(got, ref, profile=self.profile)["comparison"]["heightChanged"], 6485)
+        self.assertEqual(measure(got, ref, profile=self.profile)["comparison"]["heightChanged"], 6507)
         self.assertIn("geometry_only", self.blocked(got))

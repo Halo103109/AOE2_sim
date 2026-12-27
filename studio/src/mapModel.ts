@@ -50,7 +50,7 @@ export type MapCard = {
   id:string;name:string;players:number;slots:Slot[];width:number;height:number;levels:[number,number]
   issues:Issue[];blocked:boolean;tags:[string,string|null];rules:string
   counts:Record<string,number>;supply:Record<string,number>;trainingEligible:false;offshoreGold?:OffshoreGold
-  source:{format:string;version:string;build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
+  source:{format:string;version:string;teamPositions?:boolean;build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
     resourceRecord?:{mapKey:string;sha256:string;version:string;build:number;matched:number;different:number
       changes:{id:number;count:number;estimate:number|null;measured:number}[]}
     placementFailure?:{limit:'distance'|'spacing'|'search';objectId:number}

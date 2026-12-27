@@ -225,7 +225,21 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 - 命令需要整数时取最近整数，恰在两个整数中间时报告 `rms_rounding` 并阻止生成。中间值和结果限制在有符号 32 位数值范围。看到 `rms_math` 时检查 `source.expressions`，它只统计成功计算的算式数，不能证明整个脚本可用。输入只交给受限解析器，不作为程序执行。见[公开示例的实测记录](maps-validation.md#rms-算式和未知对象)。
 - 在 `create_terrain` 里，`set_avoid_player_start_areas` 可单独写，也可附带 0 到 480 格的距离，数值按上面的规则换算。显式 0 取消对出生区的距离限制。带值时可在 `rms_terrain_avoidance` 查看距离。以玩家分区中心至候选格的直线距离为准，刚好等于下限仍可投放。无参数时沿用模拟器 v3 的 12 格近似。[真实脚本和参数试验](maps-validation.md#出生区避让参数)仅核对模拟器的实现。
 
-从 v6 起识别 `<PLAYER_SETUP>` 的 `behavior_version 0` 和 `behavior_version 1`。不写或写 0 时，把 `number_of_tiles` 或 `land_percent` 作为初始地块外的扩张量。写 1 时初始地块计入目标。全图 100% 仍按整图面积分配。扩张不能抢占先前的初始地块，显式重叠除外。这是有偏差的近似，尤其要查地形边界和林线。重复声明和其他版本会阻止生成。旧图仍按导入时的布局使用。重新导入脚本会生成新的地图指纹。
+### 玩家分区与队伍位置
+
+从 `sim.rms.subset.v7` 起，选定 RMS 时在 Studio 核对 **固定队伍位置**，默认开启。关掉它会改变安排出生位置的顺序，保留各席的同盟关系。固定场景和录像不能用这个选项重排。换边只换控制器。已有固定布局、回放和恢复点请保留原程序与原目录，升级后重新读同一脚本会产生新指纹。
+
+`import`、`sweep`、`compare`、`compare-editor` 和 [换边工具](../tools/compare_map_seats.py) 都支持 `--no-team-positions`。默认作同一种假设，不按哪种误差小反选。录像和场景未必能证明大厅当时怎样设置，原局设置不详时将两种试验分开记录。结果查 `source.teamPositions` 和对照行的 `settings.team_positions`。
+
+```powershell
+& $py -m sim.maps import examples/maps/groves.rms --dependency "grove.inc=examples/maps/grove.inc" --seed 771 --players 4 --size 120 --teams 1,1,2,2 --no-team-positions
+& $py -m sim.maps compare-editor 'D:\Private\MyMap.rms' --scene 1000 'D:\Private\LobbyOff.aoe2scenario' --no-team-positions --html 'D:\Private\LobbyOff.html'
+```
+
+- [抽样](../sim/maps/rms_draws.py)仅用于[脚本解析](../sim/maps/rms_parser.py)和分区。使用地图种子的 32 位表示，`parseDraws` 是解析用量，`landStartDraws` 是原点安排后的累计用量。生效的 `start_random` 在分支选择前处理块内的数值 `rnd` 操作数，未选中的分支也可能消耗抽样。相同的 `#const` 引用复用一次结果。累计权重比较按公开实验采用 0 至 99、含上界，零权重边界仍待更多原版验证。后续地形、连接和对象未统一到这套抽样。
+- [位置](../sim/maps/rms_origins.py)区分随机放置、同队分组、直接指定和中立区域。支持 `generate_mode` 0 或 1 和 `min_placement_distance` 的有界尝试。直接放置引用未启用席位，且没有 `land_id` 时，跳过该区并报告 `rms_inactive_land`。其他未启用引用阻止生成。`circle_radius` 仅按百分比半径和格数偏移试算，显示 `rms_ring`。它与仅改变核心轮廓的 `set_circular_base` 不同。
+- [分区扩张](../sim/maps/rms_regions.py)先画所有核心，再让各区轮流生长。未声明目标时采用整图目标。识别 `behavior_version` 0、1、2。省略或为 0 时按旧分区编号记初始面积，1 和 2 按区记入，其他版本或重复命令会阻止生成。这里只覆盖分区，不能由此推断版本的其余差异已实现。扩张后再处理间隙和水岸。
+- 依据包括[公开分区测量](https://github.com/aknipler/age-of-rms/blob/4480c96fd1fde0df1087d26c8adee0ce80c2d419/tools/scenario-probe/de-study/evidence/de-land-stage.md)、[WELL 随机数生成器论文](https://www.planchet.net/EXT/ISFA/1226.nsf/0/697c6b0f180c401dc125747a0051bf46/%24FILE/89270989.pdf/wellrng.pdf)和 [Jenkins 整数混合算法](https://burtleburtle.net/bob/hash/integer.html)。[新版验证](maps-validation.md#出生点和林线复验)同时列出误差缩小及扩大的样本。
 
 ### 地形连接和水岸
 
@@ -234,22 +248,22 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 - `connectionVersion=2` 标记[连接计算](../sim/maps/rms_connections.py)。先按命令选取端点，再在地形网格上搜索路径，按笔刷宽度替换地形。路径连线、土地所属和玩家外交分别处理。检查 `source.connections` 中的分组数 `groups`、找到的路线数 `routed` 和失败数 `failed`。某条命令只选中一个端点时无法连线。地形没有匹配替换条件时，找到路线也不会凭空铺一条道路。
 - 支持玩家陆地、全部陆地、同队、指定分区及中立陆地连接。其中 `create_connect_same_land_zones` 按观察到的样本连接所有陆地，跨区行为仍需核实。对中立连接可能覆盖的后续命令，逐条记录 `rms_connection_conflict`，仅提供预览。没有路线时用 `rms_no_route` 列出失败次数和端点示例并阻止开局。解析或生成超限时停止。
 - `terrain_cost` 可以是小数，非正费用限制路径进入该格。费用不是单位的移动速度。起点可从受限地形离开，路径不斜穿两个格子之间封闭的角。沿路按 `terrain_size` 处理宽度和变化量。第一条连接前的 `accumulate_connections` 让后续命令看到之前的全部涂色。默认模式在下一组计算前撤销每格最后一次涂色，最终显示保留写入结果。队伍顺序、等价路径和可变宽度仍属近似。
-- [陆地和水岸](../sim/maps/rms_land.py)按指定边界、`border_fuzziness`、`land_conformity`、`set_circular_base` 和 `base_elevation` 生成。陆地扩张保留先前已分配区域，显式核心重叠按脚本顺序处理。高程支持 0 至 16。水域分区的基础高程置零，未校准相邻高差。平地、树林和水岸的通行判定另查「通行」图层。
-- `source.shore` 按生成阶段记录补水格和新海滩格。遇到普通水面 1 或浅滩 4 时近似处理邻岸，保留浅滩和指定岸型。仅修补横竖方向的一格水隙。深水、斜岸、冰岸、潮汐和模组通行仍需对照同版本原图。总量相同也要核对坐标。参看[实测样本](maps-validation.md#从道路到浅滩)。
+- [陆地分区](../sim/maps/rms_regions.py)与[水岸](../sim/maps/rms_land.py)按指定边界、`border_fuzziness`、`land_conformity`、`set_circular_base` 和 `base_elevation` 生成。陆地扩张保留先前已分配区域，显式核心重叠按脚本顺序处理。高程支持 0 至 16。水域分区的基础高程置零，未校准相邻高差。平地、树林和水岸的通行判定另查「通行」图层。
+- `source.shore` 按生成阶段记录补水格和新海滩格。遇到普通水面 1 或浅滩 4 时近似处理邻岸，保留浅滩和指定岸型。横竖及部分斜向窄隙按邻接格估计。深水、斜岸、冰岸、潮汐和模组通行仍需对照同版本原图。总量相同也要核对坐标。参看[逐格复验](maps-validation.md#出生点和林线复验)。
 
 ### 社区脚本与生成限制
 
 在本机有权使用的 [arabia_extra_gold.rms 社区示例](https://github.com/kroffske/aoe2-rms-with-llm/blob/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps/arabia_extra_gold.rms) 上，可用地图种子 771、两人、120 格复查脚本。它并非官方阿拉伯。地图种子、分区算法和依赖决定布局，导入后不会因更换控制器再次生成。
 
-- `sim.rms.subset.v6` 解析 `ai_info_map_type`、高程均衡、悬崖和分组间距等参数。方形距离、最近点、森林避让、分组缩放、资源储量和悬崖阻挡均需以同版游戏核对。仅当脚本要求给每名玩家放置村民、未指定人数时按每席 3 人估算，特殊文明例外未标定。未要求生成村民的地图会提示 `no_workers`。不会给任意脚本补村民或补城镇中心。
+- `sim.rms.subset.v7` 解析 `ai_info_map_type`、高程均衡、悬崖和分组间距等参数。方形距离、最近点、森林避让、分组缩放、资源储量和悬崖阻挡均需以同版游戏核对。仅当脚本要求给每名玩家放置村民、未指定人数时按每席 3 人估算，特殊文明例外未标定。未要求生成村民的地图会提示 `no_workers`。不会给任意脚本补村民或补城镇中心。
 - 自 v4 起区分玩家所有与中立资源。按公开编辑器导出，在 `set_place_for_every_player` 下，金矿、石矿、果丛、鹿、野猪、橡树和遗迹需要显式 `set_gaia_object_only` 才作为中立对象投放。未指定时列出 `player_resource_编号`，不额外补资源。绵羊仍可归玩家所有。示例 [groves.rms](../examples/maps/groves.rms) 已显式标注中立资源。重新生成会产生新指纹，原有 v3 文件和配对恢复点请继续用原快照。
 - 支持独立 `create_actor_area`，以及对象属性 `actor_area`、`actor_area_radius`、`actor_area_to_place_in`、可重复的 `avoid_actor_area` 和 `avoid_all_actor_areas`。编号为正，半径 0 到 480。先登记独立区。玩家、分区和无分区命令分别按所在上下文解释。同一上下文同号沿用第一次登记的半径。进入按格心方形判断，避让使用各席并集。紧密组只有中心检查避让。没有有效目标区、相互矛盾、组内自避让等情况会阻止生成。区域叠加权重和原版抽样次序尚未复现。
 - 对 `set_tight_grouping`，地图边距和 `avoid_forest_zone` 约束组中心。每个成员仍须满足地图边界、地形、水陆和空位条件。单格成员按八邻接连续投放，不跳过中间障碍。紧密组不支持多格建筑。显式 `group_placement_radius` 按方形范围处理，未设紧密组时采用松散投放，逐个检查边距和避林条件。没有明确半径时，紧密组沿用本机有界搜索。组放不全时仍阻止开局，并列出对象编号、组序号和可试中心数。原版是否少放对象、相邻格优先顺序和随机流需实机核验。
-- 对照上述社区脚本，地图种子 1、6 人 120 格和 8 人 144 格原先在第 391 行未能放齐石矿。修正后分别实测 62 和 88 个石矿对象，末批为 2 和 4 组，每组 4 块。种子 771、6 人 120 格仍受间距限制。该脚本的两人 120 格和六人 120 格是不同的测试条件。新生成的布局具有新指纹。保留 v2 地图库、旧运行副本和同名回放与恢复点，不能跨版本重推。
+- 上述脚本在 v7 的 6 人 120 格，种子 1 和 771 都实测 62 块石矿。8 人 144 格、种子 771 实测 88 块。相同尺寸下种子 1 和 7 缺少可同时满足间距的组中心，均阻止生成。[完整 48 组试验](maps-validation.md#社区脚本的距离和间距)明确记录与旧版差异。
 - `patch_shortfall` 表示可涂绘的基础地形或连通面积不足，报告目标与实际数量。没有满足硬性距离限制的对象位置时，整次生成失败并标出指令位置。不要把稳定失败当成重复性已通过。
 - 从 v5 起能预览明确声明全局陆地、未提供玩家分区的几何实验，保留 `geometryOnly` 标记，缺少出生点会阻止开局。连接所有陆地按中心逐对计算，路径和路宽仍为近似。墙体脚本只显示锚点时标记 `rms_wall_line` 并阻止开局。正的对象数量或组数恰为半整数时向上取整，两个缩放标志以后者为准。指定 `override_actor_radius_if_required` 只尝试原半径，无法布满时报告阻塞。具体数量和布局偏差见[编辑器对照](maps-validation.md#决定版编辑器配对)。
 - 超过 8,192 个单位与资源点的密林只在小型双人 1.59 场景和实有大量森林地形的双人 RMS 中开放，边长至多 128，非树对象至多 256，合计至多 10,240。RMS 以完成地形替换后至少 7,936 格森林为准。其他地图沿用原上限。导入失败不会删减资源。
-- 对象投放找不到位置时，`source.placementFailure` 给出行号、编号、组次、初始候选数和边界。`distance` 表示忽略地形也达不到要求的分区距离，`spacing` 表示本批所有候选中心的最大方形距离比要求的组距更小。都只对当前分区及此前放置有效。`search` 仅表示有界搜索未找到整组，不能判定无解。不换种子、不减少对象、不偷偷放宽间距。
+- 对象投放找不到位置时，`source.placementFailure` 给出行号、编号、组次、初始候选数和边界。`distance` 表示忽略地形也达不到要求的分区距离，`spacing` 表示候选中心最大方形距离不足，或在不超过 512 个候选和 2 至 8 组的小型搜索中已经证明放不下。后者的 `maxCompatibleCenters` 是只考虑中心间距时最多能同时选择的个数。搜索超过预算时不作无解判定。都只对当前分区及此前放置有效。`search` 仅表示有界搜索未找到整组，不能判定无解。不换种子、不减少对象、不偷偷放宽间距。
 - 支持雪地常量 `DIRT_SNOW` 与 `GRASS_SNOW`。按[开发团队的 RMS 说明](https://www.forgottenempires.net/age-of-empires-ii-definitive-edition/rms-features)保留四种季节调色和海浪开关为元数据，并标记预览未表现这些效果。无法映射对象时保留脚本别名、编号和可用的转换档名称，禁止凭别名重写编号。
 - `compare` 逐份处理录像。缺失、损坏、没有种子或不兼容的输入会给出 `error`，并计入 `failedInputs`。检查每行的 `reference.blocked`、`generated.blocked` 和 `delta`。无法开局的布局不做资源距离和路径差值。即使读取阶段没有错误，布局也可能因覆盖范围而被拦截。
 - 参考 [RMS 参数](https://docs.racket-lang.org/aoe2-rms/attributes.html) 和 [起始村民说明](https://twharris.dev/2021/04/11/aoe2-random-map-scripting-part-1-the-basics/)。条件、分组与缩放均以本机测试覆盖为限。没有可核验的同脚本实录时不得认定原版一致。
@@ -397,6 +411,10 @@ $env:AOE2_MAP_RECENT = 'D:\Private\recent-recordings'
 $env:AOE2_MAP_RMS_CASES = 'D:\Private\community-rms'
 $env:AOE2_MAP_TRIG = 'D:\Private\Math Trig July 2026.rms'
 & $py -B -m unittest sim.tests.test_maps_rms
+# 可选，两个变量只指向有权使用且与测试清单相符的公开实验目录
+$env:AOE2_MAP_DE_STUDY = 'D:\Private\de-study'
+$env:AOE2_MAP_LAYOUT_CASES = $env:AOE2_MAP_DE_STUDY
+& $py -B -m unittest sim.tests.test_maps_editor_cases sim.tests.test_maps_layout
 ```
 
 公开合约测试使用替身。真实输入测试要求自行放置 [aoc-mgz 公开测试集](https://github.com/happyleavesaoc/aoc-mgz/tree/2592a1b0c548ef94abb9ce91be61ed093e5b8994/tests/recs) 的 `de-62.0.aoe2record` 并验证摘要。另可放置 [chapter_1.aoe2scenario](https://github.com/ptazithos/aoe2-probe/tree/7a960162d4c468b662fb01eb1fd765aa29adffdc/resources) 和 [simple_arabia.rms](https://github.com/kroffske/aoe2-rms-with-llm/tree/c67eed8fe84ab09b0992a40ff146291ec8fd1d91/maps)。跨进程 AI 测试读取 `AOE2_STUDIO_AI` 和可选的 `AOE2_MAP_AI` 注册键，默认 `immortal`。缺材料时用例跳过，不能据此判定通过。 新版测试单独读取 `AOE2_MAP_RECENT`。只提供主样本即可跑 188329 固定图。对照 6 份公开实录时，将 [test_bench](https://github.com/chris-h-sg/aoe2-squire/tree/9c7bc1a88da2be0de9919e366f78631a4bf75094/test_bench) 和 [mgz PR 147](https://github.com/happyleavesaoc/aoc-mgz/pull/147) 中的目标文件按 [测试清单](../sim/tests/test_maps_modern.py) 命名，并逐一核对 SHA-256。

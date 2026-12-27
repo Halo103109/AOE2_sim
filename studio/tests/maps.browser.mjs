@@ -35,12 +35,30 @@ async function wait(test){
     await p.waitForTimeout(75)
   }
 }
+async function swapOnSameMap(){
+  const canvas=label('出生位置预览')
+  await canvas.waitFor()
+  await p.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
+  const before=await canvas.evaluate(node=>node.toDataURL())
+  // A controller change debounces /api/preview. Waiting on the old canvas
+  // alone can capture the loading placeholder while the new request runs.
+  const pending=p.waitForResponse(r=>r.url().endsWith('/api/preview')&&r.request().method()==='POST')
+  await hit('交换 AI')
+  const response=await pending
+  assert.ok(response.ok())
+  await response.finished()
+  await canvas.waitFor()
+  await p.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
+  const after=await canvas.evaluate(node=>node.toDataURL())
+  assert.ok(before.length>256&&after===before,'换边改变了出生位置预览')
+}
+
 async function shot(name){
   if(!dir)return
   mkdirSync(dir,{recursive:true})
   await p.screenshot({path:join(dir,'map-'+name+'.png')})
 }
-async function importFile(file,{generated=true,seed=null,dependency=null,baseTerrain=false,amounts=null}={}){
+async function importFile(file,{generated=true,seed=null,dependency=null,baseTerrain=false,amounts=null,positions=null}={}){
   await label('选择地图文件').setInputFiles(file)
   if(baseTerrain)await label('可定制地形').selectOption('base')
   if(amounts){
@@ -48,6 +66,12 @@ async function importFile(file,{generated=true,seed=null,dependency=null,baseTer
     await label('场景储量').selectOption(amounts)
   }
   if(seed!==null)await label('地图种子').fill(String(seed))
+  if(positions){
+    await label('生成人数').selectOption('4')
+    await label('生成队伍').fill('1,2,1,2')
+    await label('固定队伍位置').selectOption(positions)
+    await shot('positions-'+positions)
+  }
   if(dependency){
     await label('生成人数').selectOption('4')
     await label('生成队伍').fill('2,2,4,4')
@@ -138,6 +162,20 @@ try{
   }
   if(process.env.AOE2_MAP_DE_STUDY){
     const root=process.env.AOE2_MAP_DE_STUDY
+    const shuffle=join(root,'probes','p4-players.rms')
+    if(existsSync(shuffle)){
+      const off=await importFile(shuffle,{seed:1000,positions:'off'})
+      const on=await importFile(shuffle,{seed:1000,positions:'on'})
+      assert.equal(off.source.teamPositions,false)
+      assert.equal(on.source.teamPositions,true)
+      assert.deepEqual(on.slots.map(s=>s.team),[1,2,1,2])
+      assert.deepEqual(off.slots,on.slots)
+      assert.ok(off.blocked&&on.blocked&&!on.trainingEligible&&!off.trainingEligible)
+      assert.notDeepEqual(off.preview.terrainIds,on.preview.terrainIds)
+      await label('选择地图文件').setInputFiles(shuffle)
+      await label('生成人数').selectOption('2')
+      await hit('取消')
+    }
     for(const seed of [1009,1010]){
       const map=await importFile(join(root,'scenarios','RMSTEST_ck-b1-villroute_'+seed+'_n2-brit.aoe2scenario'))
       assert.ok(!map.blocked&&!map.trainingEligible)
@@ -411,7 +449,7 @@ try{
   await wait(()=>msg.status.tick>=tick+4)
   await hit('返回配置')
   await wait(()=>msg.type==='ready')
-  await hit('交换 AI')
+  await swapOnSameMap()
   assert.equal(await label('控制器 2').inputValue(),ai)
   assert.equal(await label('控制器 1').inputValue(),'builtin')
   assert.equal(await label('文明 1').inputValue(),doc.slots[0].civ)
@@ -462,7 +500,7 @@ try{
     const fromRms=meta.initial
     await hit('返回配置')
     await wait(()=>msg.type==='ready')
-    await hit('交换 AI')
+    await swapOnSameMap()
     assert.equal(await label('控制器 2').inputValue(),ai)
     assert.equal(await label('缺木时侦察 1').isChecked(),true)
     assert.equal(await label('开局缺食时侦察 1').isChecked(),true)
@@ -606,7 +644,7 @@ try{
     await wait(()=>msg.type==='ready')
     await label('换边席位甲').selectOption('0')
     await label('换边席位乙').selectOption('7')
-    await hit('交换 AI')
+    await swapOnSameMap()
     assert.equal(await label('控制器 8').inputValue(),ai)
     assert.equal(await label('控制器 1').inputValue(),'builtin')
     await label('出生位置预览').waitFor()

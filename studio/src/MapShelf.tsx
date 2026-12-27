@@ -229,7 +229,8 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
         </>:<span>{layers.length.toLocaleString('zh-CN')} 格 · 悬停可查看编号</span>}
       </div>}
       <p className="mapId" title={card.id}>地图指纹　{card.id.slice(0,16)}</p>
-      {source.seed!=null&&<p>地图种子　{source.seed}</p>}
+      {source.seed!=null&&<p>地图种子　{source.seed}
+        {source.teamPositions!=null&&(source.teamPositions?' · 固定队伍位置开':' · 固定队伍位置关')}</p>}
       <details><summary>版本与开局库存</summary>
         <p>PER　{card.tags.filter(Boolean).join(' · ')}</p>
         {card.slots.map(p=><p key={p.id}>P{p.id}　{p.team?'队伍 '+p.team:'独立'} · 人口 {p.cap}<br/>食 / 木 / 金 / 石　{p.stock.join(' / ')}</p>)}
@@ -258,6 +259,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
   const [candidates,remember]=useState<File[]>([])
   const [size,resize]=useState(120),[players,slots]=useState(2),[seed,roll]=useState(cfg.seed)
   const [teams,arrange]=useState('')
+  const [fixedTeams,setFixedTeams]=useState(true)
   const [baseTerrain,setBaseTerrain]=useState(false)
   const [amounts,setAmounts]=useState('')
   const recordings=list.maps.filter(m=>m.source.format==='aoe2record'&&!m.blocked)
@@ -306,6 +308,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
       let body:BodyInit=file
       if(rms){
         q.set('players',String(players));q.set('size',String(size));q.set('seed',String(seed))
+        q.set('teamPositions',fixedTeams?'1':'0')
         if(teams.trim())q.set('teams',teams.trim().replaceAll('，',','))
         if(deps.length>64)throw Error('最多选择 64 个依赖')
         if(file.size+deps.reduce((n,f)=>n+f.size,0)>2*1024**2)throw Error('脚本及依赖不得超过 2 MiB')
@@ -353,13 +356,18 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
       </select></label>}
       {rms&&<>
         <label>尺寸<select aria-label="生成尺寸" value={size} onChange={e=>resize(+e.target.value)}>
-          {[80,120,144,168,200,220,240,252].map(n=><option key={n}>{n}</option>)}</select></label>
+          {[80,100,120,144,168,200,220,240,252].map(n=><option key={n}>{n}</option>)}</select></label>
         <label>人数<select aria-label="生成人数" value={players} onChange={e=>{slots(+e.target.value);arrange('')}}>
           {[2,3,4,5,6,7,8].map(n=><option key={n}>{n}</option>)}</select></label>
         <label>地图种子<input type="number" aria-label="地图种子" value={seed} min={-2147483648} max={2147483647}
           onChange={e=>roll(+e.target.value)}/></label>
         <label>队伍 · 空白为独立<input type="text" aria-label="生成队伍" value={teams} maxLength={40}
           placeholder={players===4?'1,1,2,2':'0 表示独立'} onChange={e=>arrange(e.target.value)}/></label>
+        <label title="对应编辑器 Team Positions。仅改变出生位置的抽取，不改同盟关系。">固定队伍位置
+          <select aria-label="固定队伍位置" value={fixedTeams?'on':'off'} disabled={busy}
+            onChange={e=>setFixedTeams(e.target.value==='on')}>
+            <option value="on">开启</option><option value="off">关闭</option>
+          </select></label>
         <label className="mapDeps">附加依赖 · {deps.length}<input type="file" multiple aria-label="脚本依赖"
           disabled={busy} onChange={e=>{include(Array.from(e.target.files||[]));e.target.value=''}}/></label>
       </>}
@@ -382,7 +390,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
     {!!list.maps.length&&<div className="mapSelect"><label>本机收藏 · {list.maps.length}</label>
       <select value={selected} aria-label="本机地图" disabled={busy} onChange={e=>{choose(e.target.value);warn('')}}>
         {list.maps.map(m=><option key={m.id} value={m.id}>{m.name}　{m.width}×{m.height} · {m.players} 席
-          {m.source.seed!=null?' · 种子 '+m.source.seed:''}{m.source.baseTerrain?' · 基础通行':''}
+          {m.source.seed!=null?' · 种子 '+m.source.seed:''}{m.source.teamPositions===false?' · 固定队伍位置关':''}{m.source.baseTerrain?' · 基础通行':''}
           {m.source.resourceRecord?' · 录像储量':''}
           {m.source.generated===false?' · 未生成':m.blocked?' · 仅预览':''}　{m.id.slice(0,7)}</option>)}
       </select></div>}

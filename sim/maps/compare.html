@@ -525,6 +525,7 @@ function show(i){
   $('title').textContent=report.script+' · '+('declaredSeed'in entry?'声明种子 ':'录像种子 ')+(seed==null?'未知':String(seed))
   const status=['两次生成不一致','两次生成相同']
   $('meta').textContent=[geo?geo.width+' × '+geo.height+' 格　'+geo.players+' 席':'尺寸未知',
+    entry.settings?.team_positions==null?'':'固定队伍位置'+(entry.settings.team_positions?'开':'关'),
     a?.source.format==='aoe2record'?'录像与脚本的对应关系未核验':'',
     b?.source.parsed===true?'已解析':b?.source.parsed===false?'未通过解析':'解析未验证',
     repeat==null?'确定性未验证':status[Number(repeat)]].filter(Boolean).join('　·　')

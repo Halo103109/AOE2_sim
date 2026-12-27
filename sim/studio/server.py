@@ -317,7 +317,7 @@ def map_routes(app, room, lock):
         from ..maps.library import filename
         name = filename(req.query.get("name"))
         rms = name.lower().endswith(".rms")
-        allowed = {"name", "players", "size", "seed", "bundle", "teams"} if rms else {"name"}
+        allowed = {"name", "players", "size", "seed", "bundle", "teams", "teamPositions"} if rms else {"name"}
         if name.lower().endswith(".aoe2scenario"):
             allowed.update(("baseTerrain", "amountsFrom"))
         if set(req.query) - allowed:
@@ -340,6 +340,10 @@ def map_routes(app, room, lock):
             opts["amounts_from"] = req.query["amountsFrom"]
         if rms:
             opts = {k: int(req.query[k]) for k in ("players", "size", "seed") if k in req.query}
+            if "teamPositions" in req.query:
+                if req.query.getall("teamPositions") not in (["0"], ["1"]):
+                    raise ValueError("固定队伍位置选项无效")
+                opts["team_positions"] = req.query["teamPositions"] == "1"
             if "teams" in req.query:
                 opts["teams"] = req.query["teams"]
             if req.query.get("bundle") == "1":

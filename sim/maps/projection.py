@@ -777,7 +777,7 @@ def _small_forest(source, scenario):
         return False
     if source.get("format") == "rms":
         rows = scenario["map"]["rows"]
-        return (source.get("version") in ("sim.rms.subset.v5", "sim.rms.subset.v6")
+        return (source.get("version") in ("sim.rms.subset.v5", "sim.rms.subset.v6", "sim.rms.subset.v7")
                 and dense_terrain(source.get("terrainTrees"), 2, len(rows))
                 and all(len(row) == len(rows) for row in rows))
     if source.get("format") != "aoe2scenario" or source.get("version") != "1.59":

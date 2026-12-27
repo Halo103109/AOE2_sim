@@ -251,7 +251,8 @@ def sweep(maps, args, data, deps):
     reference = maps.get(args.reference) if args.reference else None
     rows = []
     for seed, players, size in product(*axes):
-        options = dict(seed=seed, players=players, size=size, dependencies=deps)
+        options = dict(seed=seed, players=players, size=size, dependencies=deps,
+                       team_positions=not args.no_team_positions)
         doc = generate(args.file.name, data, maps.profile, **options)
         other = generate(args.file.name, data, maps.profile, **options)
         metrics = measure(doc, reference, profile=maps.profile)
@@ -283,14 +284,14 @@ def _difference(sample, reference):
                                - sum(p["reachable"] for p in reference["paths"]))
 
 
-def compare_recordings(profile, name, data, deps, recordings, *, read=None, capture=None):
+def compare_recordings(profile, name, data, deps, recordings, *, read=None, capture=None, team_positions=True):
     """A read-only comparison, independent of the contents of any user library.
 
     Each input must be paired by the user. An RMS map ID or a numeric seed does
     not prove that a recording was created with these script and dependency bytes.
     """
     inputs = ((label, item, None) for label, item in recordings)
-    return _compare(profile, name, data, deps, inputs, read, editor=False, capture=capture)
+    return _compare(profile, name, data, deps, inputs, read, editor=False, capture=capture, team_positions=team_positions)
 
 
 def _editor_placements(doc, ref):
@@ -371,14 +372,16 @@ def _land_at_reference_starts(profile, name, data, deps, opts, ref):
     centres = {u["owner"]: tuple(map(int, u["pos"])) for u in bases}
 
     class LandProbe(Builder):
-        def player_centres(self, order, start, bounds):
-            return centres
+        def origins(self, areas):
+            super().origins(areas)
+            for area in areas:
+                if area.owner is not None:
+                    area.origin = centres[area.owner]
 
-    trial = LandProbe(program, size, count, seed, profile, issues, opts["teams"])
+    trial = LandProbe(program, size, count, seed, profile, issues, opts["teams"],
+                      team_positions=opts.get("team_positions", True))
     try:
-        for block in terrain:
-            trial.at = block.where
-            trial.land(block)
+        trial.land_pass(terrain, {})
     except ValueError as exc:
         return dict(measured=False, reason="invalid_reference_placement", detail=str(exc)[:200])
     tiles = ref["terrainIds"]
@@ -390,9 +393,9 @@ def _land_at_reference_starts(profile, name, data, deps, opts, ref):
                 trainingEligible=False)
 
 
-def compare_scenarios(profile, name, data, deps, scenes, *, read=None, capture=None):
+def compare_scenarios(profile, name, data, deps, scenes, *, read=None, capture=None, team_positions=True):
     """Compare editor exports against declared RMS seeds, without guessing file provenance."""
-    return _compare(profile, name, data, deps, scenes, read, editor=True, capture=capture)
+    return _compare(profile, name, data, deps, scenes, read, editor=True, capture=capture, team_positions=team_positions)
 
 
 def _editor_alliances(players):
@@ -408,7 +411,7 @@ def _editor_alliances(players):
     return None
 
 
-def _compare(profile, name, data, deps, inputs, read, *, editor, capture):
+def _compare(profile, name, data, deps, inputs, read, *, editor, capture, team_positions):
     from .binary import read_binary
     from .projection import project
     from .rms import generate
@@ -436,7 +439,7 @@ def _compare(profile, name, data, deps, inputs, read, *, editor, capture):
         width, height = info["geometry"]["width"], info["geometry"]["height"]
         seed = declared if editor else source["seed"]
         opts = dict(seed=seed, players=info["geometry"]["players"], size=width,
-                    teams=[s["team"] for s in ref["scenario"]["slots"]])
+                    teams=[s["team"] for s in ref["scenario"]["slots"]], team_positions=team_positions)
         row.update(settings=opts, reference=info)
         if editor:
             warnings = _editor_alliances(source_data.get("players", ()))

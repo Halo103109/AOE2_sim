@@ -30,6 +30,8 @@ def parser():
     for name in ("import", "sweep", "compare", "compare-editor"):
         item = cmd.add_parser(name)
         item.add_argument("file", type=Path)
+        item.add_argument("--no-team-positions", action="store_true",
+                          help="RMS only. Turn off fixed team positions without changing alliances")
         item.add_argument("--dependency", action="append", default=[], metavar="NAME=FILE",
                           help="explicit local RMS dependency, repeat for each include")
         if name in ("compare", "compare-editor"):
@@ -143,7 +145,7 @@ def dispatch(args):
         if op in ("compare", "compare-editor"):
             result = compare(profile, args.file.name, data, deps, refs,
                              read=lambda path: read_file(path, MAX_BINARY),
-                             capture=report.capture if report else None)
+                             capture=report.capture if report else None, team_positions=not args.no_team_positions)
             if report:
                 report.write(result)
             return result
@@ -152,6 +154,8 @@ def dispatch(args):
             return sweep(maps, args, data, deps)
         options = {k: getattr(args, k) for k in ("seed", "size", "players", "teams")
                    if getattr(args, k) is not None}
+        if args.no_team_positions:
+            options["team_positions"] = False
         if deps:
             options["dependencies"] = deps
         return maps.add(args.file.name, data, base_terrain=args.base_terrain,

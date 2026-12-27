@@ -5,10 +5,10 @@ from collections import deque
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import PurePosixPath
-import random
 import re
 
 from ..per.host_map import SIZES, TYPES
+from .rms_draws import MapRandom
 
 MAX_BYTES = 2 * 1024**2
 MAX_TOKENS = 120_000
@@ -52,7 +52,8 @@ BLOCKS = {
 LAND = {"terrain_type", "land_percent", "number_of_tiles", "base_size", "land_position",
         "clumping_factor", "left_border", "right_border", "top_border", "bottom_border",
         "assign_to_player", "land_id", "other_zone_avoidance_distance", "zone",
-        "border_fuzziness", "land_conformity", "base_elevation", "set_circular_base", "set_zone_by_team"}
+        "border_fuzziness", "land_conformity", "base_elevation", "set_circular_base", "set_zone_by_team",
+        "generate_mode", "min_placement_distance"}
 TERRAIN = {"base_terrain", "land_percent", "number_of_tiles", "number_of_clumps", "clumping_factor",
            "set_scale_by_size", "set_scale_by_groups", "set_avoid_player_start_areas",
            "spacing_to_other_terrain", "spacing_to_other_terrain_types", "terrain_mask", "height_limits"}
@@ -167,6 +168,7 @@ class Program:
     base: int = 0
     placement: str = "random_placement"
     behavior_version: int | None = None
+    circle: tuple[int, int] | None = None
     map_id: int | None = None
     balanced: bool = False
     accumulate: bool = False
@@ -181,6 +183,7 @@ class Program:
     sections: list = field(default_factory=list)
     statements: int = 0
     inactive: int = 0
+    parse_draws: int = 0
     expressions: int = 0
     decimals: int = 0
 
@@ -237,7 +240,7 @@ class Reader:
             self.sources[label] = content
         self.issues = issues
         self.program = Program()
-        self.rng = random.Random(seed)
+        self.rng = MapRandom(seed)
         self.constants = dict(NAMES)
         self.symbols = {f"{players}_player_game", SIZES_DE.get(size), "de_available"}
         self.active, self.stack = True, []
@@ -279,7 +282,7 @@ class Reader:
                 a, b = map(int, match.groups())
                 if a > b:
                     raise ValueError("随机范围上下界倒置")
-                return self.rng.randint(_bounded(a), _bounded(b))
+                return _bounded(a)+self.rng.bounded(_bounded(b)-a+1)
             if token.bound is not None:
                 number = token.bound
             elif value.startswith("(") and value.endswith(")"):
@@ -314,6 +317,32 @@ class Reader:
             return False
         return arg.value in self.symbols
 
+    def _random_operand(self, token):
+        # Identical calls on one line still consume one draw each.
+        value = self.number(token, constant=True, default=None)
+        return Token(token.file, token.line, token.value if value is None else str(value),
+                     invalid=value is None, bound=value)
+
+    def _random_block(self):
+        # rnd operands in a start_random block are sampled before the arm
+        # is selected, even in the arms not taken. Only numeric literals
+        # are read here. Do not expand includes, directives or conditions.
+        depth = 1
+        pending = []
+        while self.stream:
+            item = self.stream.popleft()
+            if item.value == "start_random":
+                depth += 1
+            elif item.value == "end_random":
+                depth -= 1
+            elif not item.invalid and RND.fullmatch(item.value):
+                item = self._random_operand(item)
+            pending.append(item)
+            if not depth:
+                break
+        self.stream.extendleft(reversed(pending))
+        return self.rng.bounded(100)
+
     def condition(self, token):
         op, args = token.value, self.program
         if op in ("if", "start_random"):
@@ -326,7 +355,7 @@ class Reader:
                 self.active = self.active and test
                 state["matched"] = test
             else:
-                state["roll"] = self.rng.randrange(100) if self.active else None
+                state["roll"] = self._random_block() if self.active else None
                 self.active = False
             return
         conditional = op in ("elseif", "else", "endif")
@@ -342,10 +371,13 @@ class Reader:
                 return
             chance = self.number(weight, lookup=True)
             total = state["total"]
-            if not 0 <= chance <= 100-total:
-                self.block(token, "随机分支的概率为负或合计超过 100")
-            self.active = total <= state["roll"] < total+chance
+            if not 0 <= chance <= 100:
+                self.block(token, "随机分支的单项概率应在 0 至 100 之间")
+            if total <= 100 < total+chance:
+                self.issues.add("review", "rms_percent_chance", "累计权重超过 100，先命中的分支优先", token.where)
             state["total"] += chance
+            self.active = not state["matched"] and state["roll"] <= state["total"]
+            state["matched"] |= self.active
             if self.active:
                 args.branches.append(dict(at=token.where, roll=state["roll"], chance=chance))
             return
@@ -411,7 +443,9 @@ class Reader:
             elif self.active:
                 # Bind operands at their original position, even when an
                 # include or a later declaration redefines the same name.
-                if op in self.constants or (op.startswith("(") and op.endswith(")")):
+                if RND.fullmatch(op) and not token.invalid:
+                    out.append(self._random_operand(token))
+                elif op in self.constants or (op.startswith("(") and op.endswith(")")):
                     # Delay rounding until the consuming command is known.
                     value = self.number(token, lookup=True, default=None, fractional=True)
                     out.append(Token(name, token.line, op if value is None else str(value),
@@ -455,7 +489,8 @@ class Reader:
                     block.attributes.pop(name, None)
             self.program.statements += 1
             if (op == "set_avoid_player_start_areas" and section == "terrain_generation"
-                    and self.stream and (DECIMAL.fullmatch(self.stream[0].value)
+                    and self.stream and (self.stream[0].bound is not None
+                                         or DECIMAL.fullmatch(self.stream[0].value)
                                          or RND.fullmatch(self.stream[0].value))):
                 # DE permits a distance after this flag. A bare flag must not
                 # consume the next instruction, including an unknown one.
@@ -551,12 +586,21 @@ class Reader:
                 if len(self.program.actor_areas) >= MAX_BLOCKS:
                     raise ValueError("RMS 对象投放区数量超过上限")
                 self.program.actor_areas.append((x, y, area, radius, token.where))
+            elif section == "player_setup" and op == "circle_radius":
+                radius = self.number(self.take(token))
+                variation = self.number(self.take(token))
+                if self.program.circle is not None:
+                    self.block(token, "重复的 circle_radius")
+                elif not 1 <= radius <= 50 or not 0 <= variation <= 480:
+                    self.block(token, "circle_radius 半径限 1 至 50，偏移限 0 至 480")
+                else:
+                    self.program.circle = radius, variation
             elif section == "player_setup" and op == "behavior_version":
                 value = self.take(token)
                 if self.program.behavior_version is not None:
                     self.block(token, "重复的 behavior_version")
-                elif value.value not in ("0", "1"):
-                    self.block(value, f"未支持 behavior_version {value.value}，只识别整数 0 和 1")
+                elif value.value not in ("0", "1", "2"):
+                    self.block(value, f"未支持 behavior_version {value.value}，只识别整数 0、1 和 2")
                 else:
                     self.program.behavior_version = int(value.value)
             elif section == "player_setup" and op == "ai_info_map_type":
@@ -598,4 +642,5 @@ class Reader:
             self.issues.add("block", "no_blocks", "没有可生成地图的代码块")
         if self.program.inactive:
             self.issues.add("info", "inactive", f"当前条件和种子跳过 {self.program.inactive} 个词元，未展开未选分支")
+        self.program.parse_draws = self.rng.draws
         return self.program

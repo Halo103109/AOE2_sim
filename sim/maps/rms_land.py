@@ -12,53 +12,80 @@ def target_radius(target, base, circular):
     if not target:
         return base//2
     side = int(sqrt(target/(pi if circular else 1)))
-    return min(target, max(side, base))//2
-
-
-def inside(dx, dy, radius, circular):
-    if circular:
-        return dx*dx+dy*dy < max(1, radius*radius)
-    return max(abs(dx), abs(dy)) <= radius
+    return max(min(side, base), min(target, max(side, base)))//2
 
 
 def border_penalty(x, y, bounds, n):
     """Distance beyond a land's borders, with tapered corners at inset sides."""
     left, top, right, bottom = bounds
-    right -= 1
-    bottom -= 1
     excess = max(0, left-x, x-right)
     cap = (right-left)//4
-    trim = max(0, left+min(cap, left)-x, x-right+min(cap, n-right-1))
+    trim = max(0, left+min(cap, left)-x, x-right+min(cap, n-right))
     trim = min(trim, (bottom-top)//3)
     return excess+max(0, top+trim-y, y-bottom+trim)
 
 
+def _diagonal(nw, north, ne, east, se, south, sw, west):
+    """Heuristic for closing thin diagonal channels on generated terrain.
+
+    Count separate runs of the reference terrain around the centre. Require
+    corner support. Preserve a straight edge meeting the NW/SE diagonal and
+    defer the open north notch beside the east edge. Those asymmetric ties
+    come from editor observations, not a general rotational symmetry rule.
+    """
+    if not (nw or ne or se or sw):
+        return False
+    if not (north and south or west and east):
+        if nw and se and (ne and (north or east) or sw and (south or west)):
+            return False
+        if nw and ne and east and not (north or south or west or sw or se):
+            return False
+    ring = (nw, north, ne, east, se, south, sw, west)
+    return sum(p and not ring[i-1] for i, p in enumerate(ring)) > 1
+
+
 def fill_gaps(tiles, occupied, ground, charge, *, shoreline=False):
-    """Close narrow axial gaps. Keep deliberate fords and existing beaches."""
+    """Alternate axial and diagonal sweeps until no further change.
+
+    Outside the grid is never reference terrain. Changes are visible to
+    subsequent cells on this sweep. Preserve deliberate fords on the coast.
+    """
     n = len(tiles)
     filled = set()
     while True:
-        charge(n*n)
-        changed = False
-        for y, row in enumerate(tiles):
-            for x, tile in enumerate(row):
-                if (tile == ground or (x, y) in occupied
-                        or shoreline and terrain_symbol(tile) != "."):
-                    continue
-                across = 0 < x < n-1 and row[x-1] == row[x+1] == ground
-                if across or (0 < y < n-1 and tiles[y-1][x] == tiles[y+1][x] == ground):
-                    row[x] = ground
-                    filled.add((x, y))
-                    changed = True
-        if not changed:
+        before = len(filled)
+        for diagonal in (False, True):
+            charge(n*n)
+            for y, row in enumerate(tiles):
+                above = tiles[y-1] if y else None
+                below = tiles[y+1] if y+1 < n else None
+                for x, tile in enumerate(row):
+                    if (tile == ground or (x, y) in occupied
+                            or shoreline and terrain_symbol(tile) != "."):
+                        continue
+                    left, right = x > 0, x+1 < n
+                    west, east = left and row[x-1] == ground, right and row[x+1] == ground
+                    north = above is not None and above[x] == ground
+                    south = below is not None and below[x] == ground
+                    if diagonal:
+                        close = _diagonal(above is not None and left and above[x-1] == ground, north,
+                                          above is not None and right and above[x+1] == ground, east,
+                                          below is not None and right and below[x+1] == ground, south,
+                                          below is not None and left and below[x-1] == ground, west)
+                    else:
+                        close = west and east or north and south
+                    if close:
+                        row[x] = ground
+                        filled.add((x, y))
+        if before == len(filled):
             return filled
 
 
 def shore(tiles, occupied, marks, masks, charge):
     """Approximate a shore around plain WATER and SHALLOW on an RMS grid.
 
-    Preserve explicit fords. Fill single-cell land gaps between two water
-    cells along an axis. Diagonal cleanup and terrain classes are uncalibrated.
+    Fill axial and diagonal land gaps around WATER. Additional water classes
+    and custom coast masks still require editor calibration.
     """
     n = len(tiles)
     if not any(1 in row or 4 in row for row in tiles):

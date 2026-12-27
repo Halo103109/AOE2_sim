@@ -1,6 +1,6 @@
 """Deterministic, bounded approximation for the explicitly supported RMS subset.
 
-No DE RNG, archive, XS or mod code is loaded. Every successful run keeps the
+No game binaries, archives, XS or mod code are executed. Every successful run keeps the
 source digest, selected branches and normalized opening for later comparison.
 """
 from __future__ import annotations
@@ -18,11 +18,14 @@ from .projection import (ANIMALS, BEACH, DECORATION, GATE_FORMS, HERDS, MAX_ENTI
                          Issues, assemble, capacity_error, dense_terrain, project, terrain_symbol)
 from .rms_areas import ActorAreas
 from .rms_connections import Land, NoRoute, cost, networks, paint_link, route
-from .rms_land import border_penalty, fill_gaps, inside, shore, target_radius
+from .rms_draws import MapRandom
+from .rms_land import fill_gaps, shore
+from .rms_origins import layout, percent
+from .rms_regions import Expansion, Region
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v6"
+VERSION = "sim.rms.subset.v7"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
 CARDINAL = ((0, -1), (-1, 0), (1, 0), (0, 1))
@@ -64,6 +67,42 @@ def roster(teams, count):
     return result
 
 
+def _spacing_limit(candidates, spacing, needed):
+    """Prove a tighter upper bound on group count on small crowded layouts.
+
+    Centres must be mutually spaced even before placing their members.
+    Returning None covers both a possible fit and an inconclusive search.
+    Rejecting a placement on an unfinished search would be unsound.
+    """
+    n = len(candidates)
+    if not spacing or not 2 <= needed <= 8 or not 0 < n <= 512:
+        return None
+    compatible = []
+    for i, (x, y) in enumerate(candidates):
+        right = 0
+        for j in range(i+1, n):
+            u, v = candidates[j]
+            if max(abs(x-u), abs(y-v)) >= spacing:
+                right |= 1 << j
+        compatible.append(right)
+    # Each unordered set is visited at most once. On budget exhaustion
+    # return no bound, even if a smaller arrangement has been found.
+    remaining = 50_000
+    best = 0
+
+    def visit(options, size):
+        nonlocal remaining, best
+        best = max(best, size)
+        while size+options.bit_count() > best and best < needed and remaining:
+            first = options & -options
+            options ^= first
+            remaining -= 1
+            visit(options & compatible[first.bit_length()-1], size+1)
+
+    visit((1 << n)-1, 0)
+    return best if remaining and best < needed else None
+
+
 def _placement_limit(oid, owner, origin, homes, size, group, groups, number, centres, candidates,
                      low, high, temporary, gap, tried, best, where):
     """Geometric upper bounds for this layout, not a verdict on the original game."""
@@ -90,6 +129,10 @@ def _placement_limit(oid, owner, origin, homes, size, group, groups, number, cen
         data["limit"] = "spacing"
         note = (f"此批投放前有 {centres} 个候选中心，最远相距 {span} 格，"
                 f"达不到组距 {max(temporary, gap)} 格")
+    elif (capacity := _spacing_limit(candidates, max(temporary, gap), groups)) is not None:
+        data.update(limit="spacing", maxCompatibleCenters=capacity)
+        note = (f"此批投放前有 {centres} 个候选中心，按组距 {max(temporary, gap)} 格"
+                f"最多同时选择 {capacity} 个，少于所需的 {groups} 组")
     else:
         data["limit"] = "search"
         note = f"此批投放前有 {centres} 个候选中心，未找到完整摆放。未证明无解"
@@ -97,7 +140,7 @@ def _placement_limit(oid, owner, origin, homes, size, group, groups, number, cen
 
 
 class Builder:
-    def __init__(self, program, size, count, seed, profile, issues, teams):
+    def __init__(self, program, size, count, seed, profile, issues, teams, *, team_positions=True):
         self.program, self.size, self.count = program, size, count
         self.teams = teams
         self.profile, self.issues = profile, issues
@@ -106,12 +149,11 @@ class Builder:
         self.levels = [[0] * size for _ in range(size)]
         self.homes = {}
         self.lands = []
-        self.shaped = False
+        self.seed = seed
+        self.team_positions = team_positions
         self.beaches = {}
-        self.land_bases = set()
         self.land_ids = {}
         self.land_context = {}
-        self.zones = {}
         self.masks = {}
         self.occupied = set()
         self.cliff_paths = []
@@ -169,142 +211,114 @@ class Builder:
         scale = a.get("set_scale_by_size") or (not hills and a.get("set_scale_by_groups"))
         return min(n, tiles*n//10000 if scale else tiles)
 
-    def bounds(self, a):
-        n = self.size
-        left, top, right, bottom = [n*limited(a.get(k+"_border", 0), 0, 100, k+"_border")//100
-                                    for k in ("left", "top", "right", "bottom")]
-        if left+right >= n or top+bottom >= n:
-            raise ValueError("陆地区域边界相交")
-        return left, top, n-right, n-bottom
-
-    def player_centres(self, order, start, bounds):
-        left, top, right, bottom = bounds
-        radius_x, radius_y = (right-left)*.31, (bottom-top)*.31
-        centres = {}
-        for index, owner in enumerate(order):
-            angle = start + index*math.tau/len(order)
-            centres[owner] = (round((left+right)/2 + math.cos(angle)*radius_x),
-                              round((top+bottom)/2 + math.sin(angle)*radius_y))
-        return centres
-
-    def land(self, block):
-        a, size = block.attributes, self.size
-        player_lands = block.name == "create_player_lands"
-        if player_lands and a.keys() & {"assign_to_player", "land_position", "land_id"}:
+    def _areas(self, block):
+        a, n = block.attributes, self.size
+        self.at = block.where
+        expand = block.name == "create_player_lands"
+        if expand and a.keys() & {"assign_to_player", "land_position", "land_id"}:
             raise ValueError("不支持为 create_player_lands 指定单独坐标或所属玩家")
-        if "set_zone_by_team" in a and ("zone" in a or not player_lands):
+        if "set_zone_by_team" in a and ("zone" in a or not expand):
             raise ValueError("set_zone_by_team 只适用于未指定 zone 的 create_player_lands")
-        bounds = self.bounds(a)
-        left, top, right, bottom = bounds
-        bounded = bounds != (0, 0, size, size)
-        adherence = limited(a.get("border_fuzziness", 20), -(2**31), 100, "border_fuzziness")
-        conformity = limited(a.get("land_conformity", 0), -(2**31), 100, "land_conformity")
+        if "number_of_tiles" in a and "land_percent" in a:
+            raise ValueError("不能同时指定 land_percent 与 number_of_tiles")
+        if "number_of_tiles" in a:
+            target = limited(a["number_of_tiles"], 0, 1_000_000, "number_of_tiles")
+        else:
+            share = limited(a.get("land_percent", 100), 0, 100, "land_percent")
+            divisor = self.count if expand and share < 100 else 1
+            target = (n*n*share+50*divisor)//(100*divisor)
+        left, top, right, bottom = (limited(a.get(edge+"_border", 0), 0, 100, edge+"_border")
+                                    for edge in ("left", "top", "right", "bottom"))
+        bounds = percent(n, left), percent(n, top), percent(n, 100-right), percent(n, 100-bottom)
+        if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+            raise ValueError("陆地区域边界相交")
+        origin = None
+        if "land_position" in a:
+            origin = tuple(min(n-1, percent(n, limited(v, 0, 100, "land_position")))
+                           for v in a["land_position"])
+        base = limited(a.get("base_size", 3), 0, n//2, "base_size")
+        gap = limited(a.get("other_zone_avoidance_distance", 0), 0, n, "other_zone_avoidance_distance")
+        limited(a.get("generate_mode", 0), 0, 1, "generate_mode")
+        limited(a.get("min_placement_distance", 0), 0, n, "min_placement_distance")
+        limited(a.get("clumping_factor", 8), 0, 100, "clumping_factor")
+        limited(a.get("border_fuzziness", 20), -(2**31), 100, "border_fuzziness")
+        limited(a.get("land_conformity", 0), -(2**31), 100, "land_conformity")
         level = limited(a.get("base_elevation", 0), 0, 16, "base_elevation")
-        circular = bool(a.get("set_circular_base"))
         ground = terrain(a.get("terrain_type", 0))
-        radius = limited(a.get("base_size", 3), 0, size//2, "base_size")
-        gap = limited(a.get("other_zone_avoidance_distance", 0), 0, size, "other_zone_avoidance_distance")
-        count = self.count if player_lands else 1
-        target = self.quota(a, 0, count)
-        extent = target_radius(target, radius, circular)
-        if conformity == 100:
-            radius = extent
         if terrain_symbol(ground) != ".":
             level = 0
         if "base_elevation" in a:
             self.issues.add("review", "rms_land_height",
-                            "分区高程应用于实际投放格，水面按零高程，边缘和相邻高差仍需核对", block.where)
-        if "land_conformity" in a or bounded:
-            self.shaped = True
+                            "水域分区按零高程。填隙、坡地和相邻高差仍需实机核对", block.where)
+        if "land_conformity" in a or bounds != (0, 0, n, n):
             self.issues.add("review", "rms_border",
-                            "按分区半径或越界距离约束扩张，边缘形状、填隙和随机序列为近似", block.where)
-        start = self.rng.random()*math.tau
-        order = list(range(1, count+1))
-        if player_lands and self.program.placement == "grouped_by_team":
-            order.sort(key=lambda pid: self.teams[pid-1] or -pid)
-            self.issues.add("review", "grouped_by_team", "同队席位在出生环上相邻，组序未经实机校准", self.at)
-        if player_lands:
-            centres = self.player_centres(order, start, (left, top, right, bottom))
-        for index in range(count):
-            owner = order[index] if player_lands else a.get("assign_to_player")
-            if player_lands:
-                x, y = centres[owner]
-            elif "land_position" in a:
-                x, y = (min(size-1, round(size*limited(v, 0, 100, "land_position")/100))
-                        for v in a["land_position"])
-            else:
-                if self.program.placement == "direct_placement":
-                    raise ValueError("direct_placement 需要显式 land_position")
-                x, y = self.rng.randrange(left, right), self.rng.randrange(top, bottom)
-            if not (left <= x < right and top <= y < bottom):
-                raise ValueError("陆地中心越界，未改放到地图中央")
-            if owner is not None:
-                limited(owner, 1, self.count, "assign_to_player")
-                if owner in self.homes:
-                    raise ValueError(f"玩家 {owner} 的分区重复")
-                if any(math.dist((x, y), p) < max(4, gap) for p in self.homes.values()):
-                    raise ValueError("玩家分区重叠")
-                self.homes[owner] = (x, y)
-            if "land_id" in a:
-                if a["land_id"] in self.land_ids:
-                    raise ValueError("重复 land_id")
-                self.land_ids[a["land_id"]] = (x, y)
-                self.land_context[a["land_id"]] = owner or 0
-
-            zone = a.get("zone", owner-10 if player_lands else -10)
+                            "按分区半径和越界距离约束扩张，斜向填隙与边缘仍需核对", block.where)
+        if not expand and "assign_to_player" in a:
+            seat = limited(a["assign_to_player"], 1, 8, "assign_to_player")
+            if seat > self.count:
+                if self.program.placement != "direct_placement" or "land_id" in a:
+                    raise ValueError(f"玩家分区引用了未启用的席位 {seat}")
+                # The two- and three-seat direct-placement exports differ
+                # exactly by this land. In particular, it is not a Gaia land.
+                self.issues.add("review", "rms_inactive_land",
+                                f"未启用席位 {seat}，按直接放置对照跳过该分区，未生成中立区域", block.where)
+                return
+        for owner in range(1, self.count+1) if expand else [a.get("assign_to_player")]:
+            zone = a.get("zone", owner-10 if expand else -10)
+            tag = (zone+10) % 256
             if a.get("set_zone_by_team"):
                 team = self.teams[owner-1]
                 zone = team-9 if team else ("independent", owner)
-            self.lands.append(Land((x, y), zone, owner))
-            forbidden = set()
-            if gap and self.zones:
-                frontier = [(i, j) for (i, j), other in self.zones.items() if zone != other]
-                forbidden.update(frontier)
-                for _ in range(gap):
-                    if not frontier:
-                        break
-                    self.charge(len(frontier)*4)
-                    ring = {q for cell in frontier for q in self.neighbours(*cell)} - forbidden
-                    forbidden.update(ring)
-                    frontier = ring
+                tag = team+1 if team else 256+owner
+            if tag in (254, 255):
+                raise ValueError(f"分区编号 {zone} 与保留标记冲突")
+            yield Region(a, origin, bounds, owner, zone, tag, target, ground, level,
+                         base, gap, block.where)
 
-            def eligible(i, j):
-                if not (0 <= i < size and 0 <= j < size) or (i, j) in forbidden:
-                    return False
-                if not bounded or conformity > 0 or adherence <= 0:
-                    return True
-                chance = border_penalty(i, j, bounds, size)*adherence
-                return chance == 0 or self.rng.randrange(100) >= chance
+    def origins(self, areas):
+        layout(areas, self.teams, self.size, self.program, self.land_rng, self.charge, self.team_positions)
 
-            self.charge((2*radius+1)**2)
-            bases = [(i, j) for j in range(y-radius, y+radius+1)
-                     for i in range(x-radius, x+radius+1) if eligible(i, j)
-                     and inside(i-x, j-y, radius, circular)]
-            # Protect previous allocations from later expansion. Overlapping
-            # bases still take precedence in file order.
-            core = set(bases)
+    def land_pass(self, blocks, source):
+        areas = [a for b in blocks if b.name in ("create_land", "create_player_lands")
+                 for a in self._areas(b)]
+        seen = set()
+        for a in areas:
+            self.at = a.where
+            if a.owner is not None:
+                if a.owner in seen:
+                    raise ValueError(f"玩家 {a.owner} 的分区重复")
+                seen.add(a.owner)
+        self.land_rng = MapRandom(self.seed, self.program.parse_draws)
+        self.origins(areas)
+        source["landStartDraws"] = self.land_rng.draws
+        for a in areas:
+            self.at = a.where
+            x, y = a.origin
+            left, top, right, bottom = a.bounds
+            if not (left <= x < right and top <= y < bottom):
+                raise ValueError("陆地中心越界，未改放到地图中央")
+            if a.owner is not None:
+                if any(math.dist(a.origin, p) < max(4, a.avoid) for p in self.homes.values()):
+                    raise ValueError("玩家分区重叠")
+                self.homes[a.owner] = a.origin
+            if "land_id" in a.attrs:
+                tag = a.attrs["land_id"]
+                if tag in self.land_ids:
+                    raise ValueError("重复 land_id")
+                self.land_ids[tag] = a.origin
+                self.land_context[tag] = a.owner or 0
+            self.lands.append(Land(a.origin, a.zone, a.owner))
 
-            def extend(i, j):
-                if (i, j) in core:
-                    return True
-                if (i, j) in self.zones or not eligible(i, j):
-                    return False
-                return (conformity <= 0 or inside(i-x, j-y, extent, circular)
-                        or self.rng.randrange(100) > conformity)
-
-            # Legacy maps request additional land outside the initial base.
-            # A full-map percentage already distributes the entire area.
-            if conformity == 100:
-                quota = len(bases)
-            elif self.program.behavior_version == 1 or a.get("land_percent") == 100:
-                quota = max(len(bases), target)
-            else:
-                quota = min(size*size, len(bases) + target)
-            for i, j in self.grow(bases, extend, quota, a.get("clumping_factor", 42)):
-                self.tiles[j][i] = ground
-                self.levels[j][i] = level
-                self.zones[i, j] = zone
-            self.land_bases.update(core)
+        source["landBoundaryVersion"] = 2
+        # Subsequent stages still use a separate stream. A uniform, flat
+        # sheet with no other land paint needs the origins but no flood.
+        if any(a.terrain != self.program.base or a.elevation for a in areas):
+            self.at = "land_generation"
+            Expansion(self.tiles, self.levels, self.land_rng, self.charge).run(areas, self.program.behavior_version)
+            filled = fill_gaps(self.tiles, (), self.program.base, self.charge)
+            source["baseFill"] = len(filled)
+        else:
+            source["flatLand"] = True
 
     def balanced_order(self, choices, count):
         """Prefer one hill centre per square before revisiting any square."""
@@ -545,8 +559,8 @@ class Builder:
             if "shore" not in source:
                 source["shore"] = {}
                 self.issues.add("review", "rms_shore",
-                                "按 WATER 和 SHALLOW 的八邻格生成海滩。仅修补横竖方向的单格水隙，"
-                                "斜岸、冰岸及自定义通行仍未标定")
+                                "按 WATER 和 SHALLOW 的八邻格生成海滩，估算横竖和斜向水隙。"
+                                "复杂交界、冰岸及自定义通行仍未标定")
             source["shore"][phase] = result
 
     def check_capacity(self, oid, extra):
@@ -853,10 +867,7 @@ class Builder:
         phases = defaultdict(list)
         for block in self.program.blocks:
             phases[block.name].append(block)
-        for b in self.program.blocks:
-            if b.name in ("create_land", "create_player_lands"):
-                self.at = b.where
-                self.land(b)
+        self.land_pass(self.program.blocks, source)
         if len(self.homes) != self.count:
             # An explicit neutral land experiment may describe a complete
             # geometry without any player homes. Reject partial assignments
@@ -872,12 +883,6 @@ class Builder:
             self.issues.add("block", "geometry_only",
                             "脚本只定义全图布局，缺少玩家分区。可预览和比较，不能开局")
             source["geometryOnly"] = True
-        if self.shaped or any(1 in row for row in self.tiles):
-            cleaned = fill_gaps(self.tiles, self.land_bases, self.program.base, self.charge)
-            for i, j in cleaned:
-                self.levels[j][i] = 0
-            source["landBoundaryVersion"] = 1
-            source["baseFill"] = len(cleaned)
         for key in ("create_elevation", "create_terrain"):
             if key == "create_terrain" and self.program.cliffs:
                 self.cliffs()
@@ -931,10 +936,13 @@ class Builder:
         return doc
 
 
-def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies=None, teams=None):
+def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies=None, teams=None,
+             team_positions=True):
     """Parse, generate, then project. Report the three outcomes independently."""
     limited(players, 2, 8, "players")
     teams = roster(teams, players)
+    if type(team_positions) is not bool:
+        raise ValueError("固定队伍位置选项无效")
     limited(size, 40, 480, "size")
     limited(seed, -(2**31), 2**31-1, "seed")
     issues = Issues()
@@ -950,6 +958,11 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
     source.update(sections=program.sections, statements=program.statements, blocks=len(program.blocks),
                   dependencies=program.dependencies, branches=program.branches)
     source["behaviorVersion"] = program.behavior_version or 0
+    source["parseDraws"] = program.parse_draws
+    source["teamPositions"] = team_positions
+    if program.circle is not None:
+        source["circleRadius"] = list(program.circle)
+        issues.add("review", "rms_ring", "按百分比半径和格数偏移生成环形分区，尚未用相同设置的原版存档核验")
     if any(b.name.startswith("create_connect_") for b in program.blocks):
         source.update(connectionVersion=2, accumulateConnections=program.accumulate)
         mode = "叠加先前指令结果" if program.accumulate else "向后续指令撤销每格最近一次涂色"
@@ -959,8 +972,8 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
            and ("number_of_tiles" in b.attributes or "land_percent" in b.attributes)
            for b in program.blocks):
         issues.add("review", "rms_land",
-                   "初始分区计入扩张目标" if program.behavior_version == 1
-                   else "初始分区外另计扩张格，全图百分比按整图分配。边界和扩张顺序为近似")
+                   "按每区初始方框计算扩张目标" if program.behavior_version
+                   else "按旧版分区编号累计初始方框面积，未声明面积时按全图目标扩张")
     if program.expressions or program.decimals:
         source["expressions"] = program.expressions
         note = f"从左到右计算了 {program.expressions} 个算式" if program.expressions else "使用了小数"
@@ -994,12 +1007,14 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
             detail = f"（脚本名称 {b.symbol.upper()}）" if b.symbol else ""
             detail += f"。转换档登记为「{title}」，当前规则不支持" if title else "。本机无可用映射"
             issues.add("block", f"object_{b.number}", f"无法映射 RMS 对象 {b.number}{detail}", b.where)
-    issues.add("review", "rms_algorithm", "使用模拟器的分区、聚类、连通和投放算法，尚未验证原版同种子一致性")
+    positions = "开启" if team_positions else "关闭"
+    issues.add("review", "rms_algorithm", f"固定队伍位置已{positions}。后续地形、连接和物体使用近似算法，"
+               "未核验整图同种子一致性")
     issues.add("review", "rms_settings", "按所选队伍、黑暗时代、200 人口及转换档初始库存开局，须手动指定文明")
     if not any(i["level"] == "block" for i in issues.output()):
         builder = None
         try:
-            builder = Builder(program, size, players, seed, profile, issues, teams)
+            builder = Builder(program, size, players, seed, profile, issues, teams, team_positions=team_positions)
             doc = builder.build(source)
             if doc["markers"].get("neutralBuildings"):
                 source["neutralBuildingPreview"] = 1

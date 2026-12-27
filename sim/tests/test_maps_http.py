@@ -42,6 +42,29 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, expected, str(body)[:200])
             return body
 
+    async def test_fixed_positions_belong_to_the_layout_not_the_alliance(self):
+        code = (b"<LAND_GENERATION> create_player_lands { terrain_type DIRT number_of_tiles 40 } "
+                b"<OBJECTS_GENERATION> create_object TOWN_CENTER { set_place_for_every_player }")
+        opts = dict(players=4, size=120, teams="1,2,1,2", seed=1000)
+        default = await self.upload("four.rms", code, 200, **opts)
+        fixed = await self.upload("four.rms", code, 200, **opts, teamPositions=1)
+        shuffled = await self.upload("four.rms", code, 200, **opts, teamPositions=0)
+        self.assertEqual(default, fixed)
+        self.assertIs(fixed["source"]["teamPositions"], True)
+        self.assertIs(shuffled["source"]["teamPositions"], False)
+        self.assertNotEqual(shuffled["id"], fixed["id"])
+        self.assertEqual(shuffled["slots"], fixed["slots"])
+        self.assertEqual([r["team"] for r in fixed["slots"]], [1, 2, 1, 2])
+        for doc in (fixed, shuffled):
+            self.assertFalse(doc["blocked"])
+            self.assertFalse(doc["trainingEligible"])
+        await self.upload("four.rms", code, **opts, teamPositions="unknown")
+        await self.upload("four.aoe2scenario", code, teamPositions="0")
+        duplicate = [("name", "four.rms"), ("teamPositions", "0"), ("teamPositions", "1")]
+        async with self.client.post(self.url+"/api/maps/import", headers=self.headers, params=duplicate,
+                                    data=code) as response:
+            self.assertEqual(response.status, 400)
+
     async def test_origin_types_and_dependency_fails_closed(self):
         async with self.client.post(self.url+"/api/maps/import?name=selected.rms", data=SAMPLE) as r:
             self.assertEqual(r.status, 403)
