@@ -139,7 +139,7 @@ class WorkerBankTests(TestCase):
     def test_studio_refuses_mixed_flags_and_retains_in_progress_routes(self):
         def battle(enabled):
             w, uid = self.scene(enabled)
-            return Battle(SimpleNamespace(world=w, controllers={})), uid
+            return Battle(SimpleNamespace(world=w, controllers={}, periods={})), uid
         for enabled in (False, True):
             b, uid = battle(enabled)
             b.world.step({1: [Order(uid, "move", point=GOAL)]})
