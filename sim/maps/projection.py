@@ -23,6 +23,11 @@ MAX_ENTITIES = 4096
 # Fixed trees are resource nodes, not mobile actors. A densely forested
 # layout gets a separate allowance without increasing the non-tree limit.
 MAX_WITH_TREES = 8192
+# Small two-seat 1.59 exports and terrain-generated RMS forests can spend
+# more of the budget on trees. Explicit RMS objects cannot opt in.
+DENSE_TREE_LIMIT = 10240
+DENSE_OTHER_LIMIT = 256
+DENSE_SIDE = 128
 WATER = {1, 15, 22, 23, 57, 58, 95, 96, 114, 116, 130}
 FORD = {4, 26, 28, 54, 59, 90, 111, 115}
 BEACH = {2, 37, 51, 52, 53, 91, 107, 108, 109}
@@ -584,9 +589,30 @@ def project(raw, profile, *, base_terrain=False):
                     original=dict(players=raw["players"], objects=raw["objects"]), **correction)
 
 
-def capacity_error(total, trees):
-    if total > MAX_WITH_TREES:
-        return f"单位和资源总量超过 {MAX_WITH_TREES} 个，未截断"
+def dense_terrain(count, seats, side):
+    return (type(count) is int and seats == 2 and side <= DENSE_SIDE
+            and MAX_WITH_TREES - DENSE_OTHER_LIMIT <= count <= side * side)
+
+
+def _small_forest(source, scenario):
+    if len(scenario["slots"]) != 2:
+        return False
+    if source.get("format") == "rms":
+        rows = scenario["map"]["rows"]
+        return (source.get("version") == "sim.rms.subset.v5"
+                and dense_terrain(source.get("terrainTrees"), 2, len(rows))
+                and all(len(row) == len(rows) for row in rows))
+    if source.get("format") != "aoe2scenario" or source.get("version") != "1.59":
+        return False
+    rows = scenario["map"]["rows"]
+    return 0 < len(rows) <= DENSE_SIDE and all(0 < len(row) <= DENSE_SIDE for row in rows)
+
+
+def capacity_error(total, trees, *, small_forest=False):
+    limit = (DENSE_TREE_LIMIT if small_forest and total - trees <= DENSE_OTHER_LIMIT
+             else MAX_WITH_TREES)
+    if total > limit:
+        return f"单位和资源总量超过 {limit} 个，未截断"
     if total - trees > MAX_ENTITIES:
         return f"树木以外的对象超过 {MAX_ENTITIES} 个，未截断"
     return None
@@ -605,7 +631,8 @@ def assemble(profile, source, scenario, issues, **layers):
             issues.add("block", "missing_start", f"席位 {seat['id']} 缺少城镇中心，未自动补建")
     total = len(scenario["nodes"]) + len(scenario["units"])
     trees = sum(n["source"] == "forest" and n["blocks"] for n in scenario["nodes"])
-    error = capacity_error(total, trees)
+    small = total > MAX_WITH_TREES and _small_forest(source, scenario)
+    error = capacity_error(total, trees, small_forest=small)
     if error:
         issues.add("block", "budget", error)
     elif total > MAX_ENTITIES:

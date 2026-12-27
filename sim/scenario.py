@@ -1,6 +1,7 @@
 """Small declarative scenario format. Placement and orders use names, never engine ids."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from .world import World
@@ -76,8 +77,7 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True, town_cente
     # scenario schema or the unit record that can disable a production rule.
     existing = dict(preplaced_mobiles)
     ids = {}
-    for row, spawn in [(row, w.spawn) for row in scenario.get("units", [])] + [
-            (row, w.resource) for row in scenario.get("nodes", [])]:
+    def place(row, spawn):
         data = row.copy()
         name = data.pop("label")
         if not isinstance(name, str) or not name or name in ids:
@@ -91,8 +91,15 @@ def reset(scenario, seed=None, slots=None, *, rules=None, trace=True, town_cente
                 raise ValueError("invalid preplaced mobile")
             spawn = w._place_unit
         ids[name] = spawn(**data)
+    for row in scenario.get("units", []):
+        place(row, w.spawn)
     if existing:
         raise ValueError("missing preplaced mobile")
+    nodes = scenario.get("nodes", [])
+    batch = len(nodes) >= 256 and any(n.get("blocks") is True for n in nodes)
+    with (w.passage.opening_nodes(w) if batch else nullcontext(w.resource)) as resource:
+        for row in nodes:
+            place(row, resource)
     orders = {}
     for row in scenario.get("orders", []):
         data = row.copy()

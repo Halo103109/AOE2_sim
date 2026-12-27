@@ -213,6 +213,93 @@ class OpeningTest(unittest.TestCase):
     def opening(self, seed=1):
         return generate("groves.rms", SAMPLE, self.profile, dependencies=DEPENDENCY, seed=seed, size=80)
 
+    def test_dense_forest_only_has_room_on_small_two_seat_maps(self):
+        from sim.maps.projection import assemble, capacity_error
+        source = dict(format="aoe2scenario", version="1.59")
+        cfg = self.opening()["scenario"]
+        def issues_for(rows=128, cols=128, seats=2, **overrides):
+            size = 10240 - len(cfg["units"])
+            nodes = [dict(source="forest", blocks=True)]*size
+            slots = list(cfg["slots"])
+            if seats == 3:
+                slots.append(dict(slots[0], id=3))
+            doc = assemble(self.profile, {**source, **overrides},
+                           dict(cfg, nodes=nodes, map=dict(rows=["."*cols]*rows), slots=slots), Issues())
+            self.assertFalse(doc["trainingEligible"])
+            return {x["code"] for x in doc["issues"]}
+        self.assertIsNone(capacity_error(10240, 9984, small_forest=True))
+        self.assertTrue(capacity_error(10241, 10241, small_forest=True))
+        self.assertTrue(capacity_error(10240, 9983, small_forest=True))
+        self.assertTrue(capacity_error(8193, 8193))
+        self.assertEqual(issues_for(), {"large_forest"})
+        terrain = dict(format="rms", version="sim.rms.subset.v5", terrainTrees=10000)
+        self.assertEqual(issues_for(**terrain), {"large_forest"})
+        for overrides in (dict(terrainTrees=200), dict(terrainTrees=17000), dict(rows=127),
+                          dict(seats=3), dict(cols=129), dict(version="sim.rms.subset.v4")):
+            self.assertIn("budget", issues_for(**{**terrain, **overrides}), overrides)
+        for setting in (dict(rows=129), dict(cols=129), dict(seats=3),
+                        dict(format="aoe2record"), dict(format="rms"), dict(version="1.58")):
+            self.assertIn("budget", issues_for(**setting), setting)
+
+    def test_preview_only_runs_cannot_bypass_the_map_gate_via_direct_create(self):
+        doc = self.opening()
+        doc["issues"].append(dict(level="block", code="rms_wall_line"))
+        for reverse in (False, True):
+            with self.assertRaisesRegex(ValueError, "只能预览"):
+                create(doc, self.profile, seed=771, duration=60, reverse=reverse)
+        self.assertTrue(measure(doc, profile=self.profile)["blocked"])
+
+    def test_opening_forest_index_is_transient_and_order_preserving(self):
+        from contextlib import nullcontext
+        from sim.passage import Passage
+        doc = self.opening()
+        original = deepcopy(doc)
+        self.assertGreaterEqual(len(doc["scenario"]["nodes"]), 256)
+        indexed = create(doc, self.profile, seed=17, duration=120)
+        with patch.object(Passage, "opening_nodes", lambda _p, world: nullcontext(world.resource)):
+            one = create(doc, self.profile, seed=17, duration=120)
+        self.assertEqual(doc, original)
+        self.assertEqual(one.checksum(), indexed.checksum())
+        self.assertEqual(one.passage.trees, indexed.passage.trees)
+        self.assertEqual(one.passage.static, indexed.passage.static)
+        self.assertIsInstance(indexed.grid.forest, frozenset)
+        self.assertEqual(one.grid.revision, indexed.grid.revision)
+        self.assertEqual(one.grid.forest, indexed.grid.forest)
+        self.assertEqual([one.observe(k) for k in one.players],
+                         [indexed.observe(k) for k in indexed.players])
+        self.assertFalse(hasattr(indexed.passage, "_opening_cells"))
+
+    def test_opening_index_keeps_collision_checks_even_after_an_error(self):
+        w = create(self.opening(), self.profile, seed=1, duration=120)
+        original = w.grid.forest
+        mobile = next(u.pos for u in w.units.values() if u.kind == self.opts["worker"])
+        occupied = {(int(x), int(y)) for x, y in
+                    [n.pos for n in w.nodes.values()]+[u.pos for u in w.units.values()]}
+        points = [(x+.5, y+.5) for y in range(w.grid.height) for x in range(w.grid.width)
+                  if (x, y) not in occupied and w.grid.buildable(x, y, "land")]
+        tree, site = points[:2]
+        with self.assertRaises(ValueError):
+            with w.passage.opening_nodes(w) as place:
+                with self.assertRaises(ValueError):
+                    place(kind="wood", pos=mobile, amount=8, blocks=True)
+                place(kind="gold", pos=site, amount=4)
+                with self.assertRaises(ValueError):
+                    place(kind="wood", pos=site, amount=8, blocks=True)
+                uid = place(kind="wood", pos=tree, amount=9, blocks=True)
+                place(kind="wood", pos=tree, amount=9, blocks=True)
+        self.assertIsInstance(w.grid.forest, frozenset)
+        self.assertFalse(hasattr(w.passage, "_opening_cells"))
+        self.assertEqual(w.grid.forest, original.union([tuple(map(int, tree))]))
+        self.assertEqual(w.passage.remaining[uid], tuple(map(int, tree)))
+        with self.assertRaises(ValueError):
+            w.resource("wood", site, 4, blocks=True)
+        w.nodes[uid].amount = 0
+        w.passage.harvested(w)
+        self.assertEqual(w.grid.forest, original)
+        self.assertIn(uid, w.passage.trees)
+        self.assertNotIn(uid, w.passage.remaining)
+        w.resource("wood", tree, 1, blocks=True)
+
     def test_fixed_and_mirror_no_top_up(self):
         original = self.opening()
         self.assertFalse([i for i in original["issues"] if i["level"] == "block"])

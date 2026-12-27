@@ -11,6 +11,7 @@ import unittest
 from sim import Order, converted
 from sim.economy import _queue, audit, unlocked
 from sim.maps.binary import read_binary
+from sim.maps.metrics import measure
 from sim.maps.projection import Issues, key, project
 from sim.maps.rms import generate
 from sim.maps.rms_areas import ActorAreas
@@ -22,6 +23,36 @@ from sim.maps.setup import create
 HASHES = {
     "ck-b1-villroute_1009_n2-brit":
         "4a156a8dc08cefdd680188c18eaa6c9eb5bccbb9a2efbc10cfe7b533719c70bc",
+    "ck-b1-villroute_1010_n2-brit":
+        "8eecf8cf34faf9cf977453a0e44de8c414ee0413a07b6c8c8d7a8dad83e3f62c",
+    "cm-q3-fractions_1013_n2-brit":
+        "7fe3cb3d3f5cf7932232b4f00a40077851d2de70ac71a183ec124c998fdabaa0",
+    "cm-q3-fractions_1014_n2-brit":
+        "35dcd16ea04098261c62bc685d2e829eddc5845ec156133b183550abfbb3d3f6",
+    "cm-w5-actorarea_1013_n2-brit":
+        "07d569ebb6338d19ee38258bcbab10f63140092ddd8470985d52c57467e00dc1",
+    "cm-w5-actorarea_1014_n2-brit":
+        "dc0d95329a891bd5248479bc0853406eb4f04d6aa6950786ff6e2f7687ba921a",
+    "cn1-path_1000_n2":
+        "d5362c4d3f3b7730431185d2e4eb8abf871734ace64876265df7b6e36c19cdf8",
+    "cn1-path_1001_n2":
+        "3f081b83f7eda3fdd757908b0746c43a32ceeb172a84c9ea0b925856656d14e8",
+    "ge3-many_1000_n2_size-240":
+        "9595b61a1ab85d76f1ec9656ebd72e4917b0bb3a4f151b05483b011596bbbb75",
+    "ob11-scaling_1000_n2":
+        "18d3fa3e40adb766469035f96a4209fcfbabcac2f9528f123554aa669f5e83b7",
+    "ob11-scaling_1000_n2_size-200":
+        "7946eadaa397d4655bc94dce171d49d73b3b448d01bdbe398b42028655bbd459",
+    "ob11-scaling_1000_n4":
+        "c56673e75357e43cc7cd261fb2c81720a7bcc693c98b7c872588ff9907d4e5fb",
+    "u1-actor_1002_n2-brit":
+        "a5802e43dc6d0a1b552518ad67b2ab21e6b4cbd746a93d24289be07ee3f7efad",
+    "u1-actor_1003_n2-brit":
+        "c661309b64ad1a7fcf4c0c5c457374615a4f556e30a55dd82ffcda95867e49f5",
+    "u1-actor_1004_n2-brit":
+        "9bc45dea3ced7044b44a3653ca2dafdd75d11ff8507d72d1ff6b08615a71d119",
+    "u1-actor_1005_n2-brit":
+        "5fa5d6ce8bf91d8867a12499b9ace0948b59943b965f3d301d2c39669ca63863",
     "k7-owned_1002_n2-brit":
         "c5264e7394a1ee22f974d5646335aa977262616233cfe185294f885ed11fcf2a",
     "k8-civs_1002_n4-brit-azt-inca-gurj":
@@ -34,6 +65,22 @@ HASHES = {
         "e60eea6f49a4aaaf69f50dc436db92210e806c3e609216779524b06be6cb67aa",
     "ob9-starts_1000_n2-brit-azt":
         "4a92ef399c54a65877bb6f4f036e8ad1d1b969df14cb6d3bd186b36a2fcb5bd3",
+}
+SCRIPTS = {
+    "ck-b1-villroute":
+        "12871c38e3096c0b8ce5937f716b78418d2c741153c4fbaf8bbdb9627ca2c961",
+    "cm-q3-fractions":
+        "a8c6658fd57d55a0f8973178786721b464b45411c1f2c2bf0376a9cf9d02a90e",
+    "cm-w5-actorarea":
+        "f2ee7c5b64424ee071a6b7b943e2a3e09121281acf7f01eeaf0f3f57e0c068b9",
+    "cn1-path":
+        "5aa64efbbccd38d77618dc000a5ddf69c7dc2741e04e54ee632232ae20940444",
+    "ge3-many":
+        "eabe1ce030cd001c45a734c33c80bfa5563fda6c4bf7a29452b5e5bffea695fb",
+    "ob11-scaling":
+        "45dba37cd6e53acb2615d63c570a0a803791c894c7f7281017f9c630145a49f1",
+    "u1-actor":
+        "6351e52a1e43a9648523a4f35dd47358c0f254c67041f85be62f35dde541b12c",
 }
 
 
@@ -124,6 +171,19 @@ class EditorExports(unittest.TestCase):
         self.assertEqual(len(forest), len(active))
         self.assertEqual({tuple(n["pos"]) for n in forest if n["blocks"]}, active)
         self.assertEqual(len(active), 9158)
+        self.assertFalse([x for x in doc["issues"] if x["level"] == "block"])
+        self.assertIn("large_forest", {x["code"] for x in doc["issues"]})
+        for reverse in (False, True):
+            w = create(doc, self.profile, seed=771, duration=120, reverse=reverse)
+            audit(w)
+            self.assertEqual(len(w.grid.forest), len(active))
+            self.assertEqual(len(w.passage.remaining), len(active))
+            self.assertEqual(len(w.units), 10)
+            self.assertEqual(len(w.nodes), 9208)
+            self.assertEqual({n.pos for n in w.nodes.values() if n.id in w.passage.remaining},
+                             {(raw["width"]-x if reverse else x, y) for x, y in active})
+            self.assertIsInstance(w.grid.forest, frozenset)
+            self.assertFalse(hasattr(w.passage, "_opening_cells"))
         self.assertEqual(sum(n["amount"] for n in forest), 915800)
         self.assertEqual(next(i["count"] for i in doc["issues"] if i["code"] == "retired_tree_411"), 70)
         self.assertFalse(doc["trainingEligible"])
@@ -148,3 +208,93 @@ class EditorExports(unittest.TestCase):
             doc = project(raw, self.profile)
             self.assertIn("missing_start", {i["code"] for i in doc["issues"] if i["level"] == "block"})
             self.assertFalse(doc["starts"] or doc["trainingEligible"])
+
+    def pair(self, name):
+        probe, seed, _ = name.split("_", 2)
+        path = self.root / "probes" / f"{probe}.rms"
+        code = path.read_bytes()
+        self.assertEqual(sha256(code).hexdigest(), SCRIPTS[probe])
+        ref = project(self.scene(name), self.profile)
+        teams = [s["team"] for s in ref["scenario"]["slots"]]
+
+        def replay():
+            return generate(path.name, code, self.profile, seed=int(seed), players=len(teams),
+                            size=len(ref["scenario"]["map"]["rows"]), teams=teams)
+
+        got = replay()
+        self.assertFalse(ref["trainingEligible"] or got["trainingEligible"])
+        self.assertTrue(got["source"]["parsed"] and got["source"]["generated"])
+        self.assertEqual(got["source"]["deSeedParity"], "not_verified")
+        self.assertEqual(key(got), key(replay()))
+        return ref, got
+
+    @staticmethod
+    def counts(doc):
+        return Counter(o["id"] for o in doc["original"]["objects"] if o.get("status", 2) == 2)
+
+    @staticmethod
+    def blocked(doc):
+        return {i["code"] for i in doc["issues"] if i["level"] == "block"}
+
+    def test_inherited_land_has_no_gold_and_houses_fit_without_expanding(self):
+        for seed in (1002, 1003, 1004, 1005):
+            ref, got = self.pair(f"u1-actor_{seed}_n2-brit")
+            self.assertTrue({"rms_empty_area", "rms_area_override"} <= {i["code"] for i in got["issues"]})
+            for doc in (ref, got):
+                self.assertFalse(self.blocked(doc))
+                self.assertEqual(self.counts(doc)[66], 0)
+                self.assertEqual(self.counts(doc)[70], 6)
+                homes = doc["starts"]
+                houses = [o for o in doc["original"]["objects"] if o["id"] == 70]
+                for obj in houses:
+                    origin = homes[str(obj["owner"])]
+                    self.assertLessEqual(max(abs(a-b) for a, b in zip(origin, obj["pos"])), 14)
+            self.assertNotEqual(got["starts"], ref["starts"])
+
+    def test_terrain_only_forest_budget_and_actual_layout_difference(self):
+        cases = ((1009, 9158, 9728, 3387), (1010, 9136, 9766, 2740))
+        for seed, exported, layout, changed in cases:
+            ref, got = self.pair(f"ck-b1-villroute_{seed}_n2-brit")
+            self.assertFalse(self.blocked(ref) | self.blocked(got))
+            self.assertEqual(got["source"]["terrainTrees"], layout)
+            for doc, count in ((ref, exported), (got, layout)):
+                self.assertEqual(sum(n["blocks"] for n in doc["scenario"]["nodes"]), count)
+                self.assertIn("large_forest", {i["code"] for i in doc["issues"]})
+            comparison = measure(got, ref, profile=self.profile)["comparison"]
+            self.assertEqual(comparison["terrainIdChanged"], changed)
+            self.assertFalse(comparison["startsEqual"])
+            self.assertEqual(comparison["resources"]["extra"]-comparison["resources"]["missing"],
+                             layout-exported)
+
+    def test_positive_half_counts_agree_but_capture_and_wall_gaps_stay_blocked(self):
+        for seed in (1013, 1014):
+            ref, got = self.pair(f"cm-q3-fractions_{seed}_n2-brit")
+            for doc in (ref, got):
+                n = self.counts(doc)
+                self.assertEqual([n[x] for x in (48, 65, 66, 594, 833)], [9, 25, 12, 3, 4])
+            self.assertIn("capture_0", self.blocked(ref))
+            ref, got = self.pair(f"cm-w5-actorarea_{seed}_n2-brit")
+            self.assertEqual([self.counts(doc)[117] for doc in (ref, got)], [120, 2])
+            self.assertIn("rms_wall_line", self.blocked(got))
+            with self.assertRaises(ValueError):
+                create(got, self.profile, seed=1, duration=30)
+
+    def test_later_scaling_directive_wins_at_three_lobby_sizes(self):
+        for suffix, expected in (("n2", [4, 8, 6]), ("n4", [8, 8, 12]), ("n2_size-200", [4, 24, 6])):
+            ref, got = self.pair(f"ob11-scaling_1000_{suffix}")
+            self.assertIn("geometry_only", self.blocked(got))
+            for doc in (ref, got):
+                n = self.counts(doc)
+                self.assertEqual([n[x] for x in (65, 66, 102)], expected)
+                self.assertFalse(doc["starts"])
+
+    def test_connections_and_elevation_report_differences_even_on_incomplete_maps(self):
+        for seed in (1000, 1001):
+            ref, got = self.pair(f"cn1-path_{seed}_n2")
+            roads = [sum(row.count(24) for row in d["terrainIds"]) for d in (ref, got)]
+            self.assertEqual(roads, [291, 246])
+            self.assertIn("geometry_only", self.blocked(got))
+            self.assertEqual(measure(got, ref, profile=self.profile)["comparison"]["terrainIdChanged"], 323)
+        ref, got = self.pair("ge3-many_1000_n2_size-240")
+        self.assertEqual(measure(got, ref, profile=self.profile)["comparison"]["heightChanged"], 6485)
+        self.assertIn("geometry_only", self.blocked(got))

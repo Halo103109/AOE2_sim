@@ -16,9 +16,13 @@ def opening_error(exc):
                 message=f"开局校验失败，未调整位置或替换单位 · {str(exc)[:240]}")
 
 
-def check(doc, cfg, preview=False):
+def _require_playable(doc):
     if any(i["level"] == "block" for i in doc["issues"]):
         raise ValueError("该地图只能预览，请检查未支持项")
+
+
+def check(doc, cfg, preview=False):
+    _require_playable(doc)
     if not preview and cfg.get("mapReview") is not True:
         raise ValueError("请先阅读地图差异并确认仅用于本机诊断")
     if cfg.keys() - {"version", "mode", "mapKey", "mapReview", "limit_s", "seed",
@@ -122,6 +126,7 @@ def _placed_scouts(doc):
 
 
 def create(doc, profile, *, seed, duration, reverse=False, civs=()):
+    _require_playable(doc)
     cfg = deepcopy(doc["scenario"])
     layout = cfg["map"]
     width = len(layout["rows"][0])

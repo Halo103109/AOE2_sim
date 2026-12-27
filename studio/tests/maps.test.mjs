@@ -63,13 +63,23 @@ test('wood scouting is opt-in and follows the built-in controller across seats',
   old.seats[0].ai='test'
   const start=m.selectMap(old,card)
   assert.equal(start.seats[1].woodScout,undefined)
+  assert.equal(start.seats[1].foodScout,undefined)
   start.seats[1].woodScout=true
+  start.seats[1].foodScout=true
   const swapped=m.swapControls(start,0,1)
   assert.equal(swapped.seats[0].woodScout,true)
   assert.equal(swapped.seats[1].woodScout,undefined)
+  assert.equal(swapped.seats[0].foodScout,true)
+  assert.equal(swapped.seats[1].foodScout,undefined)
+  assert.equal(m.selectMap(start,card).seats[1].foodScout,true)
   assert.deepEqual(m.swapControls(swapped,0,1),start)
   const cfg=m.requestConfig(start)
   assert.equal(m.parseSetup(cfg,{match:catalog},true).seats[1].woodScout,true)
+  assert.equal(m.parseSetup(cfg,{match:catalog},true).seats[1].foodScout,true)
+  cfg.seats[0].foodScout=true
+  assert.throws(()=>m.parseSetup(cfg,{match:catalog},true))
+  assert.match(m.blockedReason(start,card,catalog),/外部 AI/)
+  delete cfg.seats[0].foodScout
   cfg.seats[0].woodScout=true
   assert.throws(()=>m.parseSetup(cfg,{match:catalog},true))
   assert.match(m.blockedReason(start,card,catalog),/外部 AI/)

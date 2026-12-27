@@ -69,11 +69,11 @@ def _seats(config, rules, book, scripts):
     if not isinstance(seats, list) or not 2 <= len(seats) <= 32:
         raise ValueError("每局需要 2 至 32 个席位")
     for index, seat in enumerate(seats):
-        fields(seat, "name color team age civ tactic formation techs strategy difficulty ai woodScout")
-        if "woodScout" in seat and ("mapKey" not in config or config["mode"] != "match"
-                                    or type(seat["woodScout"]) is not bool
-                                    or seat.get("ai", "builtin") != "builtin"):
-            raise ValueError("寻林选项只适用于固定地图的内置 AI，必须使用布尔值")
+        fields(seat, "name color team age civ tactic formation techs strategy difficulty ai woodScout foodScout")
+        for field, label in (("woodScout", "寻林"), ("foodScout", "寻食")):
+            if field in seat and ("mapKey" not in config or config["mode"] != "match"
+                                  or type(seat[field]) is not bool or seat.get("ai", "builtin") != "builtin"):
+                raise ValueError(f"{label}选项只适用于固定地图的内置 AI，必须使用布尔值")
         name = seat.setdefault("name", f"玩家 {index + 1}")
         if not isinstance(name, str) or not name.strip() or len(name) > 32:
             raise ValueError("玩家名称长度应为 1 至 32 个字符")

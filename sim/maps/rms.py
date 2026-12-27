@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from hashlib import sha256
+from itertools import combinations
 import heapq
 import math
 import random
@@ -14,12 +15,12 @@ import random
 from .. import converted
 from ..map import Grid
 from .projection import (ANIMALS, DECORATION, HERDS, MAX_ENTITIES, SOURCE_IDS, SOURCES,
-                         Issues, assemble, capacity_error, project, terrain_symbol)
+                         Issues, assemble, capacity_error, dense_terrain, project, terrain_symbol)
 from .rms_areas import ActorAreas
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v4"
+VERSION = "sim.rms.subset.v5"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
 CARDINAL = ((0, -1), (-1, 0), (1, 0), (0, 1))
@@ -67,20 +68,20 @@ def _placement_limit(oid, owner, origin, homes, size, group, groups, number, cen
     # Earlier commands and player lands stay fixed. For each seat, centres and
     # span are taken BEFORE consuming any random candidate for its groups.
     locations = [origin] if origin else list(homes)
-    upper = max(min(max(abs(x-i), abs(y-j)) for i, j in locations)
-                for x in range(size) for y in range(size))
+    upper = (max(min(max(abs(x-i), abs(y-j)) for i, j in locations)
+                 for x in range(size) for y in range(size)) if locations else None)
     span = None
     if candidates:
         # The largest coordinate extent equals the greatest pairwise
         # Chebyshev distance. No quadratic search is necessary.
         span = max(max(p[k] for p in candidates)-min(p[k] for p in candidates) for k in (0, 1))
-    scope = "player" if owner else "land" if origin else "nearest"
+    scope = "player" if owner else "land" if origin else "nearest" if locations else "global"
     data = dict(objectId=oid, seat=owner or None, scope=scope, line=where, metric="chebyshev",
                 group=group, groups=groups, perGroup=number, initialCenters=centres,
                 mapDistanceUpper=upper, minimumDistance=low, maximumDistance=high,
                 centerSpan=span, minimumSpacing=max(temporary, gap), tried=tried, mostPlaced=best)
     target = f"席位 {owner} 的分区中心" if owner else "指定分区中心" if origin else "最近玩家分区中心"
-    if upper < low:
+    if upper is not None and upper < low:
         data["limit"] = "distance"
         note = f"当前布局即使忽略地形，全图离{target}最远也只有 {upper} 格，达不到 {low} 格"
     elif span is not None and groups > 1 and span < max(temporary, gap):
@@ -102,6 +103,7 @@ class Builder:
         self.tiles = [[terrain(program.base)] * size for _ in range(size)]
         self.levels = [[0] * size for _ in range(size)]
         self.homes = {}
+        self.land_centres = []
         self.land_ids = {}
         self.land_context = {}
         self.zones = {}
@@ -111,6 +113,7 @@ class Builder:
         self.exclusions = set()
         self.forest = set()
         self.tree_count = 0
+        self.dense = False
         self.objects = []
         self.catalog = converted.script_catalog(profile)[0]
         self.budget = 14_000_000
@@ -210,6 +213,7 @@ class Builder:
                 if any(math.dist((x, y), p) < max(4, gap) for p in self.homes.values()):
                     raise ValueError("玩家分区重叠")
                 self.homes[owner] = (x, y)
+            self.land_centres.append((x, y))
             if "land_id" in a:
                 if a["land_id"] in self.land_ids:
                     raise ValueError("重复 land_id")
@@ -344,9 +348,13 @@ class Builder:
             terrain(target)
         if "base_terrain" in a:
             terrain(a["base_terrain"])
-        count = limited(a.get("number_of_clumps", 1), 1, 4096, "number_of_clumps")
+        count = limited(a.get("number_of_clumps", 1), 1, 1_000_000 if hills else 4096, "number_of_clumps")
         if a.get("set_scale_by_groups"):
             count = min(4096, max(1, round(count*n*n/10000)))
+        if hills and count > 999:
+            self.issues.add("review", "rms_elevation_limit",
+                            "高程中心数超过 999，按社区编辑器实验限制为 999，实际覆盖面积未标定", block.where)
+            count = 999
         quota = self.quota(a, n, hills=hills)
         low, high = a.get("height_limits", (0, 255))
         if not 0 <= low <= high <= 255:
@@ -411,15 +419,37 @@ class Builder:
                 self.levels[y][x] = max(self.levels[y][x], height)
             cells = {(x, y) for x, y in cells if all(q in cells for q in self.neighbours(x, y))}
 
-    def connect(self, block):
-        a = block.attributes
+    def _links(self, block):
+        if block.name == "create_connect_all_lands":
+            if len(self.land_centres) < 2:
+                raise ValueError("连接全部陆地至少需要两个陆地中心")
+            self.issues.add("review", "rms_all_lands",
+                            f"{len(self.land_centres)} 个陆地中心逐对连接，使用模拟器代价和路径，未复现原版路线",
+                            block.where)
+            yield from combinations(self.land_centres, 2)
+            return
         allied = block.name == "create_connect_teams_lands"
         if allied and not any(t and self.teams.count(t) > 1 for t in self.teams):
             self.issues.add("info", "no_allies", "当前无同队席位，未连接队友", block.where)
+        networks = defaultdict(list)
+        for owner, start in self.homes.items():
+            team = self.teams[owner-1]
+            linked = networks[(team or -owner) if allied else 0]
+            if linked:
+                yield start, min(linked, key=lambda p: math.dist(start, p))
+            linked.append(start)
+
+    def connect(self, block):
+        a = block.attributes
         costs, paint, widths = {}, {}, {}
+        replacement = None
         default = limited(a.get("default_terrain_cost", 1), 1, 1_000_000, "default_terrain_cost")
         width = a.get("default_terrain_size", (1, 0))
         for op, v in block.repeat:
+            if op == "default_terrain_replacement":
+                replacement = terrain(v[0])
+                paint.clear()
+                continue
             k = terrain(v[0])
             if op == "terrain_cost":
                 costs[k] = limited(v[1], 1, 1_000_000, "terrain_cost")
@@ -428,21 +458,11 @@ class Builder:
             elif op == "terrain_size":
                 widths[k] = v[1:]
         for base, variation in [width, *widths.values()]:
-            limited(base, 1, 30, "terrain_size")
+            limited(base, 0, 30, "terrain_size")
             limited(variation, 0, 12, "terrain_size")
-        if not paint:
-            raise ValueError("连接缺少 replace_terrain，未擅自铺路")
-        # Connect each additional player to the nearest linked player. The
-        # path cost uses the terrain at this stage, before placing any trees.
-        networks = defaultdict(list)
-        for owner, start in self.homes.items():
-            team = self.teams[owner-1]
-            linked = networks[(team or -owner) if allied else 0]
-            if not linked:
-                linked.append(start)
-                continue
-            goal = min(linked, key=lambda p: math.dist(start, p))
-            linked.append(start)
+        if not paint and replacement is None:
+            raise ValueError("连接缺少 replace_terrain 或 default_terrain_replacement，未擅自铺路")
+        for start, goal in self._links(block):
             queue, cost, prev = [(0, start)], {start: 0}, {start: None}
             while queue:
                 self.charge(5)
@@ -471,11 +491,12 @@ class Builder:
                 p = prev[p]
             for x, y in cells:
                 if (x, y) not in self.occupied:
-                    self.tiles[y][x] = paint.get(self.tiles[y][x], self.tiles[y][x])
+                    old = self.tiles[y][x]
+                    self.tiles[y][x] = paint.get(old, old if replacement is None else replacement)
 
     def check_capacity(self, oid, extra):
         trees = self.tree_count + (extra if SOURCE_IDS.get(oid) == "forest" else 0)
-        error = capacity_error(len(self.objects) + extra, trees)
+        error = capacity_error(len(self.objects) + extra, trees, small_forest=self.dense)
         if error:
             raise ValueError(error)
 
@@ -540,6 +561,11 @@ class Builder:
             raise ValueError(f"未识别对象编号 {oid}")
         if a.get("set_gaia_object_only") and not neutral:
             raise ValueError(f"未支持 Gaia 单位 {oid}")
+        if oid == 117:
+            # A wall directive may create an entire enclosure and extra
+            # segments. The point anchors are useful for preview only.
+            self.issues.add("block", "rms_wall_line",
+                            "石墙只绘出锚点，尚未还原围墙和连接段，不能用于对局", block.where)
         if "terrain_to_place_on" in a:
             terrain(a["terrain_to_place_on"])
         if a.get("set_place_for_every_player"):
@@ -571,10 +597,8 @@ class Builder:
         # Without grouping every individual is constrained and scattered separately.
         if not grouped:
             groups, number = number, 1
-        if a.get("set_scaling_to_map_size") and a.get("set_scaling_to_player_number"):
-            raise ValueError("对象不能同时按地图面积和人数缩放")
-        if a.get("set_scaling_to_map_size"):
-            groups = groups*n*n//10000
+        if groups and a.get("set_scaling_to_map_size"):
+            groups = max(1, groups*n*n//10000)
         if a.get("set_scaling_to_player_number"):
             groups *= self.count
         if not number or not groups:
@@ -643,13 +667,29 @@ class Builder:
                 return None
             return pos, cells
 
+        override = a.get("override_actor_radius_if_required")
+        if override:
+            self.issues.add("review", "rms_area_override",
+                            "仅支持在原投放区内完成摆放。需要放宽半径时停止，不向区外补放", block.where)
         anchors = []
         for owner, origin in origins:
             frame = owner or self.land_context.get(a.get("place_on_specific_land_id"))
+            area = a.get("actor_area_to_place_in")
+            if (frame is None and oid == 66 and area is not None and not block.repeat
+                    and a.keys() <= {"number_of_objects", "actor_area_to_place_in"}
+                    and self.areas.outside_inherited_land(area)):
+                # Four editor exports omit the entire gold placement here.
+                # Keep unknown zones and more complex combinations blocked.
+                self.issues.add("review", "rms_empty_area",
+                                f"投放区 {area} 未覆盖沿用的分区 {self.areas.context}，"
+                                f"按编辑器对照未投放 {groups*number} 个金矿，未改用全图", block.where)
+                continue
             permits = self.areas.selection(block, frame, number)
             destinations = [origin] if origin else self.homes.values()
 
             def in_band(x, y):
+                if not destinations:  # global geometry with no player-distance constraint
+                    return True
                 distance = min(max(abs(x-i), abs(y-j)) for i, j in destinations)
                 return low <= distance <= high
 
@@ -696,6 +736,9 @@ class Builder:
                     self.failure, note = _placement_limit(
                         oid, owner, origin, self.homes.values(), n, group_index+1, groups, number,
                         centres, candidates, low, high, temporary, gap, tried, best, self.at)
+                    if override:
+                        self.issues.add("block", "rms_area_expansion",
+                                        "原投放区内未能完成摆放，尚不支持扩大 actor_area 半径", block.where)
                     raise ValueError(
                         f"找不到对象 {oid} 的合法位置。第 {group_index+1}/{groups} 组，"
                         f"可试中心 {tried} 个，最多放下 {best}/{number} 个。"
@@ -719,7 +762,19 @@ class Builder:
                 self.at = b.where
                 self.land(b)
         if len(self.homes) != self.count:
-            raise ValueError("缺少玩家分区，未自动生成出生点")
+            # An explicit neutral land experiment may describe a complete
+            # geometry without any player homes. Reject partial assignments
+            # and rules requiring homes rather than silently dropping them.
+            requires_homes = {"set_place_for_every_player", "min_distance_to_players",
+                              "max_distance_to_players", "set_avoid_player_start_areas"}
+            if (self.homes or not phases["create_land"] or any(
+                    b.name in ("create_connect_teams_lands", "create_connect_all_players_land")
+                    or requires_homes.intersection(b.attributes)
+                    for b in self.program.blocks)):
+                raise ValueError("缺少玩家分区，未自动生成出生点")
+            self.issues.add("block", "geometry_only",
+                            "脚本只定义全图布局，缺少玩家分区。可预览和比较，不能开局")
+            source["geometryOnly"] = True
         for key in ("create_elevation", "create_terrain"):
             if key == "create_terrain" and self.program.cliffs:
                 self.cliffs()
@@ -730,6 +785,12 @@ class Builder:
             if b.name.startswith("create_connect_"):
                 self.at = b.where
                 self.connect(b)
+        # Determine the allowance from actual terrain after replacements, never
+        # from a request to scatter a large number of explicit tree objects.
+        count = sum(tile in FORESTS for row in self.tiles for tile in row)
+        self.dense = dense_terrain(count, self.count, self.size)
+        if self.dense:
+            source["terrainTrees"] = count
         self.populate_forest()
         # Standalone declarations exist before object placement regardless
         # of their order among create_object instructions.
@@ -823,7 +884,7 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
         try:
             builder = Builder(program, size, players, seed, profile, issues, teams)
             doc = builder.build(source)
-            if not any(i["level"] == "block" for i in doc["issues"]):
+            if not any(i["level"] == "block" for i in (*issues.output(), *doc["issues"])):
                 create(doc, profile, seed=0, duration=1)
             source["generated"] = True
             doc["issues"] = issues.output()+doc["issues"]

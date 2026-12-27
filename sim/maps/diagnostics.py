@@ -28,22 +28,25 @@ def controls(doc, args):
         for s, v in zip(seats, values):
             if v:
                 s[field] = v
-    if args.wood_scout is not None:
+    for option, field, label in ((args.wood_scout, "woodScout", "寻林"),
+                                 (args.food_scout, "foodScout", "寻食")):
+        if option is None:
+            continue
         try:
-            selected = [int(k) for k in args.wood_scout.split(",")]
+            selected = [int(k) for k in option.split(",")]
         except ValueError:
-            raise ValueError("请用逗号分隔需要寻林的内置 AI 席位编号") from None
+            raise ValueError(f"请用逗号分隔需要{label}的内置 AI 席位编号") from None
         if len(set(selected)) != len(selected) or any(not 1 <= k <= len(seats) for k in selected):
-            raise ValueError("寻林席位重复或超出地图范围")
+            raise ValueError(f"{label}席位重复或超出地图范围")
         for k in selected:
-            seats[k-1]["woodScout"] = True
+            seats[k-1][field] = True
     if args.swap:
         pair = tuple(int(k)-1 for k in args.swap.split(","))
         if len(pair) != 2 or len(set(pair)) != 2 or not all(0 <= i < len(seats) for i in pair):
             raise ValueError("换边应指定两个不同的席位")
         left, right = pair
         a, b = seats[left], seats[right]
-        for k in ("ai", "strategy", "difficulty", "woodScout"):
+        for k in ("ai", "strategy", "difficulty", "woodScout", "foodScout"):
             x, y = a.pop(k, None), b.pop(k, None)
             if x is not None:
                 b[k] = x
@@ -163,6 +166,7 @@ def run(maps, scripts, args):
         rows[k] = dict(ai=seat["ai"], strategy=seat["strategy"], civ=seat["civ"], team=seat["team"],
                        age=p.age, units=dict(Counter(u.kind for u in w.units.values() if u.owner == k)),
                        script=battle.s.scripts.get(k), woodScout=seat.get("woodScout", False),
+                       foodScout=seat.get("foodScout", False),
                        initialView=contact[k], interval=scans[k],
                        moved=sum(1 for owner, _ in moved if owner == k),
                        distance=round(distance[k], 3), stock=p.stock, totals=p.totals,

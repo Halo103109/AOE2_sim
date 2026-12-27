@@ -41,6 +41,11 @@ class ActorAreas:
             local[j] |= mask
             self.combined[j] |= mask
 
+    def outside_inherited_land(self, area):
+        """The last selected land has no copy of this global area."""
+        return (self.context != 0 and (area, 0) in self.by_context
+                and (area, self.context) not in self.by_context)
+
     def selection(self, block, frame, group_size):
         """Resolve positive targets per origin and avoidance across the layout."""
         a = block.attributes

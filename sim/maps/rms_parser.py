@@ -19,11 +19,11 @@ SIZES_DE = {n: k.replace("-", "_") for k, n in SIZES.items() if n <= 480}
 NAMES = {
     "grass": 0, "water": 1, "beach": 2, "shallows": 4, "forest": 10,
     "dirt": 6, "dirt2": 11, "dirt3": 3, "grass2": 12, "grass3": 9,
-    "desert": 14, "deep_water": 22, "medium_water": 23, "snow": 32,
+    "desert": 14, "road": 24, "deep_water": 22, "medium_water": 23, "snow": 32,
     "dirt_snow": 33, "grass_snow": 34,
     "ice": 35, "pine_forest": 19, "palm_desert": 13, "jungle": 17,
     "town_center": 109, "villager": 83, "scout": 448, "scout_cavalry": 448,
-    "house": 70, "barracks": 12, "archer": 4, "militia": 74, "dock": 45,
+    "mill": 68, "stone_wall": 117, "house": 70, "barracks": 12, "archer": 4, "militia": 74, "dock": 45,
     "gold": 66, "stone": 102, "forage": 59, "forage_bush": 59, "berry_bush": 59, "relic": 285,
     "outpost": 598, "snow_forest": 21, "leaves": 71,
     "sheep": 594, "deer": 65, "boar": 48, "wild_boar": 48, "wolf": 126,
@@ -41,6 +41,7 @@ CLIFFS = {"min_number_of_cliffs", "max_number_of_cliffs", "min_length_of_cliff",
 BLOCKS = {
     "create_player_lands": ("land_generation", 0), "create_land": ("land_generation", 0),
     "create_elevation": ("elevation_generation", 1), "create_terrain": ("terrain_generation", 1),
+    "create_connect_all_lands": ("connection_generation", 0),
     "create_connect_all_players_land": ("connection_generation", 0),
     "create_connect_teams_lands": ("connection_generation", 0),
     "create_object": ("objects_generation", 1),
@@ -58,7 +59,7 @@ ATTRS = {
     "elevation_generation": (TERRAIN - {"spacing_to_other_terrain", "height_limits",
                                         "spacing_to_other_terrain_types", "terrain_mask"}) | {"spacing"},
     "connection_generation": {"replace_terrain", "terrain_cost", "terrain_size", "default_terrain_cost",
-                              "default_terrain_size"},
+                              "default_terrain_size", "default_terrain_replacement"},
     "objects_generation": {
         "number_of_objects", "number_of_groups", "group_placement_radius", "set_loose_grouping",
         "set_tight_grouping", "set_place_for_every_player", "min_distance_to_players",
@@ -66,11 +67,12 @@ ATTRS = {
         "terrain_to_place_on", "set_gaia_object_only", "place_on_specific_land_id", "find_closest",
         "temp_min_distance_group_placement", "avoid_forest_zone",
         "set_scaling_to_map_size", "set_scaling_to_player_number",
-        "actor_area", "actor_area_radius", "actor_area_to_place_in", "avoid_actor_area", "avoid_all_actor_areas",
+        "override_actor_radius_if_required", "actor_area", "actor_area_radius", "actor_area_to_place_in", "avoid_actor_area", "avoid_all_actor_areas",
     },
 }
 FLAGS = {k for group in ATTRS.values() for k in group if k.startswith("set_")}
 ARITY = {**dict.fromkeys(FLAGS, 0), "find_closest": 0, "avoid_all_actor_areas": 0,
+         "override_actor_radius_if_required": 0,
          "land_position": 2, "height_limits": 2, "replace_terrain": 2,
          "terrain_cost": 2, "terrain_size": 3, "default_terrain_size": 2}
 RND = re.compile(r"rnd\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)", re.I)
@@ -261,7 +263,7 @@ class Reader:
             raise ValueError(f"{token.where} · {token.value} 缺少参数")
         return self.stream.popleft()
 
-    def number(self, token, *, constant=False, lookup=False, default=0):
+    def number(self, token, *, constant=False, lookup=False, default=0, object_count=False, defer_half=False):
         if token.invalid:
             return default
         value = token.value
@@ -285,6 +287,14 @@ class Reader:
             # #const retains fractions until a map command consumes the value.
             rounded = round(number)
             if abs(rounded-number) == 0.5:
+                if defer_half:
+                    # Expansion binds symbols before the parser knows the
+                    # attribute. Resolve ties at the consuming instruction.
+                    return number
+                if object_count and number > 0:
+                    self.issues.add("review", "rms_count_half",
+                                    "对象或组数恰好为正半整数，按编辑器样本向上取整", token.where)
+                    return int(number) + 1
                 self.block(token, "数值恰好在两个整数之间，原版取整方向未核实", "rms_rounding")
                 return default
             return rounded
@@ -397,7 +407,7 @@ class Reader:
                 # Bind operands at their original position, even when an
                 # include or a later declaration redefines the same name.
                 if op in self.constants or (op.startswith("(") and op.endswith(")")):
-                    value = self.number(token, lookup=True, default=None)
+                    value = self.number(token, lookup=True, default=None, defer_half=True)
                     out.append(Token(name, token.line, op if value is None else str(value),
                                      op if op in self.constants else None, invalid=value is None))
                 else:
@@ -429,6 +439,11 @@ class Reader:
                 continue
             if op == "spacing_to_other_terrain_types":
                 op = "spacing_to_other_terrain"
+            if op in ("set_scaling_to_map_size", "set_scaling_to_player_number"):
+                for other in ("set_scaling_to_map_size", "set_scaling_to_player_number"):
+                    if other != op and block.attributes.pop(other, None):
+                        self.issues.add("review", "rms_last_scaling",
+                                        f"本组同时写了两种缩放，按后出现的 {op} 计算", token.where)
             if op in ("set_scale_by_size", "set_scale_by_groups"):
                 for name in ("set_scale_by_size", "set_scale_by_groups"):
                     block.attributes.pop(name, None)
@@ -448,6 +463,8 @@ class Reader:
             elif (op == "avoid_forest_zone" and self.stream
                     and self.stream[0].value in ATTRS[section] | {"}"}):
                 values = (1,)
+            elif section == "objects_generation" and op in ("number_of_objects", "number_of_groups"):
+                values = (self.number(self.take(token), object_count=True),)
             else:
                 values = tuple(self.number(self.take(token)) for _ in range(ARITY.get(op, 1)))
             if "actor_area" in op:
@@ -457,7 +474,7 @@ class Reader:
                         self.block(token, "对象投放区半径应为 0 至 480 格")
                 elif values and values[0] <= 0:
                     self.block(token, "对象投放区需要正整数编号")
-            if op in ("replace_terrain", "terrain_cost", "terrain_size", "avoid_actor_area"):
+            if op in ("replace_terrain", "default_terrain_replacement", "terrain_cost", "terrain_size", "avoid_actor_area"):
                 block.repeat.append((op, values))
                 continue
             if op in block.attributes:
@@ -507,6 +524,9 @@ class Reader:
                 if self.stream and self.stream[0].value == "{":
                     self.stream.popleft()
                     self.attributes(block, expected)
+                if ("override_actor_radius_if_required" in block.attributes
+                        and "actor_area_to_place_in" not in block.attributes):
+                    self.block(token, "override_actor_radius_if_required 缺少 actor_area_to_place_in")
                 if "actor_area_radius" in block.attributes and "actor_area" not in block.attributes:
                     self.block(token, "actor_area_radius 缺少 actor_area 编号")
                 if len(self.program.blocks) >= MAX_BLOCKS:

@@ -39,6 +39,8 @@ def arguments(argv=None):
     ap.add_argument("--civs", help="按原始席位顺序列出文明，用逗号分隔。其余席位可留空")
     ap.add_argument("--ai", required=True, help="两位控制器的注册名，例如 immortal,builtin")
     ap.add_argument("--strategies", help="这两席的内置策略，参见本机配置的 plans")
+    ap.add_argument("--food-scout", help="缺食侦察的内置 AI 席号，例如 1,3，换边前指定")
+    ap.add_argument("--wood-scout", help="缺木侦察的内置 AI 席号，例如 2，换边前指定")
     ap.add_argument("--seats", help="以逗号分隔的两个席号，默认首席和末席")
     ap.add_argument("--seed", type=int, default=771, help="对局种子，独立于地图种子")
     ap.add_argument("--ticks", type=int, default=240)
@@ -117,6 +119,19 @@ def acquire(args, dest, cli):
     return card
 
 
+def scout_ids(value, ai_order):
+    if value is None:
+        return []
+    try:
+        ids = [int(x) for x in value.split(",")]
+    except ValueError:
+        raise ValueError("侦察席号需要以逗号分隔") from None
+    ais = ai_order.split(",")
+    require(len(set(ids)) == len(ids) and all(1 <= k <= len(ais) for k in ids), "侦察席号重复或越界")
+    require(all(ais[k - 1] == "builtin" for k in ids), "侦察策略只适用于内置 AI")
+    return ids
+
+
 def verify_swap(a, b, identity, ai_order, seats, u, v):
     require(a["mapKey"] == b["mapKey"] == identity, "地图指纹不同")
     require(a["trainingEligible"] is False and b["trainingEligible"] is False, "缺少诊断标记")
@@ -132,11 +147,11 @@ def verify_swap(a, b, identity, ai_order, seats, u, v):
         changed = v if i == u else u if i == v else i
         peer = b["players"][str(changed)]
         require(before["ai"] == ai_order.split(",")[i - 1], "原席控制器不符")
-        for key in ("ai", "strategy", "woodScout"):
+        for key in ("ai", "strategy", "woodScout", "foodScout"):
             require(before[key] == peer[key], "换边后决策配置不符 " + key)
 
     def controls(x):
-        return x["ai"], x["strategy"]
+        return x["ai"], x["strategy"], x["woodScout"], x["foodScout"]
 
     require(
         controls(a["players"][str(u)]) != controls(a["players"][str(v)]), "两位控制器与策略完全相同，无法比较"
@@ -190,6 +205,7 @@ def verify_recovery(first, again, label):
             "decisions",
             "units",
             "woodScout",
+            "foodScout",
             "stock",
             "totals",
             "cargo",
@@ -263,13 +279,21 @@ def run(args):
 
     ai_order = spread(ais, "builtin")
     other = []
+    food = scout_ids(args.food_scout, ai_order)
+    wood = scout_ids(args.wood_scout, ai_order)
+    for option, ids in [("--food-scout", food), ("--wood-scout", wood)]:
+        if ids:
+            other += [option, ",".join(map(str, ids))]
     if args.strategies:
         other += ["--strategy", spread(strategies, "")]
     if args.civs is not None:
         other += ["--civs", args.civs]
     if args.reverse:
         other.append("--reverse")
-    require((ais[0], strategies[0]) != (ais[1], strategies[1]), "请选择两个不同的 AI 或两种不同的内置策略")
+    require(
+        (ais[0], strategies[0], u in food, u in wood) != (ais[1], strategies[1], v in food, v in wood),
+        "请选择两个不同的 AI 或两种不同的内置策略",
+    )
     common = [
         "play",
         identity,
@@ -292,6 +316,9 @@ def run(args):
     print("换边", u, ais[1], v, ais[0], flush=True)
     b = cli("swapped", *common, "--swap", f"{u},{v}")
     verify_swap(a, b, identity, ai_order, seats, u, v)
+    for k, p in a["players"].items():
+        require(p["foodScout"] is (int(k) in food) and p["woodScout"] is (int(k) in wood),
+                "正向侦察策略未按要求启用")
     rows = []
     within = {}
     for tag, label, first in [("forward", "正向", a), ("swapped", "换边", b)]:
@@ -324,6 +351,8 @@ def run(args):
                     player["civ"],
                     player["ai"],
                     player["strategy"],
+                    int(player["foodScout"]),
+                    int(player["woodScout"]),
                     first["seconds"],
                     player["age"],
                     player["orders"],
@@ -359,6 +388,8 @@ def run(args):
         "文明",
         "控制器",
         "策略",
+        "缺食侦察",
+        "缺木侦察",
         "模拟秒",
         "最终时代",
         "命令",
@@ -394,6 +425,8 @@ def run(args):
             limit=args.limit_s,
             point=args.checkpoint,
             controllers=ais,
+            forwardFoodScouts=food,
+            forwardWoodScouts=wood,
             outcomes=within,
             trainingEligible=False,
             deSeedParity="not_verified",

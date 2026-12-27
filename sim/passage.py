@@ -1,6 +1,7 @@
 """Visibility-dependent path planning and physical passage through dynamic obstacles."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import copy
 from math import floor
 
@@ -19,6 +20,35 @@ class Passage:
         self.physical = {}    # revision-stable snapshots, only for seats with gate rights
         self.grants = {}      # last visible permissions, distinct from remembered routes
 
+    @contextmanager
+    def opening_nodes(self, w):
+        """Index occupied cells only while a new scenario is laying out resources.
+
+        No player observes this temporary set. Static terrain and the routes
+        retain the original frozen forest. Preserve node IDs and revisions.
+        """
+        self._opening_cells = {(floor(u.x), floor(u.y)) for u in w.units.values() if not u.inside}
+        self._opening_cells.update((floor(n.pos[0]), floor(n.pos[1])) for n in w.nodes.values() if n.amount)
+        w.grid.forest = set(w.grid.forest)
+
+        def place(**data):
+            uid = w.resource(**data)
+            node = w.nodes[uid]
+            self._opening_cells.add((floor(node.pos[0]), floor(node.pos[1])))
+            return uid
+
+        try:
+            yield place
+        finally:
+            w.grid.forest = frozenset(w.grid.forest)
+            del self._opening_cells
+
+    def _occupied(self, w, cell):
+        if hasattr(self, "_opening_cells"):
+            return cell in self._opening_cells
+        return (any(not u.inside and (floor(u.x), floor(u.y)) == cell for u in w.units.values())
+                or any(n.amount and (floor(n.pos[0]), floor(n.pos[1])) == cell for n in w.nodes.values()))
+
     def validate(self, w, blocks, kind, pos, medium, farm):
         if type(blocks) is not bool:
             raise ValueError("blocks must be a boolean")
@@ -26,15 +56,17 @@ class Passage:
             return
         cell = floor(pos[0]), floor(pos[1])
         if (kind != "wood" or farm or medium != "land" or not w.grid.buildable(*cell, medium)
-                or any(not u.inside and (floor(u.x), floor(u.y)) == cell for u in w.units.values())
-                or any(n.amount and (floor(n.pos[0]), floor(n.pos[1])) == cell for n in w.nodes.values())):
+                or self._occupied(w, cell)):
             raise ValueError("a blocking tree needs an empty land tile")
 
     def register(self, w, node):
         cell = floor(node.pos[0]), floor(node.pos[1])
         self.remaining[node.id] = self.trees[node.id] = cell
         # validate() already excluded all non-land cells, duplicates and overlaps.
-        w.grid.forest = w.grid.forest.union((cell,))
+        if hasattr(self, "_opening_cells"):
+            w.grid.forest.add(cell)
+        else:
+            w.grid.forest = w.grid.forest.union((cell,))
         w.grid.revision += 1
 
     def harvested(self, w):

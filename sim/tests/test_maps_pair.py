@@ -66,6 +66,7 @@ class MapComparisonTests(TestCase):
                     ai=ai,
                     strategy="default",
                     woodScout=False,
+                    foodScout=False,
                 )
                 for k, ai in enumerate(("a", "b", "c"), 1)
             },
@@ -75,11 +76,27 @@ class MapComparisonTests(TestCase):
         duel.verify_swap(a, b, "m", "a,b,c", 3, 2, 3)
         with self.assertRaises(ValueError):
             duel.verify_swap(a, dict(b, effectiveRules="changed"), "m", "a,b,c", 3, 2, 3)
-        for field in ("team", "initialView", "civ", "ai", "woodScout", "strategy"):
+        for field in ("team", "initialView", "civ", "ai", "woodScout", "foodScout", "strategy"):
             other = deepcopy(b)
             other["players"]["1"][field] = "changed"
             with self.subTest(field=field), self.assertRaises(ValueError):
                 duel.verify_swap(a, other, "m", "a,b,c", 3, 2, 3)
+
+        a["players"]["2"]["ai"] = a["players"]["3"]["ai"] = "builtin"
+        a["players"]["3"]["foodScout"] = True
+        b = deepcopy(a)
+        with self.assertRaises(ValueError):
+            duel.verify_swap(a, b, "m", "a,builtin,builtin", 3, 2, 3)
+        b["players"]["2"]["foodScout"], b["players"]["3"]["foodScout"] = True, False
+        duel.verify_swap(a, b, "m", "a,builtin,builtin", 3, 2, 3)
+
+    def test_scout_flags_on_builtin_seats_only(self):
+        ais = "builtin,script,builtin"
+        self.assertEqual(duel.scout_ids("3,1", ais), [3, 1])
+        self.assertEqual(duel.scout_ids(None, ais), [])
+        for raw in ("1,3,1", "0", "2", "4", "3,", "food", "1,2"):
+            with self.assertRaisesRegex(ValueError, "侦察"):
+                duel.scout_ids(raw, ais)
 
     def test_recovery_is_checked_beyond_the_world_hash(self):
         actor = dict(
@@ -93,6 +110,7 @@ class MapComparisonTests(TestCase):
             decisions=5,
             units=4,
             woodScout=False,
+            foodScout=False,
             stock=[30],
             totals={"delivered": [50]},
             cargo=[0],
@@ -124,7 +142,7 @@ class MapComparisonTests(TestCase):
         for key in ("fromTick", "orderedEvents", "state", "trainingEligible", "simulationSeed", "effectiveRules"):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 duel.verify_recovery(a, {**b, key: "different"}, "forward")
-        for key in ("rejected", "orders", "stock", "totals", "cargo", "woodScout"):
+        for key in ("rejected", "orders", "stock", "totals", "cargo", "woodScout", "foodScout"):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 duel.verify_recovery(a, {**b, "players": {"1": {**actor, key: "different"}}}, "forward")
 

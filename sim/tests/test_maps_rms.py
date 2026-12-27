@@ -47,6 +47,88 @@ class Scatter(unittest.TestCase):
         self.assertEqual(doc["source"]["deSeedParity"], "not_verified")
         return doc
 
+    def test_global_land_geometry_is_blocked_for_a_match_even_when_generated(self):
+        base = b"""<LAND_GENERATION> base_terrain GRASS
+            create_land { terrain_type DIRT number_of_tiles 0 base_size 2 land_position 50 50 }
+        """
+        doc = generate("terrain.rms", base+b"<OBJECTS_GENERATION> create_object STONE { number_of_objects 3 }",
+                       self.profile, size=60)
+        self.assertTrue(doc["source"]["geometryOnly"])
+        self.assertTrue(doc["source"]["generated"])
+        self.assertFalse(doc["starts"] or doc["trainingEligible"])
+        self.assertEqual({i["code"] for i in doc["issues"] if i["level"] == "block"},
+                         {"missing_start", "geometry_only"})
+        self.assertEqual(sum(r.count(6) for r in doc["terrainIds"]), 25)
+        self.assertEqual(len(doc["scenario"]["nodes"]), 3)
+        for needs_land in (b"<OBJECTS_GENERATION> create_object STONE { set_place_for_every_player }",
+                           b"<OBJECTS_GENERATION> create_object STONE { min_distance_to_players 1 }",
+                           b"<TERRAIN_GENERATION> create_terrain DIRT { set_avoid_player_start_areas }",
+                           b"<CONNECTION_GENERATION> create_connect_all_players_land { replace_terrain 0 6 }",
+                           b"create_land { assign_to_player 1 }"):
+            result = generate("partial.rms", base+needs_land, self.profile, size=60)
+            self.assertFalse(result["source"]["generated"], needs_land)
+            self.assertIn("rms_generation", {i["code"] for i in result["issues"]})
+        with TemporaryDirectory() as temp:
+            card = Library(self.profile, temp).add("geometry.rms", base, size=60)
+            self.assertTrue(card["blocked"])
+            self.assertEqual(card["id"], key(generate("geometry.rms", base, self.profile, size=60)))
+
+    def test_no_centres_does_not_invent_an_upper_bound(self):
+        body = (b"<LAND_GENERATION> base_terrain WATER create_land { terrain_type WATER }"
+                b"<OBJECTS_GENERATION> create_object GOLD { number_of_objects 1 }")
+        doc = generate("empty.rms", body, self.profile, size=60)
+        self.assertFalse(doc["source"]["generated"])
+        failure = doc["source"]["placementFailure"]
+        self.assertEqual(failure["scope"], "global")
+        self.assertIsNone(failure["mapDistanceUpper"])
+
+    def test_global_connections_keep_the_order_of_replacements(self):
+        body = b"""<LAND_GENERATION> base_terrain GRASS
+            create_land { terrain_type DIRT base_size 1 land_position 10 50 }
+            create_land { terrain_type DIRT base_size 1 land_position 90 50 }
+            <CONNECTION_GENERATION> create_connect_all_lands { default_terrain_size 0 0 """
+        for options, expected in [(b"default_terrain_replacement ROAD replace_terrain DIRT DIRT", 6),
+                                  (b"replace_terrain DIRT DIRT default_terrain_replacement ROAD", 24)]:
+            doc = generate("join.rms", body+options+b" }", self.profile, size=60)
+            self.assertTrue(doc["source"]["generated"], doc["issues"])
+            self.assertFalse(doc["starts"])
+            grid = doc["terrainIds"]
+            self.assertEqual((grid[30][6], grid[30][30], grid[29][30]), (expected, 24, 0))
+        fail = generate("join.rms", body+b"}", self.profile, size=60)
+        self.assertFalse(fail["source"]["generated"])
+
+    def test_last_object_scale_and_half_counts(self):
+        for flags, count in [(b"set_scaling_to_map_size set_scaling_to_player_number", 6),
+                             (b"set_scaling_to_player_number set_scaling_to_map_size", 3)]:
+            doc = self.run_map(b"create_object GOLD { number_of_objects (5 * 0.5) "+flags+b" }")
+            self.assertEqual(len(doc["scenario"]["nodes"]), count)
+            self.assertTrue({"rms_count_half", "rms_last_scaling"} <= {i["code"] for i in doc["issues"]})
+        doc = self.run_map(b"create_object GOLD { number_of_groups 2.5 number_of_objects 3.5 "
+                           b"set_loose_grouping group_placement_radius 5 }")
+        self.assertEqual(len(doc["scenario"]["nodes"]), 12)
+        for flagged in (b"number_of_groups -0.5", b"min_distance_to_players 1.5"):
+            doc = self.run_map(b"create_object STONE { "+flagged+b" }", ok=False)
+            self.assertIn("rms_rounding", {i["code"] for i in doc["issues"]})
+
+    def test_actor_override_does_not_release_a_constrained_object(self):
+        doc = self.run_map(b"create_object GOLD { override_actor_radius_if_required }", ok=False)
+        self.assertFalse(doc["source"]["parsed"])
+        doc = self.before_centres(b"create_actor_area 50 50 11 0 create_object GOLD { number_of_objects 2 "
+                                  b"actor_area_to_place_in 11 override_actor_radius_if_required }", ok=False)
+        self.assertFalse(doc["source"]["generated"])
+        self.assertIn("rms_area_expansion", {i["code"] for i in doc["issues"]})
+
+    def test_high_count_applies_only_to_elevation_patches(self):
+        def maps(count):
+            hills = (b"<ELEVATION_GENERATION> create_elevation 1 { number_of_tiles 1800 "
+                     b"number_of_clumps "+count+b" }")
+            return self.run_map(b"", hills)
+        high = maps(b"9999")
+        self.assertEqual(high["scenario"]["map"]["heights"], maps(b"999")["scenario"]["map"]["heights"])
+        self.assertIn("rms_elevation_limit", {i["code"] for i in high["issues"]})
+        terrain = b"<TERRAIN_GENERATION> create_terrain DIRT { number_of_clumps 9999 }"
+        self.assertFalse(self.run_map(b"", terrain, ok=False)["source"]["generated"])
+
     def test_unresolved_object_does_not_become_a_numeric_id(self):
         for header, obj in [(b"", b"UNKNOWN"), (b"#const BAD (1 / 0)", b"BAD"), (b"", b"(3 / 0)")]:
             with self.subTest(obj=obj):
@@ -260,9 +342,13 @@ class Scatter(unittest.TestCase):
         self.assertTrue(zones.selection(positive, 2, 1)(8, 8, False))
         self.assertTrue(zones.selection(positive, 0, 1)(8, 8, False))
         self.assertTrue(zones.selection(positive, None, 1)(8, 8, False))
-        after_tc = self.run_map(b"create_actor_area 30 25 8 1 create_object GOLD { actor_area_to_place_in 8 }",
-                                ok=False)
-        self.assertIn("投放区 8", next(i["message"] for i in after_tc["issues"] if i["level"] == "block"))
+        after_tc = self.run_map(b"create_actor_area 30 25 8 1 create_object GOLD { actor_area_to_place_in 8 }")
+        self.assertIn("rms_empty_area", {i["code"] for i in after_tc["issues"]})
+        self.assertFalse(any(n["kind"] == "gold" for n in after_tc["scenario"]["nodes"]))
+        for obj in (b"STONE {", b"GOLD { override_actor_radius_if_required", b"GOLD { actor_area 9"):
+            doc = self.run_map(b"create_actor_area 30 25 8 1 create_object "+obj+b" actor_area_to_place_in 8 }",
+                               ok=False)
+            self.assertIn("投放区 8", next(i["message"] for i in doc["issues"] if i["level"] == "block"))
 
     def test_declared_areas_use_tile_coordinates_and_precede_objects(self):
         # Declarations intentionally follow the only consumers. Each is a single tile.
@@ -423,7 +509,7 @@ class Scatter(unittest.TestCase):
             self.assertEqual(sum(z > 0 for row in heights for z in row), expected)
 
     def test_no_partial_or_ambiguous_results(self):
-        for op in (b"find_closest", b"set_scaling_to_map_size set_scaling_to_player_number",
+        for op in (b"find_closest", b"set_scaling_to_map_size set_scaling_to_map_size",
                    b"avoid_forest_zone -1", b"min_distance_group_placement 5 number_of_objects 9999",
                    b"number_of_groups 1 number_of_objects 3 group_placement_radius 0"):
             doc = self.run_map(b"create_object GOLD { "+op+b" }", ok=False)
