@@ -232,6 +232,8 @@ function Details({card,cfg,catalog}:{card:MapDetail;cfg:Setup;catalog:Catalog}){
       <p className="mapId" title={card.id}>地图指纹　{card.id.slice(0,16)}</p>
       {source.seed!=null&&<p>地图种子　{source.seed}
         {source.teamPositions!=null&&(source.teamPositions?' · 固定队伍位置开':' · 固定队伍位置关')}</p>}
+      {source.registrationOrder==='editor.v1'&&<p className="mapCaution" data-testid="editor-order">
+        按编辑器样本登记 · 试验。对象编号和 AI 决策可能变化，尚未核对原局顺序。</p>}
       <details><summary>版本与开局库存</summary>
         <p>PER　{card.tags.filter(Boolean).join(' · ')}</p>
         {card.slots.map(p=><p key={p.id}>P{p.id}　{p.team?'队伍 '+p.team:'独立'} · 人口 {p.cap}
@@ -263,6 +265,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
   const [size,resize]=useState(120),[players,slots]=useState(2),[seed,roll]=useState(cfg.seed)
   const [teams,arrange]=useState('')
   const [fixedTeams,setFixedTeams]=useState(true)
+  const [editorOrder,setEditorOrder]=useState(false)
   const [baseTerrain,setBaseTerrain]=useState(false)
   const [amounts,setAmounts]=useState('')
   const recordings=list.maps.filter(m=>m.source.format==='aoe2record'&&!m.blocked)
@@ -303,14 +306,14 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
   const scenario=file&&/\.aoe2scenario$/i.test(file.name)
   const options=React.useMemo(()=>rms?nearbyIncludes(file,candidates):[],[rms,file,candidates])
   function clearFiles(){
-    scan([]);include([]);remember([]);setBaseTerrain(false);setAmounts('')
+    scan([]);include([]);remember([]);setBaseTerrain(false);setAmounts('');setEditorOrder(false)
   }
   function stage(input:HTMLInputElement){
     const all=Array.from(input.files||[])
     const found=all.filter(f=>supported.test(f.name))
     remember(found.length?all.filter(f=>/\.(inc|def)$/i.test(f.name)):[])
     warn(found.length?'':'没有找到可识别的地图文件')
-    scan(found);pick(0);include([]);setBaseTerrain(false);setAmounts('');input.value='';ack(false)
+    scan(found);pick(0);include([]);setBaseTerrain(false);setAmounts('');setEditorOrder(false);input.value='';ack(false)
   }
   async function add(){
     warn('');setBusy(true);ack(false)
@@ -323,6 +326,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
       if(rms){
         q.set('players',String(players));q.set('size',String(size));q.set('seed',String(seed))
         q.set('teamPositions',fixedTeams?'1':'0')
+        if(editorOrder)q.set('editorOrder','1')
         if(teams.trim())q.set('teams',teams.trim().replaceAll('，',','))
         if(deps.length>64)throw Error('最多选择 64 个依赖')
         if(file.size+deps.reduce((n,f)=>n+f.size,0)>2*1024**2)throw Error('脚本及依赖不得超过 2 MiB')
@@ -353,7 +357,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
     </div>
     {file&&<div className="mapImport">
       <label>候选文件 · {files.length}<select aria-label="候选地图" value={index} disabled={busy} title={file.webkitRelativePath||file.name}
-        onChange={e=>{pick(+e.target.value);include([]);setBaseTerrain(false);setAmounts('')}}>
+        onChange={e=>{pick(+e.target.value);include([]);setBaseTerrain(false);setAmounts('');setEditorOrder(false)}}>
         {files.map((f,i)=><option key={i} value={i}>{f.webkitRelativePath||f.name}</option>)}</select></label>
       {scenario&&<label>可定制地形<select aria-label="可定制地形" value={baseTerrain?'base':'strict'}
         disabled={busy} onChange={e=>setBaseTerrain(e.target.value==='base')}>
@@ -381,6 +385,11 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
           <select aria-label="固定队伍位置" value={fixedTeams?'on':'off'} disabled={busy}
             onChange={e=>setFixedTeams(e.target.value==='on')}>
             <option value="on">开启</option><option value="off">关闭</option>
+          </select></label>
+        <label title="完成投放后按席位登记，地形树排在同席脚本对象之后。可能影响编号和 AI 决策。">对象登记顺序
+          <select aria-label="对象登记顺序" value={editorOrder?'editor':'default'} disabled={busy}
+            onChange={e=>setEditorOrder(e.target.value==='editor')}>
+            <option value="default">按生成顺序</option><option value="editor">按编辑器样本（试验）</option>
           </select></label>
         <label className="mapDeps">附加依赖 · {deps.length}<input type="file" multiple aria-label="脚本依赖"
           disabled={busy} onChange={e=>{include(Array.from(e.target.files||[]));e.target.value=''}}/></label>
@@ -429,6 +438,7 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
         {!visible&&<option value="" disabled>{matches.length?'选择地图并预览':'没有符合条件的地图'}</option>}
         {matches.map(m=><option key={m.id} value={m.id}>{m.name}　{m.width}×{m.height} · {m.players} 席
           {m.source.seed!=null?' · 种子 '+m.source.seed:''}{m.source.teamPositions===false?' · 固定队伍位置关':''}{m.source.baseTerrain?' · 基础通行':''}
+          {m.source.registrationOrder==='editor.v1'?' · 编辑器顺序':''}
           {m.source.resourceRecord?' · 录像储量':''}
           {m.source.generated===false?' · 未生成':m.blocked?' · 仅预览':''}　{m.id.slice(0,7)}</option>)}
       </select></div>

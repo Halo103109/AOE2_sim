@@ -30,6 +30,8 @@ def parser():
     for name in ("import", "sweep", "compare", "compare-editor"):
         item = cmd.add_parser(name)
         item.add_argument("file", type=Path)
+        item.add_argument("--editor-order", action="store_true",
+                          help="RMS only. Register by owner, with terrain trees after scripted objects (experimental)")
         if name == "compare":
             positions = item.add_mutually_exclusive_group()
             positions.add_argument("--team-positions", dest="team_positions", action="store_true",
@@ -153,7 +155,7 @@ def dispatch(args):
         if op in ("compare", "compare-editor"):
             result = compare(profile, args.file.name, data, deps, refs,
                              read=lambda path: read_file(path, MAX_BINARY),
-                             capture=report.capture if report else None,
+                             capture=report.capture if report else None, editor_order=args.editor_order,
                              team_positions=args.team_positions if op == "compare" else not args.no_team_positions)
             if report:
                 report.write(result)
@@ -165,6 +167,8 @@ def dispatch(args):
                    if getattr(args, k) is not None}
         if args.no_team_positions:
             options["team_positions"] = False
+        if args.editor_order:
+            options["editor_order"] = True
         if deps:
             options["dependencies"] = deps
         return maps.add(args.file.name, data, base_terrain=args.base_terrain,

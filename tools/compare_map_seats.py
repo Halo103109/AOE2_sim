@@ -37,6 +37,7 @@ def arguments(argv=None):
     ap.add_argument("--size", type=int)
     ap.add_argument("--teams")
     ap.add_argument("--no-team-positions", action="store_true", help="仅 RMS 关闭固定队伍位置。保留同盟关系")
+    ap.add_argument("--editor-order", action="store_true", help="仅 RMS 试用编辑器样本的对象登记顺序")
     ap.add_argument("--civs", help="按原始席位顺序列出文明，用逗号分隔。其余席位可留空")
     ap.add_argument("--ai", required=True, help="两位控制器的注册名，例如 immortal,builtin")
     ap.add_argument("--strategies", help="这两席的内置策略，参见本机配置的 plans")
@@ -54,9 +55,9 @@ def arguments(argv=None):
     extension = a.file.suffix.lower() if a.file else None
     if extension != ".rms":
         require(
-            not a.dependency and not a.no_team_positions
+            not a.dependency and not a.no_team_positions and not a.editor_order
             and all(x is None for x in (a.map_seed, a.players, a.size, a.teams)),
-            "仅 RMS 接受地图种子、人数、尺寸、队伍、固定队伍位置和依赖",
+            "仅 RMS 接受地图种子、人数、尺寸、队伍、固定队伍位置、登记顺序和依赖",
         )
     require(not a.base_terrain or extension == ".aoe2scenario", "--base-terrain 仅限场景导入")
     require(2 <= a.ticks <= a.limit_s * 2, "拍数至少为 2，且不能超过对局时限")
@@ -114,6 +115,8 @@ def acquire(args, dest, cli):
                 options.extend(["--" + name, value])
         if args.no_team_positions:
             options.append("--no-team-positions")
+        if args.editor_order:
+            options.append("--editor-order")
         for dep in args.dependency:
             options.extend(["--dependency", dep])
         if args.base_terrain:

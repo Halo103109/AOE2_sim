@@ -84,7 +84,7 @@ async function shot(name){
   mkdirSync(dir,{recursive:true})
   await p.screenshot({path:join(dir,'map-'+name+'.png')})
 }
-async function importFile(file,{generated=true,seed=null,dependency=null,baseTerrain=false,amounts=null,positions=null}={}){
+async function importFile(file,{generated=true,seed=null,dependency=null,baseTerrain=false,amounts=null,positions=null,editorOrder=false}={}){
   await label('选择地图文件').setInputFiles(file)
   if(baseTerrain)await label('可定制地形').selectOption('base')
   if(amounts){
@@ -92,6 +92,10 @@ async function importFile(file,{generated=true,seed=null,dependency=null,baseTer
     await label('场景储量').selectOption(amounts)
   }
   if(seed!==null)await label('地图种子').fill(String(seed))
+  if(/\.rms$/i.test(file)){
+    assert.equal(await label('对象登记顺序').inputValue(),'default')
+    if(editorOrder)await label('对象登记顺序').selectOption('editor')
+  }
   if(positions){
     await label('生成人数').selectOption('4')
     await label('生成队伍').fill('1,2,1,2')
@@ -225,6 +229,25 @@ try{
         }
         await shot('opening-'+kind)
       }
+    }
+    const original=join(root,'probes','u1-actor.rms')
+    if(existsSync(original)){
+      const plain=await importFile(original,{seed:1002})
+      const grouped=await importFile(original,{seed:1002,editorOrder:true})
+      assert.ok(!plain.blocked&&!grouped.blocked&&!grouped.trainingEligible)
+      assert.equal(plain.source.registrationOrder,undefined)
+      assert.equal(grouped.source.registrationOrder,'editor.v1')
+      assert.notEqual(grouped.id,plain.id)
+      assert.deepEqual(grouped.supply,plain.supply)
+      assert.deepEqual(grouped.slots,plain.slots)
+      assert.deepEqual(grouped.preview.terrainIds,plain.preview.terrainIds)
+      assert.deepEqual(grouped.preview.spawns,plain.preview.spawns)
+      assert.notDeepEqual(grouped.preview.units,plain.preview.units)
+      await p.getByTestId('editor-order').scrollIntoViewIfNeeded()
+      await shot('editor-order')
+      await label('本机地图').selectOption(plain.id)
+      await p.getByTestId('editor-order').waitFor({state:'detached'})
+      assert.equal((await importFile(original,{seed:1002})).id,plain.id)
     }
     const shuffle=join(root,'probes','p4-players.rms')
     if(existsSync(shuffle)){

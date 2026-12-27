@@ -66,6 +66,26 @@ class MapTransport(unittest.IsolatedAsyncioTestCase):
                                     data=code) as response:
             self.assertEqual(response.status, 400)
 
+    async def test_registration_option_is_explicit_and_only_for_random_maps(self):
+        code = (b"<LAND_GENERATION> create_player_lands { terrain_type DIRT number_of_tiles 40 } "
+                b"<OBJECTS_GENERATION> create_object TOWN_CENTER { set_place_for_every_player }")
+        plain = await self.upload("start.rms", code, 200)
+        grouped = await self.upload("start.rms", code, 200, editorOrder="1")
+        self.assertNotIn("registrationOrder", plain["source"])
+        self.assertEqual(grouped["source"]["registrationOrder"], "editor.v1")
+        self.assertNotEqual(grouped["id"], plain["id"])
+        self.assertEqual(grouped["slots"], plain["slots"])
+        self.assertFalse(grouped["trainingEligible"])
+        self.assertEqual(plain, await self.upload("start.rms", code, 200))
+        for arg in ("0", "true", "", "2"):
+            await self.upload("start.rms", code, editorOrder=arg)
+        for ext in (".aoe2record", ".aoe2scenario"):
+            await self.upload("start"+ext, code, editorOrder="1")
+        duplicate = [("name", "test.rms"), ("editorOrder", "1"), ("editorOrder", "1")]
+        async with self.client.post(self.url+"/api/maps/import", headers=self.headers, params=duplicate,
+                                    data=code) as response:
+            self.assertEqual(response.status, 400)
+
     async def test_origin_types_and_dependency_fails_closed(self):
         async with self.client.post(self.url+"/api/maps/import?name=selected.rms", data=SAMPLE) as r:
             self.assertEqual(r.status, 403)

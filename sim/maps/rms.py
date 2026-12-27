@@ -868,7 +868,7 @@ class Builder:
                         x, y = map(math.floor, placed[0])
                         self.areas.paint(a["actor_area"], a.get("actor_area_radius", 1), x, y, self.areas.context)
 
-    def build(self, source):
+    def build(self, source, *, editor_order=False):
         phases = defaultdict(list)
         for block in self.program.blocks:
             phases[block.name].append(block)
@@ -899,7 +899,9 @@ class Builder:
         self.dense = dense_terrain(count, self.count, self.size)
         if self.dense:
             source["terrainTrees"] = count
+        first_tree = len(self.objects) + 1
         self.populate_forest()
+        last_tree = len(self.objects)
         # Standalone declarations exist before object placement regardless
         # of their order among create_object instructions.
         for x, y, area, radius, location in self.program.actor_areas:
@@ -920,6 +922,14 @@ class Builder:
             source["wallEnclosurePreview"] = 1
         doc = project(dict(source=source, width=self.size, height=self.size, tiles=tiles,
                            players=players, objects=self.objects), self.profile)
+        if editor_order:
+            # Keep the raw draw order, all reference numbers and the marker
+            # lists intact. Only reset() sees the new registration sequence.
+            # Explicit tree objects remain in the scripted phase.
+            rank = {"o"+str(o["ref"]): (o["owner"], first_tree <= o["ref"] <= last_tree)
+                    for o in self.objects}
+            for field in ("units", "nodes"):
+                doc["scenario"][field].sort(key=lambda row: rank[row["label"]])
         if self.cliff_paths:
             # These are simulator-generated obstacles. They have no DE object
             # instance IDs, so keep the segments separately from source objects.
@@ -940,10 +950,12 @@ class Builder:
 
 
 def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies=None, teams=None,
-             team_positions=True):
+             team_positions=True, editor_order=False):
     """Parse, generate, then project. Report the three outcomes independently."""
     limited(players, 2, 8, "players")
     teams = roster(teams, players)
+    if type(editor_order) is not bool:
+        raise ValueError("编辑器登记顺序选项无效")
     if type(team_positions) is not bool:
         raise ValueError("固定队伍位置选项无效")
     limited(size, 40, 480, "size")
@@ -1010,6 +1022,10 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
             detail = f"（脚本名称 {b.symbol.upper()}）" if b.symbol else ""
             detail += f"。转换档登记为「{title}」，当前规则不支持" if title else "。本机无可用映射"
             issues.add("block", f"object_{b.number}", f"无法映射 RMS 对象 {b.number}{detail}", b.where)
+    if editor_order:
+        source["registrationOrder"] = "editor.v1"
+        issues.add("review", "rms_registration", "按席位登记对象，地形树排在同席脚本对象之后。"
+                   "来自编辑器样本，未验证原局顺序，可能改变资源编号和 AI 决策")
     positions = "开启" if team_positions else "关闭"
     issues.add("review", "rms_algorithm", f"固定队伍位置已{positions}。后续地形、连接和物体使用近似算法，"
                "未核验整图同种子一致性")
@@ -1018,7 +1034,7 @@ def generate(name, data, profile, *, seed=771, players=2, size=120, dependencies
         builder = None
         try:
             builder = Builder(program, size, players, seed, profile, issues, teams, team_positions=team_positions)
-            doc = builder.build(source)
+            doc = builder.build(source, editor_order=editor_order)
             if doc["markers"].get("neutralBuildings"):
                 source["neutralBuildingPreview"] = 1
             if not any(i["level"] == "block" for i in (*issues.output(), *doc["issues"])):

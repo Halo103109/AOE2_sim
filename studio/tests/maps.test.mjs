@@ -186,6 +186,15 @@ test('an older listing cannot remove or supersede maps imported while it was loa
   assert.deepEqual(snapshot,initial)
 })
 
+test('two copies of one script can be filtered by registration order',()=>{
+  const first={name:'starts.rms',source:{format:'rms',seed:7},id:'a'.repeat(64)}
+  const next={...first,id:'b'.repeat(64),source:{...first.source,registrationOrder:'editor.v1'}}
+  const list=[first,next]
+  for(const text of ['编辑器顺序','editor.v1','starts.rms 7 编辑器顺序']){
+    assert.deepEqual(m.filterMaps(list,{...m.emptyMapFilters,text}),[next])
+  }
+  assert.deepEqual(m.filterMaps(list,{...m.emptyMapFilters,text:'starts.rms'}),list)
+})
 test('local map filters separate previews, unavailable layouts and ready seats without sorting',()=>{
   const make=(id,name,format,players,blocked,extra={})=>({id:id.repeat(64),name,players,blocked,
     source:{format,sha256:'bca'.repeat(21)+'b',...extra}})

@@ -51,7 +51,7 @@ export type MapCard = {
   issues:Issue[];blocked:boolean;tags:[string,string|null];rules:string
   workersBySeat?:Record<string,number>|null
   counts:Record<string,number>;supply:Record<string,number>;trainingEligible:false;offshoreGold?:OffshoreGold
-  source:{format:string;version:string;teamPositions?:boolean;build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
+  source:{format:string;version:string;teamPositions?:boolean;registrationOrder?:'editor.v1';build?:number;mapId?:number;sha256:string;seed?:number;dependencies?:Record<string,string>
     resourceRecord?:{mapKey:string;sha256:string;version:string;build:number;matched:number;different:number
       changes:{id:number;count:number;estimate:number|null;measured:number}[]}
     placementFailure?:{limit:'distance'|'spacing'|'search';objectId:number}
@@ -81,7 +81,8 @@ export function filterMaps(maps:MapCard[],filters:MapFilters){
     if(filters.status&&status!==filters.status)return false
     if(!terms.length)return true
     const details=[m.name,m.source.seed==null?'':'种子 '+m.source.seed,
-      m.source.build==null?'':'版本 '+m.source.build].join(' ').toLowerCase()
+      m.source.build==null?'':'版本 '+m.source.build,
+      m.source.registrationOrder==='editor.v1'?'编辑器顺序 editor.v1':''].join(' ').toLowerCase()
     return terms.every(word=>details.includes(word)||(
       word.length>=6&&(m.id.startsWith(word)||m.source.sha256?.startsWith(word))))
   })

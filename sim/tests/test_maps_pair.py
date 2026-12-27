@@ -6,7 +6,7 @@ import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import compare_map_seats as duel
 
@@ -33,6 +33,17 @@ class MapComparisonTests(TestCase):
             (folder,) = Path(root).iterdir()
             self.assertTrue((folder / "card.json").is_file())
             self.assertFalse((folder / "verified.json").exists())
+
+    def test_editor_order_is_only_a_generation_argument(self):
+        for source in (["--file", "one.aoe2scenario"], ["--file", "one.aoe2record"],
+                       ["--map-id", "1"*64, "--library", "old"]):
+            with self.assertRaisesRegex(ValueError, "仅 RMS"):
+                duel.arguments([*source, "--ai", "builtin,builtin", "--editor-order"])
+        for flag in ([], ["--editor-order"]):
+            args = duel.arguments(["--file", "map.rms", "--ai", "builtin,builtin", *flag])
+            cli = Mock()
+            duel.acquire(args, None, cli)
+            self.assertEqual(cli.call_args.args, ("card", "import", Path("map.rms"), *flag))
 
     def test_unsupported_layout_stops_before_start(self):
         with TemporaryDirectory() as root, redirect_stdout(io.StringIO()):

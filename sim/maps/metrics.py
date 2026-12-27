@@ -262,7 +262,7 @@ def sweep(maps, args, data, deps):
     rows = []
     for seed, players, size in product(*axes):
         options = dict(seed=seed, players=players, size=size, dependencies=deps,
-                       team_positions=not args.no_team_positions)
+                       team_positions=not args.no_team_positions, editor_order=args.editor_order)
         doc = generate(args.file.name, data, maps.profile, **options)
         other = generate(args.file.name, data, maps.profile, **options)
         metrics = measure(doc, reference, profile=maps.profile)
@@ -294,7 +294,8 @@ def _difference(sample, reference):
                                - sum(p["reachable"] for p in reference["paths"]))
 
 
-def compare_recordings(profile, name, data, deps, recordings, *, read=None, capture=None, team_positions=None):
+def compare_recordings(profile, name, data, deps, recordings, *, read=None, capture=None, team_positions=None,
+                       editor_order=False):
     """A read-only comparison, independent of the contents of any user library.
 
     Each input must be paired by the user. An RMS map ID or a numeric seed does
@@ -303,7 +304,8 @@ def compare_recordings(profile, name, data, deps, recordings, *, read=None, capt
     if team_positions is not None and type(team_positions) is not bool:
         raise ValueError("固定队伍位置应为布尔值，或留空逐份读取录像")
     inputs = ((label, item, None) for label, item in recordings)
-    return _compare(profile, name, data, deps, inputs, read, editor=False, capture=capture, team_positions=team_positions)
+    return _compare(profile, name, data, deps, inputs, read, editor=False, capture=capture,
+                    team_positions=team_positions, editor_order=editor_order)
 
 
 def _editor_placements(doc, ref):
@@ -405,9 +407,11 @@ def _land_at_reference_starts(profile, name, data, deps, opts, ref):
                 trainingEligible=False)
 
 
-def compare_scenarios(profile, name, data, deps, scenes, *, read=None, capture=None, team_positions=True):
+def compare_scenarios(profile, name, data, deps, scenes, *, read=None, capture=None, team_positions=True,
+                      editor_order=False):
     """Compare editor exports against declared RMS seeds, without guessing file provenance."""
-    return _compare(profile, name, data, deps, scenes, read, editor=True, capture=capture, team_positions=team_positions)
+    return _compare(profile, name, data, deps, scenes, read, editor=True, capture=capture,
+                    team_positions=team_positions, editor_order=editor_order)
 
 
 def _editor_alliances(players):
@@ -439,10 +443,12 @@ def _recorded_positions(raw, override):
     return override, dict(**flags, positionSource="override", overrideDiffers=differs)
 
 
-def _compare(profile, name, data, deps, inputs, read, *, editor, capture, team_positions):
+def _compare(profile, name, data, deps, inputs, read, *, editor, capture, team_positions, editor_order):
     from .binary import read_binary
     from .projection import project
     from .rms import generate
+    if type(editor_order) is not bool:
+        raise ValueError("编辑器登记顺序选项无效")
     rows = []
     for index, (label, item, declared) in enumerate(inputs):
         row = dict(file=label, settings=None, reference=None, scriptMatch="not_verified",
@@ -468,6 +474,8 @@ def _compare(profile, name, data, deps, inputs, read, *, editor, capture, team_p
         seed = declared if editor else source["seed"]
         opts = dict(seed=seed, players=info["geometry"]["players"], size=width,
                     teams=[s["team"] for s in ref["scenario"]["slots"]], team_positions=team_positions)
+        if editor_order:
+            opts["editor_order"] = True
         row.update(settings=opts, reference=info)
         if editor:
             warnings = _editor_alliances(source_data.get("players", ()))
@@ -511,6 +519,9 @@ def _compare(profile, name, data, deps, inputs, read, *, editor, capture, team_p
                 if comparison is not None:
                     comparison["resourcesWithAmounts"] = None
                     comparison.update(_editor_placements(doc, ref))
+                    if not (sample["blocked"] or info["blocked"]):
+                        from .opening_review import compare_openings
+                        comparison["editorOpening"] = compare_openings(doc, ref, comparison, profile)
                     comparison["landAtReferenceStarts"] = _land_at_reference_starts(
                         profile, name, data, deps, opts, ref)
     return dict(script=name, runs=rows, failedInputs=sum("error" in row for row in rows),

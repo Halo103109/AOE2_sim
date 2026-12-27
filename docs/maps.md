@@ -210,6 +210,36 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 
 只有单个 `create_player_lands`、可确定位置的中立分区、每席一个明确在中心投放的 109 号城镇中心、无额外地形处理且原图坐标有效时，`landAtReferenceStarts` 才会另做一次分区实验。此实验把实测基地当作起点，只报地形统计，不能拿来开局。`measured=false` 时会保留跳过原因。正常生成、两次指纹比较、出生点和单位差异始终独立计算。
 
+### 核对开局对象的登记顺序
+
+同一位置有同样的树、猎物和建筑，两局仍可能从不同状态开始。模拟器给资源点分配内部编号，脚本还会按次序接收可见资源。先按默认顺序生成，保留第一份对照，再单独改变登记顺序。
+
+在 Studio 的 **常规对局 → 本机地图库** 中选择 `.rms` 文件。将 **对象登记顺序** 从 **按生成顺序** 改为 **按编辑器样本（试验）**，选择相同依赖和参数，重新导入。可用「编辑器顺序」或 `editor.v1` 筛选。改选文件时恢复默认顺序。同图换边只用同一个地图指纹。比较两种顺序时，每种顺序各自跑正向和换边。
+
+命令行的 `import`、`sweep`、`compare`、`compare-editor` 以及换边工具的 `--file` 可以对 RMS 使用 `--editor-order`。固定场景、已有录像的原图和已入库的地图不接受重新登记。对照录像时开关只影响另生成的脚本布局。
+
+```powershell
+$scriptFile = 'D:\Private\MyMap.rms'
+$original = 'D:\Private\Seed1000.aoe2scenario'
+& $py -B -X utf8 -m sim.maps --builtin-only compare-editor $scriptFile --scene 1000 $original --html 'D:\Private\Before.html'
+& $py -B -X utf8 -m sim.maps --builtin-only compare-editor $scriptFile --scene 1000 $original --editor-order --html 'D:\Private\After.html'
+```
+
+两个 HTML 路径要使用新文件名。试验顺序在投放完成后对单位和资源点分别按所属席位稳定排序，同席的地形树排在脚本投放的对象之后。原始对象清单、引用号、坐标、库存和文明均不改写。来源标记为 `source.registrationOrder=editor.v1`，该标记参与地图指纹。生成器继续使用 `sim.rms.subset.v10`。切勿跨指纹套用回放或恢复点。
+
+对照页展开 **逐席开局差异与核验范围**。也可以读取 `runs[].generated.comparison.editorOpening`。先看原始席位差异。只有两边都没有阻塞项时才有这项试验。布局或其他席位条件不符时列出原因。满足前提时用原场景的文明和库存，在生成图的内存副本上试建第 0 拍，模拟种子 771，时限 120 秒。只创建初始世界，不运行控制器或保存地图。
+
+| 读数 | 含义 |
+| --- | --- |
+| `measured`、`reason`、`detail` | 布局不同、其他席位条件不同或试建失败时不报告校验值相同。禁用单位仍会拦截 |
+| `unresolvedCivs` | 原场景未提供文明的席位。空文明条件下的比较不能证明实际所选文明可开局 |
+| `units`、`nodes` | `orderChanged` 比较遍历次序，`idChanged` 比较同一模拟器编号指向的对象。数字均为差异项数 |
+| `herds`、`prey` | 按位置和按内部编号分别检查家畜所属、猎物种类 |
+| `visibleResourcesChanged`、`visibleResourcesReordered` | 各席在战争迷雾下看到的资源内容改变，或内容相同但排列改变。比较时忽略对象编号 |
+| `worldChecksumEqual` | 条件固定后世界状态的校验值相同。另看 PER 地图标签和资源等级标签，脚本行为及原版同种子一致性仍待核对 |
+
+详见[真实样本与换边结果](maps-validation.md#同样的坐标为什么会有不同的开局)。未核验的地图、动物和诊断局一律不得训练。
+
 ### 附近有资源，村民能到吗
 
 `metrics`、`sweep`、`compare` 与 `compare-editor` 保留原来的直线距离和供给量，另外给出 `workerAccess`。在 Studio 预览中也能查阅，指向同一张地图。两种指标都属于本机开局分析，AI 不接收全图数据。

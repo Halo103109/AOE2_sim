@@ -886,6 +886,63 @@ class EditorExports(unittest.TestCase):
                 self.assertEqual(got["source"]["deSeedParity"], "not_verified")
                 audit(create(got, self.profile, seed=771, duration=120))
 
+    def test_registration_option_does_not_substitute_the_reference_or_unlock_units(self):
+        from sim.maps.opening_review import compare_openings
+
+        for name in ("u1-actor_1003_n2-brit", "ck-b1-villroute_1009_n2-brit",
+                     "ob9-starts_1000_n2-brit-azt", "k7-owned_1002_n2"):
+            with self.subTest(name=name):
+                ref, ordinary = self.pair(name)
+                old_keys = key(ref), key(ordinary)
+                source = ordinary["source"]
+                path = self.root / "probes" / (name.split("_")[0] + ".rms")
+                grouped = generate(path.name, path.read_bytes(), self.profile, seed=source["seed"],
+                                   players=source["players"], teams=source["teams"], size=source["size"],
+                                   editor_order=True)
+                self.assertNotIn("registrationOrder", source)
+                self.assertEqual(grouped["source"]["registrationOrder"], "editor.v1")
+                self.assertFalse(self.blocked(grouped) or grouped["trainingEligible"])
+                self.assertNotEqual(old_keys[1], key(grouped))
+                grouped_key = key(grouped)
+                self.assertEqual(grouped["scenario"]["slots"], ordinary["scenario"]["slots"])
+                self.assertEqual(grouped["scenario"]["map"], ordinary["scenario"]["map"])
+                self.assertEqual(grouped["original"], ordinary["original"])
+                for field in ("starts", "terrainIds", "markers"):
+                    self.assertEqual(grouped[field], ordinary[field], field)
+                diff = _diff(grouped, ref)
+                unmodified = _diff(ordinary, ref)
+                self.assertEqual(diff["slotDifferences"], unmodified["slotDifferences"])
+                self.assertFalse(diff["slotsEqual"])
+                self.assertIsNone(diff["resourcesWithAmounts"])
+                a = compare_openings(ordinary, ref, unmodified, self.profile)
+                b = compare_openings(grouped, ref, diff, self.profile)
+                self.assertEqual((key(ref), key(ordinary), key(grouped)), (*old_keys, grouped_key))
+                self.assertFalse(b["trainingEligible"])
+                if name.startswith("ob9-"):
+                    for case in (a, b):
+                        self.assertFalse(case["measured"])
+                        self.assertEqual(case["reason"], "opening_rejected")
+                        self.assertIn("scout", case["detail"])
+                    continue
+                self.assertTrue(b["measured"] and b["worldChecksumEqual"])
+                self.assertEqual(b["unresolvedCivs"], [1, 2] if name.startswith("k7-") else [])
+                for field in ("units", "nodes"):
+                    self.assertEqual(b[field]["orderChanged"], 0)
+                    self.assertEqual(b[field]["idChanged"], 0)
+                self.assertTrue(b["prey"]["byIdEqual"] and b["herds"]["byIdEqual"])
+                self.assertEqual(b["visibleResourcesChanged"] + b["visibleResourcesReordered"], [])
+                if name.startswith("k7-"):
+                    self.assertTrue(a["worldChecksumEqual"])
+                else:
+                    self.assertFalse(a["worldChecksumEqual"])
+                    self.assertGreater(a["units"]["orderChanged"], 0)
+                    self.assertEqual(a["units"]["idChanged"], 0)
+                    self.assertGreater(a["nodes"]["idChanged"], 0)
+                    self.assertTrue(a["prey"]["atPositionsEqual"] and not a["prey"]["byIdEqual"])
+                    if name.startswith("u1-"):
+                        self.assertTrue(a["visibleResourcesReordered"])
+                        self.assertTrue(a["herds"]["atPositionsEqual"] and not a["herds"]["byIdEqual"])
+
     def test_forest_cells_and_remaining_objects_match(self):
         for seed, count in ((1009, 9158), (1010, 9136)):
             ref, got = self.pair(f"ck-b1-villroute_{seed}_n2-brit")

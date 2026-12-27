@@ -59,6 +59,9 @@ footer{margin-top:11px}strong{color:var(--teal)}
 .checks [data-state="different"] strong{color:var(--warn)}
 .checks [data-state="unknown"] strong{color:var(--weak)}
 #setup table{margin-top:10px}
+#editorOpening{margin:16px 0;border-left:3px solid var(--teal);padding:2px 14px;background:#f0f5ee}
+#editorOpening h3{font-size:16px;margin:10px 0 4px}
+#editorOpening p{overflow-wrap:anywhere;margin:6px 0}
 @media(max-width:900px){.checks{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
@@ -458,7 +461,8 @@ function evidence(a,b,d){
   const readable=v=>v==null||v===''?'未指定':Array.isArray(v)?v.map(fmt).join(' / '):fmt(v)
   const field={team:'队伍',civ:'文明',cap:'人口上限',stock:'起始库存',age:'时代'}
   const diploma='同盟关系'+state(d.teamRelationsEqual)
-  const availability=(!a||!b||a.blocked||b.blocked)?'含仅供预览的布局':'双方可开诊断局'
+  const availability=(!a||!b||a.blocked||b.blocked)?'含仅供预览的布局':
+    d.editorOpening?'基础布局可载入':'双方可开诊断局'
   $('setupSummary').textContent='逐席开局差异与核验范围 · '+diploma+' · '+availability
   if(changes.length){
     table(detail,'按席位比较，库存依次为食物、木材、黄金、石料',['席位','字段','原图','生成图'],
@@ -466,6 +470,34 @@ function evidence(a,b,d){
   }
   if(d.missingSeats?.length||d.extraSeats?.length)
     detail.append(el('p','生成图缺少席位 '+seats(d.missingSeats)+'，新增席位 '+seats(d.extraSeats)+'。'))
+  const opening=d.editorOpening
+  if(opening){
+    const title='按原场景文明和库存试建 · '
+    const status=opening.measured?'世界校验值'+state(opening.worldChecksumEqual):
+      opening.reason==='opening_rejected'?'试建被拦截':opening.reason==='different_layout'?'布局不同，未试建':'其他席位设置不同，未试建'
+    $('setupSummary').textContent+=' · '+status
+    const panel=el('section')
+    panel.id='editorOpening'
+    panel.append(el('h3',title+status))
+    panel.append(el('p','仅在已生成的副本中固定文明和起始库存。独立生成、席位差异和地图库均保持原样。'))
+    if(opening.unresolvedCivs?.length)
+      panel.append(el('p',seats(opening.unresolvedCivs)+' 原场景未指定文明，试建仍为空，实际开局需指定。','notice'))
+    if(opening.measured){
+      const {units,nodes,herds,prey}=opening
+      table(panel,'模拟器开局第 0 拍，单位含建筑，资源点含地形树',['登记对象','数量','次序差异','编号绑定差异'],[
+        ['单位',units.count,units.orderChanged,units.idChanged],
+        ['资源点',nodes.count,nodes.orderChanged,nodes.idChanged]])
+      panel.append(el('p','家畜归属按位置'+state(herds.atPositionsEqual)+'、按编号'+state(herds.byIdEqual)+
+        '。猎物种类按位置'+state(prey.atPositionsEqual)+'、按编号'+state(prey.byIdEqual)+'。'))
+      panel.append(el('p','初始视野内资源内容不同的席位为'+seats(opening.visibleResourcesChanged)+
+        '，仅顺序不同的席位为'+seats(opening.visibleResourcesReordered)+'。'))
+      panel.append(el('p','脚本读取的地图标签'+state(opening.mapTagEqual)+'，资源档位标签'+state(opening.resourceTagEqual)+
+        '。世界校验值不含控制器，不能据此认定脚本决策一致。'))
+    }else if(opening.detail){
+      panel.append(el('p',opening.detail,'notice'))
+    }
+    detail.append(panel)
+  }
   const counts=[['资源点（含阻挡树）',d.resources],['单位和建筑',d.units],['门位',d.gates],
     ['中立建筑',d.neutralBuildings],['鲸',d.whales]].filter(([,v])=>v)
   table(detail,'按位置与种类核对',['对象','原图未匹配','生成图多出'],counts.map(([k,v])=>[k,v.missing,v.extra]))
@@ -602,6 +634,7 @@ function show(i){
   }
   $('meta').textContent=[geo?geo.width+' × '+geo.height+' 格　'+geo.players+' 席':'尺寸未知',
     label,
+    entry.settings?.editor_order?'按编辑器样本登记（试验）':'',
     lobby?'仅记录　队友靠近'+toggle(lobby.teamTogether)+'、锁定队伍'+toggle(lobby.lockTeams):'',
     a?.source.format==='aoe2record'?'录像与脚本的对应关系未核验':'',
     b?.source.parsed===true?'已解析':b?.source.parsed===false?'未通过解析':'解析未验证',
