@@ -26,25 +26,25 @@ def border_penalty(x, y, bounds, n):
 
 
 def _diagonal(nw, north, ne, east, se, south, sw, west):
-    """Heuristic for closing thin diagonal channels on generated terrain.
+    """Close separated runs around a corner on generated grids.
 
-    Count separate runs of the reference terrain around the centre. Require
-    corner support. Preserve a straight edge meeting the NW/SE diagonal and
-    defer the open north notch beside the east edge. Those asymmetric ties
-    come from editor observations, not a general rotational symmetry rule.
+    The sweeps expose earlier changes immediately. Preserve a straight
+    east or southwest edge across the NW/SE diagonal. Defer isolated
+    three-neighbour notches on the north and west edges. This remains
+    an approximation, including for very small plateaus.
     """
     if not (nw or ne or se or sw):
         return False
-    if not (north and south or west and east):
-        if nw and se and (ne and (north or east) or sw and (south or west)):
-            return False
-        if nw and ne and east and not (north or south or west or sw or se):
-            return False
     ring = (nw, north, ne, east, se, south, sw, west)
+    if not (north and south or west and east):
+        if nw and se and (ne and east or sw and (south or west)):
+            return False
+        if nw and (ne and east or sw and (south or north)) and sum(ring) == 3:
+            return False
     return sum(p and not ring[i-1] for i, p in enumerate(ring)) > 1
 
 
-def fill_gaps(tiles, occupied, ground, charge, *, shoreline=False):
+def fill_gaps(tiles, occupied, ground, charge, *, shoreline=False, natural=False):
     """Alternate axial and diagonal sweeps until no further change.
 
     Outside the grid is never reference terrain. Changes are visible to
@@ -61,7 +61,7 @@ def fill_gaps(tiles, occupied, ground, charge, *, shoreline=False):
                 below = tiles[y+1] if y+1 < n else None
                 for x, tile in enumerate(row):
                     if (tile == ground or (x, y) in occupied
-                            or shoreline and terrain_symbol(tile) != "."):
+                            or shoreline and terrain_symbol(tile) != "." and not (natural and tile == 4)):
                         continue
                     left, right = x > 0, x+1 < n
                     west, east = left and row[x-1] == ground, right and row[x+1] == ground
@@ -81,7 +81,7 @@ def fill_gaps(tiles, occupied, ground, charge, *, shoreline=False):
             return filled
 
 
-def shore(tiles, occupied, marks, masks, charge):
+def shore(tiles, occupied, marks, masks, charge, *, natural=False):
     """Approximate a shore around plain WATER and SHALLOW on an RMS grid.
 
     Fill axial and diagonal land gaps around WATER. Additional water classes
@@ -90,7 +90,7 @@ def shore(tiles, occupied, marks, masks, charge):
     n = len(tiles)
     if not any(1 in row or 4 in row for row in tiles):
         return None
-    filled = fill_gaps(tiles, occupied, 1, charge, shoreline=True)
+    filled = fill_gaps(tiles, occupied, 1, charge, shoreline=True, natural=natural)
     for cell in filled:
         masks.pop(cell, None)
     beaches = 0

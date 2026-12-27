@@ -23,6 +23,20 @@ from sim.maps.setup import create
 
 # Community test files from the revision in docs/maps-validation.md. No network access.
 HASHES = {
+    "cl1-default_1000_n2":
+        "6ccc13031cccd7b49388ebaf40cb2eefe2cc6431068c907c83aa571b2b8a65a0",
+    "cl1-default_1001_n2":
+        "90b7b66fcc0194ce5d3507935096aeda221f210bb8176902ada27d2744ceeda6",
+    "cl1-default_1001_n2_size-168":
+        "d6be2562e9423c77d9e63c4a945f0d8d556fa514a6067017470205d44acd9ed4",
+    "cl1-default_1001_n2_size-200":
+        "c499157683f26dba529e85acd2bec4df7363bec69965200952d4c2c376e619f4",
+    "el5-players_1000_n2":
+        "a5630e6c15507cd6c6776841bb77bdf632465c9e6b2092b37b0d8778682223c2",
+    "el5-players_1001_n2":
+        "233d8780843fa1b52e2315da2a493f9c816eb139a291fb03c7b2cac4b30ea1e6",
+    "go3-small_1000_n2_size-144":
+        "f3261867d86b1ecc222a8dfd7ec6fc7b5de371d71e8cb1a0bc051beb103c274a",
     "c1-conf_1000_n2":
         "a70833cd507ad6f0fc1ac257edbf5cabec17f873ec1239a78a08a3511105bb18",
     "c1-conf_1001_n2":
@@ -213,6 +227,12 @@ HASHES = {
         "4a92ef399c54a65877bb6f4f036e8ad1d1b969df14cb6d3bd186b36a2fcb5bd3",
 }
 SCRIPTS = {
+    "cl1-default":
+        "c0741228e492e06cca5e168f29acaeffa91edbea8794b52a739bce41d9f6afff",
+    "el5-players":
+        "26ca55c6ab71d61dc8c34aad5279e3599cdc593f735a2621eac9c9fbe6d595f2",
+    "go3-small":
+        "36f3f04856c3b5a7a119b9c0879ad5342bd77565e76a033512af0760808c1d8d",
     "c1-conf":
         "8c37af7ebc418efb284c01c9874f15332c7bf38f432292359da95479c71e41b6",
     "c2-conf-circ":
@@ -864,6 +884,45 @@ class EditorExports(unittest.TestCase):
                 self.assertEqual([n[x] for x in (65, 66, 102)], expected)
                 self.assertFalse(doc["starts"])
 
+    def test_elevation_layers_and_cliff_links_in_editor_exports(self):
+        if not (self.root / "probes" / "cl1-default.rms").is_file():
+            self.skipTest("needs auxiliary cliff probes listed in docs/maps-validation.md")
+        cases = sorted(n for n in HASHES if n.startswith(("cl1-", "e5-", "wc1-", "go3-", "el5-")))
+        self.assertEqual(len(cases), 11)
+        anchors = segments = blocked = 0
+        for name in cases:
+            with self.subTest(name=name):
+                ref, got = self.pair(name)
+                layout = got["scenario"]["map"]
+                original = ref["scenario"]["map"]
+                self.assertEqual(layout["heights"], original["heights"])
+                coast = {"wc1-water_1000_n2": 2, "wc1-water_1001_n2": 6}
+                changed = sum(a != b for gr, rr in zip(got["terrainIds"], ref["terrainIds"], strict=True)
+                              for a, b in zip(gr, rr, strict=True))
+                self.assertEqual(changed, coast.get(name, 0))
+                if name.startswith("el5-"):
+                    continue
+                # Independently verify every 3x3 centre and the complete set
+                # of blocking cells. Do not use the generator to decode DE.
+                expected = {(int(x//3)*3+1, int(y//3)*3+1) for obj in ref["original"]["objects"]
+                            if 264 <= obj["id"] <= 272 for x, y in [obj["pos"]]}
+                cells = {(x, y) for y, row in enumerate(original["rows"]) for x, t in enumerate(row)
+                         if t == "#"}
+                self.assertEqual(cells, {(x, y) for y, row in enumerate(layout["rows"]) for x, t in enumerate(row)
+                                         if t == "#"})
+                self.assertFalse({"cliff_end", "cliff_orientation", "cliff_overlap"} &
+                                 {i["code"] for i in ref["issues"]})
+                paths = got["cliffPaths"]
+                self.assertEqual({tuple(point) for path in paths for point in path[::3]}, expected)
+                self.assertEqual(cells, {tuple(p) for path in paths for p in path})
+                for path in paths:
+                    self.assertEqual(len(path) % 3, 1)
+                    self.assertTrue(all(abs(x-u)+abs(y-v) == 1 for (x, y), (u, v) in zip(path, path[1:])))
+                anchors += len(expected)
+                segments += sum(i["count"] for i in ref["issues"] if i["code"] == "cliff_link")
+                blocked += len(cells)
+        self.assertEqual((anchors, segments, blocked), (866, 747, 2360))
+
     def test_land_boundaries_heights_and_shores_on_editor_exports(self):
         if not (self.root / "probes" / "c3-conf100.rms").is_file():
             self.skipTest("needs additional land experiments in docs/maps-validation.md")
@@ -879,6 +938,12 @@ class EditorExports(unittest.TestCase):
                 self.assertEqual(got["source"]["size"], 120)
                 actual, expected = got["terrainIds"], ref["terrainIds"]
                 self.assertEqual(len(actual), len(expected))
+                if name.startswith(("e4-", "lh1-", "gt2-", "t7-")):
+                    self.assertEqual(got["scenario"]["map"]["heights"], ref["scenario"]["map"]["heights"])
+                if name.startswith(("e4-", "lh1-", "gt", "t7-")):
+                    delta = sum(a != b for gr, rr in zip(actual, expected, strict=True)
+                                for a, b in zip(gr, rr, strict=True))
+                    self.assertEqual(delta, 2 if name == "gt5-beachmark_1000_n2" else 0)
                 if name.startswith("c3-"):
                     self.assertEqual(actual, expected)
                     self.assertEqual(Counter(t for row in actual for t in row),
@@ -937,10 +1002,10 @@ class EditorExports(unittest.TestCase):
                     pairs = Counter((i, j) for a, b in zip(actual, expected, strict=True)
                                     for i, j in zip(a, b, strict=True))
                     self.assertEqual(pairs[4, 4], 115)
-                    self.assertEqual(sum(n for (i, j), n in pairs.items() if i != j), 8)
+                    self.assertEqual(sum(n for (i, j), n in pairs.items() if i != j), 2)
                 if name.startswith("cn8c-"):
                     self.assertEqual(sum(row.count(51) for row in expected), 557)
-                    self.assertGreater(sum(row.count(51) for row in actual), 0)
+                    self.assertEqual(actual, expected)
                 if name.startswith("k3-"):
                     self.assertGreater(sum(row.count(2) for row in actual), 0)
                     self.assertNotIn("connections", source)
@@ -962,5 +1027,5 @@ class EditorExports(unittest.TestCase):
             self.assertEqual(freq[6, 6], 9)
             self.assertEqual(measure(got, ref, profile=self.profile)["comparison"]["terrainIdChanged"], 0)
         ref, got = self.pair("ge3-many_1000_n2_size-240")
-        self.assertEqual(measure(got, ref, profile=self.profile)["comparison"]["heightChanged"], 6507)
+        self.assertEqual(measure(got, ref, profile=self.profile)["comparison"]["heightChanged"], 9)
         self.assertIn("geometry_only", self.blocked(got))

@@ -1097,7 +1097,12 @@ class OpeningTest(unittest.TestCase):
     def test_prey_binding_uses_the_file_reference_not_the_position_or_stock(self):
         from sim.maps.projection import project
         doc = self.opening()
-        p = [3.5, 4.5]
+        # The forest is generated, not a permanently clear test grid. Put
+        # all three animals on one free tile, including after mirroring.
+        w = create(doc, self.profile, seed=2, duration=120)
+        taken = {tuple(o["pos"]) for o in doc["original"]["objects"]}
+        p = next([x+.5, y+.5] for y in range(4, 76) for x in range(3, 77)
+                 if w.grid.buildable(x, y, "land") and (x+.5, y+.5) not in taken)
         game = dict(owner=0, pos=p, amount=67, status=2, resource=0, garrison=-1)
         raw = dict(source=dict(format="aoe2scenario", version="1.59"), width=80, height=80,
                    players=doc["original"]["players"], tiles=[[0, 0]]*6400,
@@ -1113,7 +1118,7 @@ class OpeningTest(unittest.TestCase):
             self.assertNotIn(sites["o90003"], w.fixed_prey)
             for label in ("o90001", "o90002", "o90003"):
                 node = w.nodes[sites[label]]
-                self.assertEqual(node.pos, (76.5 if reverse else 3.5, 4.5))
+                self.assertEqual(node.pos, (raw["width"]-p[0] if reverse else p[0], p[1]))
                 self.assertEqual(node.amount, 67)
         raw["objects"][-2]["amount"] = 88
         with self.assertRaisesRegex(ValueError, "猎物标签"):

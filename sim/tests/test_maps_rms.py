@@ -574,6 +574,22 @@ class Scatter(unittest.TestCase):
                      group_placement_radius=2, find_closest=True)
         return SimpleNamespace(number=102, attributes={**attrs, **options}, repeat=[])
 
+    def test_backtrack_only_when_the_first_group_would_block_the_others(self):
+        from sim.maps.rms import _space_groups, _spacing_search
+        points = [(1, 2), (7, 2), (4, 2)]
+        self.assertEqual(_spacing_search(points, 6, 2), (((1, 2), (7, 2)), None))
+        self.assertEqual(_spacing_search(points, 7, 2), ((), 1))
+        self.assertEqual(_spacing_search(points, 7, 9), ((), None))
+        charges = []
+        self.assertTrue(_space_groups(points, 6, 2, charges.append))
+        self.assertEqual(points, [(4, 2), (1, 2), (7, 2)])
+        self.assertGreater(sum(charges), 0)
+        order = points.copy()
+        self.assertFalse(_space_groups(points, 6, 2, charges.append))
+        self.assertEqual(points, order)
+        self.assertFalse(_space_groups(points, 7, 2, charges.append))
+        self.assertEqual(points, order)
+
     def test_failed_placement_distinguishes_geometry_from_greedy_failure(self):
         builder = self.grouped_builder([(1, 1), (1, 2), (2, 1), (2, 2)])
         with self.assertRaisesRegex(ValueError, "达不到组距"):
@@ -849,25 +865,36 @@ class Scatter(unittest.TestCase):
 
         def terrain(suffix):
             data = (b"#const GAP 7\n<TERRAIN_GENERATION>\n"
-                    b"create_terrain DIRT { number_of_tiles 4096 number_of_clumps 4096 "
+                    b"create_terrain DIRT { number_of_tiles 0 number_of_clumps 4096 "
                     b"set_avoid_player_start_areas "+suffix+b" clumping_factor 20 }")
             issues = Issues()
             program = Reader("clear.rms", data, {}, 771, 2, 64, issues).parse()
             self.assertFalse([i for i in issues.output() if i["level"] == "block"])
             builder = Builder(program, 64, 2, 771, self.profile, issues, [None, None])
+            builder.land_pass(program.blocks, {})
             builder.homes = {1: (16, 16), 2: (47, 47)}
             block, = program.blocks
             self.assertEqual(block.attributes["clumping_factor"], 20)
-            builder.patches(block)
+            stats = builder.patches(block)
+            self.assertEqual(stats["placed"], stats["seeds"])
+            self.assertEqual(stats["target"], 0)
+            self.assertEqual(stats["clumps"], 999)
             return {(x, y) for y, row in enumerate(builder.tiles) for x, t in enumerate(row) if t == 6}
 
+        # Avoidance is strict on seeds. Growth uses a probability, so a
+        # solid exclusion disk for the entire patch is not an invariant.
         homes = [(16, 16), (47, 47)]
-        for suffix, radius in [(b"", 12), (b"12", 12), (b"0", 0), (b"1", 1), (b"GAP", 7),
-                               (b"(GAP + 2)", 9), (b"rnd(3,3)", 3), (b"(1 / 1000000)", 0)]:
+        outcomes = {}
+        for suffix, radius in [(b"", 13), (b"13", 13), (b"12", 12), (b"0", 13), (b"1", 1),
+                               (b"GAP", 7), (b"(GAP + 2)", 9), (b"rnd(3,3)", 3), (b"(1 / 1000000)", 13)]:
             with self.subTest(distance=suffix):
-                expected = {(x, y) for x in range(64) for y in range(64)
-                            if min(dist((x, y), h) for h in homes) >= radius}
-                self.assertEqual(terrain(suffix), expected)
+                painted = terrain(suffix)
+                self.assertTrue(painted)
+                closest = min(dist(p, home) for home in homes for p in painted)
+                self.assertGreaterEqual(closest, radius)
+                self.assertLess(closest, radius+3)
+                if not suffix.startswith(b"rnd"):
+                    self.assertEqual(painted, outcomes.setdefault(radius, painted))
 
     def test_terrain_clearance_rejects_bad_inputs_without_skipping_new_commands(self):
         for bad in (b"-1", b"481", b"1.5", b"new_opcode", b"1 2", b"3 set_avoid_player_start_areas"):
@@ -892,10 +919,14 @@ class Scatter(unittest.TestCase):
         objects = b"create_object GOLD { number_of_objects 15 avoid_forest_zone 3 }"
         doc = self.run_map(objects, middle)
         self.assertEqual(key(doc), key(self.run_map(objects, middle)))
-        self.assertEqual(len(doc["cliffPaths"]), 3)
+        # Each step joins centres three tiles apart. The first walk
+        # reaches a dead end after step three and must not teleport.
+        self.assertEqual([len(row) for row in doc["cliffPaths"]], [10, 13, 13])
+        self.assertEqual(doc["source"]["landscape"]["cliffTiles"], 36)
         world = create(doc, self.profile, seed=1, duration=90)
         for path in doc["cliffPaths"]:
-            self.assertEqual(len(path), 15)
+            self.assertEqual(len(path) % 3, 1)
+            self.assertTrue(all(x % 3 == y % 3 == 1 for x, y in path[::3]))
             self.assertTrue(all(dist(p, q) == 1 for p, q in zip(path, path[1:])))
             self.assertTrue(all(not world.grid.open(x, y, "land") for x, y in path))
         self.assertTrue(world.grid.forest)
@@ -905,14 +936,43 @@ class Scatter(unittest.TestCase):
                 self.assertTrue(all(max(abs(i-x), abs(j-y)) > 3 for i, j in world.grid.forest))
 
     def test_clump_scaling_does_not_scale_elevation_area(self):
-        for op, expected in ((b"set_scale_by_groups", 400), (b"set_scale_by_size", 576)):
+        for op, quota, groups in ((b"set_scale_by_groups", 400, 5), (b"set_scale_by_size", 576, 4)):
             script = LAND+b"""
             <ELEVATION_GENERATION> create_elevation 2 { number_of_clumps 4 number_of_tiles 400
             """+op+b" }"+OBJECTS
             doc = generate("hills.rms", script, self.profile, size=120)
             self.assertTrue(doc["source"]["generated"])
+            levels = doc["source"]["landscape"]["layers"]
+            self.assertEqual([s["level"] for s in levels], [1, 2])
+            self.assertEqual([s["target"] for s in levels], [quota, quota])
+            self.assertEqual([s["clumps"] for s in levels], [groups, groups])
+            self.assertEqual(levels[0]["raised"], quota)
             heights = doc["scenario"]["map"]["heights"]
-            self.assertEqual(sum(z > 0 for row in heights for z in row), expected)
+            # Slope repair after growth may increase the final area.
+            self.assertGreaterEqual(sum(z > 0 for row in heights for z in row), quota)
+            self.assertTrue(any(2 in row for row in heights))
+
+    def test_flat_terrain_flag_zero_spacing_and_no_smoothing_without_section(self):
+        plate = b"""<LAND_GENERATION> base_terrain DESERT
+            create_land { terrain_type GRASS base_elevation 5 base_size 2
+            number_of_tiles 0 land_position 50 50 }
+        """
+        def generate_map(extra):
+            doc = generate("ledge.rms", plate+extra, self.profile, size=60)
+            self.assertTrue(doc["source"]["generated"])
+            self.assertFalse(doc["trainingEligible"])
+            return doc
+        raw = generate_map(b"")["scenario"]["map"]["heights"]
+        ramp = generate_map(b"<ELEVATION_GENERATION>")["scenario"]["map"]["heights"]
+        self.assertTrue(any(abs(a-b) > 1 for row in raw for a, b in zip(row, row[1:])))
+        self.assertFalse(any(abs(a-b) > 1 for row in ramp for a, b in zip(row, row[1:])))
+        paint = b"""<ELEVATION_GENERATION>
+            <TERRAIN_GENERATION> create_terrain DIRT { base_terrain DESERT number_of_tiles 3300 """
+        bare = generate_map(paint+b"}")["terrainIds"]
+        flat = generate_map(paint+b"set_flat_terrain_only }")["terrainIds"]
+        self.assertEqual(flat, bare)
+        spaced = generate_map(paint+b"set_flat_terrain_only spacing_to_other_terrain_types 1 }")
+        self.assertNotEqual(spaced["terrainIds"], bare)
 
     def test_no_partial_or_ambiguous_results(self):
         for op in (b"find_closest", b"set_scaling_to_map_size set_scaling_to_map_size",
@@ -1004,7 +1064,8 @@ class Community(unittest.TestCase):
                          "5d95fae8f53ca8d0ccda5f1580f436b945581f98c96cb11a55b1acd718f100f9")
         profile = converted.load("match", Path(os.environ["AOE2_TEST_PROFILES"]))
         for players, size, seed, total, extra in ((6, 120, 1, 62, 8), (6, 120, 771, 62, 8),
-                                                  (8, 144, 771, 88, 16)):
+                                                  (8, 144, 771, 88, 16), (6, 144, 1, 70, 16),
+                                                  (6, 144, 7, 70, 16), (4, 120, 771, 44, 8)):
             with self.subTest(players=players, size=size, seed=seed):
                 doc = generate(path.name, raw, profile, players=players, size=size, seed=seed)
                 self.assertTrue(doc["source"]["generated"], doc["issues"][-1:])
@@ -1017,15 +1078,23 @@ class Community(unittest.TestCase):
                 self.assertEqual(len(stone), total)
                 self.assertEqual(len(set(stone)), total)
                 self.assertTrue(world.grid.forest.isdisjoint(stone))
+                anchors = stone[total-extra::4]
+                self.assertTrue(all(max(abs(i-x), abs(j-y)) >= 24
+                                    for (x, y), (i, j) in combinations(anchors, 2)))
+                self.assertTrue(all(max(abs(i-x), abs(j-y)) >= 40
+                                    for (x, y) in anchors for i, j in doc["starts"].values()))
+                if (players, size) in ((6, 144), (4, 120)):
+                    self.assertIn("rms_group_search", {item["code"] for item in doc["issues"]})
                 for start in range(total-extra, total, 4):
                     group = stone[start:start+4]
                     x, y = group[0]
                     self.assertTrue(all(max(abs(i-x), abs(j-y)) > 3 for i, j in world.grid.forest))
                     for idx, (x, y) in enumerate(group[1:], 1):
                         self.assertTrue(any(max(abs(x-i), abs(y-j)) == 1 for i, j in group[:idx]))
-        for seed, players, size, number, centres, upper, spacing_capacity in (
-                (1, 4, 120, 102, 2, 42, None), (1, 8, 120, 126, 0, 34, None),
-                (7, 8, 120, 126, 0, 39, None), (1, 8, 144, 102, 86, 42, 3), (7, 8, 144, 102, 267, 48, 2)):
+        for seed, players, size, number, centres, upper, spacing_capacity, span in (
+                (1, 4, 120, 102, 49, 42, None, 19), (1, 8, 120, 126, 0, 34, None, None),
+                (7, 8, 120, 126, 0, 39, None, None), (1, 8, 144, 102, 46, 42, 2, 80),
+                (7, 8, 144, 102, 266, 48, None, 21)):
             with self.subTest(seed=seed, players=players, size=size):
                 doc = generate(path.name, raw, profile, players=players, size=size, seed=seed)
                 self.assertTrue(doc["source"]["parsed"])
@@ -1041,13 +1110,14 @@ class Community(unittest.TestCase):
                 self.assertEqual(data["minimumDistance"], 40)
                 self.assertEqual(data["initialCenters"], centres)
                 self.assertEqual(data["mapDistanceUpper"], upper)
+                self.assertEqual(data["centerSpan"], span)
                 if number == 126:
                     self.assertEqual(data["limit"], "distance")
                 else:
                     self.assertEqual(data["limit"], "spacing")
                     self.assertEqual(data["minimumSpacing"], 24)
                     if spacing_capacity is None:
-                        self.assertEqual(data["centerSpan"], 1)
+                        self.assertLess(data["centerSpan"], data["minimumSpacing"])
                     else:
                         self.assertEqual(data["maxCompatibleCenters"], spacing_capacity)
                         self.assertIn(f"最多同时选择 {spacing_capacity} 个", problem["message"])
@@ -1117,5 +1187,10 @@ class Community(unittest.TestCase):
         audit(world)
         self.assertEqual(Counter(u.kind for u in world.units.values()), dict(town_center=2, villager=6, scout=2))
         self.assertGreater(len(world.grid.forest), 1000)
+        blocked = {tuple(p) for line in doc["cliffPaths"] for p in line}
+        self.assertFalse(blocked & world.grid.forest)
+        self.assertTrue(all(not world.grid.open(x, y, "land") for x, y in blocked))
+        for node in world.nodes.values():
+            self.assertNotIn(tuple(map(floor, node.pos)), blocked)
         self.assertEqual(len(doc["markers"]["relics"]), 5)
         self.assertEqual(len(world.nodes), card["counts"]["nodes"])

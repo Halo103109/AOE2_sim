@@ -708,9 +708,17 @@ def project(raw, profile, *, base_terrain=False):
                                f"中立{NEUTRAL_LOTS[oid]} {oid} 仅预览占地，尚不支持归属和俘获", [obj["ref"], *pos])
                     continue
         if _project_object(obj, pos, owner, catalog, scenario, issues, annotations, caps.get(owner, {})) == "#":
-            cells[int(pos[1])][int(pos[0])] = "#"
+            x, y = int(pos[0]), int(pos[1])
             if src["format"] == "aoe2record":
                 cliff_parts.append(obj)
+            elif editor:
+                piece = cliffs.editor_piece(obj, w, h)
+                if piece is None:
+                    issues.add("review", "cliff_orientation", "悬崖方向或锚点未确认，只保留源位置", obj["ref"])
+                else:
+                    (x, y), oriented = piece
+                    cliff_parts.append(oriented)
+            cells[y][x] = "#"
     if "gates" in annotations:
         _gate_spans(annotations["gates"], scenario["units"], w, h, issues)
     if cliff_parts:
@@ -777,7 +785,8 @@ def _small_forest(source, scenario):
         return False
     if source.get("format") == "rms":
         rows = scenario["map"]["rows"]
-        return (source.get("version") in ("sim.rms.subset.v5", "sim.rms.subset.v6", "sim.rms.subset.v7")
+        return (source.get("version") in ("sim.rms.subset.v5", "sim.rms.subset.v6", "sim.rms.subset.v7",
+                                         "sim.rms.subset.v8")
                 and dense_terrain(source.get("terrainTrees"), 2, len(rows))
                 and all(len(row) == len(rows) for row in rows))
     if source.get("format") != "aoe2scenario" or source.get("version") != "1.59":

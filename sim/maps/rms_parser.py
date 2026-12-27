@@ -59,9 +59,9 @@ TERRAIN = {"base_terrain", "land_percent", "number_of_tiles", "number_of_clumps"
            "spacing_to_other_terrain", "spacing_to_other_terrain_types", "terrain_mask", "height_limits"}
 ATTRS = {
     "land_generation": LAND,
-    "terrain_generation": TERRAIN | {"beach_terrain"},
+    "terrain_generation": TERRAIN | {"beach_terrain", "set_flat_terrain_only"},
     "elevation_generation": (TERRAIN - {"spacing_to_other_terrain", "height_limits",
-                                        "spacing_to_other_terrain_types", "terrain_mask"}) | {"spacing"},
+                                        "spacing_to_other_terrain_types", "terrain_mask"}) | {"spacing", "enable_balanced_elevation"},
     "connection_generation": {"replace_terrain", "terrain_cost", "terrain_size", "default_terrain_cost",
                               "default_terrain_size", "default_terrain_replacement"},
     "objects_generation": {
@@ -76,7 +76,7 @@ ATTRS = {
 }
 FLAGS = {k for group in ATTRS.values() for k in group if k.startswith("set_")}
 ARITY = {**dict.fromkeys(FLAGS, 0), "find_closest": 0, "avoid_all_actor_areas": 0,
-         "override_actor_radius_if_required": 0,
+         "override_actor_radius_if_required": 0, "enable_balanced_elevation": 0,
          "land_position": 2, "height_limits": 2, "replace_terrain": 2,
          "terrain_cost": 2, "terrain_size": 3, "default_terrain_size": 2}
 RND = re.compile(r"rnd\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)", re.I)
@@ -499,7 +499,7 @@ class Reader:
                     self.block(token, "set_avoid_player_start_areas 支持的距离为 0 到 480 格")
                 else:
                     self.issues.add("review", "rms_terrain_avoidance",
-                                    f"避开玩家分区中心 {distance} 格，按格心直线距离近似", token.where)
+                                    f"出生点周围 {distance or 13} 格限制种子，扩张时按距离加权避让", token.where)
                 values = (distance,)
             elif (op == "avoid_forest_zone" and self.stream
                     and self.stream[0].value in ATTRS[section] | {"}"}):

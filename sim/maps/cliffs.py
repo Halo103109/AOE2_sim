@@ -25,6 +25,23 @@ def known(obj):
             or obj["id"] in RECENT and obj.get("classId") == 10 and obj.get("group") == 1)
 
 
+def editor_piece(obj, w, h):
+    """Use only agreeing orientation fields at known 3x3 anchors.
+
+    The DE 1.59 reader omits zero initial animation frames. Rotation is
+    required independently, including on a piece with the zero facing.
+    """
+    facing = obj.get("initialFrame", 0)
+    if (type(facing) is not int or not 0 <= facing < len(DIRECTIONS)
+            or obj.get("rotation") != facing or obj.get("status", 2) != 2):
+        return None
+    x, y = obj["pos"]
+    cx, cy = floor(x/3)*3+1, floor(y/3)*3+1
+    if not (0 <= cx < w and 0 <= cy < h and x-cx in (0, .5, 1) and y-cy in (0, .5, 1)):
+        return None
+    return (cx, cy), dict(obj, facet=facing)
+
+
 def connect(pieces, cells, issues):
     """Mark only matching links. Keep each observed anchor even if unmatched."""
     anchors = {}
@@ -55,5 +72,5 @@ def connect(pieces, cells, issues):
                 continue
             for i, j in segment:
                 cells[j][i] = "#"
-            issues.add("review", "cliff_link", "悬崖按录像方向互相连接，坡边与转角阻挡为格网近似",
+            issues.add("review", "cliff_link", "悬崖按双向匹配的朝向连接，坡边与转角阻挡为格网近似",
                        [x, y, *end])

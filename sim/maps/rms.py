@@ -17,18 +17,20 @@ from ..map import Grid
 from .projection import (ANIMALS, BEACH, DECORATION, GATE_FORMS, HERDS, MAX_ENTITIES, NEUTRAL_LOTS, SOURCE_IDS, SOURCES,
                          Issues, assemble, capacity_error, dense_terrain, project, terrain_symbol)
 from .rms_areas import ActorAreas
+from .rms_cliffs import DECORATIONS, ridges
 from .rms_connections import Land, NoRoute, cost, networks, paint_link, route
 from .rms_draws import MapRandom
+from .rms_elevation import Elevations, smooth
 from .rms_land import fill_gaps, shore
+from .rms_terrain import paint
 from .rms_origins import layout, percent
 from .rms_regions import Expansion, Region
 from .rms_parser import Reader
 from .setup import create
 
-VERSION = "sim.rms.subset.v7"
+VERSION = "sim.rms.subset.v8"
 FORESTS = {10, 13, 17, 18, 19, 20, 21, 48, 49, 50, 55, 56, 88, 89, 104, 105, 106,
            110, 112, 113, 128, 131, 132, 133}
-CARDINAL = ((0, -1), (-1, 0), (1, 0), (0, 1))
 
 
 def limited(n, low, high, name):
@@ -67,40 +69,85 @@ def roster(teams, count):
     return result
 
 
-def _spacing_limit(candidates, spacing, needed):
-    """Prove a tighter upper bound on group count on small crowded layouts.
+def _spacing_search(candidates, spacing, needed, charge=None):
+    """Return a complete set of centres or a proven capacity, never a partial fit.
 
-    Centres must be mutually spaced even before placing their members.
-    Returning None covers both a possible fit and an inconclusive search.
-    Rejecting a placement on an unfinished search would be unsound.
+    Candidate order is significant. Each unordered set is visited at most once.
+    A limit on visits or an unexamined layout is not an impossibility proof.
     """
     n = len(candidates)
-    if not spacing or not 2 <= needed <= 8 or not 0 < n <= 512:
-        return None
-    compatible = []
-    for i, (x, y) in enumerate(candidates):
-        right = 0
-        for j in range(i+1, n):
-            u, v = candidates[j]
-            if max(abs(x-u), abs(y-v)) >= spacing:
-                right |= 1 << j
-        compatible.append(right)
-    # Each unordered set is visited at most once. On budget exhaustion
-    # return no bound, even if a smaller arrangement has been found.
+    if not spacing or not 2 <= needed <= 8 or not 0 < n <= 1024:
+        return (), None
+    compatible = {}
     remaining = 50_000
     best = 0
+    selected = []
 
-    def visit(options, size):
+    def right(i):
+        if i not in compatible:
+            if charge:
+                charge(n-i-1)
+            x, y = candidates[i]
+            mask = 0
+            for j in range(i+1, n):
+                u, v = candidates[j]
+                if max(abs(x-u), abs(y-v)) >= spacing:
+                    mask |= 1 << j
+            compatible[i] = mask
+        return compatible[i]
+
+    def visit(options):
         nonlocal remaining, best
-        best = max(best, size)
-        while size+options.bit_count() > best and best < needed and remaining:
+        best = max(best, len(selected))
+        if best == needed:
+            return True
+        while len(selected)+options.bit_count() > best and remaining:
             first = options & -options
             options ^= first
             remaining -= 1
-            visit(options & compatible[first.bit_length()-1], size+1)
+            i = first.bit_length()-1
+            selected.append(candidates[i])
+            if visit(options & right(i)):
+                return True
+            selected.pop()
+        return False
 
-    visit((1 << n)-1, 0)
-    return best if remaining and best < needed else None
+    found = visit((1 << n)-1)
+    if charge:
+        charge(50_000-remaining)
+    if found:
+        return tuple(selected), None
+    return (), best if remaining else None
+
+
+def _spacing_limit(candidates, spacing, needed):
+    """A failure diagnostic only. Keep the previous bound on proof work."""
+    if len(candidates) > 512:
+        return None
+    return _spacing_search(candidates, spacing, needed)[1]
+
+
+def _space_groups(choices, spacing, needed, charge):
+    """Keep the seeded pop order when it can accommodate all the centres."""
+    if not spacing or not 2 <= needed <= 8 or not needed <= len(choices) <= 1024:
+        return False
+    selected = []
+    for x, y in reversed(choices):
+        charge(1+len(selected))
+        if all(max(abs(x-i), abs(y-j)) >= spacing for i, j in selected):
+            selected.append((x, y))
+            if len(selected) == needed:
+                return False
+    fit, _ = _spacing_search(choices[::-1], spacing, needed, charge)
+    if not fit:
+        return False
+    # Only prioritize these anchors. The original group placement code still
+    # checks every footprint, member, distance band, exclusion and area rule.
+    charge(len(choices))
+    preferred = set(fit)
+    choices[:] = [p for p in choices if p not in preferred]
+    choices.extend(reversed(fit))
+    return True
 
 
 def _placement_limit(oid, owner, origin, homes, size, group, groups, number, centres, candidates,
@@ -173,32 +220,6 @@ class Builder:
         self.budget -= n
         if self.budget < 0:
             raise ValueError("RMS 生成操作超过预算")
-
-    def neighbours(self, x, y):
-        for dx, dy in CARDINAL:
-            a, b = x+dx, y+dy
-            if 0 <= a < self.size and 0 <= b < self.size:
-                yield a, b
-
-    def grow(self, centres, eligible, target, clump):
-        """Grow connected patches from deterministic, ordered frontiers."""
-        limited(clump, 0, 100, "clumping_factor")
-        surface, seen, queue = set(), set(), []
-        noise = (101-clump)/9
-        for p in centres:
-            heapq.heappush(queue, (0., 0, p))
-            seen.add(p)
-        while queue and len(surface) < target:
-            self.charge(5)
-            _, depth, pos = heapq.heappop(queue)
-            if not eligible(*pos):
-                continue
-            surface.add(pos)
-            for cell in self.neighbours(*pos):
-                if cell not in seen:
-                    seen.add(cell)
-                    heapq.heappush(queue, (depth+1+self.rng.random()*noise, depth+1, cell))
-        return surface
 
     def quota(self, a, default, divisor=1, *, hills=False):
         n = self.size**2
@@ -310,31 +331,17 @@ class Builder:
             self.lands.append(Land(a.origin, a.zone, a.owner))
 
         source["landBoundaryVersion"] = 2
-        # Subsequent stages still use a separate stream. A uniform, flat
-        # sheet with no other land paint needs the origins but no flood.
-        if any(a.terrain != self.program.base or a.elevation for a in areas):
+        # A uniform sheet still consumes draws if a later landscape
+        # stage uses this stream. Keep the fast path for simple layouts.
+        subsequent = {"elevation_generation", "cliff_generation", "terrain_generation"}
+        if (any(a.terrain != self.program.base or a.elevation for a in areas)
+                or areas and subsequent.intersection(self.program.sections)):
             self.at = "land_generation"
             Expansion(self.tiles, self.levels, self.land_rng, self.charge).run(areas, self.program.behavior_version)
             filled = fill_gaps(self.tiles, (), self.program.base, self.charge)
             source["baseFill"] = len(filled)
         else:
             source["flatLand"] = True
-
-    def balanced_order(self, choices, count):
-        """Prefer one hill centre per square before revisiting any square."""
-        side = math.ceil(math.sqrt(count))
-        cells = defaultdict(list)
-        for x, y in choices:
-            cells[x*side//self.size, y*side//self.size].append((x, y))
-        order, groups = [], list(cells.values())
-        self.charge(len(choices)*2)
-        while groups:
-            self.rng.shuffle(groups)
-            order.extend(group.pop() for group in groups)
-            groups = [g for g in groups if g]
-        self.issues.add("review", "balanced_hills",
-                        "按分区轮流选择山丘中心，未核对原版高程均衡算法", self.at)
-        return order
 
     def exclude(self, seeds, distance):
         """Union of squares around seeds. Bound work by newly visited cells."""
@@ -352,146 +359,99 @@ class Builder:
         return result
 
     def cliffs(self):
-        """Approximate segment lengths on the tile grid, before terrain paints."""
         a, n = self.program.cliffs, self.size
-        self.at = self.program.cliff_origin
+        self.at = self.program.cliff_origin or "cliff_generation"
         start = limited(a.get("min_number_of_cliffs", 3), 0, 256, "min_number_of_cliffs")
-        stop = limited(a.get("max_number_of_cliffs", 8), start, 256, "max_number_of_cliffs")
-        low = limited(a.get("min_length_of_cliff", 5), 3, 160, "min_length_of_cliff")
+        stop = limited(a.get("max_number_of_cliffs", 9), start, 256, "max_number_of_cliffs")
+        low = limited(a.get("min_length_of_cliff", 5), 0, 160, "min_length_of_cliff")
         high = limited(a.get("max_length_of_cliff", 9), low, 160, "max_length_of_cliff")
         turn = limited(a.get("cliff_curliness", 36), 0, 100, "cliff_curliness")
-        gap = limited(a.get("min_distance_cliffs", 2), 0, n, "min_distance_cliffs") * 3
-        coast = limited(a.get("min_terrain_distance", 2), 0, n, "min_terrain_distance") * 3
-        count = self.rng.randrange(start, stop) if start != stop else start
-        if not count:
-            return
-        self.charge(n*n*2)
-        wet = {(x, y) for y, row in enumerate(self.tiles) for x, k in enumerate(row)
-               if terrain_symbol(k) != "." or k in FORESTS}
-        forbidden = self.exclude(wet, coast)
-        forbidden.update(self.exclude(self.homes.values(), 11))
-        choices = [(x, y) for y in range(n) for x in range(n) if (x, y) not in forbidden]
-        self.rng.shuffle(choices)
-        for _ in range(count):
-            length = self.rng.randint(low, high)
-            while choices:
-                self.charge(1)
-                x, y = choices.pop()
-                if (x, y) in forbidden:
-                    continue
-                z = self.levels[y][x]
-                cells = [(x, y)]
-                occupied = {(x, y)}
-                direction = self.rng.randrange(4)
-                for step in range(length+1):
-                    self.charge(4)
-                    if step and self.rng.randrange(100) < turn:
-                        direction = (direction+self.rng.choice((-1, 1))) % 4
-                    dx, dy = CARDINAL[direction]
-                    for _ in range(3 if step else 2):
-                        x, y = x+dx, y+dy
-                        if (not (0 <= x < n and 0 <= y < n) or (x, y) in forbidden
-                                or (x, y) in occupied or self.levels[y][x] != z):
-                            break
-                        occupied.add((x, y))
-                        cells.append((x, y))
-                    else:
-                        continue
-                    break
-                if len(cells) == (length+1)*3:
-                    self.cliff_paths.append(cells)
-                    self.occupied.update(cells)
-                    forbidden.update(self.exclude(cells, gap))
-                    break
-            else:
-                raise ValueError(f"悬崖空间不足，只能放置 {len(self.cliff_paths)} / {count} 条")
+        gap = limited(a.get("min_distance_cliffs", 2), 0, n, "min_distance_cliffs")
+        coast = limited(a.get("min_terrain_distance", 2), 0, n, "min_terrain_distance")
         self.issues.add("review", "rms_cliffs",
-                        "悬崖用等高连续阻挡格近似，不模拟原版斜线段和美术朝向", self.at)
+                        "按等高分区生成悬崖中心线。转角、岸边和实际碰撞宽度未完整标定", self.at)
+        return ridges(self, (start, stop), (low, high), turn, gap, coast)
 
-    def patches(self, block, hills=False):
+    def patches(self, block, hills=None):
         a, target, n = block.attributes, block.number, self.size
-        if hills:
-            limited(target, 1, 16, "create_elevation")
-        else:
-            terrain(target)
-        if "beach_terrain" in a and a["beach_terrain"] not in BEACH:
-            raise ValueError("beach_terrain 仅支持已识别的海滩地形编号")
+        self.at = block.where
         if "base_terrain" in a:
             terrain(a["base_terrain"])
-        count = limited(a.get("number_of_clumps", 1), 1, 1_000_000 if hills else 4096, "number_of_clumps")
+        name = "number_of_clumps"
+        raw = limited(a.get(name, 1), 0, 1_000_000 if hills else 4096, name)
+        count = min(raw, 999)
+        if raw != count:
+            self.issues.add("review", "rms_elevation_limit" if hills else "rms_terrain_limit",
+                            "中心数超过 999，先限为 999 再按设置缩放", block.where)
         if a.get("set_scale_by_groups"):
-            count = min(4096, max(1, round(count*n*n/10000)))
-        if hills and count > 999:
-            self.issues.add("review", "rms_elevation_limit",
-                            "高程中心数超过 999，按社区编辑器实验限制为 999，实际覆盖面积未标定", block.where)
-            count = 999
-        quota = self.quota(a, n, hills=hills)
+            count = count*n*n//10000
+        quota = self.quota(a, n, hills=hills is not None)
+        if hills is not None:
+            limited(target, 1, 16, "create_elevation")
+            spacing = limited(a.get("spacing", 1), 0, min(n, 255), "spacing")
+            if "clumping_factor" in a or "set_avoid_player_start_areas" in a:
+                self.issues.add("review", "rms_elevation_defaults",
+                                "高程块仍按固定聚拢系数与出生点避让，未核验地形块参数在高程中的效果", block.where)
+            return [hills.layer(a.get("base_terrain", 0), level, quota, count, spacing,
+                                a.get("enable_balanced_elevation", False)) for level in range(target)]
+        terrain(target)
+        if "beach_terrain" in a and a["beach_terrain"] not in BEACH:
+            raise ValueError("beach_terrain 仅支持已识别的海滩地形编号")
         low, high = a.get("height_limits", (0, 255))
         if not 0 <= low <= high <= 255:
             raise ValueError("无效的 height_limits")
-        gap = limited(a.get("spacing_to_other_terrain", 0), 0, 12, "spacing_to_other_terrain")
-        spacing = limited(a.get("spacing", 0), 0, n, "spacing")
-        # Bare flags keep v3's 12-cell approximation and existing map keys.
-        # An explicit 1 is an integer, not the bare flag True.
-        avoid = a.get("set_avoid_player_start_areas", 0)
-        if avoid is True:
-            avoid = 12
-        self.charge(n*n*(1+4*gap*gap))
         mask = limited(a.get("terrain_mask", 0), 0, 2, "terrain_mask")
-        choices = []
-        for y in range(n):
-            for x in range(n):
-                cell = self.tiles[y][x]
-                if (x, y) in self.occupied:
-                    continue
-                if "base_terrain" in a and cell != a["base_terrain"]:
-                    continue
-                if hills and terrain_symbol(cell) != "." or not low <= self.levels[y][x] <= high:
-                    continue
-                if avoid and any(math.dist((x, y), p) < avoid for p in self.homes.values()):
-                    continue
-                if gap and any(self.tiles[j][i] not in (cell, target) for i, j in around(x, y, gap, n)):
-                    continue
-                choices.append((x, y))
-        if not quota:
-            return
-        eligible = set(choices)
-        self.rng.shuffle(choices)
-        if hills and self.program.balanced:
-            choices = self.balanced_order(choices, count)
-        centres = []
-        for p in choices:
-            if len(centres) >= count:
-                break
-            if spacing:
-                self.charge(len(centres))
-                if any(math.dist(p, other) < spacing for other in centres):
-                    continue
-            centres.append(p)
-        cells = self.grow(centres, lambda x, y: (x, y) in eligible, quota, a.get("clumping_factor", 25))
-        if len(cells) < quota:
-            self.issues.add("review", "patch_shortfall", f"地形目标 {quota} 格，实际放置 {len(cells)} 格", block.where)
-        if not hills:
-            for x, y in cells:
-                if "beach_terrain" in a:
-                    self.beaches[x, y] = a["beach_terrain"]
-                else:
-                    self.beaches.pop((x, y), None)
-                if mask:
-                    self.masks[x, y] = [mask, self.tiles[y][x], target]
-                else:
-                    self.masks.pop((x, y), None)
-                if mask != 1:
-                    self.tiles[y][x] = target
-            if mask:
-                self.issues.add("review", "terrain_mask", "保留遮罩图层，按属性层判断通行，未混合原版纹理", block.where)
-            return
-        # Discrete bands from the edge avoid a vertical jump at the patch border.
-        for height in range(1, target+1):
-            self.charge(len(cells)*5)
-            for x, y in cells:
-                self.levels[y][x] = max(self.levels[y][x], height)
-            cells = {(x, y) for x, y in cells if all(q in cells for q in self.neighbours(x, y))}
+        gap = limited(a.get("spacing_to_other_terrain", 0), 0, 12, "spacing_to_other_terrain")
+        limited(a.get("clumping_factor", 20), -100, 100, "clumping_factor")
+        avoid = a.get("set_avoid_player_start_areas")
+        avoid = 0 if avoid is None else 13 if avoid is True or avoid == 0 else avoid
+        if mask:
+            self.issues.add("review", "terrain_mask", "保留遮罩图层，按属性层判断通行，未混合原版纹理", block.where)
+        report = paint(self, block, count, quota, gap, avoid, mask)
+        if report["placed"] < quota:
+            self.issues.add("review", "patch_shortfall",
+                            f"地形目标 {quota} 格，扩张到 {report['placed']} 格，另填隙 {report['filled']} 格", block.where)
+        return report
+
+    def landscape(self, phases, source):
+        sections = self.program.sections
+        # Only the cleanup, not the ordinary land expansion, consumes
+        # decoration draws here. Calibrated bases are listed explicitly.
+        restored = source.get("baseFill", 0)
+        if restored:
+            if self.program.base not in DECORATIONS:
+                self.issues.add("review", "rms_decoration",
+                                "基底装饰的随机数消耗未经校准，按零估算。后续位置可能偏移")
+            draws = restored*DECORATIONS.get(self.program.base, 0)
+            self.charge(draws)
+            for _ in range(draws):
+                self.land_rng.raw()
+        stages = source["landscape"] = dict(landDraws=self.land_rng.draws)
+        if "elevation_generation" in sections:
+            self.at = "elevation_generation"
+            self.land_rng.raw()
+            if self.program.balanced:
+                self.issues.add("review", "balanced_hills",
+                                "仅代码块内的 enable_balanced_elevation 改变山丘间距，段级标记未启用", self.at)
+            hills = Elevations(self)
+            layers = [layer for block in phases["create_elevation"] for layer in self.patches(block, hills)]
+            if not layers:
+                smooth(self.levels, self.charge)
+            stages.update(layers=layers, elevationDraws=self.land_rng.draws)
+        restore = {}
+        if "cliff_generation" in sections:
+            self.land_rng.raw()
+            restore = self.cliffs()
+            stages.update(cliffDraws=self.land_rng.draws, cliffs=len(self.cliff_paths),
+                          cliffTiles=len(self.occupied))
+        self.land_rng.raw()
+        if phases["create_terrain"]:
+            stages["patches"] = [self.patches(block) for block in phases["create_terrain"]]
+        for (x, y), tile in restore.items():
+            self.tiles[y][x] = tile
+            self.masks.pop((x, y), None)
+            self.beaches.pop((x, y), None)
+        stages["terrainDraws"] = self.land_rng.draws
 
     def connect(self, block, centres, tiles, stats):
         a = block.attributes
@@ -554,7 +514,8 @@ class Builder:
 
     def coastline(self, source, phase):
         self.at = phase
-        result = shore(self.tiles, self.occupied, self.beaches, self.masks, self.charge)
+        result = shore(self.tiles, self.occupied, self.beaches, self.masks, self.charge,
+                       natural=phase == "terrain_generation")
         if result is not None:
             if "shore" not in source:
                 source["shore"] = {}
@@ -581,6 +542,10 @@ class Builder:
         # A terrain tree is made exactly once, after connection replacement.
         for y, row in enumerate(self.tiles):
             for x, kind in enumerate(row):
+                if kind in FORESTS and (x, y) in self.occupied:
+                    self.issues.add("review", "rms_cliff_forest",
+                                    "悬崖格保留底层森林地形，不叠放可采集树", [x, y])
+                    continue
                 if kind in FORESTS:
                     if kind != 10:
                         self.issues.add("review", f"tree_{kind}", f"森林地形 {kind} 按通用阻挡树近似", [x, y])
@@ -749,7 +714,6 @@ class Builder:
                 return
             self.issues.add("review", f"neutral_owner_{oid}",
                             f"对象 {oid} 按玩家分区作中立投放，未确认原版归属", block.where)
-        self.charge(n*n*len(origins))
 
         def valid(x, y, *, member=False):
             # Only the anchor of a tight group has map edge and forest clearance.
@@ -802,7 +766,17 @@ class Builder:
                 distance = min(max(abs(x-i), abs(y-j)) for i, j in destinations)
                 return low <= distance <= high
 
-            choices = [(x, y) for y in range(n) for x in range(n)
+            # A finite per-origin band is contained in its clipped square.
+            # Preserve row-major order and the exact distance filter before
+            # shuffling. Charge every examined cell, including rejections.
+            if origin:
+                x0, y0 = origin
+                xs = range(max(0, x0-high), min(n, x0+high+1))
+                ys = range(max(0, y0-high), min(n, y0+high+1))
+            else:
+                xs = ys = range(n)
+            self.charge(len(xs)*len(ys))
+            choices = [(x, y) for y in ys for x in xs
                        if valid(x, y) and (x, y) not in self.exclusions and in_band(x, y)]
             centres = len(choices)
             candidates = choices.copy() if groups > 1 and (temporary or gap) else ()
@@ -811,6 +785,10 @@ class Builder:
                 # Ties retain seeded order. The ordinary distance bands are square.
                 self.charge(len(choices)*max(1, len(choices).bit_length()))
                 choices.sort(key=lambda p: math.dist(p, origin), reverse=True)
+            elif (not anchors and tight and _space_groups(choices, max(temporary, gap), groups, self.charge)):
+                self.issues.add("review", "rms_group_search",
+                                f"对象 {oid} 的顺序选点无法满足组距，先搜索 {groups} 个相容中心，再核验所有成员",
+                                self.at)
             for group_index in range(groups):
                 tried = best = 0
                 while choices:
@@ -883,12 +861,7 @@ class Builder:
             self.issues.add("block", "geometry_only",
                             "脚本只定义全图布局，缺少玩家分区。可预览和比较，不能开局")
             source["geometryOnly"] = True
-        for key in ("create_elevation", "create_terrain"):
-            if key == "create_terrain" and self.program.cliffs:
-                self.cliffs()
-            for b in phases[key]:
-                self.at = b.where
-                self.patches(b, key == "create_elevation")
+        self.landscape(phases, source)
         self.coastline(source, "terrain_generation")
         self.connections(source)
         if "connections" in source:

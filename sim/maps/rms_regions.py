@@ -55,6 +55,10 @@ class Expansion:
         self.rng, self.charge = rng, charge
         self.owner = [[-1]*n for _ in range(n)]  # -1 free, -2 rejected by a border
         self.latest = [[0]*n for _ in range(n)]
+        # Row masks index live claims. Maintain both on every overwrite,
+        # including the initial overlapping stamps and rejected borders.
+        self.claimed = [0]*n
+        self.by_zone = {}
         self.serial = 0
 
     def offer(self, region, x, y, priority=0):
@@ -71,10 +75,28 @@ class Expansion:
                 return x, y
         return None
 
+    def _claim(self, x, y, tag):
+        old = self.owner[y][x]
+        if old == tag:
+            return
+        bit = 1 << x
+        self.charge(1)
+        if old >= 0:
+            self.by_zone[old][y] &= ~bit
+        if tag >= 0:
+            if tag not in self.by_zone:
+                self.charge(self.size)
+                self.by_zone[tag] = [0]*self.size
+            self.by_zone[tag][y] |= bit
+            self.claimed[y] |= bit
+        else:
+            self.claimed[y] &= ~bit
+        self.owner[y][x] = tag
+
     def paint(self, region, x, y):
         self.tiles[y][x] = region.terrain
         self.levels[y][x] = region.elevation
-        self.owner[y][x] = region.tag
+        self._claim(x, y, region.tag)
 
     def stamp(self, region):
         x, y = region.origin
@@ -108,13 +130,15 @@ class Expansion:
 
     def conflict(self, region, x, y):
         gap = region.avoid
+        own = self.by_zone.get(region.tag)
         # Top corners taper. Keep the measured rounding at multiples of three.
         inset = max(2, (2*gap-1)//3)
         for j in range(max(0, y-gap), min(y+gap+1, self.size)):
             radius = gap+min(0, inset+j-y)
             lo, hi = max(0, x-radius), min(self.size, x+radius+1)
-            self.charge(hi-lo)
-            if any(t >= 0 and t != region.tag for t in self.owner[j][lo:hi]):
+            self.charge(1+(hi-1)//64-lo//64)
+            other = self.claimed[j] ^ (own[j] if own is not None else 0)
+            if (other >> lo) & ((1 << (hi-lo))-1):
                 return True
         return False
 
@@ -122,7 +146,7 @@ class Expansion:
         r = self.rng.bounded(100)
         n, owner = self.size, self.owner
         if region.conformity <= 0 and border_penalty(x, y, region.bounds, n)*region.fuzz > r:
-            owner[y][x] = -2
+            self._claim(x, y, -2)
             return
         if not self.passes(region, x, y) or owner[y][x] != -1:
             return
