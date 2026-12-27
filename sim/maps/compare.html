@@ -592,8 +592,17 @@ function show(i){
   $('seq').textContent=(index+1)+' / '+rows.length
   $('title').textContent=report.script+' · '+('declaredSeed'in entry?'声明种子 ':'录像种子 ')+(seed==null?'未知':String(seed))
   const status=['两次生成不一致','两次生成相同']
+  const lobby=entry.recordingLobby
+  const toggle=value=>value==null?'未知':value?'开':'关'
+  const positions=entry.settings?.team_positions
+  let label=positions==null?'':'固定队伍位置'+toggle(positions)
+  if(lobby){
+    const flag='录像固定队伍位置'+toggle(lobby.teamPositions)
+    label=lobby.positionSource==='override'?flag+'，手动采用'+toggle(positions):flag
+  }
   $('meta').textContent=[geo?geo.width+' × '+geo.height+' 格　'+geo.players+' 席':'尺寸未知',
-    entry.settings?.team_positions==null?'':'固定队伍位置'+(entry.settings.team_positions?'开':'关'),
+    label,
+    lobby?'仅记录　队友靠近'+toggle(lobby.teamTogether)+'、锁定队伍'+toggle(lobby.lockTeams):'',
     a?.source.format==='aoe2record'?'录像与脚本的对应关系未核验':'',
     b?.source.parsed===true?'已解析':b?.source.parsed===false?'未通过解析':'解析未验证',
     repeat==null?'确定性未验证':status[Number(repeat)]].filter(Boolean).join('　·　')

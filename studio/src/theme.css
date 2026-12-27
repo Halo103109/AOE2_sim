@@ -390,8 +390,15 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
 .mapIncludes>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px;max-height:145px;overflow:auto;padding:7px 0}
 .mapIncludes label.check{overflow-wrap:anywhere;white-space:normal}
 .mapImport .mapIncludes input[type=checkbox]{flex:none;width:15px;height:15px;margin:0;accent-color:var(--gold)}
+.mapFilters{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mapFilters select{width:auto;appearance:auto;padding-right:5px;min-width:0}
+.mapSearch{display:flex;align-items:center;gap:8px;min-width:190px;flex:1;height:36px;color:var(--muted);padding:0 9px;background:var(--inset);border-radius:6px;border:1px solid #344853}
+.mapSearch:focus-within{border-color:var(--gold)}
+.mapSearch input{flex:1;min-width:0;width:100%;color:var(--ink);border:0;background:none;height:30px}
+.mapSearch input:focus-visible{outline:0}
 .mapSelect{margin:9px 0 14px}
-.mapSelect select{flex:1}
+.mapSelect select{flex:1;min-width:0}
+.mapSelect label{white-space:nowrap;font-variant-numeric:tabular-nums}
 .mapSelect select,.mapSwap select,.mapImport select{appearance:auto;padding-right:6px}
 .mapSwap select{width:auto;max-width:26%}
 .mapSwap small{font-size:12px}
@@ -447,5 +454,9 @@ button.factionSummary{display:block;width:100%;border-left:3px solid var(--team)
 @media(max-width:800px){
   .mapFocus{grid-template-columns:1fr}
   .mapToolbar small{margin:0}
+  .mapSearch{flex-basis:100%}
+  .mapFilters select{flex:1 1 95px}
+  .mapSelect{align-items:stretch;flex-direction:column;gap:5px}
+  .mapSelect select{flex:0 0 36px;width:100%}
   .mapFoot{flex-wrap:wrap}
 }

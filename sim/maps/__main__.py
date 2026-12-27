@@ -30,8 +30,16 @@ def parser():
     for name in ("import", "sweep", "compare", "compare-editor"):
         item = cmd.add_parser(name)
         item.add_argument("file", type=Path)
-        item.add_argument("--no-team-positions", action="store_true",
-                          help="RMS only. Turn off fixed team positions without changing alliances")
+        if name == "compare":
+            positions = item.add_mutually_exclusive_group()
+            positions.add_argument("--team-positions", dest="team_positions", action="store_true",
+                                   help="override each recording and enable fixed team positions")
+            positions.add_argument("--no-team-positions", dest="team_positions", action="store_false",
+                                   help="override each recording and disable fixed team positions")
+            item.set_defaults(team_positions=None)
+        else:
+            item.add_argument("--no-team-positions", action="store_true",
+                              help="RMS only. Turn off fixed team positions without changing alliances")
         item.add_argument("--dependency", action="append", default=[], metavar="NAME=FILE",
                           help="explicit local RMS dependency, repeat for each include")
         if name in ("compare", "compare-editor"):
@@ -145,7 +153,8 @@ def dispatch(args):
         if op in ("compare", "compare-editor"):
             result = compare(profile, args.file.name, data, deps, refs,
                              read=lambda path: read_file(path, MAX_BINARY),
-                             capture=report.capture if report else None, team_positions=not args.no_team_positions)
+                             capture=report.capture if report else None,
+                             team_positions=args.team_positions if op == "compare" else not args.no_team_positions)
             if report:
                 report.write(result)
             return result

@@ -4,6 +4,8 @@
 
 在 Studio 打开 **常规对局 → 本机地图库**。选一份自己有权使用的 DE 录像或无剧情的固定场景，点 **导入并预览**。导入只在本机进行。先看地形、资源、出生点、队伍和差异清单，再确认诊断用途，点 **使用这张地图**。
 
+- 打开地图库时可以直接导入文件。即使目录读取较晚结束，新导入的地图仍排在前面，重复导入同一指纹只显示一次。
+- 已导入多张地图时，可用文件名、种子、构建号或至少 6 位指纹前缀搜索。空格分隔多个条件。格式、席位数、开局状态可以组合筛选。「可开诊断局」表示地图没有阻塞项，仍需选择相容的文明和 AI。当前地图不在结果中时，原预览和开局按钮都隐藏。选择新地图或清除筛选后，需重新确认诊断用途。
 - 在可开局的预览中展开 **比较各席可达资源**。选择木材、浆果、黄金或石料，比较开局村民数量、15 格内总量、可达量、受阻量与全图最近可达点。页内手动展开才加载，演练期间拒绝查询。尚无村民时将显示无法测量。
 - 原始席位数、已识别文明、时代、库存、人口上限和外交随地图固定。未识别文明和 RMS 开局需逐席明确选择文明。没有城镇中心时拒绝启动，不补资源或工人。
 - 看预览中的每席开局村民数。可以启动但没有村民的席位会出现提示。四项库存都是 0 时，检查地图是否原本依赖剧情发放资源。有库存时，检查城镇中心是否允许训练村民、所选 AI 是否会从零村民开局。提示不修改库存，也不会帮 AI 下达生产命令。
@@ -115,11 +117,16 @@ $first.players | ConvertTo-Json -Depth 8
 | `delivered` | 本段实际交付量，顺序见 `resourceOrder`。按事件求和后逐项核对该席累计交付的增量，遇到不一致停止 |
 | `firstDelivery`、`lastDeliveryTick` | 本段首笔的绝对拍、资源和数量，以及末笔的绝对拍，尚未送回时为 `null` |
 | `boardRejections`、`firstBoardRejection` | 区间内 `board` 被世界拒绝的次数和首例，包括拍数、原因及可识别的己方单位。目标的 `buildersNeeded` 和 `capacityUsed` 是本拍开始时的剩余施工量、已用驻留位。外方或不存在的对象省略，不能仅凭 `cannot_board` 判断是满员 |
+| `blocked.events`、`blocked.byKind` | 本席受阻事件数和按单位类型统计的次数。一次受阻可持续多拍，反复派令也可重复触发。不能据此计算停工时长或受阻人数 |
+| `blocked.byDestination` | 按该拍采样时本席的地图记忆归类。`knownTree` 是已知树格，`unexplored` 是尚未探索，`exploredOther` 是其它已探索格，`unavailable` 是缺失或越界。描述目的地，不能证明阻挡物在目的地 |
+| `blocked.returning`、`blocked.first` | 前一拍结束时已在返程的受阻次数，以及首个受阻事件的拍、类型、目标类别与此前的返程标记。事件与同一拍的转化、死亡按拍初归属统计 |
 | `forestMoves` | PER 在本段针对树格集结、林缘落脚、停滞和绕行的近似调用次数。计数不能替代世界回执 |
 
 检查具体一席可以用 `$first.players.'1'.interval | ConvertTo-Json -Depth 6`。恢复局的 `interval` 从指定恢复点重新计数，和连续局比较请看累计的 `totals`。本段数据只做裁判端诊断，不进入脚本视野和回放。
 
-从本次版本开始，`sim.maps play` 和 `resume` 的 `--checkpoint` 会保留指定的精确状态。运行中若需要缩减周期采样，指定点及其压缩大小占用原有 256 个位置和 24 MiB 总预算。起点、指定点与末次可存状态无法同时容纳时会报错。加上 `--save` 才会保存回放和恢复文件，先检查输出的 `points` 是否列出目标拍。若对局提前结束，不能在终局后另造恢复点。旧文件缺失的拍不会自动补齐。
+顶层 `unassignedBlocks` 记录本段无法按拍初状态归属的受阻次数。各席加未归属的合计须等于本段世界受阻增量。顶层 `checkedBlocks` 仅统计 `eventsAfterTick` 之后的事件，以便从指定点重推时比较同一时间段。它不含目标坐标，也不作为 AI 输入。旧回放请用对应的程序及原数据目录。
+
+`sim.maps play` 和 `resume` 的 `--checkpoint` 会保留指定的精确状态。运行中若需要缩减周期采样，指定点及其压缩大小占用原有 256 个位置和 24 MiB 总预算。起点、指定点与末次可存状态无法同时容纳时会报错。加上 `--save` 才会保存回放和恢复文件，先检查输出的 `points` 是否列出目标拍。若对局提前结束，不能在终局后另造恢复点。旧文件缺失的拍不会自动补齐。
 
 ### 一条命令完成两局和恢复校验
 
@@ -132,7 +139,7 @@ $first.players | ConvertTo-Json -Depth 8
 
 也可以直接在第一条按文件运行的命令上加 `--ack-diagnostic`。只有内置控制器时可用 `--ai builtin,builtin --strategies boom,rush`，策略名称以本机配置为准。加 `--reverse` 时，两场均在同一镜像布局上换边。不选该项就保留原布局。RMS 的地图种子用 `--map-seed`，对局种子用 `--seed`。八席只交换第一与第八席可用 `--seats 1,8`，其余席位保持内置控制器。
 
-每次在 `%LOCALAPPDATA%\AOE2Sim\map-duels` 新建目录，也可用 `--output-root` 指定父目录。默认每局跑 240 拍，各起新进程从第 120 拍恢复，检查地图、初始世界、各席文明和队伍、控制器交换、恢复后事件顺序、状态与账本。成功后写出 `verified.json` 和 `seats.csv`。若先于恢复点终局或无法保留指定恢复点，请检查结果，按需选更早的 `--checkpoint`。相同的布局和换边不会消除文明与位置对胜负的影响，短局用于诊断。保留两场回放、同名 `.points` 及原版程序，结果不可用于训练。
+每次在 `%LOCALAPPDATA%\AOE2Sim\map-duels` 新建目录，也可用 `--output-root` 指定父目录。默认每局跑 240 拍，各起新进程从第 120 拍恢复，检查地图、初始世界、各席文明和队伍、控制器交换、恢复后事件顺序、状态与账本。成功后写出 `verified.json` 和 `seats.csv`。表中按整局分席列出受阻事件、拍初已返程、目标为已知树格及未探索格的次数。恢复时也比对同一时间段的 `checkedBlocks`。若先于恢复点终局或无法保留指定恢复点，请检查结果，按需选更早的 `--checkpoint`。相同的布局和换边不会消除文明与位置对胜负的影响，短局用于诊断。保留两场回放、同名 `.points` 及原版程序，结果不可用于训练。
 
 CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、库存、携带和损失。携带量取自终点时各单位的实际载货。尚未发生的交易在原始 JSON 的 `totals` 中没有条目，只在展示和导出时计为 0。校验使用两次运行的原始账本、实际载货和事件顺序。采集应等于交付加携带加损失。支出、退款和贸易等另行影响库存。
 
@@ -154,7 +161,7 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 
 - **脚本解析**。检查 `source.parsed`、`sections`、`blocks`、`branches` 和依赖摘要。用 `--dependency "逻辑名称=本机路径"` 逐个指定文件，支持相对层级。浏览器可手选同层依赖。非 UTF-8、跨目录、未提供的文件、循环引用、未知表达式和指令会有错误或阻塞记录。只展开当前生效分支，其他分支要另选条件和种子。支持清单见 [rms_parser.py](../sim/maps/rms_parser.py)。
 - **生成和可复现性**。检查 `source.generated`、`blocked` 和 `repeatIdentical`。未生成时重复性为 `null`。`sweep` 最多 128 个组合，每个组合独立生成两次。选择 `--teams` 时在单次 `import` 使用，每席一项，0 代表独立，默认全部独立。数值种子可为有符号 32 位整数，尺寸为 40 到 480。负种子列表可写成 `--seeds=-123,-456`。
-- **和原版比较**。`compare` 只读配对 1 至 32 份 DE 录像，用录像的地图种子、尺寸、人数和队伍设置生成。不会写入地图库。缺种子、无法映射外交或生成失败时明确提示。若要比较两张已导入的图，使用 `metrics 当前ID --reference 参考ID`。工具无法由录像自动证明脚本和依赖版本相同，所以 `deSeedParity` 保持 `not_verified`。即使两次模拟器生成相同，也需另核原版。
+- **和原版比较**。`compare` 只读配对 1 至 32 份 DE 录像，用录像的地图种子、尺寸、人数、同盟和固定队伍位置逐份生成。不会写入地图库。缺种子、无法映射外交或生成失败时明确提示。若要比较两张已导入的图，使用 `metrics 当前ID --reference 参考ID`。工具无法由录像自动证明脚本和依赖版本相同，所以 `deSeedParity` 保持 `not_verified`。即使两次模拟器生成相同，也需另核原版。
 - **指标含义**。`slopeFraction` 是水平与垂直相邻格中高程不同的比例。`woodlineEdges` 统计有树格与图内无树陆地或浅滩的共边，`stands` 和 `largestStand` 使用四邻连通。距离按城镇中心到资源点的直线距离，`nearestSpread` 是最远席与最近席的差。`supplySpreadWithin15` 比较 15 格内供给极差。通路利用真实 Grid 阻挡，从首方基地最近的空闲陆地查询到另一方基地 3 格内的路线。它不代表所有兵种、登陆路线或多人通行。配对 `delta` 为生成值减实录值，只有双方都能启动时才计算。请结合多局、换边和交付率评估公平性，单一差值不决定胜负。
 
 ### 本机逐格对照页
@@ -234,9 +241,13 @@ CSV 按食物、木材、黄金、石料分别列出采集、交付、支出、�
 
 ### 玩家分区与队伍位置
 
+录像使用 `compare` 时，`recordingLobby.teamPositions` 是录像头的固定队伍位置标记，`settings.team_positions` 是生成时采用的值。默认每份录像单独读取，`positionSource=recording`。缺标记时为 `missing`，保留原图并报告未生成原因。要强制一整批开启或关闭，可明确指定 `--team-positions` 或 `--no-team-positions`。这时 `positionSource=override`，`overrideDiffers` 表示是否与录像不同，无法判断为 `null`。离线页会区分原值与手动值。队友靠近 `teamTogether` 和锁定队伍 `lockTeams` 只记录，不代入固定队伍位置。可用 `tools.check_aoe_maps` 在没有转换档的电脑上检查这三个字段。
+
+`compare-editor` 使用手动输入的种子，默认固定队伍位置开启。未记录原房间开关时，分两份保存开启和关闭的试验，不按对照误差为单张地图选值。
+
 从 `sim.rms.subset.v7` 起，选定 RMS 时在 Studio 核对 **固定队伍位置**，默认开启。关掉它会改变安排出生位置的顺序，保留各席的同盟关系。固定场景和录像不能用这个选项重排。换边只换控制器。已有固定布局、回放和恢复点请保留原程序与原目录，升级后重新读同一脚本会产生新指纹。
 
-`import`、`sweep`、`compare`、`compare-editor` 和 [换边工具](../tools/compare_map_seats.py) 都支持 `--no-team-positions`。默认作同一种假设，不按哪种误差小反选。录像和场景未必能证明大厅当时怎样设置，原局设置不详时将两种试验分开记录。结果查 `source.teamPositions` 和对照行的 `settings.team_positions`。
+`import`、`sweep`、`compare-editor` 和 [换边工具](../tools/compare_map_seats.py) 生成 RMS 时默认开启，可用 `--no-team-positions` 关闭。只有 `compare` 按录像分别取值。生成图查 `source.teamPositions`，对照行查 `settings.team_positions`。参见[15 份实录的核对结果](maps-validation.md#录像里的队伍位置开关)。
 
 ```powershell
 & $py -m sim.maps import examples/maps/groves.rms --dependency "grove.inc=examples/maps/grove.inc" --seed 771 --players 4 --size 120 --teams 1,1,2,2 --no-team-positions

@@ -139,6 +139,11 @@ class MapComparisonTests(TestCase):
         b = deepcopy(a)
         b.update(fromTick=64)
         duel.verify_recovery(a, b, "forward")
+        a["checkedBlocks"] = b["checkedBlocks"] = {"unassigned": 0, "seats": {"1": {"events": 2}}}
+        duel.verify_recovery(a, b, "forward")
+        for changed in (None, {"unassigned": 1}, {}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                duel.verify_recovery(a, {**b, "checkedBlocks": changed}, "forward")
         for key in ("fromTick", "orderedEvents", "state", "trainingEligible", "simulationSeed", "effectiveRules"):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 duel.verify_recovery(a, {**b, key: "different"}, "forward")

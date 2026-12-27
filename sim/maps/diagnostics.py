@@ -101,6 +101,50 @@ def _record_economy(scans, event, before):
         row["lastDeliveryTick"] = event["tick"]
 
 
+def _block_stats():
+    return dict(events=0, byKind=Counter(), byDestination=Counter(), returning=0, first=None)
+
+
+def _record_block(event, before, controllers, *windows):
+    """Describe a failed path query, never the cause or a period of inactivity.
+
+    Sample the seat's terrain memory at the end of the step. In particular,
+    do not use the world's forest, a target id or an opponent's knowledge.
+    The actor may have changed hands or died. No pre-step seat means no
+    attribution, even when an id exists at the end of the step.
+    """
+    prior = before.get(event.get("actor"))
+    if prior is None or prior[0] not in windows[0]["seats"]:
+        for window in windows:
+            window["unassigned"] += 1
+        return
+    seat, _, returning, kind = prior[:4]
+    grid = terrain(controllers[seat])
+    goal = event.get("destination")
+    category = "unavailable"
+    if grid.contains(goal):
+        x, y = map(int, goal)
+        if grid.explored[y][x] != "1":
+            category = "unexplored"
+        elif (x, y) in grid.forest:
+            category = "knownTree"
+        else:
+            category = "exploredOther"
+    for window in windows:
+        row = window["seats"][seat]
+        row["events"] += 1
+        row["byKind"][kind] += 1
+        row["byDestination"][category] += 1
+        row["returning"] += int(bool(returning))
+        if row["first"] is None:
+            row["first"] = dict(tick=event["tick"], kind=kind, destination=category,
+                                returning=bool(returning))
+
+
+def _block_window(players):
+    return dict(unassigned=0, seats={k: _block_stats() for k in players})
+
+
 def _unit_before_tick(unit):
     # A builder can finish the target or a garrison can empty during the
     # same step. Keep only immutable values, never a live Unit reference.
@@ -196,6 +240,9 @@ def run(maps, scripts, args):
     event_log = sha256()
     traced, prefix = w.trace, len(w.events)
     checked = 0
+    blocked_start = w.counts.get("blocked", 0)
+    blocks = _block_window(w.players)
+    suffix_blocks = _block_window(w.players)
     def explored(k):
         return sum(row.count("1") for row in terrain(battle.s.controllers[k]).explored)
 
@@ -209,7 +256,7 @@ def run(maps, scripts, args):
                      boardRejections=0, firstBoardRejection=None,
                      acceptedByVerb=Counter(), dropsAlreadyReturning=0, firstDelivery=None,
                      lastDeliveryTick=None, deliveryEvents=Counter(), delivered=[0] * len(RESOURCES),
-                     forestMoves=Counter())
+                     forestMoves=Counter(), blocked=blocks["seats"][k])
              for k in w.players}
 
     def sample(b):
@@ -220,7 +267,12 @@ def run(maps, scripts, args):
                 _record_policy(scans[k], b.s.controllers[k], w.tick-1)
         for event in batch:
             _record_economy(scans, event, before)
-            if event["event"] == "rejected":
+            if event["event"] == "blocked":
+                if w.tick > after:
+                    _record_block(event, before, b.s.controllers, blocks, suffix_blocks)
+                else:
+                    _record_block(event, before, b.s.controllers, blocks)
+            elif event["event"] == "rejected":
                 _record_rejection(scans[event["owner"]], event, before)
         if w.tick > after:
             checked += len(batch)
@@ -252,6 +304,9 @@ def run(maps, scripts, args):
     if battle.error:
         raise ValueError(f"第 {w.tick} 拍对局中断 · {battle.error}")
     audit(w)
+    counted = blocks["unassigned"] + sum(row["events"] for row in blocks["seats"].values())
+    if counted != w.counts.get("blocked", 0) - blocked_start:
+        raise ValueError("本段受阻记录与世界事件数不一致")
     if args.save:
         room.save()
         if room.save_error:
@@ -279,6 +334,7 @@ def run(maps, scripts, args):
                 initial=battle._initial, fromTick=at, tick=w.tick, seconds=w.time,
                 outcome=w.outcome, events=dict(w.counts), eventCountsByTick=interval.hexdigest(),
                 eventsAfterTick=after, eventsChecked=checked, orderedEvents=event_log.hexdigest(),
+                unassignedBlocks=blocks["unassigned"], checkedBlocks=suffix_blocks,
                 checksum=w.checksum(), state=freeze(battle).state, players=rows,
                 resourceOrder=list(RESOURCES), replay=room.saved,
                 points=room.points.ticks, parent=battle.run["parent"])

@@ -314,6 +314,10 @@ def _record(data):
                             ageLimit=de["ending_age_id"], allTechs=de["all_technologies"],
                             treaty=de["treaty_length"], turbo=de["turbo_enabled"],
                             sharedExploration=de["shared_exploration"]),
+                # Generation inputs only. The fixed layout has already been
+                # placed, so do not change its source, fingerprint or seats.
+                recordingLobby=dict(teamPositions=de.get("team_positions"),
+                                    teamTogether=de.get("team_together"), lockTeams=de.get("lock_teams")),
                 width=w, height=height, tiles=[[a & 255, b] for a, b in terrain["tiles"]],
                 players=slots, objects=objects)
 

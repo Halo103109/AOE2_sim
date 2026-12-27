@@ -102,6 +102,8 @@ class RecentRecordings(unittest.TestCase):
                 self.assertEqual((source["sha256"], source["version"], source["build"],
                                   source["seed"], source["mapId"], len(data["players"])), expected)
                 self.assertEqual((data["width"], data["height"], len(data["tiles"])), (120, 120, 14400))
+                self.assertEqual(data["recordingLobby"],
+                                 dict(teamPositions=False, teamTogether=True, lockTeams=True))
                 doc = project(data, self.profile)
                 if len(data["players"]) == 1:
                     self.assertIn("no_opponent", {p["code"] for p in doc["issues"]})

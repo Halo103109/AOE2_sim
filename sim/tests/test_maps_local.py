@@ -49,8 +49,11 @@ def assert_ai_pair(self, root, card):
     self.assertIn(120, run["points"])
     self.assertEqual(resume["fromTick"], 120)
     self.assertGreater(run["eventsChecked"], 0)
-    for key in ("state", "checksum", "events", "eventsAfterTick", "eventsChecked", "orderedEvents"):
+    for key in ("state", "checksum", "events", "eventsAfterTick", "eventsChecked", "orderedEvents", "checkedBlocks"):
         self.assertEqual(run[key], resume[key], key)
+    self.assertEqual(resume["checkedBlocks"]["unassigned"], resume["unassignedBlocks"])
+    for k, seat in resume["players"].items():
+        self.assertEqual(resume["checkedBlocks"]["seats"][k], seat["interval"]["blocked"])
     swapped = cli(*start, "--swap")
     self.assertEqual(swapped["initial"], run["initial"])
     for k in ("1", "2"):
@@ -61,6 +64,14 @@ def assert_ai_pair(self, root, card):
     for result, keys in ((run, pair), (swapped, pair[::-1])):
         self.assertFalse(result["trainingEligible"])
         self.assertEqual(result["mapKey"], card["id"])
+        count = result["unassignedBlocks"]
+        for p in result["players"].values():
+            counts = p["interval"]["blocked"]
+            count += counts["events"]
+            self.assertEqual(counts["events"], sum(counts["byKind"].values()))
+            self.assertEqual(counts["events"], sum(counts["byDestination"].values()))
+            self.assertLessEqual(counts["returning"], counts["events"])
+        self.assertEqual(count, result["events"].get("blocked", 0))
         for i, key in enumerate(keys, 1):
             seat = result["players"][str(i)]
             self.assertEqual(seat["ai"], key)
@@ -416,6 +427,13 @@ class RealOpening(unittest.TestCase):
         self.assertEqual(Counter((u["ref"], u["id"], *u["pos"]) for u in original),
                          Counter((o["instance_id"], o["object_id"], o["position"]["x"], o["position"]["y"])
                                  for p in rec["players"] for o in p["objects"]))
+        from sim.maps.binary import read_binary
+        from tools.check_aoe_maps import describe
+        flags = dict(teamPositions=True, teamTogether=True, lockTeams=True)
+        raw = read_binary((self.folder / FIXTURE).read_bytes(), ".aoe2record")
+        self.assertEqual(raw["recordingLobby"], flags)
+        self.assertEqual(describe(raw)["recordingLobby"], flags)
+        self.assertNotIn("recordingLobby", self.card["source"])
         self.assertEqual(self.card["source"]["build"], 118476)
         self.assertEqual(self.card["source"]["seed"], -2083294466)
         self.assertEqual(self.card["source"]["seed"], rec["lobby"]["seed"])

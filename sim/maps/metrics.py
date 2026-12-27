@@ -294,12 +294,14 @@ def _difference(sample, reference):
                                - sum(p["reachable"] for p in reference["paths"]))
 
 
-def compare_recordings(profile, name, data, deps, recordings, *, read=None, capture=None, team_positions=True):
+def compare_recordings(profile, name, data, deps, recordings, *, read=None, capture=None, team_positions=None):
     """A read-only comparison, independent of the contents of any user library.
 
     Each input must be paired by the user. An RMS map ID or a numeric seed does
     not prove that a recording was created with these script and dependency bytes.
     """
+    if team_positions is not None and type(team_positions) is not bool:
+        raise ValueError("固定队伍位置应为布尔值，或留空逐份读取录像")
     inputs = ((label, item, None) for label, item in recordings)
     return _compare(profile, name, data, deps, inputs, read, editor=False, capture=capture, team_positions=team_positions)
 
@@ -421,6 +423,22 @@ def _editor_alliances(players):
     return None
 
 
+def _recorded_positions(raw, override):
+    # The parser decodes three distinct lobby switches. Neither diplomacy
+    # nor an adjacent flag can substitute for missing fixed positions.
+    lobby = raw.get("recordingLobby")
+    if not isinstance(lobby, dict):
+        lobby = {}
+    flags = {k: lobby[k] if type(lobby.get(k)) is bool else None
+             for k in ("teamPositions", "teamTogether", "lockTeams")}
+    recorded = flags["teamPositions"]
+    if override is None:
+        choice = "recording" if recorded is not None else "missing"
+        return recorded, dict(**flags, positionSource=choice, overrideDiffers=None)
+    differs = None if recorded is None else recorded != override
+    return override, dict(**flags, positionSource="override", overrideDiffers=differs)
+
+
 def _compare(profile, name, data, deps, inputs, read, *, editor, capture, team_positions):
     from .binary import read_binary
     from .projection import project
@@ -455,6 +473,8 @@ def _compare(profile, name, data, deps, inputs, read, *, editor, capture, team_p
             warnings = _editor_alliances(source_data.get("players", ()))
             if warnings:
                 row["editorDiplomacy"] = warnings
+        else:
+            opts["team_positions"], row["recordingLobby"] = _recorded_positions(source_data, team_positions)
         del raw, source_data
         if capture:
             capture(index, "reference", ref, dict(info, clearingExamples=original_cuts))
@@ -469,6 +489,8 @@ def _compare(profile, name, data, deps, inputs, read, *, editor, capture, team_p
             if editor:
                 opts["teams"] = None
             row["error"] = ("原场景" if editor else "原录像")+"的外交无法映射到生成席位"
+        elif opts["team_positions"] is None:
+            row["error"] = "录像缺少固定队伍位置标记，请显式选择 --team-positions 或 --no-team-positions"
         elif width != height or not 40 <= width <= 480:
             row["error"] = "此尺寸不在 RMS 当前生成范围内"
         else:

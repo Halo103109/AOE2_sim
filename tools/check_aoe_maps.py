@@ -55,6 +55,7 @@ def describe(raw):
     return dict(
         source={k: src.get(k) for k in ("format", "sha256", "version", "parser", "build", "seed",
                                          "mapId", "triggers", "externalXS")},
+        recordingLobby=raw.get("recordingLobby"),
         width=raw["width"], height=raw["height"], cells=len(raw["tiles"]),
         terrainAndHeightSha256=sha256(canonical(raw["tiles"])).hexdigest(),
         terrainLayerCounts=(dict(Counter(v for x, y, v in raw["terrainLayers"]))

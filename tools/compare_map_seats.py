@@ -180,6 +180,11 @@ def verify_recovery(first, again, label):
     require(first["trainingEligible"] is False and again["trainingEligible"] is False, "检测到用途不一致")
     require(first.get("effectiveRules") == again.get("effectiveRules"), label + " 恢复后生效规则不同")
     require(first["eventsAfterTick"] == again["fromTick"], label + " 恢复起拍不同")
+    # Older paired reports did not contain this field. Never compare the
+    # parent's whole interval against the child's shorter interval.
+    if "checkedBlocks" in first or "checkedBlocks" in again:
+        require(isinstance(first.get("checkedBlocks"), dict)
+                and first["checkedBlocks"] == again.get("checkedBlocks"), label + " 恢复后受阻记录不同")
     require(set(first["players"]) == set(again["players"]), label + " 恢复后席位编号不同")
     for key in (
         "initial",
@@ -348,6 +353,7 @@ def run(args):
         verify_recovery(first, again, label)
         for seat, player in first["players"].items():
             data = ledger_columns(player)
+            blocked = player["interval"]["blocked"]
             rows.append(
                 [
                     label,
@@ -364,6 +370,10 @@ def run(args):
                     player["moved"],
                     player["distance"],
                     player["explored"],
+                    blocked["events"],
+                    blocked["returning"],
+                    blocked["byDestination"].get("knownTree", 0),
+                    blocked["byDestination"].get("unexplored", 0),
                     *data["collected"],
                     *data["delivered"],
                     *data["spent"],
@@ -401,6 +411,10 @@ def run(args):
         "移动实体",
         "移动距离",
         "探索格",
+        "受阻事件",
+        "受阻前正在返程",
+        "受阻目标为已知树格",
+        "受阻目标未探索",
         *[t + r for t in ("采集", "交付", "支出", "库存", "携带", "损失") for r in ("食物", "木材", "黄金", "石料")],
         "回放",
         "复算事件数",

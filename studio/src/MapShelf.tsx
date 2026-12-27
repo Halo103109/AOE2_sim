@@ -1,8 +1,9 @@
 import React,{useEffect,useRef,useState} from 'react'
-import {AlertTriangle,Check,FilePlus2,FolderOpen,Map as Atlas,Shuffle} from 'lucide-react'
+import {AlertTriangle,Check,FilePlus2,FolderOpen,Map as Atlas,Search,Shuffle} from 'lucide-react'
 import type {Catalog,Point,Setup} from './model'
 import {MapCanvas} from './MapPreview'
-import {gateInfo,lotInfo,nearbyIncludes,openingWarnings,queryMaps,selectMap,swapControls,whaleInfo,type MapCard,type MapDetail,type MapList} from './mapModel'
+import {emptyMapFilters,filterMaps,gateInfo,lotInfo,nearbyIncludes,openingWarnings,queryMaps,selectMap,
+  swapControls,whaleInfo,withImports,type MapCard,type MapDetail,type MapFilters,type MapList} from './mapModel'
 
 const labels:Record<string,string>={aoe2scenario:'场景',aoe2record:'录像开局',rms:'随机脚本'}
 const order={block:0,review:1,info:2}
@@ -267,13 +268,24 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
   const recordings=list.maps.filter(m=>m.source.format==='aoe2record'&&!m.blocked)
   const donor=recordings.find(m=>m.id===amounts)
   const [accepted,ack]=useState(false)
+  const [filters,setFilters]=useState(emptyMapFilters)
+  const filter=(changes:Partial<MapFilters>)=>{
+    setFilters(old=>({...old,...changes}))
+    ack(false)
+  }
+  const filtering=!!(filters.text.trim()||filters.format||filters.players||filters.status)
+  const seatCounts=Array.from(new Set(list.maps.map(m=>m.players))).sort((a,b)=>a-b)
+  const matches=filtering?filterMaps(list.maps,filters):list.maps
+  // Do not auto-pick or request a new map when the current preview is hidden.
+  const visible=!filtering||matches.some(m=>m.id===selected)
   const folder=useRef<HTMLInputElement>(null)
   useEffect(()=>{
     folder.current?.setAttribute('webkitdirectory','')
     const task=new AbortController()
     queryMaps<MapList>('',{signal:task.signal}).then(value=>{
       if(task.signal.aborted)return
-      setList(value);choose(old=>old||value.maps[0]?.id||'')
+      setList(old=>withImports(value,old.maps))
+      choose(old=>old||value.maps[0]?.id||'')
     }).catch(e=>{if(!task.signal.aborted)warn(e.message)})
     return ()=>task.abort()
   },[])
@@ -326,8 +338,8 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
         }
       }
       const item=await queryMaps<MapCard>('/import?'+q,{method:'POST',body})
-      setList(old=>({...old,maps:[item,...old.maps.filter(x=>x.id!==item.id)]}))
-      choose(item.id);clearFiles()
+      setList(old=>withImports(old,[item]))
+      filter(emptyMapFilters);choose(item.id);clearFiles()
     }catch(e){warn((e as Error).message)}
     finally{setBusy(false)}
   }
@@ -389,19 +401,45 @@ export function MapShelf({cfg,catalog,apply}:{cfg:Setup;catalog:Catalog;apply:(s
         '场景通常未记录储量。可先导入同一场景的开局录像，在此选择对应录像。'}</small>}
       {rms&&!options.length&&<small className="mapDepsHint">带子目录的依赖请用「扫描目录」，再勾选文件。</small>}
     </div>}
-    {!!list.maps.length&&<div className="mapSelect"><label>本机收藏 · {list.maps.length}</label>
-      <select value={selected} aria-label="本机地图" disabled={busy} onChange={e=>{choose(e.target.value);warn('')}}>
-        {list.maps.map(m=><option key={m.id} value={m.id}>{m.name}　{m.width}×{m.height} · {m.players} 席
+    {!!list.maps.length&&<>
+      <div className="mapFilters" role="group" aria-label="筛选本机收藏">
+        <label className="mapSearch"><Search aria-hidden="true"/>
+          <input type="search" aria-label="搜索本机地图" placeholder="文件名、种子、版本或指纹" autoComplete="off"
+            value={filters.text} disabled={busy} onChange={e=>filter({text:e.target.value})}/>
+        </label>
+        <select aria-label="收藏格式" value={filters.format} disabled={busy} onChange={e=>filter({format:e.target.value})}>
+          <option value="">全部格式</option>
+          {Object.entries(labels).map(([value,name])=><option key={value} value={value}>{name}</option>)}
+        </select>
+        <select aria-label="收藏席位数" value={filters.players} disabled={busy} onChange={e=>filter({players:e.target.value})}>
+          <option value="">不限席位</option>
+          {seatCounts.map(n=><option key={n} value={n}>{n} 席</option>)}
+        </select>
+        <select aria-label="收藏状态" value={filters.status} disabled={busy} onChange={e=>filter({status:e.target.value})}>
+          <option value="">全部状态</option>
+          <option value="ready">可开诊断局</option>
+          <option value="blocked">仅预览</option>
+          <option value="missing">未生成</option>
+        </select>
+        <button className="outline" disabled={busy||!filtering} onClick={()=>filter(emptyMapFilters)}>清除筛选</button>
+      </div>
+      <div className="mapSelect"><label aria-live="polite">本机收藏 · {filtering?matches.length+' / ':''}{list.maps.length}</label>
+      <select value={visible?selected:''} aria-label="本机地图" disabled={busy||!matches.length}
+        onChange={e=>{ack(false);choose(e.target.value);warn('')}}>
+        {!visible&&<option value="" disabled>{matches.length?'选择地图并预览':'没有符合条件的地图'}</option>}
+        {matches.map(m=><option key={m.id} value={m.id}>{m.name}　{m.width}×{m.height} · {m.players} 席
           {m.source.seed!=null?' · 种子 '+m.source.seed:''}{m.source.teamPositions===false?' · 固定队伍位置关':''}{m.source.baseTerrain?' · 基础通行':''}
           {m.source.resourceRecord?' · 录像储量':''}
           {m.source.generated===false?' · 未生成':m.blocked?' · 仅预览':''}　{m.id.slice(0,7)}</option>)}
-      </select></div>}
+      </select></div>
+    </>}
     {error&&<p className="mapError" role="alert">{error}
-      {file&&card&&card.id===selected&&<>。未导入，预览仍为「{card.name}」。</>}</p>}
+      {file&&visible&&card&&card.id===selected&&<>。未导入，预览仍为「{card.name}」。</>}</p>}
     {list.errors.map(e=><p className="warn" key={e.id}>{e.id.slice(0,8)} · {e.message}</p>)}
-    {card&&card.id===selected?<>
+    {!visible?<div className="emptyShelf"><Atlas/><h3>{matches.length?'选择一张地图预览':'没有符合条件的地图'}</h3>
+      <p>{matches.length?'从上方列表选择，确认开局信息后再使用。':'可换一个关键词或清除筛选。'}</p></div>:card&&card.id===selected?<>
       <Details key={card.id} card={card} cfg={cfg} catalog={catalog}/>
-      <details className="mapIssues" key={card.id} open={card.blocked}>
+      <details className="mapIssues" key={'issues-'+card.id} open={card.blocked}>
         <summary>{card.blocked?'不能开局 · 查看原因':'开局差异与对象清单'}　{card.issues.length} 项</summary>
         {card.issues.slice().sort((a,b)=>order[a.level]-order[b.level]).map((i,k)=>
           <p key={k} data-level={i.level}>{i.level==='block'?'阻塞':i.level==='review'?'待核对':'说明'} · {i.message} × {i.count}

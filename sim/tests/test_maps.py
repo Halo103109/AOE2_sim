@@ -461,7 +461,8 @@ class OpeningTest(unittest.TestCase):
         record = folder / "ref.aoe2record"
         record.write_bytes(b"source")
         viewer = folder / "private.html"
-        ref = self.opening(7)
+        ref = generate("groves.rms", SAMPLE, self.profile, dependencies=DEPENDENCY,
+                       seed=7, size=80, team_positions=False)
         ref["source"] = dict(format="aoe2record", seed=7, headerOnly=True, version="test", sha256="f"*64)
         ref["terrainIds"][0][0] = 65535
         ref["scenario"]["map"]["heights"][0][0] = 255
@@ -470,7 +471,7 @@ class OpeningTest(unittest.TestCase):
         args = ["--builtin-only", "compare", str(ROOT / "groves.rms"), str(record),
                 "--dependency", "grove.inc="+str(ROOT / "grove.inc")]
         with patch("sim.maps.__main__.converted.load", return_value=self.profile), \
-                patch("sim.maps.binary.read_binary", return_value={}) as reader, \
+                patch("sim.maps.binary.read_binary", return_value={"recordingLobby": {"teamPositions": False}}) as reader, \
                 patch("sim.maps.projection.project", return_value=ref):
             original = dispatch(parser().parse_args(args))
             result = dispatch(parser().parse_args(args+["--html", str(viewer)]))
@@ -487,6 +488,9 @@ class OpeningTest(unittest.TestCase):
         self.assertFalse(header["trainingEligible"] or header["calibrated"])
         self.assertEqual(header["deSeedParity"], "not_verified")
         self.assertEqual(meta["settings"]["seed"], 7)
+        self.assertIs(meta["settings"]["team_positions"], False)
+        self.assertEqual(meta["recordingLobby"], result["runs"][0]["recordingLobby"])
+        self.assertEqual(meta["recordingLobby"]["positionSource"], "recording")
         self.assertEqual(meta["diff"]["forestChanged"], 0)
         self.assertIn('id="evidence"', text)
         self.assertIn('id="setupDetails"', text)
@@ -552,6 +556,61 @@ class OpeningTest(unittest.TestCase):
         players[1]["diplomacy"][1] = 0
         self.assertIsNone(_editor_alliances(players))
 
+    def test_per_record_flags_only_select_the_matching_lobby_setting(self):
+        ref = self.opening(7)
+        ref["source"] = dict(format="aoe2record", seed=7, version="test", sha256="f"*64)
+        cases = [("a", b"1"), ("b", b"2"), ("c", b"3"), ("d", b"4")]
+        flags = [dict(teamPositions=False, teamTogether=True, lockTeams=True),
+                 dict(teamPositions=True, teamTogether=False, lockTeams=False),
+                 dict(teamTogether=True, lockTeams=True), dict(teamPositions=1)]
+
+        def compare(**kw):
+            with patch("sim.maps.binary.read_binary", side_effect=[dict(recordingLobby=v) for v in flags]), \
+                    patch("sim.maps.projection.project", return_value=ref):
+                return compare_recordings(self.profile, "groves.rms", SAMPLE, DEPENDENCY, cases, **kw)
+
+        results = compare()
+        self.assertEqual(results["failedInputs"], 2)
+        rows = results["runs"]
+        self.assertEqual([r["settings"]["team_positions"] for r in rows], [False, True, None, None])
+        self.assertEqual([r["recordingLobby"]["positionSource"] for r in rows],
+                         ["recording", "recording", "missing", "missing"])
+        self.assertEqual([r["generated"]["source"]["teamPositions"] for r in rows[:2]], [False, True])
+        self.assertGreater(rows[0]["generated"]["comparison"]["forestChanged"], 0)
+        self.assertEqual(rows[1]["generated"]["comparison"]["forestChanged"], 0)
+        for r in rows[2:]:
+            self.assertIsNone(r["generated"])
+            self.assertIsNone(r["repeatIdentical"])
+            self.assertIn("--team-positions", r["error"])
+        for fixed in (True, False):
+            other = compare(team_positions=fixed)
+            self.assertEqual(other["failedInputs"], 0)
+            for ref_row, row, original in zip(rows, other["runs"], flags):
+                self.assertEqual(row["reference"], ref_row["reference"])
+                self.assertIs(row["settings"]["team_positions"], fixed)
+                self.assertIs(row["generated"]["source"]["teamPositions"], fixed)
+                self.assertEqual(row["recordingLobby"]["positionSource"], "override")
+                self.assertEqual(row["deSeedParity"], "not_verified")
+                differs = (fixed != original["teamPositions"] if type(original.get("teamPositions")) is bool
+                           else None)
+                self.assertIs(row["recordingLobby"]["overrideDiffers"], differs)
+        with self.assertRaises(ValueError):
+            compare(team_positions=1)
+
+    def test_position_flags_are_distinct_for_recordings_and_editor_exports(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from sim.maps.__main__ import parser
+        arg = ["compare", "a.rms", "b.aoe2record"]
+        command = parser()
+        for option, expected in (([], None), (["--team-positions"], True), (["--no-team-positions"], False)):
+            self.assertIs(command.parse_args(arg + option).team_positions, expected)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            command.parse_args(arg + ["--team-positions", "--no-team-positions"])
+        editor = ["compare-editor", "a.rms", "--scene", "9", "a.aoe2scenario"]
+        self.assertIs(command.parse_args(editor).no_team_positions, False)
+        self.assertIs(command.parse_args(editor + ["--no-team-positions"]).no_team_positions, True)
+
     def test_broken_reference_does_not_skip_next(self):
         def load(item):
             if not item:
@@ -560,7 +619,8 @@ class OpeningTest(unittest.TestCase):
 
         ref = self.opening()
         ref["source"]["format"] = "aoe2record"
-        with patch("sim.maps.binary.read_binary", side_effect=[ValueError("truncated"), {}]), \
+        with patch("sim.maps.binary.read_binary",
+                   side_effect=[ValueError("truncated"), {"recordingLobby": {"teamPositions": True}}]), \
                 patch("sim.maps.projection.project", return_value=ref):
             result = compare_recordings(self.profile, "groves.rms", SAMPLE, DEPENDENCY,
                                         [("gone", None), ("broken", b"x"), ("ok", b"ok")], read=load)

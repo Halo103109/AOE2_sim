@@ -168,3 +168,46 @@ test('gate inspection spans only measured gaps and preserves ownership',()=>{
   assert.equal(m.gateInfo(gates[0]),'P2 城门 #64 · 墙间 4 × 1 · 通行未知')
   assert.equal(m.gateInfo(gates[2]),'P1 城门 #64 · 跨度未知 · 通行未知')
 })
+
+test('an older listing cannot remove or supersede maps imported while it was loading',()=>{
+  const before={...card,id:'a',name:'first'}, other={...card,id:'b',name:'second'}
+  const latest={...other,name:'updated'}, third={...card,id:'c',name:'third'}
+  const snapshot={maps:[before,other],errors:[{id:'c',message:'stale'},{id:'d',message:'unknown'}]}
+  const initial=structuredClone(snapshot)
+  const empty={maps:[],errors:[]}
+  assert.equal(m.withImports(snapshot,[]),snapshot)
+  const first=m.withImports(empty,[latest])
+  const next=m.withImports(first,[third])
+  assert.deepEqual(m.withImports(empty,next.maps),next)
+  const result=m.withImports(snapshot,next.maps)
+  assert.deepEqual(result.maps,[third,latest,before])
+  assert.deepEqual(result.errors,[snapshot.errors[1]])
+  assert.deepEqual(m.withImports(result,[third]),result)
+  assert.deepEqual(snapshot,initial)
+})
+
+test('local map filters separate previews, unavailable layouts and ready seats without sorting',()=>{
+  const make=(id,name,format,players,blocked,extra={})=>({id:id.repeat(64),name,players,blocked,
+    source:{format,sha256:'bca'.repeat(21)+'b',...extra}})
+  const files=[
+    make('a','斜坡 (西).aoe2scenario','aoe2scenario',4,true),
+    make('b','old game.aoe2record','aoe2record',2,false,{build:188329,seed:-1204}),
+    make('c','Oasis.rms','rms',2,true,{generated:false,seed:28}),
+    make('d','oasis.rms','rms',4,false,{generated:true,seed:771})]
+  const old=structuredClone(files)
+  const names=opts=>m.filterMaps(files,{...m.emptyMapFilters,...opts}).map(x=>x.id[0]).join('')
+  assert.equal(names({}),'abcd')
+  assert.equal(names({status:'ready'}),'bd')
+  assert.equal(names({status:'blocked'}),'a')
+  assert.equal(names({status:'missing'}),'c')
+  assert.equal(names({text:'  OASIS.RMS    771  ',players:'4',format:'rms',status:'ready'}),'d')
+  assert.equal(names({text:'[.*'}),'')
+  assert.equal(names({text:'(西)'}),'a')
+  assert.equal(names({text:'版本 188329 -1204'}),'b')
+  assert.equal(names({text:'OAsis',players:'2',status:'ready'}),'')
+  assert.equal(names({text:'A'.repeat(7)}),'a')
+  assert.equal(names({text:'bcabca'}),'abcd')
+  assert.equal(names({text:'bcab'}),'')
+  assert.equal(names({text:'   ',format:'aoe2record'}),'b')
+  assert.deepEqual(files,old)
+})

@@ -78,7 +78,8 @@ class ComparisonPage:
         self._size += len(template.encode("utf8"))
         rows = []
         for index, row in enumerate(result["runs"]):
-            fields = ("file", "settings", "error", "declaredSeed", "repeatIdentical", "editorDiplomacy")
+            fields = ("file", "settings", "error", "declaredSeed", "repeatIdentical", "editorDiplomacy",
+                      "recordingLobby")
             meta = {k: row[k] for k in fields if k in row}
             meta["diff"] = (row["generated"] or {}).get("comparison")
             encoded = _encode(meta)

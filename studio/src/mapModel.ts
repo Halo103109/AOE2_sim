@@ -60,6 +60,33 @@ export type MapCard = {
 export type MapDetail = MapCard & {preview:Terrain|null}
 export type MapList = {maps:MapCard[];errors:{id:string;message:string}[]}
 
+// An opening GET can finish after several imports. The server may already
+// have included some of them. Keep successful local imports in selection order.
+export function withImports(list:MapList,items:MapCard[]):MapList{
+  if(!items.length)return list
+  const added=new Set(items.map(item=>item.id))
+  return {...list,maps:[...items,...list.maps.filter(item=>!added.has(item.id))],
+    errors:list.errors.filter(e=>!added.has(e.id))}
+}
+
+export type MapFilters={text:string;format:string;players:string;status:string}
+export const emptyMapFilters:MapFilters={text:'',format:'',players:'',status:''}
+
+export function filterMaps(maps:MapCard[],filters:MapFilters){
+  const terms=filters.text.toLowerCase().split(/\s+/).filter(Boolean)
+  return maps.filter(m=>{
+    if(filters.format&&m.source.format!==filters.format)return false
+    if(filters.players&&String(m.players)!==filters.players)return false
+    const status=m.source.generated===false?'missing':m.blocked?'blocked':'ready'
+    if(filters.status&&status!==filters.status)return false
+    if(!terms.length)return true
+    const details=[m.name,m.source.seed==null?'':'种子 '+m.source.seed,
+      m.source.build==null?'':'版本 '+m.source.build].join(' ').toLowerCase()
+    return terms.every(word=>details.includes(word)||(
+      word.length>=6&&(m.id.startsWith(word)||m.source.sha256?.startsWith(word))))
+  })
+}
+
 // Compare the literal opening counts. A positive stock alone says nothing
 // about what a particular civilization can afford or what its AI will do.
 export function openingWarnings(card:MapCard){

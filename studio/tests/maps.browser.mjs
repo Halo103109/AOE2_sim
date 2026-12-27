@@ -36,6 +36,31 @@ async function wait(test){
     await p.waitForTimeout(75)
   }
 }
+// Hold a real response, leaving the server free to import an actual file.
+async function holdListing(){
+  const endpoint=new URL('/api/maps',url).href
+  let release,ready=false
+  const held=new Promise(resolve=>{release=resolve})
+  await p.route(endpoint,async route=>{
+    try{
+      const response=await route.fetch({timeout:90000})
+      assert.ok(response.ok())
+      ready=true
+      await held
+      await route.fulfill({response})
+    }catch(e){errors.push(String(e))}
+  })
+  return {
+    ready:()=>wait(()=>ready),
+    async send(){
+      const done=p.waitForResponse(r=>r.url()===endpoint)
+      release()
+      await (await done).finished()
+      await p.unroute(endpoint)
+      await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))))
+    },
+  }
+}
 async function swapOnSameMap(){
   const canvas=label('出生位置预览')
   await canvas.waitFor()
@@ -130,12 +155,20 @@ try{
   await p.goto(url,{waitUntil:'domcontentloaded',timeout:60000})
   await p.getByText('本机已连接',{exact:true}).waitFor()
   await hit('常规对局')
+  const rms=process.env.AOE2_MAP_RMS
+  const listing=rms?await holdListing():null
   await hit('本机地图库')
   await p.keyboard.press('Space')
   assert.equal(await p.getByRole('dialog').count(),1)
-  const rms=process.env.AOE2_MAP_RMS
-  if(rms){
+  if(listing){
+    await listing.ready()
     const doc=await importFile(rms,{seed:-2083294466})
+    await listing.send()
+    const current=label('本机地图')
+    assert.equal(await current.count(),1)
+    assert.equal(await current.inputValue(),doc.id)
+    assert.equal(await current.locator('option').evaluateAll((items,id)=>
+      items.filter(item=>item.value===id).length,doc.id),1)
     assert.equal(doc.source.seed,-2083294466)
     assert.equal(doc.source.generated,true)
     assert.ok(doc.issues.some(i=>i.code==='no_workers'))
@@ -379,6 +412,50 @@ try{
     await p.getByRole('heading',{name:basename(sample),exact:true}).waitFor()
     await label('本机地图预览').waitFor()
   }
+  const search=label('搜索本机地图')
+  const shelf=label('本机地图')
+  const consent=p.locator('.mapFoot input')
+  await consent.check()
+  await search.fill(doc.id.slice(0,10).toUpperCase())
+  await label('收藏状态').selectOption('ready')
+  await label('收藏格式').selectOption('aoe2record')
+  await label('收藏席位数').selectOption(String(doc.players))
+  assert.equal(await shelf.locator('option').count(),1)
+  assert.equal(await shelf.inputValue(),doc.id)
+  assert.equal(await consent.isChecked(),false)
+  assert.ok(await button('使用这张地图').isDisabled())
+  await shot('filter')
+  await consent.check()
+  await label('收藏状态').selectOption('blocked')
+  assert.ok(await shelf.isDisabled())
+  assert.equal(await label('本机地图预览').count(),0)
+  assert.equal(await button('使用这张地图').count(),0)
+  await search.fill('[.*')
+  assert.ok(await shelf.isDisabled())
+  await hit('清除筛选')
+  assert.equal(await shelf.inputValue(),doc.id)
+  assert.ok(!(await consent.isChecked()))
+  assert.ok(await button('使用这张地图').isDisabled())
+  if(await shelf.locator('option').count()>1){
+    const previous=await shelf.locator('option').evaluateAll(el=>el.map(e=>e.value))
+    const other=previous.find(id=>id!==doc.id)
+    await search.fill(other)
+    assert.equal(await shelf.inputValue(),'')
+    assert.equal(await label('本机地图预览').count(),0)
+    assert.equal(await button('使用这张地图').count(),0)
+    await shelf.selectOption(other)
+    await hit('清除筛选')
+    await shelf.selectOption(doc.id)
+    await p.getByRole('heading',{name:basename(sample),exact:true}).waitFor()
+    assert.ok(!(await consent.isChecked()))
+  }
+  for(const width of [800,960,1152]){
+    await p.setViewportSize({width,height:960})
+    assert.equal(await p.locator('.mapFilters,.mapSelect').evaluateAll(nodes=>
+      nodes.some(e=>e.scrollWidth>e.clientWidth+1)),false)
+    if(width===800)await shot('filter-compact')
+  }
+  await p.setViewportSize({width:1480,height:970})
   await p.getByText('比较各席可达资源',{exact:true}).click()
   const access=label('开局资源对比')
   await access.waitFor()
