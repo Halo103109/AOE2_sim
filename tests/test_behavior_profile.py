@@ -1,0 +1,298 @@
+"""Frozen Studio behavior, research isolation, and opt-in private-data checks."""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from sim import Grid, converted
+from sim.accounting import summarize
+from sim.per.host_catalog import Catalog
+from sim.per.host_restart import machine_digest
+from sim.per.host_services import Services
+from sim.per.sources import MappingSource
+from sim.rules import digest
+from sim.studio import archive, branch, scenes
+from sim.studio.battle import Battle
+from sim.studio.packages import LocalAI, registry
+from sim.tests import studio_standin as standin
+from tools import behavior_matrix as matrix
+from tools.behavior_profile import VARIANTS, build_research, freeze_research, restore_research
+
+
+def _snapshot(battle):
+    return (battle.world.checksum(), digest(battle.world.events),
+            {k: machine_digest(battle.s.controllers[k]) for k in battle.s.scripts},
+            dict(battle.decisions), dict(battle.orders), dict(battle.failed), dict(battle.approximations))
+
+
+class BehaviorProfile(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(standin.pinned())
+        book = deepcopy(standin.BOOK)
+        book["systems"].pop("navigation", None)
+        del book["economy"]["gather_access"]
+        self.enterContext(patch.object(converted, "BOOK", digest(book)))
+        self.profile = replace(standin.profiles()["match"], options=book)
+        text = b"(defrule (true) => (set-strategic-number sn-wood-gatherer-percentage 100) (disable-self))"
+        self.ai = LocalAI("Test", MappingSource({"p": text}), "p", approximate=True, gather=True)
+        self.scripts = {"p": self.ai}
+        self.cfg = dict(mode="match", seed=771, seats=[dict(ai="p", difficulty="extreme"), {}])
+
+    def make(self, name="baseline", **kw):
+        return build_research(self.cfg, self.profile, variant=name, scripts=self.scripts, **kw)
+
+    def studio(self):
+        return Battle(scenes.build(self.cfg, self.profile, scripts=self.scripts))
+
+    def test_only_declared_changes_and_no_shared_mutation(self):
+        old, cfg = deepcopy(self.profile.options), deepcopy(self.cfg)
+        inputs = set()
+        for name in VARIANTS:
+            for rally in (False, True):
+                expected = deepcopy(old)
+                if name in ("navigation", "combined"):
+                    expected["systems"]["navigation"] = {}
+                if name in ("gather_access", "combined"):
+                    expected["economy"]["gather_access"] = {}
+                if rally:
+                    expected["systems"]["construction"]["independent_rally"] = True
+                battle = self.make(name, independent_rally=rally)
+                self.assertEqual(expected, battle.book)
+                self.assertEqual(expected["systems"], battle.world.systems.settings)
+                self.assertEqual(battle.s.controllers[1].independent_rally, rally)
+                for gov in (battle.s.controllers[1].support, battle.s.controllers[2]):
+                    self.assertEqual(gov.gather_access is not None, "gather_access" in expected["economy"])
+                battle.book.clear()
+                battle.identity.clear()
+                self.assertEqual(battle.book, expected)
+                self.assertEqual(battle.identity["opening"], digest(expected))
+                self.assertEqual(battle.identity["base_opening"], converted.BOOK)
+                self.assertFalse(battle.identity["training_eligible"])
+                self.assertFalse(battle.summary()["trainingEligible"])
+                self.assertEqual(battle.identity.get("independent_rally", False), rally)
+                inputs.add(battle.identity["inputs"])
+                if expected != old:
+                    with self.assertRaises(ValueError):
+                        converted.verified("match", self.profile.rules, battle.book)
+        self.assertEqual(len(inputs), 8)
+        self.assertEqual((old, cfg), (self.profile.options, self.cfg))
+
+    def test_refuse_altered_inputs_and_config_switches(self):
+        for name in ("", "custom", None, [], True):
+            with self.assertRaises(ValueError):
+                self.make(name)
+        for option in ("trace", "independent_rally"):
+            with self.assertRaises(ValueError):
+                self.make(**{option: 1})
+        for change in (dict(wildlife=True), dict(wildlife="illustrative"), dict(wildlife=0),
+                       dict(mode="arena"), dict(independent_rally=True), dict(book={}), dict(seed=-1)):
+            with self.assertRaises(ValueError):
+                build_research(dict(self.cfg, **change), self.profile, variant="baseline", scripts=self.scripts)
+        tampered = replace(self.profile, options=dict(self.profile.options, stock=[1] * 4))
+        with self.assertRaises(ValueError):
+            build_research(self.cfg, tampered, variant="combined", scripts=self.scripts)
+        with patch.object(self.profile.rules, "label", "not the pinned rules"), self.assertRaises(ValueError):
+            self.make()
+        with self.assertRaises(ValueError):
+            build_research(self.cfg, self.profile, variant="baseline", scripts={"p": replace(self.ai, civ="franks")})
+
+        with self.assertRaisesRegex(ValueError, "catalog"):
+            build_research(self.cfg, self.profile, variant="baseline", scripts={"p": replace(self.ai, catalog=Catalog())})
+
+    def test_no_studio_archive_or_branch_interchange(self):
+        official = self.studio()
+        for name in ("baseline", "combined"):
+            battle = self.make(name)
+            with self.assertRaises(ValueError):
+                scenes.build(battle.s.source, self.profile, scripts=self.scripts)
+            with self.assertRaises(ValueError):
+                archive.Tape(battle)
+            with self.assertRaises(ValueError):
+                branch.freeze(battle)
+            with self.assertRaises(ValueError):
+                branch.restore(freeze_research(battle), official)
+            with self.assertRaises(ValueError):
+                restore_research(branch.freeze(official), battle)
+        point = branch.freeze(official)
+        self.assertEqual(branch.freeze(branch.restore(point, self.studio())), point)
+
+    def test_scripted_control_matches_studio_and_trace_includes_setup(self):
+        direct, control = self.studio(), self.make()
+        self.assertEqual(direct.s.periods, control.s.periods)
+        self.assertEqual(direct.s.scripts, control.s.scripts)
+        self.assertGreater(len(control.world.events), 0)
+        for _ in range(5):
+            direct.advance(24)
+            control.advance(24)
+            self.assertFalse(control.error or direct.error)
+            self.assertEqual(_snapshot(direct)[2:], _snapshot(control)[2:])
+            self.assertEqual(direct.world.checksum(), control.world.checksum())
+        self.assertTrue(summarize(control.world)["reconciliation"]["ok"])
+
+    def test_restore_bound_to_script_settings_trace_and_variant(self):
+        battle = self.make("combined", independent_rally=True)
+        battle.advance(20)
+        point = freeze_research(battle)
+        fresh = self.make("combined", independent_rally=True)
+        for bad in (replace(point, state="0" * 64), replace(point, tick=19),
+                    replace(point, packed=point.packed[:-3]), replace(point, packed=point.packed + b"extra")):
+            with self.assertRaises(ValueError):
+                restore_research(bad, fresh)
+            self.assertEqual(fresh.world.tick, 0)
+        for wrong in (self.make("combined"), self.make("navigation", independent_rally=True),
+                      self.make("combined", independent_rally=True, trace=False),
+                      build_research(self.cfg, self.profile, variant="combined", independent_rally=True,
+                                     scripts={"p": replace(self.ai, gather=False)})):
+            with self.assertRaises(ValueError):
+                restore_research(point, wrong)
+        restored = restore_research(point, fresh)
+        self.assertEqual(_snapshot(battle), _snapshot(restored))
+        battle.advance(40)
+        restored.advance(40)
+        self.assertEqual(battle.world.tick, 60)
+        self.assertEqual(_snapshot(battle), _snapshot(restored))
+        self.assertEqual(freeze_research(battle), freeze_research(restored))
+        restored.s.source["seed"] = 1
+        with self.assertRaises(ValueError):
+            freeze_research(restored)
+
+    def test_changed_controller_cannot_be_frozen_under_the_old_identity(self):
+        battle = self.make("combined")
+        battle.s.controllers[1].independent_rally = True
+        with self.assertRaisesRegex(ValueError, "controller"):
+            freeze_research(battle)
+        battle.s.controllers[1].independent_rally = False
+        battle.s.controllers[2].gather_access = None
+        with self.assertRaisesRegex(ValueError, "controller"):
+            freeze_research(battle)
+
+    def test_worker_switches_need_a_real_implementation_and_exact_boolean(self):
+        for key, method in (("script_water_move", "_worker_water_move"),
+                            ("script_release_intent", "release_selected"),
+                            ("script_farm_counts", "visible_spent_farms")):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, "boolean"):
+                    self.make(**{key: 1})
+                with patch.object(Services, method, None, create=True):
+                    with self.assertRaisesRegex(ValueError, "does not implement"):
+                        self.make(**{key: True})
+                self.assertNotIn(key, self.profile.options)
+                self.assertNotIn(key, self.make().identity)
+
+    @unittest.skipUnless(hasattr(Services, "release_selected"), "building exit experiment required")
+    def test_named_exit_world_and_policy_cannot_cross_restore(self):
+        b = self.make(script_release_intent=True)
+        self.assertIs(b.identity["script_release_intent"], True)
+        self.assertTrue(b.world.construction.passenger_exits)
+        self.assertIs(b.s.controllers[1].support.book["systems"]["construction"]["passenger_exits"], True)
+        b.advance(8)
+        point = freeze_research(b)
+        with self.assertRaisesRegex(ValueError, "do not agree"):
+            restore_research(point, self.make())
+        other = restore_research(point, self.make(script_release_intent=True))
+        other.advance(6)
+        b.advance(6)
+        self.assertEqual(freeze_research(b), freeze_research(other))
+        other.world.construction.passenger_exits = False
+        with self.assertRaisesRegex(ValueError, "world settings"):
+            freeze_research(other)
+
+    @unittest.skipUnless(hasattr(Services, "_worker_water_move") and hasattr(Services, "visible_spent_farms"),
+                         "both host experiments required")
+    def test_worker_variants_are_bound_per_seat_and_cannot_cross_restore(self):
+        kwargs = dict(independent_rally=True, script_water_move=True, script_farm_counts=True)
+        original = deepcopy(self.profile.options)
+        b = self.make(**kwargs)
+        for key in ("script_water_move", "script_farm_counts"):
+            self.assertIs(b.identity[key], True)
+            self.assertIs(b.book[key], True)
+            self.assertIs(b.s.controllers[1].support.book[key], True)
+        self.assertEqual(digest(b.book), b.identity["opening"])
+        self.assertFalse(b.identity["training_eligible"])
+        self.assertFalse(b.identity["calibrated"])
+        self.assertEqual(original, self.profile.options)
+        b.advance(20)
+        point = freeze_research(b)
+        for key in kwargs:
+            bad = self.make(**{**kwargs, key: False})
+            with self.assertRaisesRegex(ValueError, "do not agree"):
+                restore_research(point, bad)
+            self.assertEqual(bad.world.tick, 0)
+        restored = restore_research(point, self.make(**kwargs))
+        restored.advance(12)
+        b.advance(12)
+        self.assertEqual(_snapshot(b), _snapshot(restored))
+        self.assertEqual(freeze_research(b), freeze_research(restored))
+        restored.s.controllers[1].support.book["script_water_move"] = False
+        with self.assertRaisesRegex(ValueError, "controller|inputs"):
+            freeze_research(restored)
+        self.assertIs(b.s.controllers[1].support.book["script_water_move"], True)
+        with self.assertRaisesRegex(ValueError, "at least one script"):
+            build_research(dict(self.cfg, seats=[{}, {}]), self.profile,
+                           variant="baseline", **kwargs)
+
+    def test_matrix_measures_both_axes(self):
+        original = Grid.route
+        result = matrix.compare(self.profile)
+        self.assertIs(Grid.route, original)
+        self.assertTrue(result["ok"], result["checks"])
+        self.assertFalse(result["training_eligible"])
+        self.assertNotIn("stand-in", json.dumps(result))
+        cases = result["cases"]
+        self.assertEqual([cases[k]["knights"]["built"]["calls"] for k in VARIANTS], [48, 12, 48, 12])
+        self.assertEqual([cases[k]["woods"]["closed"]["deliveries"] for k in VARIANTS], [0, 0, 10, 10])
+        self.assertGreater(result["wood_changes"]["combined.closed"]["delivered"], 0)
+        cases["combined"]["woods"]["gap"]["delivered"] += 1
+        cases["navigation"]["knights"]["first_difference"] = 1
+        bad = dict(matrix._checks(cases))
+        self.assertFalse(bad["combined.gap.unchanged"])
+        self.assertFalse(bad["navigation.construction"])
+
+
+@unittest.skipUnless(os.getenv("AOE2_PROFILE_DIR"), "needs a local verified live-v1 directory")
+class LiveBehaviorProfile(unittest.TestCase):
+    def setUp(self):
+        self.pair = converted.load("match", Path(os.environ["AOE2_PROFILE_DIR"]))
+
+    def test_real_matrix(self):
+        result = matrix.compare(self.pair)
+        self.assertTrue(result["ok"], result["checks"])
+        cases = result["cases"]
+        self.assertEqual([cases[k]["woods"]["open"]["deliveries"] for k in VARIANTS], [14, 13, 14, 13])
+        self.assertEqual(result["wood_changes"]["navigation.open"]["first_position_difference"], 21)
+        self.assertEqual(cases["combined"]["woods"]["open"]["follow_up_ticks"], [603])
+        for case in cases.values():
+            self.assertEqual(case["identity"]["base_opening"], converted.BOOK)
+            self.assertEqual(case["woods"]["open"]["delivered_after_1s"], 140)
+            for row in case["woods"].values():
+                self.assertEqual(row["collected"], row["delivered"] + row["held"])
+
+    @unittest.skipUnless(os.getenv("AOE2_STUDIO_AI"), "needs a local Immortal registry")
+    def test_immortal_control_and_forks(self):
+        scripts = registry(Path(os.environ["AOE2_STUDIO_AI"]), *converted.script_catalog(self.pair))
+        if "immortal" not in scripts:
+            self.skipTest("no registered immortal package")
+        cfg = dict(mode="match", seed=771, limit_s=5400,
+                   seats=[dict(ai="immortal", civ="franks", difficulty="extreme") for _ in range(2)])
+        direct = Battle(scenes.build(cfg, self.pair, scripts=scripts))
+        direct.advance(120)
+        self.assertEqual(direct.world.tick, 120, direct.error)
+        for name in VARIANTS:
+            with self.subTest(variant=name):
+                battle = build_research(cfg, self.pair, scripts=scripts, variant=name)
+                battle.advance(40)
+                copy = restore_research(freeze_research(battle), build_research(
+                    cfg, self.pair, scripts=scripts, variant=name))
+                battle.advance(80)
+                copy.advance(80)
+                self.assertEqual(battle.world.tick, 120, battle.error)
+                self.assertEqual(_snapshot(battle), _snapshot(copy))
+                self.assertTrue(summarize(battle.world)["reconciliation"]["ok"])
+                if name == "baseline":
+                    self.assertEqual(direct.world.checksum(), battle.world.checksum())
+                    self.assertEqual(_snapshot(direct)[2:], _snapshot(battle)[2:])

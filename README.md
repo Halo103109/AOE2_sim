@@ -6,7 +6,7 @@
 
 下文保留早期研究用例。已配置转换档的工作区会拒绝混用历史示例的不同规则和机制。用单独的旧版检出目录复现实验。
 
-[开发路线图](ROADMAP.md) · [精细战斗和弹道对照](sim/combat.md) · [模拟器改进清单与验收条件](docs/improvements.md) · [复现与版本](docs/package.md)
+[开发路线图](ROADMAP.md) · [行为对照](docs/behavior-profile.md) · [外部脚本经济诊断](docs/worker-windows.md) · [精细战斗和弹道对照](sim/combat.md) · [模拟器改进清单与验收条件](docs/improvements.md) · [复现与版本](docs/package.md)
 
 [原版 PER 与 XS 脚本的离线加载、扫描和兼容性边界](docs/script-host.md)
 
