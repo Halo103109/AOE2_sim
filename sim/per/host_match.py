@@ -157,7 +157,8 @@ class ScriptMatch:
 
     def __init__(self, config: Match, packages: Mapping[int, Package], *,
                  humans=(), idle=(), numbers=None, catalog=None, book=None,
-                 seed=0, reverse=False, schedule=Schedule(), schedules=None, limits=Limits(), taunts=None):
+                 seed=0, reverse=False, schedule=Schedule(), schedules=None, limits=Limits(), taunts=None,
+                 board_after_arrival=()):
         if not isinstance(config, Match) or not isinstance(packages, Mapping) or not packages:
             raise ValueError("expected a match with at least one script package")
         if type(reverse) is not bool or not isinstance(schedule, Schedule):
@@ -178,6 +179,11 @@ class ScriptMatch:
             raise TypeError("taunts must map recipients to inbound events")
         seat_list(taunts, scripts)
         book = openings(book)
+        # Studio can opt individual helper seats into automatic boarding.
+        # The common opening still controls the world and all other seats.
+        boarding = seat_list(board_after_arrival, scripts)
+        if boarding and book.get("script_board_after_arrival", True) is not True:
+            raise ValueError("seat boarding conflicts with the opening")
         catalog = catalog or Catalog()
         policies = {owner: _hold for owner in idle}
         identities = {}
@@ -185,11 +191,16 @@ class ScriptMatch:
             pkg, spec = packages[owner], schedules.get(owner, schedule)
             if not isinstance(pkg, Package) or not isinstance(spec, Schedule):
                 raise TypeError("expected Package and Schedule")
+            seat_book = book
+            if owner in boarding and "script_board_after_arrival" not in book:
+                if not spec.allow_approximate or spec.auto_gather is not True:
+                    raise ValueError("seat boarding requires the full gathering helper")
+                seat_book = dict(book, script_board_after_arrival=True)
             scenario = dict(humans=humans, numbers=numbers, civ=pkg.civ)
             try:
                 program = load_for_match(pkg.source, pkg.entry, config, owner, per_root=pkg.per_root,
                                          xs_root=pkg.xs_root, defines=pkg.defines, **scenario)
-                ai = for_match(program, config, owner, book=book, catalog=catalog, seed=seed,
+                ai = for_match(program, config, owner, book=seat_book, catalog=catalog, seed=seed,
                                reverse=reverse, budget=spec.budget, allow_approximate=spec.allow_approximate,
                                auto_gather=spec.auto_gather, batch_misses=spec.batch_misses,
                                taunts=taunts.get(owner, ()), **scenario)
@@ -199,6 +210,8 @@ class ScriptMatch:
             identities[str(owner)] = dict(script=program.digest, files=len(program.files),
                                           defines=sorted(program.defines), rules=len(program.rules),
                                           schedule=asdict(spec), player=ai.seat.ids[owner], civ=ai.seat.civ)
+            if seat_book is not book:
+                identities[str(owner)]["script_board_after_arrival"] = True
             if ai.taunts:
                 identities[str(owner)]["taunts"] = ai.taunts
         self._game = Session.match(config, seed=seed, reverse=reverse, interval=1,
