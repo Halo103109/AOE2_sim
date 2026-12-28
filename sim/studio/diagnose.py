@@ -13,12 +13,14 @@ from __future__ import annotations
 
 from argparse import ArgumentParser
 from collections import Counter
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 from math import dist
 from pathlib import Path
 import sys
 
+from ..native.runtime import MODULES, NativeScope, parse_modules
 from ..per.host_accept import failure, public_reason
 from ..per.host_catalog import LABOR
 from ..per.host_vm import Frame
@@ -370,7 +372,7 @@ def headless(battle, ticks, scripts, book):
                 scripts={str(k): machine_digest(game._policy(k).ai) for k in game._scripts})
 
 
-def diagnose(config, profile, scripts, *, seconds=180, window_s=30, verify=False):
+def diagnose(config, profile, scripts, *, seconds=180, window_s=30, verify=False, backend=None):
     """Report on one opening. ``verify`` runs it three more times along the other paths."""
     if type(seconds) is not int or not 1 <= seconds <= MAX_SECONDS:
         raise ValueError(f"时长应为 1 至 {MAX_SECONDS} 秒")
@@ -378,35 +380,39 @@ def diagnose(config, profile, scripts, *, seconds=180, window_s=30, verify=False
         raise ValueError("时段应为正整数秒，且不超过总时长")
 
     def make():
-        return Battle(build(config, profile, scripts=scripts))
+        return Battle(build(config, profile, scripts=scripts), backend=backend)
 
-    battle = make()
-    if not battle.s.scripts:
-        raise ValueError("该场景没有使用外部脚本的席位")
-    if battle.world.limit <= seconds * battle.world.hz:
-        raise ValueError("诊断时长应短于对局时限")
-    seats, taps = observe(battle, seconds, window_s=window_s)
-    rows = {str(k): _seat_report(battle, seat, taps[k]) for k, seat in seats.items()}
-    stopped = bool(battle.error)
-    result = dict(schema=SCHEMA, training_eligible=False, ticks=battle.world.tick, hz=battle.world.hz,
-                  requested_ticks=seconds * battle.world.hz, stopped=stopped,
-                  rules=battle.world.rules.fingerprint,
-                  scripts={str(k): {key: v[key] for key in ("digest", "rules", "civ", "approximate", "gather", "labor",
-                                                         "defines")} for k, v in battle.s.scripts.items()},
-                  seats=rows, state=_states(battle),
-                  ok=not stopped and all(r["verdict"] in FINE and r["delivering_windows"] for r in rows.values()))
-    if verify and not stopped and battle.world.tick > 1:
-        ticks = battle.world.tick
-        checks = interrupted(make, ticks, max(1, ticks // 2))
-        others = [checks["paused"], checks["restored"]]
-        if len(battle.s.scripts) == len(battle.s.seats):
-            book = wildlife_book(battle.s.source.get("wildlife", False), profile)
-            checks["headless"] = headless(make(), ticks, scripts, book)
-            others.append(checks["headless"])
-        checks["identical"] = checks["pause_holds_time"] and all(x == result["state"] for x in others)
-        result["verified"] = checks
-        result["ok"] = result["ok"] and checks["identical"]
-    return result
+    ctx = backend.activate() if backend is not None else nullcontext()
+    with ctx:
+        battle = make()
+        if not battle.s.scripts:
+            raise ValueError("该场景没有使用外部脚本的席位")
+        if battle.world.limit <= seconds * battle.world.hz:
+            raise ValueError("诊断时长应短于对局时限")
+        seats, taps = observe(battle, seconds, window_s=window_s)
+        rows = {str(k): _seat_report(battle, seat, taps[k]) for k, seat in seats.items()}
+        stopped = bool(battle.error)
+        result = dict(schema=SCHEMA, training_eligible=False, ticks=battle.world.tick, hz=battle.world.hz,
+                      requested_ticks=seconds * battle.world.hz, stopped=stopped,
+                      rules=battle.world.rules.fingerprint,
+                      scripts={str(k): {key: v[key] for key in ("digest", "rules", "civ", "approximate", "gather", "labor",
+                                                             "defines")} for k, v in battle.s.scripts.items()},
+                      seats=rows, state=_states(battle),
+                      ok=not stopped and all(r["verdict"] in FINE and r["delivering_windows"] for r in rows.values()))
+        if backend is not None:
+            result["native"] = backend.report(started=battle.world.tick > 0)
+        if verify and not stopped and battle.world.tick > 1:
+            ticks = battle.world.tick
+            checks = interrupted(make, ticks, max(1, ticks // 2))
+            others = [checks["paused"], checks["restored"]]
+            if len(battle.s.scripts) == len(battle.s.seats):
+                book = wildlife_book(battle.s.source.get("wildlife", False), profile)
+                checks["headless"] = headless(make(), ticks, scripts, book)
+                others.append(checks["headless"])
+            checks["identical"] = checks["pause_holds_time"] and all(x == result["state"] for x in others)
+            result["verified"] = checks
+            result["ok"] = result["ok"] and checks["identical"]
+        return result
 
 
 def _config(options):
@@ -425,7 +431,7 @@ def main(argv=None):
     from .imports import Library
     from .packages import registry
 
-    p = ArgumentParser(prog="python -m sim.studio.diagnose", description=__doc__)
+    p = ArgumentParser(prog="python -m sim.studio.diagnose", description=__doc__, allow_abbrev=False)
     p.add_argument("--list", action="store_true", help="list registered scripts and stop")
     p.add_argument("--ai", help="key of a registered script, played on both seats")
     p.add_argument("--config", type=Path, help="scene saved by the page, instead of --ai")
@@ -440,10 +446,22 @@ def main(argv=None):
     p.add_argument("--wildlife", help="versioned wildlife release directory matching the verified rules")
     p.add_argument("--ai-config", type=Path, help="trusted local script registry")
     p.add_argument("--data-dir", type=Path, help="data directory of the page, only read")
+    p.add_argument("--native-library", help="trusted local absolute path to source-matched aoes_native library")
+    p.add_argument(
+        "--native-modules",
+        help="comma-separated subset of core,command,combat,research,economy,ai, or 'all' (requires --native-library)",
+    )
     options = p.parse_args(argv)
     if sum((options.list, options.ai is not None, options.config is not None)) != 1:
         p.error("choose one of --list, --ai or --config")
     try:
+        scope = None
+        if options.native_library is None:
+            if options.native_modules is not None:
+                raise ValueError("--native-modules requires --native-library")
+        else:
+            chosen = parse_modules(options.native_modules) if options.native_modules is not None else MODULES
+            scope = NativeScope.open(options.native_library, chosen, require_source_match=True)
         if options.ai_config is None and (local := setting(Path.cwd(), "AOE2_STUDIO_AI")):
             options.ai_config = Path(local)
         profile = converted.load("match", options.profiles, wildlife_dir=options.wildlife)
@@ -461,8 +479,8 @@ def main(argv=None):
         if options.ai is not None and options.ai not in scripts:
             raise ValueError("没有这个脚本代号，可用 --list 查看")
         result = diagnose(_config(options), profile, scripts, seconds=options.seconds,
-                          window_s=options.window, verify=options.verify)
-    except (OSError, ValueError) as exc:
+                          window_s=options.window, verify=options.verify, backend=scope)
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
         # The message can name local files. Only the JSON on stdout is meant to be shared.
         print(f"诊断未能运行：{exc}", file=sys.stderr)
         return 2

@@ -36,6 +36,36 @@ export type WildlifeSource = {
   config?: string; opening_digest?: string; provenance?: Origin
 }
 export type WildlifeMode = boolean | 'converted' | 'release_only' | 'illustrative'
+export type NativePreset = { id: string; label: string; modules: string[] }
+export type NativeLibrary = {
+  sourceStatus: 'matched' | 'unconfigured' | 'missing' | 'mismatch' | 'drifted' | 'invalid'
+  abi: number | null; sha256: string | null; crate: string | null; profile: string | null
+  target: string | null; source: string | null; expectedSource: string | null
+  compiler: string | null; versions?: Record<string, number>; problems: string[]
+}
+export type NativeCatalog = {
+  available: boolean; default: string; selected: string; reason: string
+  library: NativeLibrary; presets: NativePreset[]
+  modules: Named[]
+}
+export type ModuleRun = {
+  enabled: boolean; called: boolean; backend: 'rust' | 'python'
+  status: 'disabled' | 'active' | 'active_with_fallback' | 'enabled_unused'
+  label: string; calls: Record<string, number>; completed: Record<string, number>
+  fallback: Record<string, number>; callsTotal: number; completedTotal: number
+  fallbackTotal: number; reason: string
+}
+export type BackendMeta = {
+  preset: string; label: string; requested: string[]; enabled: string[]
+  library: NativeLibrary
+}
+export type BackendReport = BackendMeta & {
+  scope?: 'referee' | 'seat'
+  statsRedacted?: boolean
+  redactionReason?: string
+  called?: string[]; activeBackend?: 'rust' | 'python'
+  modules?: Record<string, ModuleRun>
+}
 export type Catalog = {
   units: Soldier[]; techs: (Named & { age: number })[]; civs: Named[]; strategies: Named[]
   scripts: (Named & {approximate: boolean;gather:boolean;playable:string[]})[]; levels: (Named & {seconds: number})[]
@@ -47,6 +77,7 @@ export type Catalog = {
     config?:string; opening_digest?:string
     converted?:WildlifeSource; release_only?:WildlifeSource; illustrative?:WildlifeSource
   }
+  native?: NativeCatalog
 }
 export type Seat = {
   name: string; color: string; team: number | null; age: number; civ: string
@@ -125,17 +156,18 @@ export type Meta = {
   scripts:Record<string,{label:string;digest:string;rules:number;approximate:boolean;gather:boolean}>
   rules:string; label:string; provenance:string; mechanics:string
   wildlife?:Animals
+  backend?:BackendMeta
 }
 export type Live = {
   type:'state'; push?:number; display?:'smooth'|'fast'; status:Status; meta:Meta; frame:Frame; actual:number; saved:string|null
   points:number[]; pointsError:string; saveError:string|null; seat:number|null; ack?:number
-  actions?:Actions
+  actions?:Actions; backend?:BackendReport
 }
 export type Replay = {
   schema: 'sim.studio.v1'; meta: Meta; frames: Frame[]; sampleTicks:number; created:string
   /** Every tick's deeds. Missing in recordings from before this field. */
   actions?:Actions
-  summary:{interventions:{tick:number;change:{op:string}}[]; status:Status; checksum:string}
+  summary:{interventions:{tick:number;change:{op:string}}[]; status:Status; checksum:string; backend?:BackendReport}
 }
 export const colors = ['#4a9bff','#ef6359','#36c594','#eeba55','#ae8bff','#e78bb6','#65cfdc','#dd9149']
 export const ages = ['黑暗时代','封建时代','城堡时代','帝王时代']

@@ -9,6 +9,8 @@ import {observe} from './activity'
 import {covers,moment,wind} from './reel'
 import type {Reel} from './reel'
 import {BranchDialog,Diagnostics,Lineage} from './History'
+import {BackendPanel} from './BackendPanel'
+import {activePresetLabel,hasRustChoices} from './backend'
 import {Setup, Catalog, Frame, Piece, Soldier, Mode, Point, preset, uid, valid, snap, paint, teamMap, parseSetup, rates, fmtSpeed, time, Replay, Meta} from './model'
 import {Palette, draftFrame} from './Palette'
 import {Gallery} from './Gallery'
@@ -37,7 +39,7 @@ function Studio(){
 }
 
 function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profiles:{match:Catalog;arena:Catalog};toast:(v:string)=>void}){
-  const {ready,send,live,latest,history}=api
+  const {ready,send,live,latest,history,native}=api
   const arenaTypes=useMemo(()=>new Map(profiles.arena.units.map(u=>[u.kind,u])),[profiles])
   const matchTypes=useMemo(()=>new Map(profiles.match.units.map(u=>[u.kind,u])),[profiles])
   const [arena,setArena]=useState(()=>{const d=preset('arena','pass',arenaTypes);return d.units.every(u=>arenaTypes.has(u.kind))?d:preset('arena','empty')})
@@ -50,6 +52,12 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
   const [manipulate,edit]=useState(false),[speed,rate]=useState(1)
   const [replays,files]=useState<string[]>([])
   const [record,open]=useState<Replay&{name:string;points:number[];reason:string;reel:Reel|null}|null>(null)
+  const nativeInfo=native||profiles.match.native
+  const selectedBackend=nativeInfo?.selected||'python'
+  function selectBackend(id:string){
+    if(busy||!ready||live)return
+    void req('backend',{backend:id})
+  }
   const meta=record?.meta||live?.meta
   const cfg=meta?.config||(mode==='arena'?arena:lobby)
   const editing=!meta, standard=cfg.mode==='match', closed=!!live?.status.result||!!live?.status.error
@@ -112,7 +120,8 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     setBusy(true)
     try{
       if(live&&!live.saved&&(live.frame.tick>0||live.status.edits)&&await req('save')===undefined)return
-      const state=await req('load',{config,speed:pace})
+      const backendArg=hasRustChoices(nativeInfo)?{backend:selectedBackend}:{}
+      const state=await req('load',{config,speed:pace,...backendArg})
       if(!state)return
       clear();show(null);open(null);edit(false);setOwner(1)
       await req('play')
@@ -147,7 +156,8 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     if(busy)return
     setBusy(true)
     try{
-      const next=await req('branch',record?{replay:record.name,tick,speed:pace}:{tick})
+      const backendArg=record&&hasRustChoices(nativeInfo)?{backend:selectedBackend}:{}
+      const next=await req('branch',record?{replay:record.name,tick,speed:pace,...backendArg}:{tick})
       if(!next)return
       clear();open(null);edit(false);show(null);setOwner(1)
       toast('已从 '+time(tick/hz)+' 创建分支，原对局保留在回放库')
@@ -275,6 +285,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         <div className="infoRow"><span>随机种子</span><b>{cfg.seed}</b></div>
         <div className="infoRow"><span>物理频率</span><b>{meta.hz} Hz</b></div>
         <div className="infoRow"><span>干预记录</span><b>{record?.summary.interventions.length??state?.edits??0} 次</b></div>
+        <BackendPanel live={record?null:live} record={record}/>
         <Lineage meta={meta}/>
         {manual&&<p className="warn">本场含人工操作</p>}
         {live&&<>
@@ -306,7 +317,8 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         {editing&&<button className="primary launch" disabled={busy||!ready} onClick={()=>void begin()}><Play fill="currentColor"/>{busy?'正在加载…':'开始演练'}</button>}
       </div>
     </header>
-    {standard&&editing?<Lobby cfg={lobby} catalog={profiles.match} change={change} start={()=>void begin()} ready={ready&&!busy} manage={()=>show('scripts')}/>:<>
+    {standard&&editing?<Lobby cfg={lobby} catalog={profiles.match} change={change} start={()=>void begin()} ready={ready&&!busy} manage={()=>show('scripts')}
+      native={nativeInfo} selectedBackend={selectedBackend} onSelectBackend={selectBackend}/>:<>
       <div className="content">
         {bodyLeft}
         <main className="central">
@@ -345,7 +357,8 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
         </main>
         <Rail cfg={cfg} frame={frame} seen={seen} catalog={profiles[cfg.mode]} types={types} selected={selected} brush={allowed?brush:null} field={()=>show('field')}
           manage={()=>show('army')} clear={clear} setOwner={setPanel} owner={owner} onSelect={setKeys} patch={patch} copy={duplicate}
-          remove={remove} editing={isDraft} meta={meta} follow={follow} toggleFollow={()=>track(!follow)} stats={()=>show('stats')} seatView={!!live?.seat&&!record}/>
+          remove={remove} editing={isDraft} meta={meta} follow={follow} toggleFollow={()=>track(!follow)} stats={()=>show('stats')} seatView={!!live?.seat&&!record}
+          native={nativeInfo} selectedBackend={selectedBackend} backendBusy={busy||!ready||!!live} onSelectBackend={selectBackend}/>
       </div>
       <footer className="bar">
         <div className="transport">
@@ -382,6 +395,7 @@ function Workspace({api,profiles,toast}:{api:ReturnType<typeof useStudio>;profil
     </Modal>}
     {dialog==='scripts'&&<Scripts catalog={profiles.match} reload={api.reload} toast={toast} close={()=>show(null)}/>}
     {dialog==='branch'&&meta&&<BranchDialog tick={frame.tick} hz={hz} busy={busy||!ready} saved={!!record} close={()=>show(null)} start={t=>void branch(t)}
+      backendLabel={record?activePresetLabel(nativeInfo,selectedBackend):(live?.meta.backend?.label||live?.backend?.label)}
       points={live&&!record&&line.live&&!playing&&!closed&&!live.pointsError?[...new Set([...points,frame.tick])]:points}
       reason={record?record.reason:live?.pointsError||''}/>}
     {dialog==='help'&&<Modal title="演练指南" close={()=>show(null)}>

@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react'
-import {Catalog, Frame, Live, Replay} from './model'
+import {Catalog, Frame, Live, NativeCatalog, Replay} from './model'
 import {remember} from './playback'
 import {blank,extend,trim} from './reel'
 import type {Reel} from './reel'
@@ -31,8 +31,9 @@ export function receipt(socket:Pick<WebSocket,'readyState'|'send'>,n:number){
 
 export function useStudio(alert:(msg:string)=>void){
   const [catalog,setCatalog]=useState<{match:Catalog;arena:Catalog}>()
+  const [native,setNative]=useState<NativeCatalog>()
   const [live,setLive]=useState<Live|null>(null), [ready,setReady]=useState(false)
-  const reload=()=>request<{match:Catalog;arena:Catalog}>('/api/catalog').then(setCatalog)
+  const reload=()=>request<{match:Catalog;arena:Catalog}>('/api/catalog').then(c=>{setCatalog(c);if(c.match.native)setNative(c.match.native)})
   const history=useRef<Frame[]>([]),reel=useRef<Reel>(blank()),ws=useRef<WebSocket>(), state=useRef<Live|null>(null)
   const limit=useRef(0)
   const tasks=useRef(new Map<number,Request>()), seq=useRef(0)
@@ -54,6 +55,7 @@ export function useStudio(alert:(msg:string)=>void){
         failed=0;setReady(true)
         if(msg.push)receipt(socket,msg.push)
         if(msg.type==='ready'){
+          if(msg.backend)setNative(msg.backend)
           history.current=[];reel.current=blank();setLive(null);state.current=null;pending?.resolve(null)
         }else if(msg.type==='state'){
           const old=state.current
@@ -77,7 +79,7 @@ export function useStudio(alert:(msg:string)=>void){
         retry=window.setTimeout(connect,Math.min(5000,1000+failed*500))
       }
     }
-    request<{match:Catalog;arena:Catalog}>('/api/catalog').then(c=>{if(!closed){setCatalog(c);connect()}}).catch(e=>alert(e.message))
+    request<{match:Catalog;arena:Catalog}>('/api/catalog').then(c=>{if(!closed){setCatalog(c);if(c.match.native)setNative(c.match.native);connect()}}).catch(e=>alert(e.message))
     return ()=>{closed=true;clearTimeout(retry);ws.current?.close()}
   },[])
   function send(op:string,data:Record<string,unknown>={}):Promise<Live|null>{
@@ -90,7 +92,7 @@ export function useStudio(alert:(msg:string)=>void){
       socket.send(JSON.stringify({id,op,...data}))
     })
   }
-  return {live,latest:state,ready,catalog,history,reel,send,reload}
+  return {live,latest:state,ready,catalog,native,history,reel,send,reload}
 }
 
 export function saveFile(value:unknown, filename:string){

@@ -1,5 +1,6 @@
 """CLI for standalone simulation. No game, notebooks or external Python libraries required."""
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -9,19 +10,20 @@ from . import system_options
 from . import wildlife as wildlife_mod
 from .arena import Arena, Army, TACTICS, TERRAINS, play, series
 from . import match
+from .native.runtime import MODULES, NativeScope, parse_modules
 from .rules import Rules
 from .scenario import reset
 from .run import run
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="python -m sim", description=__doc__)
+    cli = argparse.ArgumentParser(prog="python -m sim", description=__doc__, allow_abbrev=False)
     commands = cli.add_subparsers(dest="command", required=True)
-    catalog = commands.add_parser("list", help="show the loaded unit types and research options")
-    scenario = commands.add_parser("scenario", help="run a JSON scenario with explicit opening orders")
+    catalog = commands.add_parser("list", help="show the loaded unit types and research options", allow_abbrev=False)
+    scenario = commands.add_parser("scenario", help="run a JSON scenario with explicit opening orders", allow_abbrev=False)
     scenario.add_argument("file", type=Path)
     scenario.add_argument("--seed", type=int)
-    arena = commands.add_parser("arena", help="pit two formations against each other")
+    arena = commands.add_parser("arena", help="pit two formations against each other", allow_abbrev=False)
     for side in ("left", "right"):
         arena.add_argument("--" + side, required=True, help="e.g. knight:4,crossbowman:6")
         arena.add_argument("--" + side + "-ai", choices=TACTICS, default="charge")
@@ -39,7 +41,7 @@ def parser():
     arena.add_argument("--seconds", type=int, default=180)
     arena.add_argument("--hz", type=int, default=4)
     arena.add_argument("--interval", type=float, default=1, help="controller interval, seconds")
-    game = commands.add_parser("match", help="economy, development and combat from an opening")
+    game = commands.add_parser("match", help="economy, development and combat from an opening", allow_abbrev=False)
     game.add_argument("--teams", default="-,-", help="comma-separated teams, '-' for solo")
     game.add_argument("--civs", help="one civilization per seat, '-' for neutral")
     game.add_argument("--ages", help="starting ages, one per seat")
@@ -67,6 +69,11 @@ def parser():
         cli_output.options(cmd)
     for cmd in (arena, scenario, game):
         cmd.add_argument("--trace", action="store_true", help="include event log for one run")
+        cmd.add_argument("--native-library", help="trusted local absolute path to source-matched aoes_native library")
+        cmd.add_argument(
+            "--native-modules",
+            help="comma-separated subset of core,command,combat,research,economy,ai, or 'all' (requires --native-library)",
+        )
     return cli
 
 
@@ -164,21 +171,36 @@ def execute(args, *, pair=None):
     return result
 
 
+def _open_native(args):
+    lib = getattr(args, "native_library", None)
+    mods = getattr(args, "native_modules", None)
+    if lib is None:
+        if mods is not None:
+            raise ValueError("--native-modules requires --native-library")
+        return None
+    chosen = parse_modules(mods) if mods is not None else MODULES
+    return NativeScope.open(lib, chosen, require_source_match=True)
+
+
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
     try:
         if args.output and args.output.exists():
             raise FileExistsError(args.output)
+        scope = _open_native(args)
         from .converted import configured
         pair = configured("match" if args.command == "list" else args.command, args)
-        result = execute(args, pair=pair if args.command == "match" else None)
+        with (scope.activate() if scope is not None else nullcontext()):
+            result = execute(args, pair=pair if args.command == "match" else None)
+        if scope is not None:
+            result["native"] = scope.report(started=True)
         out = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
         if args.command == "list" and not args.output and args.data_dir is None:
             print(out)
         else:
             cli_output.emit(args, args.command, out)
-    except (ValueError, KeyError, TypeError, OSError) as error:
+    except (ValueError, KeyError, TypeError, OSError, AttributeError, RuntimeError) as error:
         cli.error(str(error))
 
 

@@ -1,6 +1,7 @@
 import React from 'react'
 import {Activity, BarChart3, Castle, ChevronsRight, Copy, Crosshair, Eye, Focus, HeartPulse, Landmark, MousePointer2, PencilLine, Settings2, Shield, ShieldCheck, Swords, Target, Trash2, UsersRound, X} from 'lucide-react'
-import {ages, Catalog, Fighter, Frame, Meta, orders, Piece, Setup, Soldier, Stats, tactics, time, uid} from './model'
+import {ages, Catalog, Fighter, Frame, Meta, NativeCatalog, orders, Piece, Setup, Soldier, Stats, tactics, time, uid} from './model'
+import {BackendPicker} from './BackendPanel'
 import {Portrait} from './Board'
 import {Numeric, Pick, options} from './forms'
 import {CombatPanel} from './CombatPanel'
@@ -15,6 +16,7 @@ type Props={
   setOwner:(n:number)=>void; owner:number; onSelect:(keys:string[])=>void
   patch:(p:Partial<Piece>)=>void; copy:()=>void; remove:()=>void
   editing:boolean; meta?:Meta; follow:boolean; toggleFollow:()=>void; stats:()=>void; seatView:boolean
+  native?:NativeCatalog; selectedBackend:string; backendBusy:boolean; onSelectBackend:(id:string)=>void
 }
 const fmt=(v:number)=>String(+v.toFixed(2))
 function Property({label,value}:{label:string;value:string|number}){
@@ -102,6 +104,7 @@ export function Rail(p:Props){
         {units.length===0&&<small>从左侧选择兵种布置</small>}
       </section>)}
       <button className="outline full" onClick={p.field}><Settings2/>地图与规则</button>
+      <BackendPicker native={p.native} selected={p.selectedBackend} disabled={p.backendBusy} onSelect={p.onSelectBackend}/>
     </div>:<div className="panelScroll">
       <button className="outline full" onClick={p.stats}><BarChart3/>查看数据走势</button>
       {frame.stats.map(row=><SeatStats key={row.owner} row={row} cfg={cfg} meta={p.meta!}/>)}
