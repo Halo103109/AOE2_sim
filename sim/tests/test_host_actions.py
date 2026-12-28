@@ -194,6 +194,30 @@ class ActionTests(TestCase):
                 ai.detail = True
             self.compare(agents, self.views[2])
 
+    def test_class_probe_keeps_literal_cache_and_observes_cold_and_warm_calls(self):
+        agents = self.pair("(defrule (true) => (up-get-search-state 7))")
+        fast = agents[1]
+        seen = []
+        invoke = Services.invoke
+
+        def watch(service, frame, row, fact):
+            if row[0] == "up-get-search-state":
+                seen.append((row, fact))
+            return invoke(service, frame, row, fact)
+
+        with patch.object(Services, "invoke", watch):
+            self.compare(agents, self.views[0])
+        self.assertEqual(fast.machine._predicates[4].get("7"), 7)
+        self.assertIsNone(fast.machine._predicates[-1][0])
+
+        self.compare(agents, self.views[1])
+        prepared = fast.machine._predicates[-1]
+        self.assertIsNotNone(prepared[0])
+        with patch.object(Services, "invoke", watch):
+            self.compare(agents, self.views[2])
+        self.assertIs(fast.machine._predicates[-1], prepared)
+        self.assertEqual(seen, [(("up-get-search-state", "7"), False)] * 4)
+
     @needs_library
     def test_native_register_bank_and_host_actions_share_writes(self):
         agents = self.pair(_LIST, allow_approximate=True)

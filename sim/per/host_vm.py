@@ -148,7 +148,11 @@ class Machine:
                                     MappingProxyType({}), (None,) * len(rules))
             _, plans, indexed, candidates, literals, seed_actions = self._predicates
             if frame._standard:
-                actions = seed_actions
+                # A class-level probe still needs every ordinary host call.
+                # Only disable action dispatch shortcuts, leaving the existing
+                # literal and condition paths (and their counters) unchanged.
+                if type(service).invoke is type(service)._default_invoke:
+                    actions = seed_actions
                 probes = candidates
                 frame._fast = True
                 frame._literals = literals.copy()
@@ -235,12 +239,15 @@ class Machine:
             service.finish(frame)
         frame.state.passes += 1
         frame.steps = self.budget - left
-        if frame._fast and (actions is not seed_actions or len(frame._literals) > len(literals)):
+        new_actions = actions is not None and actions is not seed_actions
+        if frame._fast and (new_actions or len(frame._literals) > len(literals)):
             # Only publish after a successful scan. Forks share immutable
             # operands. The first new row in either fork copies its own table.
             if len(frame._literals) > len(literals):
                 literals = MappingProxyType(frame._literals.copy())
-            self._predicates = (*self._predicates[:4], literals, tuple(actions))
+            if new_actions:
+                seed_actions = tuple(actions)
+            self._predicates = (*self._predicates[:4], literals, seed_actions)
         self.state = frame.state
         return frame
 
@@ -252,8 +259,7 @@ class Frame:
         self.script = machine.script
         self.symbols = machine.resolved
         self._literals = {}
-        self._standard = (type(service) is Services and "invoke" not in vars(service)
-                          and Services.invoke is Services._default_invoke)
+        self._standard = type(service) is Services and "invoke" not in vars(service)
         self._fast = False
         state = machine.state
         memo = {}
