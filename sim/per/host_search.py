@@ -73,11 +73,11 @@ class Search:
         else:
             self.filters[op[10:]] = (f.value(*a[:2]), f.value(*a[2:]))
 
-    def eligible(self, f, u, use_status, remote_id=False):
+    def eligible(self, f, u, use_status, remote_id=False, *, spent_site=False):
         filters = self.filters
         if use_status:
             expected, which = filters.get("status", (2, 0))
-            if expected != -1 and status(u) != expected:
+            if expected != -1 and (5 if spent_site else status(u)) != expected:
                 return False
             # ObjectList is not an upper bound on status. Active and inactive
             # objects may have exactly the same status.
@@ -115,12 +115,26 @@ class Search:
                     return False
         return True
 
+    def find_spent_farms(self, f, focus, op, code):
+        # Model one explicit status search only. Keep the actual farm handle,
+        # the ordinary catalog and all object fields intact. Rice is unverified.
+        if (self.spent_search and op == "up-find-status-remote" and code == 357
+                and focus == self.view.owner and self.filters.get("status") == (5, 0)
+                and self.catalog.ids.get("farm") == 50 and code not in self.catalog.objects
+                and self.spent_sites):
+            f.approximate("farm:spent-search-357-v1")
+            return self.spent_sites
+        return ()
+
     def find(self, f, op, a):
         code, limit = f.value(*a[:2]), max(0, f.value(*a[2:]))
         side = 1 if op.endswith("local") else 2
         resources = op == "up-find-resource"
         focus = self.view.owner if side == 1 else self.focus(f)
-        if resources or (side == 2 and f.sn.get(251) == 0):
+        spent = self.find_spent_farms(f, focus, op, code) if code == 357 else ()
+        if spent:
+            candidates = spent
+        elif resources or (side == 2 and f.sn.get(251) == 0):
             focus = 0
             candidates = self._node_pools.get((code, resources))
             if candidates is None:
@@ -141,7 +155,11 @@ class Search:
             obj = candidates[offset]
             offset += 1
             direct_id = op == "up-find-remote" and code == self.object_type(obj)[0] and code > 0
-            if self.eligible(f, obj, "status" in op or resources, direct_id):
+            if spent:
+                eligible = self.unreserved_farm(obj) and self.eligible(f, obj, True, spent_site=True)
+            else:
+                eligible = self.eligible(f, obj, "status" in op or resources, direct_id)
+            if eligible:
                 entries.append(self.handle(obj))
         self.last[side] = len(entries)-start
         self.cursors[side] = key, offset, offset < len(candidates)

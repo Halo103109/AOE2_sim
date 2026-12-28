@@ -209,6 +209,14 @@ class Facts:
             and node[1] == "food" and node[3] == 0 and node[5] == self.view.tick
         )
 
+    def unreserved_farm(self, site):
+        # A final load still in transit was excluded when the scan began.
+        b = self.bank
+        if site.id in b.renewing or site.id in b.sent:
+            return False
+        return not any(o and o.target == site.id and o.verb in ("finish", "repair", "renew")
+                       for o in b.sent.values())
+
     def count(self, f, code, owner, total=False, town=False):
         if self.absent_local(f, code, owner):
             return 0
@@ -273,6 +281,22 @@ class Facts:
             return sum(bool(u.queue) for u in self.view.own)
         f.approximate(f"resource:unavailable:{code}")
         return 0
+
+    def idle_farm_count(self, f):
+        """Only a current, seat-local zero can change the experimental idle answer."""
+        assigned = {u.order.target for u in self.view.own if u.order.verb == "gather"}
+        count = 0
+        excluded = False
+        for field in self.view.own:
+            if field.kind != "farm" or not field.finished or field.resource_id in assigned:
+                continue
+            if field.id in self.idle_spent_farms:
+                excluded = True
+                continue
+            count += 1
+        if excluded:
+            f.approximate("farm:idle-spent-v1")
+        return count
 
     def fact_value(self, f, owner, key, param):
         v, b = self.view, self.bank
@@ -345,8 +369,7 @@ class Facts:
         if key == 3:
             return v.limit - b.used
         if key == 4:
-            assigned = {u.order.target for u in v.own if u.order.verb == "gather"}
-            return sum(u.kind == "farm" and u.finished and u.resource_id not in assigned for u in v.own)
+            return self.idle_farm_count(f)
         if 5 <= key <= 8:
             return self.free()[STOCK[key-5]]
         if key == 9 and 0 <= param < 4:

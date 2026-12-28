@@ -31,6 +31,8 @@ COUNTS = """
 (defrule (up-pending-placement c: farm) => (set-goal 71 1))
 """
 REASON = "farm:spent-counts-v1"
+IDLE_REASON = "farm:idle-spent-v1"
+LINE = """(defrule (true) => (set-goal 30 13) (set-goal 31 9) (up-build-line 30 30 c: farm))"""
 
 
 class FarmCounts(TestCase):
@@ -48,10 +50,12 @@ class FarmCounts(TestCase):
         self.assertNotEqual(self.supply, w.units[self.field].resource_id)
         self.addCleanup(audit, w)
 
-    def host(self, text=COUNTS, *, enabled=True, loose=True, owner=1):
-        book = openings()
+    def host(self, text=COUNTS, *, enabled=True, loose=True, owner=1, idle_filter=None, **flags):
+        book = openings() | flags
         if enabled is not None:
             book["script_farm_counts"] = enabled
+        if idle_filter is not None:
+            book["script_idle_farm_counts"] = idle_filter
         seat = Seat(owner, self.w.grid.rows, {1: (4, 8), 2: (31, 8)})
         return HostController(script(text), seat, rules=self.w.rules, book=book, allow_approximate=loose)
 
@@ -143,6 +147,243 @@ class FarmCounts(TestCase):
         self.assertEqual(raised.exception.reason, REASON)
         self.assertFalse(ai.state.passes)
 
+    def test_idle_filter_is_independent_and_only_marks_changed_answers(self):
+        self.counts(1, 1, 1, idle_filter=True, loose=False)
+        self.exhaust(12.5)
+        # The final load is still assigned. The idle answer is unchanged.
+        ai = self.counts(1, 1, 0, enabled=False, idle_filter=True, loose=False)
+        self.assertFalse(ai.state.approximations)
+        self.w.advance(until=23)
+        for direct, idle, expected, reasons in (
+                (False, None, (1, 1, 1), set()), (True, False, (0, 0, 1), {REASON}),
+                (False, True, (1, 1, 0), {IDLE_REASON}), (True, True, (0, 0, 0), {REASON, IDLE_REASON})):
+            with self.subTest(direct=direct, idle=idle):
+                ai = self.counts(*expected, enabled=direct, idle_filter=idle)
+                self.assertEqual(ai.state.approximations, reasons)
+                self.assertEqual((ai.goals[54], ai.goals[55], ai.goals[61]), (3, 1, 1))
+
+    def test_idle_filter_rejects_stale_and_unrelated_evidence(self):
+        self.exhaust()
+        v = self.w.observe(1)
+        hid, _, pos, _, medium, tick = v.resources[0]
+        for rows in ((), ((hid, "food", pos, 0, medium, tick-1),),
+                     ((hid, "food", pos, 1, medium, tick),), ((hid, "wood", pos, 0, medium, tick),),
+                     ((hid-1000, "food", pos, 0, medium, tick),)):
+            with self.subTest(resources=rows):
+                ai = self.counts(1, 1, 1, view=replace(v, resources=rows), idle_filter=True, loose=False)
+                self.assertFalse(ai.state.approximations)
+
+    def test_idle_gate_reseeds_once_and_follows_payment_to_delivery(self):
+        self.exhaust()
+        gate = "(defrule (idle-farm-count == 0) (building-type-count-total farm == 0) => (build farm))"
+        before = self.w.players[1].stock[1]
+        self.assertFalse(self.host(gate)(self.w.observe(1)))
+        ai = self.host(gate + gate + COUNTS, idle_filter=True)
+        orders = ai(self.w.observe(1))
+        self.assertEqual(orders, (Order(self.a, "renew", self.field),))
+        self.assertEqual([ai.goals[k] for k in (51, 52, 53, 70, 71)], [0, 1, 0, 1, 1])
+        self.assertEqual(self.w.players[1].stock[1], before)
+        self.assertEqual(self.w.issue({1: orders})[0][2], "")
+        paid = self.w.spec(self.w.units[self.field]).cost[1]
+        self.assertGreater(paid, 0)
+        self.w.step()
+        self.assertEqual(self.w.players[1].stock[1], before - paid)
+        self.assertTrue(self.w.units[self.field].renewing)
+        self.assertFalse(ai(self.w.observe(1)))
+        self.counts(0, 1, 0, idle_filter=True, loose=False)
+        self.w.advance(until=38)
+        self.counts(1, 1, 0, idle_filter=True, loose=False)
+        self.w.advance(until=60)
+        self.counts(0, 0, 0, idle_filter=True)
+        self.assertEqual(self.w.players[1].totals["delivered"][0], 8)
+        self.assertEqual(self.w.players[1].stock[1], before - paid)
+        self.assertEqual(self.w.renewed[1, "farm"], 1)
+
+    def test_idle_filter_does_not_grant_wood_or_a_builder(self):
+        self.exhaust()
+        v = self.w.observe(1)
+        body = "(defrule (idle-farm-count == 0) => (build farm))"
+        for view in (replace(v, stock=(4, 0, 0, 0)),
+                     replace(v, own=tuple(u for u in v.own if u.kind != "villager"))):
+            ai = self.host(body, idle_filter=True)
+            self.assertFalse(ai(view))
+            self.assertIn(IDLE_REASON, ai.state.approximations)
+
+    def test_idle_filter_preserves_unused_live_fields_and_ignores_foundations(self):
+        self.exhaust()
+        self.w.spawn(1, "farm", (17, 9))
+        self.w.spawn(1, "farm", (21, 9), foundation=True)
+        self.w.step()
+        self.counts(1, 2, 1, idle_filter=True)
+        self.counts(1, 2, 2, idle_filter=False)
+
+    def test_idle_filter_privacy_validation_and_strict_rollback(self):
+        self.exhaust()
+        with self.assertRaisesRegex(ValueError, "script_idle_farm_counts"):
+            self.host(idle_filter=1)
+        ai = self.host("(defrule (true) => (set-goal 81 77) (up-get-fact idle-farm-count 0 82))",
+                       idle_filter=True, loose=False)
+        with self.assertRaises(ScriptError) as raised:
+            ai(self.w.observe(1))
+        self.assertEqual(raised.exception.reason, IDLE_REASON)
+        self.assertFalse(ai.state.passes)
+        self.assertNotEqual(ai.goals.get(81), 77)
+        self.w.spawn(2, "villager", (14, 11))
+        self.w.step()
+        other = self.host("(defrule (true) => (up-get-player-fact 1 idle-farm-count 0 81))",
+                          owner=2, idle_filter=True)
+        self.assertFalse(other(self.w.observe(2)))
+        self.assertEqual(other.goals[81], -1)
+        self.assertEqual(other.state.approximations, {"private:unknown:4"})
+
+    def test_idle_filter_is_bound_to_restarts(self):
+        packages = {1: local(COUNTS), 2: local(COUNTS)}
+        original = ScriptMatch(Match(), packages)
+        changed = ScriptMatch(Match(), packages, book=dict(openings(), script_idle_farm_counts=True))
+        for first, second in ((original, changed), (changed, original)):
+            raw = host_restart.dumps(first)
+            with self.assertRaises(ReplayError):
+                host_restart.loads(second, raw)
+            self.assertEqual(host_restart.loads(first, raw).report(), first.report())
+
+    def dead_query(self, *, status=5, which=0, code=357, focus=1, extra=""):
+        return f"""(defrule (true) =>
+          (up-full-reset-search) (set-strategic-number 251 {focus})
+          (up-filter-status c: {status} c: {which}) {extra}
+          (up-find-status-remote c: {code} c: 20) (up-get-search-state 40)
+          (up-reset-filters))"""
+
+    def test_spent_search_only_matches_local_land_and_explicit_status(self):
+        def search(view, *, enabled=True, **args):
+            ai = self.host(self.dead_query(**args), script_spent_farm_search=enabled)
+            self.assertFalse(ai(view))
+            return ai.goals[42], ai
+
+        self.assertEqual(search(self.w.observe(1))[0], 0)
+        self.exhaust(12.5)
+        self.assertEqual(search(self.w.observe(1))[0], 0)
+        self.w.advance(until=23)
+        v = self.w.observe(1)
+        for args in ({"enabled": False}, {"status": 2}, {"which": 1}, {"code": 1188}, {"focus": 2},
+                     {"extra": "(up-filter-distance c: 80 c: 100)"}):
+            with self.subTest(args=args):
+                self.assertEqual(search(v, **args)[0], 0)
+        found, ai = search(v)
+        self.assertEqual(found, 1)
+        self.assertIn("farm:spent-search-357-v1", ai.state.approximations)
+        # Lookups return existing seat handles. They must not create extra buildings.
+        body = self.dead_query() + """(defrule (true) =>
+                 (up-set-target-object 2 c: 0) (up-get-object-data 0 44)
+                 (up-full-reset-search) (up-find-local c: farm c: 1)
+                 (up-set-target-object 1 c: 0) (up-get-object-data 0 45))"""
+        ai = self.host(body, script_spent_farm_search=True)
+        self.assertFalse(ai(v))
+        self.assertGreater(ai.goals[44], 0)
+        self.assertEqual(ai.goals[44], ai.goals[45])
+
+    def test_exact_replant_is_separate_from_search_and_debits_only_once(self):
+        self.exhaust()
+        body = self.dead_query() + LINE + LINE + self.dead_query() + COUNTS
+        disabled = self.host(body, script_spent_farm_search=True)
+        self.assertFalse(disabled(self.w.observe(1)))
+        self.assertEqual(disabled.goals[42], 1)
+        ai = self.host(body, script_spent_farm_search=True, script_farm_site_renewal=True)
+        w = self.w
+        before = w.players[1].stock[1]
+        orders = ai(w.observe(1))
+        self.assertEqual(orders, (Order(self.a, "renew", self.field),))
+        self.assertEqual([ai.goals[k] for k in (42, 51, 52, 70)], [0, 0, 1, 1])
+        self.assertEqual(w.players[1].stock[1], before)
+        self.assertIn("farm:renew-exact-site-v1", ai.state.approximations)
+        self.assertEqual(w.issue({1: orders})[0][2], "")
+        w.step()
+        self.assertEqual(w.players[1].stock[1], before - w.spec(w.units[self.field]).cost[1])
+        self.assertFalse(ai(w.observe(1)))
+        self.assertEqual(ai.goals[42], 0)
+        w.advance(until=60)
+        self.assertEqual(w.renewed[1, "farm"], 1)
+        self.assertEqual(w.players[1].totals["delivered"][0], 8)
+
+    def test_line_and_quote_require_the_exact_spent_site_and_budget(self):
+        def line(view, x=13):
+            body = f"""(defrule (true) => (set-goal 30 {x}) (set-goal 31 9))
+            (defrule (up-can-build-line 0 30 c: farm) => (set-goal 33 1))
+            (defrule (true) => (up-build-line 30 30 c: farm))"""
+            ai = self.host(body, enabled=False, script_farm_site_renewal=True)
+            return ai(view), ai.goals.get(33, 0)
+        self.assertEqual(line(self.w.observe(1)), ((), 0))
+        self.exhaust(12.5)
+        self.assertEqual(line(self.w.observe(1)), ((), 0))
+        self.w.advance(until=23)
+        v = self.w.observe(1)
+        self.assertEqual(line(v), ((Order(self.a, "renew", self.field),), 1))
+        self.assertEqual(line(v, 14), ((), 0))
+        self.assertEqual(line(replace(v, stock=(4, 0, 0, 0))), ((), 0))
+        vacant = replace(v, own=tuple(u for u in v.own if u.kind != "villager"))
+        self.assertFalse(line(vacant)[0])
+        hid, _, pos, _, medium, tick = v.resources[0]
+        for rows in ((), ((hid, "food", pos, 0, medium, tick-1),),
+                     ((hid, "food", pos, 0, "water", tick),), ((hid, "wood", pos, 0, medium, tick),)):
+            bad = replace(v, resources=rows)
+            self.assertEqual(line(bad), ((), 0))
+            ai = self.host(self.dead_query(), script_spent_farm_search=True)
+            self.assertFalse(ai(bad))
+            self.assertEqual(ai.goals[42], 0)
+
+    def test_named_second_field_and_refund_of_rejected_reservation(self):
+        self.exhaust()
+        w = self.w
+        other = w.spawn(1, "farm", (17, 9))
+        target = next(u.resource_id for u in w.observe(1).own if u.id == other)
+        w.advance({1: [Order(self.b, "gather", target)]}, until=60)
+        self.assertEqual(w.nodes[w.units[other].resource_id].amount, 0)
+        before = tuple(w.players[1].stock)
+        ai = self.host(LINE.replace("30 13", "30 17"), script_farm_site_renewal=True)
+        orders = ai(w.observe(1))
+        order, = orders
+        self.assertEqual((order.verb, order.target), ("renew", other))
+        # A successful intervening order consumes the field before this scan settles.
+        peer = self.a if order.actor == self.b else self.b
+        self.assertEqual(w.issue({1: [Order(peer, "renew", other)]})[0][2], "")
+        rows = w.issue({1: orders})
+        self.assertEqual(rows[0][2], "not_spent_site")
+        ai.acknowledge(w.tick, rows)
+        self.assertEqual(tuple(ai.state.memory["remaining"]), before)
+        with self.assertRaises(ValueError):
+            ai.acknowledge(w.tick, rows)
+        self.assertEqual(w.players[1].stock[1], before[1] - w.spec(w.units[other]).cost[1])
+        self.assertFalse(w.units[self.field].renewing)
+        w.advance(until=100)
+        self.assertEqual(w.renewed[1, "farm"], 1)
+
+    def test_spent_search_never_uses_an_opponents_fields(self):
+        self.exhaust()
+        self.w.spawn(2, "villager", (14, 11))
+        self.w.step()
+        v = self.w.observe(2)
+        self.assertTrue(any(obj.kind == "farm" for obj in v.visible))
+        for focus in (1, 2):
+            ai = self.host(self.dead_query(focus=focus), owner=2, script_spent_farm_search=True)
+            self.assertFalse(ai(v))
+            self.assertEqual(ai.goals[42], 0)
+            self.assertNotIn("farm:spent-search-357-v1", ai.state.approximations)
+
+    def test_spent_search_and_site_renewal_are_strict_approximations(self):
+        self.exhaust()
+        for setting, rule, reason in (
+                ("script_spent_farm_search", self.dead_query(), "farm:spent-search-357-v1"),
+                ("script_farm_site_renewal", LINE, "farm:renew-exact-site-v1")):
+            with self.subTest(setting=setting):
+                with self.assertRaisesRegex(ValueError, setting):
+                    self.host(rule, **{setting: 1})
+                ai = self.host(rule, loose=False, **{setting: True})
+                with self.assertRaises(ScriptError) as denied:
+                    ai(self.w.observe(1))
+                self.assertEqual(denied.exception.reason, reason)
+                self.assertFalse(ai.state.passes)
+                self.assertFalse(ai.orders)
+                self.assertEqual(self.w.players[1].stock[1], 240)
+
     def test_opening_identity_rejects_a_cross_mode_restart(self):
         packages = {1: local(COUNTS), 2: local(COUNTS)}
         original = ScriptMatch(Match(), packages)
@@ -151,6 +392,30 @@ class FarmCounts(TestCase):
         with self.assertRaises(ReplayError):
             host_restart.loads(changed, raw)
         self.assertEqual(host_restart.loads(original, raw).report(), original.report())
+
+    def test_old_field_settings_are_independent_and_bound_to_each_memory_point(self):
+        keys = ("script_idle_farm_counts", "script_spent_farm_search", "script_farm_site_renewal")
+
+        def session(**options):
+            ai = self.host(enabled=False, **options)
+            return Battle(SimpleNamespace(world=self.w.fork(), controllers={1: ai}, periods={1: 2}))
+
+        default = branch.bindings(session())
+        self.assertEqual(default, branch.bindings(session(**dict.fromkeys(keys, False))))
+        for index, key in enumerate(keys):
+            enabled = {key: True}
+            point = branch.freeze(session(**enabled))
+            for other in ({}, {keys[(index + 1) % len(keys)]: True}, dict.fromkeys(keys, True)):
+                with self.subTest(key=key, other=other):
+                    wrong = session(**other)
+                    before = branch.freeze(wrong).state
+                    with self.assertRaisesRegex(ReplayError, "PER"):
+                        branch.restore(point, wrong)
+                    self.assertEqual(before, branch.freeze(wrong).state)
+            same = branch.restore(point, session(**enabled))
+            self.assertTrue(same.s.controllers[1].support.book[key])
+            with self.assertRaisesRegex(ReplayError, "PER"):
+                branch.restore(branch.freeze(session()), session(**enabled))
 
     def test_memory_point_binds_script_farm_counts_before_install(self):
         def session(enabled):
