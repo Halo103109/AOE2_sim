@@ -68,6 +68,8 @@ def named_content(ai):
     binding = ai.script.digest, ai.machine.resolved, tables
     if ai.support.book.get("script_board_after_arrival", False):
         binding = (*binding, "script_board_after_arrival")
+    if ai.support.book.get("script_farm_counts", False):
+        binding = (*binding, "script_farm_counts")
     return binding
 
 
