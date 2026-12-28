@@ -547,6 +547,29 @@ class World:
         self.commanded[order.actor] = serial = count + 1, self.tick
         return serial
 
+    def _separate_exits(self, pending):
+        """Buildings receiving only individually addressed exits in this batch.
+
+        A whole-building exit or any other primary order keeps the usual conflict
+        rule. Transport movement, ownership and available exit space are unchanged.
+        """
+        if not self.construction or not self.construction.passenger_exits:
+            return ()
+        first, separate, shared = set(), set(), set()
+        for owner, o in pending:
+            if isinstance(o, Tribute) or self._setting(o):
+                continue
+            key = owner, o.actor
+            if o.verb != "unload" or type(o.target) is not int or o.target <= 0:
+                shared.add(key)
+            elif key in first:
+                u = self.units.get(o.actor)
+                if u and u.owner == owner and self.spec(u).footprint and not self.spec(u).transport:
+                    separate.add(key)
+            else:
+                first.add(key)
+        return separate - shared
+
     def issue(self, intents):
         """Freeze sight before resolving conflicting orders; tuple order breaks own budget ties.
 
@@ -585,7 +608,11 @@ class World:
         # It debits immediately and installs no persistent unit task. Multiple
         # resources can be sent through that same market in one PER scan.
         # Two writes to the same setting still conflict at this boundary.
+        separate = self._separate_exits(pending)
+
         def channel(owner, order):
+            if separate and order.verb == "unload" and (owner, order.actor) in separate:
+                return owner, order.actor, "unload", order.target
             return owner, order.actor, order.verb if self._setting(order) else ""
 
         counts = Counter(channel(owner, o) for owner, o in pending if not isinstance(o, Tribute))
