@@ -1,0 +1,1 @@
+synthetic per log sample: line 12 up-find-resource wood result=ok

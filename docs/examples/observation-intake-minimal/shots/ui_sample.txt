@@ -1,0 +1,1 @@
+synthetic ui sample: gather_wood_01 time=120s villager_carrying=10
