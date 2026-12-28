@@ -254,6 +254,8 @@ class Placement:
         workers = [u for u in b.workers if u.id not in b.sent and not u.inside and u.finished
                    and u.order.verb in ("idle", "gather", "guard")
                    and dist(u.pos, site) > b.types[u.kind].sight]
+        edges = (self._arrival_grids()[0] if self.arrival and self.arrival.edge
+                 and "arrival" in getattr(self.view, "modules", ()) else None)
         for u in sorted(workers, key=lambda u: (bool(u.cargo), dist(u.pos, site), u.id)):
             unit = b.types[u.kind]
             if unit.speed <= 0 or unit.medium != "land":
@@ -261,8 +263,18 @@ class Placement:
             # Approach the near edge of the site on public terrain. Never
             # stand on the footprint or consult an unseen enemy obstruction.
             near = grid.around(site, unit.sight, unit.medium, cells, self.seat.facing)
-            for goal in sorted(near, key=lambda p: dist(u.pos, p))[:8]:
-                path = grid.route(u.pos, goal, unit.medium, 0, self.seat.facing)
+            routes, tried = grid, 0
+            for goal in sorted(near, key=lambda p: dist(u.pos, p)):
+                # Arrival redirects a move inside our own solid building to
+                # its perimeter, which can be outside the builder's sight.
+                # Only after this conflict, route alternatives on our View.
+                if edges is not None and self._own_building_at(edges, goal, unit.medium):
+                    routes = edges
+                    continue
+                if tried == 8:
+                    break
+                tried += 1
+                path = routes.route(u.pos, goal, unit.medium, 0, self.seat.facing)
                 if not path:
                     continue
                 if check:
