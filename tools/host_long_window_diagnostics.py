@@ -28,7 +28,7 @@ from threading import Thread
 from time import monotonic
 from zipfile import BadZipFile
 
-from sim import output as cli_output
+from sim import converted, output as cli_output
 from sim.match import Match, openings, setup
 from sim.per.host_catalog import Catalog
 from sim.per.host_controller import SHARES
@@ -169,6 +169,7 @@ class _Job:
     plan: Plan
     rules: dict
     book: dict
+    tables: converted.ScriptTables | None = None
 
     @property
     def config(self):
@@ -297,8 +298,9 @@ def _start(job):
     scripts = {i: _PinnedSource.of(c.package) for i, c in enumerate(job.seats, 1)
                if c.package is not None}
     if scripts:
+        catalog = job.tables.bind(rules)[0] if job.tables is not None else Catalog(rules)
         game = ScriptMatch(job.config, scripts, idle=tuple({1, 2} - set(scripts)), seed=job.seed,
-                           catalog=Catalog(rules), book=job.book, schedule=job.plan.schedule)
+                           catalog=catalog, book=job.book, schedule=job.plan.schedule)
         bound = game.report()["inputs"]["scripts"]
         if any(row["civ"] != job.seats[int(k)-1].civ.lower() for k, row in bound.items()):
             raise RuntimeError("a script and its contender disagree on the civilization")
@@ -718,7 +720,22 @@ def blocked(missing):
     return _document("blocked", missing=sorted(missing), games=[])
 
 
-def diagnose(a, b, plan=Plan(), *, rules=None, book=None):
+def _profile(folder, scripts):
+    """Pin complete inputs in the parent. Never fall back to reference script bindings."""
+    try:
+        pair = converted.load("match", folder)
+        if not scripts:
+            return pair, None, None
+        tables = converted.load_script_tables(pair)
+        catalog, labels = tables.bind(pair.rules)
+        if not labels or not catalog.digest:
+            raise ValueError("missing civilization bindings")
+        return pair, tables, catalog.digest
+    except (OSError, ValueError, TypeError, KeyError, ScriptError, RecursionError):
+        raise UsageError("could not verify the converted match profile and script tables") from None
+
+
+def diagnose(a, b, plan=Plan(), *, rules=None, book=None, profiles=None):
     """Play every seed in both seat assignments and return a JSON-ready report."""
     if a.name == b.name:
         raise UsageError("contenders need distinct names")
@@ -726,6 +743,12 @@ def diagnose(a, b, plan=Plan(), *, rules=None, book=None):
     if "script" in kinds and not kinds <= {"script", "idle"}:
         raise UsageError("a script package may only face another package or an idle seat")
     bundled = rules is None and book is None
+    tables = catalog_digest = None
+    if profiles is not None:
+        if not bundled:
+            raise UsageError("--profiles cannot be combined with --rules or --openings")
+        pair, tables, catalog_digest = _profile(profiles, "script" in kinds)
+        rules, book, bundled = pair.rules, pair.options, False
     rules = Rules.load() if rules is None else rules
     book = deepcopy(openings(book))
     # An empty endgame settles exactly like the plain engine and also accepts resignation.
@@ -737,7 +760,7 @@ def diagnose(a, b, plan=Plan(), *, rules=None, book=None):
         raise UsageError("unknown built-in strategy")
     a, b = (c if c.package is None else replace(c, package=_PinnedSource.of(c.package))
             for c in (a, b))
-    jobs = [_Job(seed, leg, seats, plan, rules.export(), book)
+    jobs = [_Job(seed, leg, seats, plan, rules.export(), book, tables)
             for seed in plan.seeds for leg, seats in zip(LEGS, ((a, b), (b, a)))]
     # Reject an unusable configuration before starting any process.
     for job in jobs[:2]:
@@ -749,6 +772,8 @@ def diagnose(a, b, plan=Plan(), *, rules=None, book=None):
                                                  for c in (a, b)],
                   match=asdict(jobs[0].config), rules=rules.fingerprint, rules_label=rules.label,
                   openings=digest(book), systems=sorted(systems))
+    if catalog_digest is not None:
+        config["catalog"] = catalog_digest
     return _document("complete", inputs="bundled-reference" if bundled else "caller-supplied",
                      config=config, config_digest=digest(config), games=rows,
                      summary=_summary(rows, (a.name, b.name)),
@@ -821,6 +846,8 @@ def main(argv=None):
     cli.add_argument("--wall-s", type=float, default=base.wall_s, help="real seconds per game")
     cli.add_argument("--stall-s", type=int, default=base.stall_s)
     cli.add_argument("--sample-s", type=int, default=base.sample_s)
+    cli.add_argument("--profiles", type=Path,
+                     help="parent of live-v1, including the paired lookup and civilization tables for PER")
     cli.add_argument("--rules", type=Path, help="local sim.rules.v1 JSON")
     cli.add_argument("--openings", type=Path, help="local sim.openings.v1 JSON")
     cli.add_argument("--allow-approximate", action="store_true",
@@ -834,6 +861,8 @@ def main(argv=None):
     try:
         if args.output and args.output.exists():
             raise UsageError("the output file already exists")
+        if args.profiles is not None and (args.rules is not None or args.openings is not None):
+            raise UsageError("--profiles cannot be combined with --rules or --openings")
         if args.script_shares and not args.allow_approximate:
             raise UsageError("--script-shares needs --allow-approximate")
         plan = Plan(seeds=_seeds(args.seeds), window_s=args.window_s,
@@ -848,7 +877,8 @@ def main(argv=None):
         stage = "the rules"
         rules = None if rules is None or missing else Rules.from_dict(rules)
         stage = "the openings or match settings"
-        report = blocked(missing) if missing else diagnose(a, b, plan, rules=rules, book=book)
+        report = (blocked(missing) if missing else
+                  diagnose(a, b, plan, rules=rules, book=book, profiles=args.profiles))
         stage = "the report destination"
         cli_output.emit(args, "long-window", json.dumps(report, ensure_ascii=False, indent=2,
                                                        allow_nan=False))

@@ -435,17 +435,35 @@ def load_index(pair):
     return raw
 
 
-def script_catalog(pair):
-    from .per.host_catalog import Catalog
+@dataclass(frozen=True)
+class ScriptTables:
+    """Verified JSON inputs. Workers can bind these without reopening private paths."""
+    index: dict
+    civilizations: dict | None
+
+    def bind(self, rules):
+        from .per.host_catalog import Catalog
+        if self.index.get("rules_sha256") != rules.fingerprint:
+            raise ValueError("本机对象索引与规则版本不符")
+        if self.civilizations is None:
+            return Catalog(rules, self.index), ()
+        labels = tuple(self.civilizations["labels"])
+        return Catalog(rules, self.index, civilizations=self.civilizations, labels=labels), labels
+
+
+def load_script_tables(pair):
     index = load_index(pair)
     path = pair.rules_path.with_name("civilizations.json")
     if not path.is_file():
-        return Catalog(pair.rules, index), ()
+        return ScriptTables(index, None)
     data = json.loads(path.read_text(encoding="utf-8"))
     if digest(data) != CIVS:
         raise ValueError("本机文明脚本编号与联合转换档版本不符")
-    labels = tuple(data["labels"])
-    return Catalog(pair.rules, index, civilizations=data, labels=labels), labels
+    return ScriptTables(index, data)
+
+
+def script_catalog(pair):
+    return load_script_tables(pair).bind(pair.rules)
 
 
 def apply_systems(config, pair):
