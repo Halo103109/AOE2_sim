@@ -1,6 +1,7 @@
 """Synthetic fixtures only. No game files, private scripts, network or GPU are required."""
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
+from multiprocessing.connection import wait
 import json
 import os
 from pathlib import Path
@@ -152,14 +153,31 @@ def timed_stops():
     stops, real = [], lw._stop
 
     def stop(worker):
-        pid, begin = worker.pid, time.monotonic()
-        code = real(worker)
-        took = time.monotonic() - begin
-        try:
-            os.kill(pid, 0)  # an unreaped worker, even a dead one, still accepts this
-            gone = False
-        except OSError:
-            gone = True
+        pid, close = worker.pid, worker.close
+        signaled = False
+
+        def check_then_close():
+            nonlocal signaled
+            # On Windows the sentinel is an OS process handle. It is invalid after close.
+            try:
+                signaled = bool(wait([worker.sentinel], timeout=0))
+            finally:
+                close()
+
+        probe = mock.patch.object(worker, "close", check_then_close) if os.name == "nt" else nullcontext()
+        with probe:
+            begin = time.monotonic()
+            code = real(worker)
+            took = time.monotonic() - begin
+        if os.name == "nt":
+            # Never use os.kill(pid, 0) as a Windows existence check. It can terminate a process.
+            gone = signaled
+        else:
+            try:
+                os.kill(pid, 0)  # POSIX zombies still accept this.
+                gone = False
+            except OSError:
+                gone = True
         stops.append(SimpleNamespace(code=code, seconds=took, gone=gone))
         return code
 
@@ -493,6 +511,35 @@ class ProgressCauseTests(RowCase):
 
 
 class SupervisionTests(RowCase):
+    @unittest.skipUnless(os.name == "nt", "Windows process handles")
+    def test_exit_probe_does_not_signal_a_running_windows_worker(self):
+        ctx = lw.get_context("spawn")
+        release = ctx.Event()
+        worker = ctx.Process(target=release.wait, args=(30,))
+        worker.start()
+        closed = False
+        try:
+            with mock.patch.object(os, "kill", side_effect=AssertionError("unexpected PID signal")):
+                # A cleanup that returns without closing a live child must fail the observation.
+                with mock.patch.object(lw, "_stop", return_value=None), timed_stops() as live:
+                    lw._stop(worker)
+                self.assertFalse(live[0].gone)
+                self.assertTrue(worker.is_alive())
+                release.set()
+                worker.join(20)
+                self.assertEqual(worker.exitcode, 0)
+                with timed_stops() as exited:
+                    code = lw._stop(worker)
+                closed = True
+                self.assertEqual(code, 0)
+                self.assertTrue(exited[0].gone)
+                with self.assertRaises(ValueError):
+                    _ = worker.sentinel
+        finally:
+            release.set()
+            if not closed:
+                lw._stop(worker)
+
     def test_a_timeout_keeps_the_evidence_received_so_far(self):
         begin = time.monotonic()
         with timed_stops() as stops:
