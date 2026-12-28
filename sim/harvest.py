@@ -25,7 +25,7 @@ DECAY_STARTS = ("none", "on_register", "on_harvest", "after_prep")
 LABOR_BASES = ("carried", "consumed")
 YIELD_LIMIT = 1000
 
-_CONFIG_KEYS = frozenset({"schema", "label", "sources", "scale_existing_supplies"})
+_CONFIG_KEYS = frozenset({"schema", "label", "sources", "scale_existing_supplies", "tc_deposit"})
 _SOURCE_KEYS = frozenset({
     "kind",
     "kinds",
@@ -820,8 +820,23 @@ def _load_yield(raw, node_id: int) -> _Yield:
     )
 
 
+def tc_deposit_binding(world) -> bool:
+    """Cross-check a restored world's delivery policy against its opening settings."""
+    systems = world.systems
+    if systems is None:
+        return False
+    configured = (systems.settings.get("harvest") or {}).get("tc_deposit", False)
+    active = systems.harvest is not None and systems.harvest.tc_deposit
+    if type(active) is not bool or configured is not active:
+        raise ValueError("tc_deposit differs from harvest settings")
+    return active
+
+
 class Harvest:
     """Independent harvest source, preparation, decay and accounting engine."""
+
+    # Keep the field absent from existing default graphs and their forks.
+    tc_deposit = False
 
     def __init__(self, config: dict):
         if not isinstance(config, dict):
@@ -847,6 +862,8 @@ class Harvest:
         self.label = label
         self.sources = MappingProxyType(parsed)
         self.scale_existing_supplies = scale_existing
+        if _parse_bool(config.get("tc_deposit", False), "tc_deposit"):
+            self.tc_deposit = True
         self.fingerprint = digest(self.export())
         # Field structure kind -> source. Parsed apart from the source config (see from_settings).
         self.farm_sources = MappingProxyType({})
@@ -856,14 +873,14 @@ class Harvest:
     @classmethod
     def from_settings(cls, settings: dict | None) -> Harvest:
         """World ``systems["harvest"]`` entry: a ``sim.harvest.v1`` config plus an optional
-        ``farm_sources`` mapping. ``None``, ``{}``, or only ``farm_sources`` /
-        ``scale_existing_supplies`` select :func:`default_config`. Never reads files."""
+        ``farm_sources`` mapping. Settings containing only farm mappings or the
+        boolean switches use :func:`default_config`. Never reads files."""
         if settings is None:
             settings = {}
         if not isinstance(settings, dict):
             raise ValueError("harvest settings must be a JSON dict")
         config = {k: v for k, v in settings.items() if k != "farm_sources"}
-        if not config or set(config) == {"scale_existing_supplies"}:
+        if set(config) <= {"scale_existing_supplies", "tc_deposit"}:
             config = {**default_config(), **config}
         inst = cls(config)
         farms = settings.get("farm_sources", {})
@@ -923,6 +940,8 @@ class Harvest:
         }
         if self.scale_existing_supplies:
             data["scale_existing_supplies"] = True
+        if self.tc_deposit:
+            data["tc_deposit"] = True
         return data
 
     def register(self, w, node: Node, source: str) -> None:
@@ -1549,6 +1568,8 @@ class Harvest:
         clone.label = self.label
         clone.sources = self.sources
         clone.scale_existing_supplies = self.scale_existing_supplies
+        if self.tc_deposit:
+            clone.tc_deposit = True
         clone.fingerprint = self.fingerprint
         clone.farm_sources = self.farm_sources
         clone._nodes = deepcopy(self._nodes, memo)

@@ -585,11 +585,15 @@ def _deliver(w, u, moves):
     depot = select_dropoff(w, u, drops, moves) if drops else None
     if depot is None:
         return False
+    _post_delivery(w, u, depot)
+    return True
+
+
+def _post_delivery(w, u, depot):
     _credit(w.players[u.owner], _bundle(u.cargo_kind, u.cargo), "delivered")
     w.event("delivery", u.id, target=depot.id, resource=u.cargo_kind, amount=u.cargo)
     u.cargo, u.cargo_kind, u.returning = 0, "", False
     u.path.clear()
-    return True
 
 
 def _collect(w, u, moves):
@@ -686,6 +690,13 @@ def plan(w, u, moves):
             host.capacity_used += 1
             u.inside = host.id
             w.event("boarded", u.id, carrier=host.id)
+            # Research hypothesis: post on successful admission. UI samples
+            # bound the stock change to an interval, not a particular tick.
+            if (u.cargo > 0 and u.kind == "villager" and host.kind == "town_center"
+                    and host.owner == u.owner and not host.builders_needed and target.footprint
+                    and target.medium == w.spec(u).medium == "land" and u.cargo_kind in target.accepts
+                    and (harvest := _system(w, "harvest")) and harvest.tc_deposit):
+                _post_delivery(w, u, host)
         else:
             w.event("full", u.id, carrier=host.id)
         u.assign(Order(u.id, "idle"))
