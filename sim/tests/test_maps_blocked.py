@@ -4,7 +4,9 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from sim.map import Grid
-from sim.maps.diagnostics import _block_window, _record_block, _record_blocks, _unit_before_tick
+from sim.maps.diagnostics import (
+    _Movement, _block_window, _herd_positions, _record_block, _record_blocks, _record_herds, _unit_before_tick,
+)
 
 
 class MovementSummaryTests(TestCase):
@@ -139,3 +141,54 @@ class MovementSummaryTests(TestCase):
         self.assertEqual(self.all["seats"][1]["byOrder"], {"samePointRetry": 1, "other": 4})
         self.assertEqual(self.all["seats"][1]["sharedMove"]["events"], 0)
         self.assertEqual(self.all, self.tail)
+
+
+class TravelSummaryTests(TestCase):
+    def test_negative_handles_count_requests_but_never_identify_sheep(self):
+        motion = _Movement()
+        def receipt(seat, actor, verb="move", event="accepted"):
+            motion.command(dict(event=event, owner=seat, actor=actor, verb=verb))
+
+        # The same handle may mean different animals for different observers.
+        receipt(1, -1)
+        receipt(1, -1)
+        receipt(2, -1)
+        receipt(1, -3, "idle")
+        receipt(2, -2, event="rejected")
+        receipt(2, 18)
+        receipt(1, 20, "gather")
+        motion.step(2, "units", 18, 0.0007)
+        motion.step(2, "units", 18, 0.0017)
+        self.assertEqual(motion.row(1)["livestock"], dict(orders=2, moved=0, distance=0))
+        self.assertEqual(motion.row(2)["livestock"], dict(orders=1, moved=0, distance=0))
+        self.assertEqual(motion.row(1)["units"], dict(orders=0, moved=0, distance=0))
+        self.assertEqual(motion.row(2)["units"], dict(orders=1, moved=1, distance=0.002))
+
+    def test_herds_follow_physical_nodes_across_capture_and_suffix(self):
+        full, tail = _Movement(), _Movement()
+        animals = {k: SimpleNamespace(keeper=seat, live=live)
+                   for k, seat, live in ((-11, 1, True), (-12, 1, True), (-13, 0, True), (-14, 0, False))}
+        nodes = {k: SimpleNamespace(pos=(0, 0)) for k in animals}
+        world = SimpleNamespace(livestock=SimpleNamespace(animals=animals), nodes=nodes)
+        before = _herd_positions(world)
+        self.assertEqual(set(before), {-11, -12})
+        nodes[-11].pos = (3, 4)
+        nodes[-12].pos = (1, 0)
+        animals[-11].keeper = 2
+        animals[-13].keeper = 1
+        before = _record_herds(world, before, full)
+        self.assertEqual(full.row(1)["livestock"], dict(orders=0, moved=2, distance=6))
+        self.assertEqual(full.row(2)["livestock"]["moved"], 0)
+        resume, state = _Movement(), _herd_positions(world)
+        nodes[-11].pos = (3, 5)
+        nodes[-13].pos = (0, 0.75)
+        animals[-12].keeper, animals[-12].live = 0, False
+        after = _record_herds(world, before, full, tail)
+        self.assertEqual(after, _record_herds(world, state, resume))
+        self.assertNotIn(-12, after)
+        self.assertEqual(full.row(1)["livestock"], dict(orders=0, moved=3, distance=6.75))
+        self.assertEqual(tail.row(1)["livestock"], dict(orders=0, moved=1, distance=0.75))
+        self.assertEqual(tail.row(2)["livestock"], dict(orders=0, moved=1, distance=1))
+        for seat in (1, 2):
+            self.assertEqual(tail.row(seat), resume.row(seat))
+        self.assertEqual(_herd_positions(SimpleNamespace(livestock=None)), {})

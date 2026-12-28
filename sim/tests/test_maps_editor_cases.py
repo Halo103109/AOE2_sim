@@ -886,6 +886,49 @@ class EditorExports(unittest.TestCase):
                 self.assertEqual(got["source"]["deSeedParity"], "not_verified")
                 audit(create(got, self.profile, seed=771, duration=120))
 
+    def test_livestock_handles_are_separate_from_real_node_ids_and_unit_motion(self):
+        from math import dist
+        from sim.maps.diagnostics import _Movement, _herd_positions, _record_herds
+
+        ref, normal = self.pair("u1-actor_1003_n2-brit")
+        path = self.root / "probes" / "u1-actor.rms"
+        ordered = generate(path.name, path.read_bytes(), self.profile, seed=1003,
+                           players=2, size=120, editor_order=True)
+        observed = []
+        for doc in (normal, ordered, ref):
+            world = create(doc, self.profile, seed=771, duration=120)
+            self.assertFalse(doc["trainingEligible"])
+            self.assertTrue(all(self.profile.options["worker"] != u.kind for u in world.units.values()))
+            seat = 2
+            visible = world.observe(seat).livestock
+            handles = [h for h, k, live, _ in visible if live and k == seat]
+            self.assertEqual(len(handles), 2)
+            h = handles[0]
+            uid = tuple(world.players[seat].resources)[-h-1]
+            start = world.nodes[uid].pos
+            self.assertNotEqual(h, uid)
+            self.assertEqual(world.livestock.animals[uid].keeper, seat)
+            grid = world.travel_grid(seat)
+            goal = next(p for p in grid.around(start, 4, "land")
+                        if dist(p, start) > 1 and grid.straight(start, p, "land"))
+            before = _herd_positions(world)
+            travel = _Movement()
+            world.trace = True
+            first = len(world.events)
+            world.step({seat: (Order(h, "move", point=goal),)})
+            for event in world.events[first:]:
+                travel.command(event)
+            _record_herds(world, before, travel)
+            audit(world)
+            actual = dist(start, world.nodes[uid].pos)
+            self.assertGreater(actual, 0)
+            self.assertEqual(travel.row(seat)["livestock"], dict(orders=1, moved=1, distance=round(actual, 3)))
+            self.assertEqual(travel.row(seat)["units"], dict(orders=0, moved=0, distance=0))
+            self.assertEqual(travel.row(1)["livestock"], dict(orders=0, moved=0, distance=0))
+            observed.append(tuple(handles))
+        self.assertNotEqual(observed[0], observed[1])
+        self.assertEqual(observed[1], observed[2])
+
     def test_registration_option_does_not_substitute_the_reference_or_unlock_units(self):
         from sim.maps.opening_review import compare_openings
 

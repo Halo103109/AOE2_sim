@@ -49,11 +49,13 @@ def assert_ai_pair(self, root, card):
     self.assertIn(120, run["points"])
     self.assertEqual(resume["fromTick"], 120)
     self.assertGreater(run["eventsChecked"], 0)
-    for key in ("state", "checksum", "events", "eventsAfterTick", "eventsChecked", "orderedEvents", "checkedBlocks"):
+    for key in ("state", "checksum", "events", "eventsAfterTick", "eventsChecked", "orderedEvents", "checkedBlocks",
+                "checkedMovement"):
         self.assertEqual(run[key], resume[key], key)
     self.assertEqual(resume["checkedBlocks"]["unassigned"], resume["unassignedBlocks"])
     for k, seat in resume["players"].items():
         self.assertEqual(resume["checkedBlocks"]["seats"][k], seat["interval"]["blocked"])
+        self.assertEqual(resume["checkedMovement"][k], seat["interval"]["movement"])
     swapped = cli(*start, "--swap")
     self.assertEqual(swapped["initial"], run["initial"])
     for k in ("1", "2"):
@@ -67,6 +69,12 @@ def assert_ai_pair(self, root, card):
         count = result["unassignedBlocks"]
         for p in result["players"].values():
             counts = p["interval"]["blocked"]
+            motion = p["interval"]["movement"]
+            self.assertEqual(motion["units"]["moved"], p["moved"])
+            self.assertEqual(motion["units"]["distance"], p["distance"])
+            self.assertEqual(set(motion), {"units", "livestock"})
+            self.assertEqual(sum(m["orders"] for m in motion.values()),
+                             p["interval"]["acceptedByVerb"].get("move", 0))
             count += counts["events"]
             self.assertEqual(counts["events"], sum(counts["byKind"].values()))
             self.assertEqual(counts["events"], sum(counts["byDestination"].values()))

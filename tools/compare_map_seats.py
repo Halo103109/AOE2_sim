@@ -188,6 +188,13 @@ def verify_recovery(first, again, label):
     if "checkedBlocks" in first or "checkedBlocks" in again:
         require(isinstance(first.get("checkedBlocks"), dict)
                 and first["checkedBlocks"] == again.get("checkedBlocks"), label + " 恢复后受阻记录不同")
+    if "checkedMovement" in first or "checkedMovement" in again:
+        tail = first.get("checkedMovement")
+        require(isinstance(tail, dict) and tail == again.get("checkedMovement")
+                and set(tail) == set(again["players"]), label + " 恢复后移动统计不同")
+        for seat, player in again["players"].items():
+            require(isinstance(tail[seat], dict) and tail[seat] == player.get("interval", {}).get("movement"),
+                    label + " 恢复段移动统计与席位不同")
     require(set(first["players"]) == set(again["players"]), label + " 恢复后席位编号不同")
     for key in (
         "initial",
@@ -357,6 +364,7 @@ def run(args):
         for seat, player in first["players"].items():
             data = ledger_columns(player)
             blocked = player["interval"]["blocked"]
+            motion = player["interval"]["movement"]
             rows.append(
                 [
                     label,
@@ -372,6 +380,10 @@ def run(args):
                     player["rejected"],
                     player["moved"],
                     player["distance"],
+                    motion["units"]["orders"],
+                    motion["livestock"]["orders"],
+                    motion["livestock"]["moved"],
+                    motion["livestock"]["distance"],
                     player["explored"],
                     blocked["events"],
                     blocked["returning"],
@@ -419,6 +431,10 @@ def run(args):
         "拒绝",
         "移动实体",
         "移动距离",
+        "单位移动命令",
+        "家畜移动命令",
+        "移动家畜",
+        "家畜移动距离",
         "探索格",
         "受阻事件",
         "受阻前正在返程",

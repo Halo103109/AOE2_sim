@@ -152,6 +152,21 @@ class MapComparisonTests(TestCase):
         duel.verify_recovery(a, b, "forward")
         a["checkedBlocks"] = b["checkedBlocks"] = {"unassigned": 0, "seats": {"1": {"events": 2}}}
         duel.verify_recovery(a, b, "forward")
+        row = dict(units=dict(orders=3, moved=1, distance=1.5), livestock=dict(orders=2, moved=1, distance=0.5))
+        x, y = deepcopy(a), deepcopy(b)
+        x["checkedMovement"] = {"1": deepcopy(row)}
+        y["checkedMovement"] = {"1": deepcopy(row)}
+        x["players"]["1"]["interval"] = {"movement": {"units": {"orders": 8}}}
+        y["players"]["1"]["interval"] = {"movement": deepcopy(row)}
+        duel.verify_recovery(x, y, "forward")
+        for altered in (None, {}, {"1": {"livestock": {"orders": 0}}}):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                duel.verify_recovery(x, {**y, "checkedMovement": altered}, "forward")
+        with self.assertRaises(ValueError):
+            duel.verify_recovery(x, b, "forward")
+        y["players"]["1"]["interval"]["movement"]["livestock"]["orders"] += 1
+        with self.assertRaises(ValueError):
+            duel.verify_recovery(x, y, "forward")
         for changed in (None, {"unassigned": 1}, {}):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 duel.verify_recovery(a, {**b, "checkedBlocks": changed}, "forward")

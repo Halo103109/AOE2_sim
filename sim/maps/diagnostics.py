@@ -101,6 +101,53 @@ def _record_economy(scans, event, before):
         row["lastDeliveryTick"] = event["tick"]
 
 
+class _Movement:
+    """One referee-only interval. No public handles or source coordinates leave the sampler."""
+
+    def __init__(self):
+        self.orders = Counter()
+        self.distance = Counter()
+        self.moved = {}
+
+    def command(self, event):
+        # An accepted negative actor is a seat-local livestock handle. It is
+        # not a node id and is never used to look up or count an animal.
+        if event["event"] == "accepted" and event["verb"] == "move":
+            kind = "livestock" if event["actor"] < 0 else "units"
+            self.orders[event["owner"], kind] += 1
+
+    def step(self, seat, kind, uid, length):
+        key = seat, kind
+        if key not in self.moved:
+            self.moved[key] = set()
+        self.moved[key].add(uid)
+        self.distance[key] += length
+
+    def row(self, seat):
+        return {kind: dict(orders=self.orders[seat, kind],
+                           moved=len(self.moved.get((seat, kind), ())),
+                           distance=round(self.distance[seat, kind], 3))
+                for kind in ("units", "livestock")}
+
+
+def _herd_positions(w):
+    if not w.livestock:
+        return {}
+    return {uid: (a.keeper, w.nodes[uid].pos) for uid, a in w.livestock.animals.items()
+            if a.live and a.keeper}
+
+
+def _record_herds(w, previous, *windows):
+    # Capture can change ownership at the end of the step. Use the keeper
+    # from the beginning of the step, also on the first tick after a branch.
+    for uid, (keeper, origin) in previous.items():
+        length = dist(origin, w.nodes[uid].pos)
+        if length > 0:
+            for window in windows:
+                window.step(keeper, "livestock", uid, length)
+    return _herd_positions(w)
+
+
 def _block_stats():
     return dict(events=0, byKind=Counter(), byDestination=Counter(), byOrder=Counter(),
                 sharedMove=dict(events=0, groups=0, maxActors=0), returning=0, first=None)
@@ -275,7 +322,9 @@ def run(maps, scripts, args):
         raise ValueError("恢复点必须在此次运行的起止拍之间")
     before = {k: _unit_before_tick(u) for k, u in w.units.items()}
     opening = {k: tuple(p.totals.get("delivered", (0,) * len(RESOURCES))) for k, p in w.players.items()}
-    moved, distance = set(), Counter()
+    herd_before = _herd_positions(w)
+    movement = _Movement()
+    suffix_movement = _Movement() if args.checkpoint else movement
     interval = sha256()
     # Hash the exact ordered events *after* the optional checkpoint. A separate
     # process resuming there can verify the same suffix without storing a trace.
@@ -303,13 +352,17 @@ def run(maps, scripts, args):
              for k in w.players}
 
     def sample(b):
-        nonlocal checked, before
+        nonlocal checked, before, herd_before
+        windows = (movement, suffix_movement) if w.tick > after and suffix_movement is not movement else (movement,)
         batch = w.events[prefix:]
         for k in b.s.scripts:
             if b.latest.get(k, {}).get("tick") == w.tick-1:
                 _record_policy(scans[k], b.s.controllers[k], w.tick-1)
         for event in batch:
             _record_economy(scans, event, before)
+            if event["event"] == "accepted":
+                for window in windows:
+                    window.command(event)
             if event["event"] == "rejected":
                 _record_rejection(scans[event["owner"]], event, before)
         if w.tick > after:
@@ -326,10 +379,11 @@ def run(maps, scripts, args):
         for uid, unit in w.units.items():
             step = dist(unit.pos, before[uid][1]) if uid in before else 0
             if step > 0 and not unit.inside:
-                moved.add((unit.owner, uid))
-                distance[unit.owner] += step
+                for window in windows:
+                    window.step(unit.owner, "units", uid, step)
             current[uid] = _unit_before_tick(unit)
         before = current
+        herd_before = _record_herds(w, herd_before, *windows)
         interval.update(canonical([w.tick, dict(w.counts)]))
         room.sample(b)
         if w.tick == args.checkpoint and not b.closed:
@@ -357,14 +411,17 @@ def run(maps, scripts, args):
         total = p.totals.get("delivered", (0,) * len(RESOURCES))
         if scans[k]["delivered"] != [v - u for v, u in zip(total, opening[k], strict=True)]:
             raise ValueError(f"席位 {k} 的交付事件与本段入账不一致")
+        motion = scans[k]["movement"] = movement.row(k)
+        if sum(v["orders"] for v in motion.values()) != scans[k]["acceptedByVerb"]["move"]:
+            raise ValueError(f"席位 {k} 的移动命令分类与接收总数不一致")
         seat = battle.s.seats[k-1]
         rows[k] = dict(ai=seat["ai"], strategy=seat["strategy"], civ=seat["civ"], team=seat["team"],
                        age=p.age, units=dict(Counter(u.kind for u in w.units.values() if u.owner == k)),
                        script=battle.s.scripts.get(k), woodScout=seat.get("woodScout", False),
                        foodScout=seat.get("foodScout", False),
                        initialView=contact[k], interval=scans[k],
-                       moved=sum(1 for owner, _ in moved if owner == k),
-                       distance=round(distance[k], 3), stock=p.stock, totals=p.totals,
+                       moved=motion["units"]["moved"], distance=motion["units"]["distance"],
+                       stock=p.stock, totals=p.totals,
                        cargo=[sum(u.cargo for u in w.units.values() if u.owner == k and u.cargo_kind == kind)
                               for kind in RESOURCES],
                        explored=explored(k), knownTrees=len(terrain(battle.s.controllers[k]).forest),
@@ -376,6 +433,7 @@ def run(maps, scripts, args):
                 outcome=w.outcome, events=dict(w.counts), eventCountsByTick=interval.hexdigest(),
                 eventsAfterTick=after, eventsChecked=checked, orderedEvents=event_log.hexdigest(),
                 unassignedBlocks=blocks["unassigned"], checkedBlocks=suffix_blocks,
+                checkedMovement={k: suffix_movement.row(k) for k in w.players},
                 checksum=w.checksum(), state=freeze(battle).state, players=rows,
                 resourceOrder=list(RESOURCES), replay=room.saved,
                 points=room.points.ticks, parent=battle.run["parent"])
