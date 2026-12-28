@@ -474,18 +474,20 @@ class Objects:
                 return int(spec.medium == "land") if field == 48 else 1 + int(spec.medium == "water")
         raise ScriptError(f"unsupported object data field {field} for {code}")
 
+    def select_handle(self, handle, ids=None):
+        if ids is not None:
+            handle = ids[handle] if 0 <= handle < len(ids) else None
+        if handle not in self.objects:
+            return False
+        self.mem["selected"] = handle
+        return True
+
     def execute(self, f, op, a):
         if op.startswith("up-set-target"):
             if op == "up-set-target-object":
                 ids = self.entries[self.side(f, a[0])]
-                i = f.value(*a[1:])
-                handle = ids[i] if 0 <= i < len(ids) else None
-            else:
-                handle = f.value(*a)
-            if handle not in self.objects:
-                return False
-            self.mem["selected"] = handle
-            return True
+                return self.select_handle(f.value(*a[1:]), ids)
+            return self.select_handle(f.value(*a))
         code, obj = None, self.selected
         if "type-data" in op:
             code, obj = f.value(*a[:2]), None

@@ -620,3 +620,6 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         if len(a) != width:
             raise ScriptError(f"expected {width} operands, received {len(a)}")
         return module.execute(self, f, op, a)
+
+    # Instrumented dispatchers must still observe every host call.
+    _default_invoke = invoke

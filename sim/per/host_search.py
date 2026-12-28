@@ -223,6 +223,11 @@ class Search:
             f.put(f.key(a[2]), len(handles))
         return True
 
+    def put_search_state(self, f, base):
+        for side in (1, 2):
+            f.put(base + 2*side - 2, len(self.entries[side]))
+            f.put(base + 2*side - 1, self.last[side])
+
     def execute(self, f, op, a):
         if op in _FIND:
             return self.find(f, op, a)
@@ -234,10 +239,7 @@ class Search:
         elif op == "up-reset-filters":
             self.filters.clear()
         elif op == "up-get-search-state":
-            base = f.key(a[0])
-            for side in (1, 2):
-                f.put(base+2*side-2, len(self.entries[side]))
-                f.put(base+2*side-1, self.last[side])
+            self.put_search_state(f, f.key(a[0]))
         elif op == "up-can-search":
             side = self.side(f, a[0])
             return len(self.entries[side]) < _CAP and self.cursors.get(side, (None, 0, True))[2]
