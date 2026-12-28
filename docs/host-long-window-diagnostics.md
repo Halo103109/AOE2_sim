@@ -34,6 +34,19 @@ python -E -S -B -m tools.host_long_window_diagnostics --a script:/local/a.per --
 - 未显式配置 `endgame` 时自动接入空配置，以支持投降。它与原有结算唯一的差别见[终局规则](../sim/endgame.md#限制)。
 - 退出码：`0` 仅有终局或未决，`1` 存在超时或错误，`2` 参数或输入无效、报告无法保存，`3` 缺少指定的本机规则、开局或脚本（`status` 为 `blocked`，列出 `missing`，不启动任何对局）。
 
+### 完整转换档上的脚本
+
+需要文明专属编号时，将 `--profiles` 指向包含 `live-v1` 的父目录。Python 调用可传 `diagnose(a, b, plan, profiles=folder)`。例如，两席法兰克、交换席位各运行 30 秒，使用明确允许的近似操作和脚本采集比例。
+
+```sh
+python -E -S -B -m tools.host_long_window_diagnostics --profiles /local/profiles --a script:/local/a.per --b script:/local/b.per --civ-a franks --civ-b franks --seeds 771 --window-s 30 --allow-approximate --script-shares --stdout-only
+```
+
+- 转换档模式与独立的 `--rules`、`--openings` 互斥。后两项只指定规则和开局，脚本使用内置编号，不能从文件名推断完整目录。原有调用方式和配置摘要保留。
+- 父进程按 `sim.converted` 的已知版本核对规则与开局。有脚本时还要求配套的 `lookup.json`、`civilizations.json`。版本不符、混用或缺少配套文件时拒绝启动，退出码为 2。单独指定的脚本文件缺失仍返回 3。
+- 两次换边使用同一份已读取的表。子进程按本局规则建立脚本目录，不重新打开转换文件。脚本局将实际绑定的目录摘要记录在 `config.catalog`，并计入 `config_digest`。报告不含这两张表或其本机路径。
+- 该选项不改变脚本的严格程度、派工方式、文明选择、难度或人口上限。脚本仍由指定入口加载。要复验 Studio 预设，另行核对其余席位和开局设置。实验对局没有训练资格。
+
 ## 读取结果
 
 - 显式指定的外层文件缺失时整轮仍为 `blocked`。包存在但损坏、入口不存在或成员无法读取时，两场分别记为该脚本所在席的 `script_error/load`，不会记成引擎故障。
