@@ -265,8 +265,12 @@ def check(rules):
             compatible(types, a, b)
 
 
-def derive(rules, civ="", researched=()):
-    """A fresh set of dictionaries. Never modify other players or the original rules."""
+def derive(rules, civ="", researched=(), watch=None):
+    """A fresh set of dictionaries. Never modify other players or the original rules.
+
+    ``watch(path, rule, target, before, after)`` hears of every step as it is taken, and of
+    each technology as ``("techs", name)`` before its steps. It must not change anything.
+    """
     if civ and civ not in rules.civilizations:
         raise ValueError(f"unknown civilization {civ!r}")
     types, techs = dict(rules.types), dict(rules.techs)
@@ -276,16 +280,34 @@ def derive(rules, civ="", researched=()):
     lines = dict(faction.replacements) if faction else {}
     triggers = dict(faction.on_research) if faction else {}
 
-    def adjust(modifiers):
+    def amend(effects, *path):
+        if watch is None:
+            return apply(effects, types, techs)
+        for i, entry in enumerate(effects):
+            before = {**types, **techs}
+            apply((entry,), types, techs)
+            for k in affected(entry, types, techs):
+                watch((*path, i), entry, k, before[k], (types if k in types else techs)[k])
+
+    def adjust(modifiers, *path):
         for k, n in modifiers:
+            before = rates[k]
             rates[k] *= n
+            if watch is not None:
+                watch((*path, "rates"), n, k, before, rates[k])
 
     if faction:
-        apply(faction.effects, types, techs)
-        adjust(faction.rates)
+        home = "civilizations", civ
+        if watch is not None:
+            for pair in lines.items():
+                watch((*home, "replacements"), pair, pair[0], None, pair[1])
+        amend(faction.effects, *home, "effects")
+        adjust(faction.rates, *home)
         for k, amount in faction.starting_supplies:
-            resource, _ = supplies[k]
-            supplies[k] = resource, amount
+            before = supplies[k]
+            supplies[k] = before[0], amount
+            if watch is not None:
+                watch((*home, "starting_supplies"), amount, k, before, supplies[k])
     seen = set()
     for key in researched:
         if key in disabled or key not in techs:
@@ -294,16 +316,27 @@ def derive(rules, civ="", researched=()):
             raise ValueError(f"duplicate technology {key!r}")
         seen.add(key)
         tech = techs[key]
-        types = rules.apply(types, tech)
-        apply(tech.effects, types, techs)
+        if watch is not None:
+            watch(("techs", key), tech, key, None, None)
+        before, types = types, rules.apply(types, tech)
+        if watch is not None:
+            for n, spec in types.items():
+                if spec is not before[n]:
+                    watch(("techs", key, "changes"), tech.changes, n, before[n], spec)
+        amend(tech.effects, "techs", key, "effects")
         if key in triggers:
-            apply(triggers[key], types, techs)
-        adjust(tech.rates)
+            amend(triggers[key], *home, "on_research", key)
+        adjust(tech.rates, "techs", key)
         for k, n in tech.supplies:
-            resource, base = supplies[k]
-            supplies[k] = resource, base + n
+            before = supplies[k]
+            supplies[k] = before[0], before[1] + n
+            if watch is not None:
+                watch(("techs", key, "supplies"), n, k, before, supplies[k])
         for prior, next_unit in tech.upgrades:
+            before = lines.get(prior)
             if next_unit not in disabled:
                 lines[prior] = next_unit
+            if watch is not None:
+                watch(("techs", key, "upgrades"), (prior, next_unit), prior, before, lines.get(prior))
     aliases = {name: resolve(lines, name) for name in lines}
     return types, techs, rates, supplies, aliases, disabled
