@@ -79,9 +79,17 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.spent_search = controller.support.book.get("script_spent_farm_search", False)
         self.site_renewal = controller.support.book.get("script_farm_site_renewal", False)
         sites = self.spent_search or self.site_renewal
-        spent = self.visible_spent_farms() if direct or idle or sites else ()
-        self.spent_farms = spent if direct else ()
-        self.idle_spent_farms = spent if idle else ()
+        self.script_farm_visibility = controller.support.book.get("script_farm_visibility", False)
+        observe = direct or idle or sites or self.script_farm_visibility
+        spent = self.visible_spent_farms() if observe else ()
+        self.hidden_farms = ()
+        if self.script_farm_visibility and self.catalog.ids.get("farm") == 50:
+            self.hidden_farms = frozenset(
+                u.id for u in self.bank.by_type.get("farm", ())
+                if u.id in spent and self.bank.known[u.resource_id][4] == "land"
+            )
+        self.spent_farms = spent if direct else self.hidden_farms
+        self.idle_spent_farms = spent if idle else self.hidden_farms
         self.spent_sites = ()
         if sites and spent:
             busy = {u.order.target for u in self.view.own if u.order.verb in ("finish", "repair")}

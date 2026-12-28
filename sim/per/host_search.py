@@ -154,6 +154,10 @@ class Search:
         while offset < len(candidates) and len(entries)-start < limit and len(entries) < _CAP:
             obj = candidates[offset]
             offset += 1
+            if self.hidden_farms and code == 50 and op == "up-find-local" and obj.id in self.hidden_farms:
+                # The physical building is still selectable and renewable.
+                f.approximate("farm:spent-local-search")
+                continue
             direct_id = op == "up-find-remote" and code == self.object_type(obj)[0] and code > 0
             if spent:
                 eligible = self.unreserved_farm(obj) and self.eligible(f, obj, True, spent_site=True)

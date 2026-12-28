@@ -72,6 +72,147 @@ class FarmCounts(TestCase):
         self.assertEqual(g[58], 1)
         return ai
 
+    def test_own_visible_farm_reads_supply_and_last_delivery_separately(self):
+        code = COUNTS + """
+        (defrule (up-compare-goal 61 c:> 0) =>
+          (up-set-target-object 1 c: 0)
+          (up-get-object-data 1 81) (up-get-object-data 15 82) (up-get-object-data 16 83))
+        """
+        def read():
+            h = self.host(code, enabled=False, script_farm_visibility=True)
+            self.assertFalse(h(self.w.observe(1)))
+            return h, tuple(h.goals.get(i, -1) for i in (51, 52, 53, 61, 81, 82, 83))
+
+        before, fields = read()
+        self.assertEqual(fields, (1, 1, 1, 1, 50, 16, 4))
+        self.assertIn("farm:own-food-readout", before.state.approximations)
+        self.exhaust(12.5)
+        self.assertEqual(self.w.units[self.a].cargo, 4)
+        carrying, fields = read()
+        self.assertEqual(fields[:4], (0, 0, -1, 0))
+        self.assertIn("farm:spent-local-search", carrying.state.approximations)
+        self.assertIn("farm:final-load-idle", carrying.state.approximations)
+        self.assertEqual(carrying.goals[54], 3)
+        self.assertEqual(self.counts(0, 0, 0).goals[61], 1)
+        self.w.advance(until=23)
+        delivered, fields = read()
+        self.assertEqual(fields[:4], (0, 0, 0, 0))
+        self.assertNotIn("farm:final-load-idle", delivered.state.approximations)
+        self.assertIn(self.field, self.w.units)
+        self.assertEqual(self.w.players[1].totals["delivered"][0], 4)
+        self.assertEqual(self.w.players[1].stock[1], 240)
+
+    def test_expired_farm_lookup_skips_only_current_own_land_type_50(self):
+        self.exhaust()
+        original = self.w.observe(1)
+        hid, _, pos, _, medium, now = original.resources[0]
+        for resource in ((), ((hid, "food", pos, 0, medium, now - 1),),
+                         ((hid, "wood", pos, 0, medium, now),), ((hid, "food", pos, 0, "water", now),)):
+            with self.subTest(data=resource):
+                h = self.host(enabled=False, script_farm_visibility=True)
+                h(replace(original, resources=resource))
+                self.assertEqual(tuple(h.goals[i] for i in (51, 52, 53, 61)), (1, 1, 1, 1))
+        new = self.w.spawn(1, "farm", (17, 9))
+        self.w.step()
+        body = """(defrule (true) => (up-full-reset-search)
+                    (up-find-local c: 50 c: 1) (up-get-search-state 41)
+                    (up-set-target-object 1 c: 0)
+                    (up-get-object-data 8 51) (up-get-object-data 16 52)
+                    (up-find-local c: 50 c: 1) (up-get-search-state 61))"""
+        h = self.host(body, enabled=False, script_farm_visibility=True)
+        h(self.w.observe(1))
+        self.assertEqual(tuple(h.goals[i] for i in (41, 51, 52, 61)), (1, 17, 4, 1))
+        self.assertEqual(self.w.units[new].kind, "farm")
+        self.w.spawn(2, "villager", (14, 11))
+        self.w.step()
+        q = "(defrule (true) => (up-get-player-fact 1 building-type-count farm 81))"
+        other = self.host(q, owner=2, loose=False, enabled=False, script_farm_visibility=True)
+        other(self.w.observe(2))
+        self.assertEqual(other.goals[81], 2)
+
+    def test_farm_visibility_is_not_a_free_or_immediate_rebuild(self):
+        self.exhaust()
+        h = self.host("(defrule (true) => (build farm))" + COUNTS,
+                      script_farm_visibility=True, idle_filter=True)
+        self.assertEqual(h(self.w.observe(1)), (Order(self.a, "renew", self.field),))
+        self.assertEqual(tuple(h.goals[i] for i in (51, 52, 53, 61)), (0, 1, 0, 0))
+        self.assertEqual(self.w.players[1].stock[1], 240)
+        self.assertEqual(self.w.issue({1: h.orders})[0][2], "")
+        self.w.step()
+        self.assertEqual(self.w.players[1].stock[1], 180)
+        self.assertEqual(self.counts(0, 1, 0, script_farm_visibility=True).goals[61], 0)
+        self.w.advance(until=38)
+        self.assertEqual(self.counts(1, 1, 0, script_farm_visibility=True).goals[61], 1)
+
+    def test_last_load_requires_own_active_food_cargo_and_rolls_back(self):
+        self.exhaust(12.5)
+        v = self.w.observe(1)
+        for change in (dict(cargo=0, cargo_kind=""), dict(cargo_kind="wood"), dict(inside=self.field)):
+            altered = tuple(replace(u, **change) if u.id == self.a else u for u in v.own)
+            h = self.host(enabled=False, script_farm_visibility=True)
+            h(replace(v, own=altered))
+            self.assertEqual(h.goals[53], 0)
+        with self.assertRaisesRegex(ValueError, "script_farm_visibility"):
+            self.host(script_farm_visibility=1)
+        for op, reason in (("up-get-fact idle-farm-count 0 50", "farm:final-load-idle"),
+                           ("up-find-local c: 50 c: 1", "farm:spent-local-search")):
+            h = self.host(f"(defrule (true) => ({op}))", loose=False, enabled=False,
+                          script_farm_visibility=True)
+            with self.assertRaisesRegex(ScriptError, reason):
+                h(v)
+            self.assertEqual(h.state.passes, 0)
+            self.assertFalse(h.orders)
+
+    def test_visibility_keeps_the_last_trip_out_of_site_selection(self):
+        self.exhaust(12.5)
+        mode = dict(enabled=False, script_farm_visibility=True, script_spent_farm_search=True)
+        ai = self.host(COUNTS + self.dead_query(), **mode)
+        self.assertFalse(ai(self.w.observe(1)))
+        self.assertEqual(tuple(ai.goals[i] for i in (51, 52, 53, 61, 42)), (0, 0, -1, 0, 0))
+        self.w.advance(until=23)
+        self.assertFalse(ai(self.w.observe(1)))
+        self.assertEqual(tuple(ai.goals[i] for i in (51, 52, 53, 61, 42)), (0, 0, 0, 0, 1))
+        self.assertEqual(self.w.players[1].totals["delivered"][0], 4)
+
+    def test_visibility_counts_a_field_once_with_an_unassigned_live_neighbor(self):
+        self.exhaust(12.5)
+        self.w.spawn(1, "farm", (17, 9))
+        self.w.step()
+        view = self.w.observe(1)
+        self.assertGreater(self.w.units[self.a].cargo, 0)
+        # A repeated assignment in the observed data must not double the deduction.
+        worker = next(u for u in view.own if u.id == self.a)
+        duplicate = tuple(replace(u, order=Order(self.b, "gather", self.supply),
+                                  cargo=worker.cargo, cargo_kind="food")
+                          if u.id == self.b else u for u in view.own)
+        for current in (view, replace(view, own=duplicate)):
+            for older in (False, True):
+                ai = self.host(enabled=older, idle_filter=older, script_farm_visibility=True)
+                self.assertFalse(ai(current))
+                self.assertEqual(tuple(ai.goals[i] for i in (51, 52, 53, 61)), (1, 1, 0, 1))
+        self.w.advance(until=23)
+        self.assertEqual(self.counts(1, 1, 1, script_farm_visibility=True).goals[61], 1)
+
+    def test_visibility_refuses_strict_food_fields_and_mismatched_session(self):
+        for key in (15, 16):
+            body = f"""(defrule (true) => (up-full-reset-search)
+                (up-find-local c: 50 c: 1) (up-set-target-object 1 c: 0)
+                (up-get-object-data {key} 82))"""
+            ai = self.host(body, enabled=False, loose=False, script_farm_visibility=True)
+            before = host_restart.machine_digest(ai)
+            with self.assertRaisesRegex(ScriptError, "farm:own-food-readout"):
+                ai(self.w.observe(1))
+            self.assertEqual(host_restart.machine_digest(ai), before)
+            self.assertFalse(ai.orders)
+        players = {1: local(COUNTS), 2: local(COUNTS)}
+        for value in (True, False):
+            source = ScriptMatch(Match(), players, book=dict(openings(), script_farm_visibility=value))
+            other = ScriptMatch(Match(), players, book=dict(openings(), script_farm_visibility=not value))
+            original = host_restart.dumps(source)
+            with self.assertRaises(ReplayError):
+                host_restart.loads(other, original)
+            self.assertEqual(host_restart.loads(source, original).report(), source.report())
+
     def test_empty_is_still_an_idle_building_and_searchable(self):
         self.assertNotIn(REASON, self.counts(1, 1, 1).state.approximations)
         self.exhaust(12.5)
@@ -394,7 +535,8 @@ class FarmCounts(TestCase):
         self.assertEqual(host_restart.loads(original, raw).report(), original.report())
 
     def test_old_field_settings_are_independent_and_bound_to_each_memory_point(self):
-        keys = ("script_idle_farm_counts", "script_spent_farm_search", "script_farm_site_renewal")
+        keys = ("script_idle_farm_counts", "script_spent_farm_search", "script_farm_site_renewal",
+                "script_farm_visibility")
 
         def session(**options):
             ai = self.host(enabled=False, **options)

@@ -69,7 +69,7 @@ def named_content(ai):
     if ai.support.book.get("script_board_after_arrival", False):
         binding = (*binding, "script_board_after_arrival")
     for key in ("script_farm_counts", "script_idle_farm_counts",
-                "script_spent_farm_search", "script_farm_site_renewal"):
+                "script_spent_farm_search", "script_farm_site_renewal", "script_farm_visibility"):
         if ai.support.book.get(key, False):
             binding = (*binding, key)
     return binding
