@@ -261,7 +261,7 @@ py -3.11 -B -E -X utf8 -m sim.studio --profiles D:/sim-data --data-dir D:/experi
 py -3.11 -B -E -X utf8 -m sim.studio --builtin-only --no-browser --port 8621
 ```
 
-- 路径优先级为命令行、环境变量、本机 `.env` 和默认目录。相对路径从工作目录解析。指定 `AOE2_PROFILE_DIR` 时填写 `live-v1` 的父目录。Studio 总会验证规则、机制和索引，找不到或不匹配时拒绝启动。仅载入当前规则和机制匹配的 Studio 回放。
+- 路径优先级为命令行、环境变量、本机 `.env` 和默认目录。相对路径从工作目录解析。指定 `AOE2_PROFILE_DIR` 时填写 `live-v1` 的父目录。Studio 总会验证规则、机制和索引，找不到或不匹配时拒绝启动。仅载入当前规则和机制匹配的 Studio 回放。目前只接受 Build 188329，登记方式和限制见[按 Build 登记的转换档](converted-builds.md)。
 - 在已配置工作目录中，`sim`、`sim.viewer`、`sim.armies`、`sim.session new`、`sim.per`、`sim.batch`、`sim.matrix` 的新任务和 `sim.timeout_report` 也使用转换配置。不同的自定义输入不能混入。历史回放、专用基准、未配置的旧版无界面入口和低层 Python 库保留原有兼容性，不能直接作为本次演练验收。调用低层库时显式传入 `sim.converted.load("match")` 或 `sim.converted.load("arena")` 返回的规则和配置。
 - 可在 `AOE2_STUDIO_AI` 或 `--ai-config` 指定可信的本地脚本清单。清单键为控制器代号，值含 `label`、`root`、`entry`，可选 `per_root`、`xs_root`、`defines`、`sha256`、`approximate`、`gather`、`civ`、`require_civ`。根路径相对清单解析，压缩包可指定摘要。网页只接收代号。用 `--builtin-only` 可跳过本机清单和已导入的脚本。一般情况请用「[导入外部 AI](#导入外部-ai)」，需要自定义 `defines` 时再手写清单。
 - 服务只监听 `127.0.0.1`，默认随机端口，只允许一个控制页面。意外关闭页面会暂停，重新连接同一个地址可以继续。关闭服务前请保存。
