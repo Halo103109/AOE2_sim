@@ -296,6 +296,17 @@ class Facts:
             count += 1
         if excluded:
             f.approximate("farm:idle-spent-v1")
+        if self.hidden_farms and assigned:
+            # An exhausted field may disappear from type 50 while its
+            # last gatherer is still committed. Count each field once.
+            loads = {u.order.target for u in self.view.own
+                     if u.kind == "villager" and u.finished and not u.inside
+                     and u.order.verb == "gather" and u.cargo_kind == "food" and u.cargo}
+            carrying = sum(u.id in self.hidden_farms and u.resource_id in loads
+                           for u in self.bank.by_type.get("farm", ()))
+            if carrying:
+                f.approximate("farm:final-load-idle")
+                count -= carrying
         return count
 
     def fact_value(self, f, owner, key, param):

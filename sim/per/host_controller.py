@@ -69,7 +69,7 @@ class HostController:
         if type(config.get("script_board_after_arrival", False)) is not bool:
             raise ValueError("expected boolean script_board_after_arrival")
         for key in ("script_farm_counts", "script_idle_farm_counts",
-                    "script_spent_farm_search", "script_farm_site_renewal"):
+                    "script_spent_farm_search", "script_farm_site_renewal", "script_farm_visibility"):
             if type(config.get(key, False)) is not bool:
                 raise ValueError(f"expected boolean {key}")
         self.script_groups = config.get("script_groups", False)

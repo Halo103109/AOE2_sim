@@ -169,6 +169,19 @@ class Objects:
             f.approximate("labor:drop-role-unavailable")
         return 5606
 
+    def _farm_readout(self, f, u, field):
+        """Building stock and a carrier's cargo are distinct. Use current own observations only."""
+        if (self.own.get(u.id) is not u or u.kind != "farm" or not u.finished
+                or self.catalog.ids.get("farm") != 50):
+            return None
+        node = self.bank.known.get(u.resource_id)
+        if not node or node[1] != "food" or node[4] != "land" or node[5] != self.view.tick:
+            return None
+        f.approximate("farm:own-food-readout")
+        # The client reports type 16 on the field. This does not change
+        # material IDs on the villager, the gather order or the ledger.
+        return 16 if field == 15 else node[3]
+
     def resource_stat(self, f, u, field):
         if field in (52, 53) and u.destination is not None:
             return rounded(100*u.destination[field-52])
@@ -395,6 +408,10 @@ class Objects:
                 if field == 41:
                     return int(bool(u.queue and u.queue[0] in self.bank.techs))
                 return int(order.verb in ("idle", "guard") and not u.queue)
+            if self.script_farm_visibility and not public and field in (15, 16):
+                value = self._farm_readout(f, u, field)
+                if value is not None:
+                    return value
             if field == 16:
                 return getattr(u, "cargo", -1)
             if field == 15:
