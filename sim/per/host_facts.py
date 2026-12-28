@@ -442,6 +442,14 @@ class Facts:
             return self.fact_value(f, self.view.owner, 21, 0) == f.num(a[0])
         if op in ("player-valid", "player-in-game", "player-resigned", "player-human",
                   "player-computer", "players-civ", "players-stance", "stance-toward"):
+            code = f.num(a[0])
+            # Some scripts test focus *before* advancing its zero-based cursor.
+            # Keep zero out of the roster, diplomacy, search and direct queries.
+            if (op == "player-valid" and code == -206 and self.focus_zero_valid
+                    and f.sn.get(251) == 0 and 0 not in self.seat.players):
+                f.approximate("player:focus-zero-valid")
+                return True
+
             def matches(p):
                 if op == "player-valid":
                     return True
@@ -452,7 +460,7 @@ class Facts:
                 if op == "players-civ":
                     return self.fact_value(f, p, 21, 0) == f.num(a[1])
                 return self.stance(p) == f.num(a[1])
-            return self.owners(f, f.num(a[0]), matches)
+            return self.owners(f, code, matches)
         if op == "up-remaining-boar-amount":
             # No strategic-number boar lure in this host. The native unknown
             # sentinel must not be replaced with the total visible food supply.

@@ -41,6 +41,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.catalog = controller.catalog
         self.seed = controller.seed
         self.script_groups = controller.script_groups
+        self.focus_zero_valid = controller.support.book.get("script_focus_zero_valid") is True
         self.taunts = controller.taunts
         self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
         self.allow_approximate = controller.allow_approximate
