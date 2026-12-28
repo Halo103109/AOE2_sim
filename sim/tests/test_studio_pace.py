@@ -369,7 +369,7 @@ class Channel(unittest.IsolatedAsyncioTestCase):
         standin.write(folder)
         profiles = {mode: converted.load(mode, folder) for mode in ("match", "arena")}
         rooms, real = [], server.Room
-        with patch.object(server, "Room", lambda *a: rooms.append(real(*a)) or rooms[-1]):
+        with patch.object(server, "Room", lambda *a, **kw: rooms.append(real(*a, **kw)) or rooms[-1]):
             app = server.application(profiles, folder, scripts=public_scripts())
         self.room, = rooms
         service = await self.enterAsyncContext(TestServer(app))
