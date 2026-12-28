@@ -32,7 +32,8 @@ def _text(value):
 def _totals():
     return dict(gathers=0, after_depletion=0, workers=0, recalled=0, sent_again=0,
                 next_event=dict(board=0, move=0, idle=0, attack=0, gather=0, delivery=0, lost=0, other=0, pending=0),
-                recalled_with_delivery=0, outcomes=dict(entered=0, stopped=0, replaced=0, lost=0, pending=0))
+                recalled_with_delivery=0, outcomes=dict(entered=0, full=0, stopped=0, replaced=0, lost=0, pending=0),
+                arrivals=dict(entered=0, full=0, workers_full=0))
 
 
 @dataclass
@@ -40,6 +41,7 @@ class _Worker:
     """At most one open gather, recall or candidate repeat. State never crosses a seat."""
     totals: dict
     counted: bool = False
+    counted_full: bool = False
     site: int = 0
     host: int = 0
     stopped: bool = False
@@ -93,16 +95,22 @@ class _Worker:
 
     def observe(self, row):
         name = row["event"]
-        if name == "boarded":
+        if name in ("boarded", "full"):
             self.next_event("other")
             carrier = _int(row.get("carrier"), 1)
+            if self.host and carrier != self.host:
+                raise ValueError("arrival at a different carrier")
+            outcome = "entered" if name == "boarded" else "full"
+            # Count physical results in this window, including orders issued before it.
+            self.totals["arrivals"][outcome] += 1
+            if outcome == "full" and not self.counted_full:
+                self.totals["arrivals"]["workers_full"] += 1
+                self.counted_full = True
             if self.host:
-                if carrier != self.host:
-                    raise ValueError("admitted into a different carrier")
                 paid = self.delivered
-                self.close("entered")
-                # Some versions log a town-center deposit just after entrance.
-                if not paid:
+                self.close(outcome)
+                # Only a successful admission can own a subsequent same-tick deposit.
+                if outcome == "entered" and not paid:
                     self.entered_at = row["tick"]
             else:
                 self.reset()

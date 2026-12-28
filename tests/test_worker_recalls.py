@@ -54,7 +54,7 @@ class RecallTests(unittest.TestCase):
         report = r["seats"]["1"]
         self.assertEqual((report["gathers"], report["after_depletion"], report["workers"]), (3, 3, 1))
         self.assertEqual(report["recalled"], 3)
-        self.assertEqual(report["outcomes"], dict(entered=1, stopped=1, replaced=0, lost=0, pending=1))
+        self.assertEqual(report["outcomes"], dict(entered=1, full=0, stopped=1, replaced=0, lost=0, pending=1))
         self.assertEqual(report["sent_again"], 1)
         self.assertEqual(report["outcomes"]["pending"], 1)
         self.assertEqual(report["recalled_with_delivery"], 1)
@@ -97,7 +97,7 @@ class RecallTests(unittest.TestCase):
                           order(9, "board", 22), event(9, "death", owner=1, kind_name="villager")]
         a = totals(rows)
         self.assertEqual(a["sent_again"], 0)
-        self.assertEqual(a["outcomes"], dict(entered=0, stopped=1, replaced=1, lost=1, pending=0))
+        self.assertEqual(a["outcomes"], dict(entered=0, full=0, stopped=1, replaced=1, lost=1, pending=0))
 
     def test_wood_has_its_own_order_chain_and_is_never_counted_as_a_mine(self):
         rows = start() + [event(1, "harvest_depleted", -82, resource="wood"),
@@ -113,6 +113,48 @@ class RecallTests(unittest.TestCase):
                                               delivery=1, lost=0, other=0, pending=1))
         with self.assertRaises(ValueError):
             totals(rows, resource="food")
+
+    def test_full_ends_the_attempt_before_later_orders_and_delivery(self):
+        rows = start() + [
+            order(1, "gather", -301), order(2, "board", 22),
+            event(3, "full", carrier=22), order(3, "idle"), order(3, "gather", -301),
+            order(4, "board", 22), event(5, "full", carrier=22),
+            event(5, "delivery", target=22, amount=4, resource="wood"),
+            order(6, "gather", -301), order(7, "board", 22), event(8, "boarded", carrier=22)]
+        r = totals(rows)
+        self.assertEqual((r["recalled"], r["sent_again"], r["recalled_with_delivery"]), (3, 0, 0))
+        self.assertEqual(r["outcomes"], dict(entered=1, full=2, stopped=0, replaced=0, lost=0, pending=0))
+        self.assertEqual(sum(r["outcomes"].values()), r["recalled"])
+        self.assertEqual(sum(r["next_event"].values()), r["after_depletion"])
+
+    def test_full_is_not_a_refusal_or_a_future_result(self):
+        rows = start() + [order(1, "gather", -301), order(2, "board", 22),
+                          event(2, "rejected", verb="board", target=22, reason="cannot_board"),
+                          event(3, "full", carrier=22), event(4, "death")]
+        before = totals(rows, until_tick=3)
+        self.assertEqual((before["outcomes"]["pending"], before["outcomes"]["full"]), (1, 0))
+        after = totals(rows, from_tick=3)
+        self.assertEqual((after["recalled"], after["outcomes"]["full"]), (0, 0))
+        self.assertEqual((totals(rows)["outcomes"]["full"], totals(rows)["outcomes"]["lost"]), (1, 0))
+
+    def test_full_with_wrong_or_missing_carrier_is_rejected_during_recall(self):
+        rows = start() + [order(1, "gather", -301), order(2, "board", 22)]
+        for data in ({}, {"carrier": 0}, {"carrier": True}, {"carrier": 23}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                totals(rows + [event(3, "full", **data)])
+
+    def test_all_arrivals_are_separate_from_depleted_site_chains(self):
+        rows = start() + [event(0, "spawn", 55, owner=1, kind_name="archer"),
+                          order(1, "board", 22), event(2, "full", carrier=22),
+                          event(2, "full", actor=55, carrier=22),
+                          order(3, "board", 22), event(4, "full", carrier=22),
+                          order(5, "board", 22), event(6, "boarded", carrier=22)]
+        r = totals(rows)
+        self.assertEqual(r["arrivals"], dict(entered=1, full=2, workers_full=1))
+        self.assertEqual((r["recalled"], sum(r["outcomes"].values())), (0, 0))
+        self.assertEqual(totals(rows, from_tick=2, until_tick=4)["arrivals"],
+                         dict(entered=0, full=1, workers_full=1))
+        self.assertEqual(totals(rows, resource="wood")["arrivals"], r["arrivals"])
 
     def test_real_world_order_and_board_events(self):
         w = World(Grid.plain(40, 30), [Slot(1), Slot(2)], hz=1, limit_s=200, trace=True,
