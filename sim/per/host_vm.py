@@ -9,6 +9,7 @@ import re
 from types import MappingProxyType
 
 from ..settlement import current_ai
+from . import host_actions
 from .host_loader import Script
 from .host_trace import Trace
 from .host_loops import advance, probe_loops, run_probes
@@ -132,6 +133,7 @@ class Machine:
         left = self.budget
         fast = bool(until is None and not detail and getattr(service, "batch_misses", False))
         plans = None
+        actions = seed_actions = None
         indexed = {}
         probes = {}
         literals = {}
@@ -143,9 +145,14 @@ class Machine:
                 decoded = tuple(decode(frame, r, _CORE) for r in rules)
                 self._predicates = ((frame.seat, dict(service.constants)), decoded,
                                     tables(rules, decoded), probe_loops(frame, decoded),
-                                    MappingProxyType({}))
-            _, plans, indexed, candidates, literals = self._predicates
+                                    MappingProxyType({}), (None,) * len(rules))
+            _, plans, indexed, candidates, literals, seed_actions = self._predicates
             if frame._standard:
+                # A class-level probe still needs every ordinary host call.
+                # Only disable action dispatch shortcuts, leaving the existing
+                # literal and condition paths (and their counters) unchanged.
+                if type(service).invoke is type(service)._default_invoke:
+                    actions = seed_actions
                 probes = candidates
                 frame._fast = True
                 frame._literals = literals.copy()
@@ -189,8 +196,16 @@ class Machine:
                             frame.event("fire")
                         # A jump selects the next rule. The current
                         # action list, including disable-self, finishes.
-                        for command in row.actions:
-                            frame.dispatch(command, False)
+                        prepared = actions[pc] if actions is not None else None
+                        if prepared is None:
+                            for command in row.actions:
+                                frame.dispatch(command, False)
+                            if actions is not None:
+                                if actions is seed_actions:
+                                    actions = list(seed_actions)
+                                actions[pc] = host_actions.prepare(frame, row.actions, _UPDATES, ACTIONS)
+                        else:
+                            host_actions.run(frame, prepared)
                     if frame.jumped and not 0 <= frame.next < len(rules):
                         raise ScriptError(f"invalid jump to {frame.next}", kind="control-flow")
                     frame.jumped = False
@@ -224,11 +239,15 @@ class Machine:
             service.finish(frame)
         frame.state.passes += 1
         frame.steps = self.budget - left
-        if frame._fast and len(frame._literals) > len(literals):
-            # Publish only after a successful scan. Forks can share this
-            # read-only seed. No frame retains a writable reference to it.
-            seed = MappingProxyType(frame._literals.copy())
-            self._predicates = (*self._predicates[:4], seed)
+        new_actions = actions is not None and actions is not seed_actions
+        if frame._fast and (new_actions or len(frame._literals) > len(literals)):
+            # Only publish after a successful scan. Forks share immutable
+            # operands. The first new row in either fork copies its own table.
+            if len(frame._literals) > len(literals):
+                literals = MappingProxyType(frame._literals.copy())
+            if new_actions:
+                seed_actions = tuple(actions)
+            self._predicates = (*self._predicates[:4], literals, seed_actions)
         self.state = frame.state
         return frame
 
