@@ -1,0 +1,28 @@
+{
+  "schema": "sim.story.v1",
+  "variables": [["n", 0], ["score", 0]],
+  "triggers": [
+    {
+      "id": "finish", "execution_order": 3, "display_order": 0,
+      "condition": {"op": "compare", "args": ["n", ">=", 3]},
+      "effects": [{"op": "add", "args": ["score", "n"]}]
+    },
+    {
+      "id": "pulse", "execution_order": 2, "display_order": 1,
+      "enabled": false, "max_fires": 3, "cooldown": 3,
+      "condition": {"op": "timer", "args": [2]},
+      "effects": [
+        {"op": "add", "args": ["n", 1]},
+        {"op": "add", "args": ["score", 10]}
+      ]
+    },
+    {
+      "id": "boot", "execution_order": 1, "display_order": 2,
+      "condition": {"op": "init", "args": []},
+      "effects": [
+        {"op": "set", "args": ["score", 1]},
+        {"op": "activate", "args": ["pulse", 2, "restart"]}
+      ]
+    }
+  ]
+}
