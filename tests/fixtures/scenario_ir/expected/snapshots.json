@@ -1,0 +1,196 @@
+{
+  "01_minimal_duel.json": {
+    "scenario_digest": "8426ab5bbd962a5d8fe257cc41765fe1409eb1b9014f910e5355c2a0def06f68",
+    "content_digest": "268ca293ee34c063a2df42ec6ea8da3468316afa6c241083780a7bca55682bae",
+    "size": 1540,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  },
+  "02_asymmetric_terrain.json": {
+    "scenario_digest": "783ecd9d0198d59a8d528be0c0666a04c02d0580095a23baee17981165a65497",
+    "content_digest": "35dd3e4bd4a60d4b2a53fce42d85d8808bff7a0a9654aa360b99abcd3db61719",
+    "size": 1610,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  },
+  "03_three_seat_diplomacy.json": {
+    "scenario_digest": "209fcde2312a7f55ae72ece44e5a1a4feea032cead4eb298430b51909a7e1246",
+    "content_digest": "f586eb41ac9a7b65e493f215b78f842071f2c48ef2a1cc4cf9e2531a867dc28f",
+    "size": 2021,
+    "players": [
+      1,
+      3,
+      7
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  },
+  "04_entities_and_resources.json": {
+    "scenario_digest": "b76caa43dcc2a015b983e7ad7bcf288ec58a9799a098a41b00d13b2ec8844870",
+    "content_digest": "8fa520f2bd902a4c9c5497eead4cca96a537414f7dfe0871edad75a939c559e7",
+    "size": 1961,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red",
+      "building.201",
+      "tree"
+    ]
+  },
+  "05_noncontiguous_seats.json": {
+    "scenario_digest": "7ed728a1e1fef84536c3a8def3e3e8f7eb85495183f860131f4b515ad334655c",
+    "content_digest": "542822d64fba100ed441a0d98d927a01c08cc27cb15ff4388b5b8cef25b68d1b",
+    "size": 1661,
+    "players": [
+      1,
+      7
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  },
+  "06_gaia_and_garrison.json": {
+    "scenario_digest": "6bdd56a9e6fb90b26d579657257022ce69f7282e10ba945f23a5239cb53a40b6",
+    "content_digest": "3a017958a4164eebe8b70a8906d5f7af55950821e721a584ad8113ff282d38a4",
+    "size": 1989,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red",
+      "building.201",
+      "neutral"
+    ]
+  },
+  "07_dormant_reinforcement.json": {
+    "scenario_digest": "ab0ebac7046a10788a0e1ed3c978ba646b3d37c58b3445b9fe6569074e93d626",
+    "content_digest": "aef8878a07feae58cbe30f702c9361fd8c18c34249605568b117ee776a17c246",
+    "size": 2008,
+    "players": [
+      1,
+      2,
+      3
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  },
+  "08_story_descriptor.json": {
+    "scenario_digest": "4be71e8fc8900cca688b04619f556429f58ef8840d2d23201ea3621af249185f",
+    "content_digest": "ccacc9333ae6827a6c0c37543da6a48ee0b5e22a7c37848127128bdf11a700bb",
+    "size": 1771,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  },
+  "09_external_type_ids.json": {
+    "scenario_digest": "1f81faaa76344e9a0308d968f1be00cc6f248dd2c71f730162b22329c64b12c9",
+    "content_digest": "92a2ffde11c8f8874eb8239e0fbb03eecf68bdb107b614a86d61f5c46e3b10f0",
+    "size": 1806,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red",
+      "object.external.1"
+    ]
+  },
+  "10_variant_identity.json": {
+    "scenario_digest": "8c01163b96c461be0283f3e1c3a88b4f6222918cbfc92e8c88bf56df30eda9f8",
+    "content_digest": "268ca293ee34c063a2df42ec6ea8da3468316afa6c241083780a7bca55682bae",
+    "size": 1598,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  },
+  "11_generated_resource.json": {
+    "scenario_digest": "c44008022a0b95da532ea9bb36a8c05d159ef205c7328b95caddb5bb080a090c",
+    "content_digest": "03da53cf5d67ea39b4e88da9972760def0b914b3baf4bf0ac014516b3f88725b",
+    "size": 2134,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red",
+      "building.201",
+      "tree",
+      "field"
+    ]
+  },
+  "12_geometry_anchors.json": {
+    "scenario_digest": "a7f34454ebc03faf6194083387fb99044dd37942a821c70a5c3132a2fdd80ad8",
+    "content_digest": "f1b457bc6c81b770c48f86da7bebee397c0d3912f3860cc7f428b38f95855f8b",
+    "size": 2460,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "building.201",
+      "building.202",
+      "building.203"
+    ]
+  },
+  "13_source_id_zero.json": {
+    "scenario_digest": "41b273693946139b81a6bbadb071cd947b44f1b8d0cebd9e55ca7c2761cd4c37",
+    "content_digest": "19ba3c8ca025e6e7b50af65b7ef639d80940f007df1716eceff9238a2a1b9d9f",
+    "size": 1536,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  },
+  "14_unmapped_opening.json": {
+    "scenario_digest": "c01dd622faed44a1d0a5e84c588767e6d297c9be4466a5c5ad109962e121e543",
+    "content_digest": "91ad58ecd7c10fcdf3cf4b317f7a44c27d599614b3f5b7300a9a1ccb6a846b8b",
+    "size": 1776,
+    "players": [
+      1,
+      2
+    ],
+    "refs": [
+      "unit.blue",
+      "unit.red"
+    ]
+  }
+}
