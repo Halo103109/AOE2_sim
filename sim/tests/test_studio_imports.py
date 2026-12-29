@@ -324,7 +324,11 @@ class Preflight(Standin):
 
     def test_every_choice_must_be_explicit(self):
         options = self.options(self.library, folder({"a.per": SIMPLE, "b.per": SIMPLE}), entry="a.per")
-        with patch.object(imports, "preflight", side_effect=AssertionError("checked")):
+        # Exercise a catalog without any selectable civilization, independently
+        # of the five complete documents now required at startup.
+        catalog, _ = self.library.bridge()
+        with (patch.object(self.library, "bridge", return_value=(catalog, ())),
+              patch.object(imports, "preflight", side_effect=AssertionError("checked"))):
             for change in (dict(entry=None), dict(entry="c.per"), dict(approximate=None), dict(gather=None),
                            dict(require_civ=None), dict(civ=None), dict(civ="nobody"), dict(per_root="else"),
                            dict(xs_root=None), dict(require_civ=True), dict(token="old"), dict(extra=1)):

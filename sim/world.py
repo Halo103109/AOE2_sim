@@ -439,7 +439,9 @@ class World:
             info = (u.id, u.kind, self._carried_pos(u), u.hp, public_order(u), u.ready, u.inside,
                     u.capacity_used, not u.builders_needed, tuple(j.item for j in u.queue),
                     u.cargo, u.cargo_kind, sites.get(u.resource_id, 0))
-            if weapons and self.spec(u).projectile:
+            # Projectile speed includes this seat's upgrades. Auras cannot
+            # change it, and spec() would prime their cache just by observing.
+            if weapons and p.types[u.kind].projectile:
                 weapon = weapons.weapon(u.kind)
                 if weapon:
                     if reactions:

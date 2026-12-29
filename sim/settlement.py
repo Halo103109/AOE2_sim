@@ -445,6 +445,19 @@ class Decisions:
             for e in self.enemies for s in (self.types[e.kind],)
         ])
 
+    def remembered_site_cells(self, types):
+        """Only the seat's last sightings. The next observation retires stale contacts."""
+        gov, view = self.gov, self.view
+        if not (gov.remember_structures or gov.mobile_memory_s):
+            return
+        for contact in view.memory:
+            spec = types[contact.kind]
+            if spec.footprint:
+                if gov.remember_structures:
+                    yield from gov.grid.footprint(contact.pos, spec.dimensions)
+            elif gov.mobile_memory_s and view.tick - contact.tick <= gov.mobile_memory_s * view.hz:
+                yield floor(contact.pos[0]), floor(contact.pos[1])
+
     def site(self, name, center, extra=0):
         """Leave at least a one-tile aisle between buildings when possible."""
         grid, spec = self.gov.grid, self.types[name]
@@ -461,13 +474,7 @@ class Decisions:
             else:
                 occupied.add((floor(u.pos[0]), floor(u.pos[1])))
         occupied.update((floor(x), floor(y)) for _, _, (x, y), n, *_ in self.view.resources if n)
-        for u in self.view.memory:
-            block = self.types[u.kind].footprint
-            if block and self.gov.remember_structures:
-                occupied.update(grid.footprint(u.pos, self.types[u.kind].dimensions))
-            if (not block and self.gov.mobile_memory_s
-                    and self.view.tick - u.tick <= self.gov.mobile_memory_s * self.view.hz):
-                occupied.add((floor(u.pos[0]), floor(u.pos[1])))
+        occupied.update(self.remembered_site_cells(self.types))
         for (kind, point), tick in self.gov.placements.get(self.view.owner, {}).items():
             if tick < self.view.tick:
                 occupied.update(grid.footprint(point, self.types[kind].dimensions))

@@ -49,6 +49,7 @@ class Economy(Placement, Walls):
             else:
                 self.occupied.add((floor(u.pos[0]), floor(u.pos[1])))
         self.occupied.update((floor(x), floor(y)) for _, _, (x, y), n, *_ in self.view.resources if n)
+        self.occupied.update(self.bank.remembered_site_cells(self.bank.public_types))
         prior = self.mem.get("remaining", self.view.stock)
         for i, amount in enumerate(self.view.stock):
             gained = max(0, amount - prior[i])

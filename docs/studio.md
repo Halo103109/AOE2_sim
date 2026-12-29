@@ -206,7 +206,7 @@
 - 拒绝不安全路径、大小写重名、链接、加密或损坏的 ZIP。上限为上传 64 MB、脚本 2,048 个、单个脚本 8 MB、脚本合计 32 MB、已导入 32 个。
 - 副本缺失或摘要不符时，该脚本停用并显示原因，可用「替换」重新导入。清单本身损坏时停止导入并保留原文件。
 - 多个 Studio 可以共用数据目录。登记、替换和删除经 `studio-ai/.lock` 逐个进行，请勿删除这个文件。清单已被另一方改动时，后写入的一方不保存任何内容，并被要求重启。等待超过 5 秒时提示稍后再试。进程中途退出时锁自动释放，清单保持改动前或改动后的完整状态，残留副本由下一次改动清理。
-- 导入依赖已核验的联合转换档，缺少对象索引或版本不符时拒绝。没有 `civilizations.json` 时，「仅已核验特色编号的文明」不可选。
+- Studio 启动时校验完整的五份转换文件。缺件或版本不符会拒绝启动，`--builtin-only` 也保留这项检查。
 - 演练进行中不能导入、替换或删除，请先返回配置。
 
 ## 脚本已启动但村民不动
@@ -254,16 +254,17 @@ py -3.11 -B -E -X utf8 -m sim.studio.diagnose --config 场景.json --seconds 180
 py -3.11 -m pip install ".[studio]"
 ```
 
-按照 [Bot 转换工具说明](https://github.com/Halo103109/AOE2_BOT/blob/main/docs/studio.md) 从已核验的本机输入导出一次。或将已有的配套文件放在 `data/profiles/live-v1/`。需要 `rules.json`、`openings.json`、`systems.json`、`lookup.json`。开启需要文明编号的脚本时还需要 `civilizations.json`。仓库不发布这些文件。使用其他路径时修改本机 `.env`，也可显式指定参数。
+按照 [Bot 转换工具说明](https://github.com/Halo103109/AOE2_BOT/blob/main/docs/studio.md) 从已核验的本机输入导出一次。或将已有的配套文件放在 `data/profiles/live-v1/`。需要同一登记版本的 `rules.json`、`openings.json`、`systems.json`、`lookup.json` 和 `civilizations.json`。仓库不发布这些文件。使用其他路径时修改本机 `.env`，也可显式指定参数。
 
 ```powershell
 py -3.11 -B -E -X utf8 -m sim.studio --profiles D:/sim-data --data-dir D:/experiments
 py -3.11 -B -E -X utf8 -m sim.studio --builtin-only --no-browser --port 8621
 ```
 
-- 路径优先级为命令行、环境变量、本机 `.env` 和默认目录。相对路径从工作目录解析。指定 `AOE2_PROFILE_DIR` 时填写 `live-v1` 的父目录。Studio 总会验证规则、机制和索引，找不到或不匹配时拒绝启动。仅载入当前规则和机制匹配的 Studio 回放。
+- 路径优先级为命令行、环境变量、本机 `.env` 和默认目录。相对路径从工作目录解析。指定 `AOE2_PROFILE_DIR` 时填写 `live-v1` 的父目录。Studio 总会验证规则、机制和索引，找不到或不匹配时拒绝启动。仅载入当前规则和机制匹配的 Studio 回放。目前只接受 Build 188329，登记方式和限制见[按 Build 登记的转换档](converted-builds.md)。
 - 在已配置工作目录中，`sim`、`sim.viewer`、`sim.armies`、`sim.session new`、`sim.per`、`sim.batch`、`sim.matrix` 的新任务和 `sim.timeout_report` 也使用转换配置。不同的自定义输入不能混入。历史回放、专用基准、未配置的旧版无界面入口和低层 Python 库保留原有兼容性，不能直接作为本次演练验收。调用低层库时显式传入 `sim.converted.load("match")` 或 `sim.converted.load("arena")` 返回的规则和配置。
 - 可在 `AOE2_STUDIO_AI` 或 `--ai-config` 指定可信的本地脚本清单。清单键为控制器代号，值含 `label`、`root`、`entry`，可选 `per_root`、`xs_root`、`defines`、`sha256`、`approximate`、`gather`、`civ`、`require_civ`。根路径相对清单解析，压缩包可指定摘要。网页只接收代号。用 `--builtin-only` 可跳过本机清单和已导入的脚本。一般情况请用「[导入外部 AI](#导入外部-ai)」，需要自定义 `defines` 时再手写清单。
+- 手写清单另可为指定脚本显式开启 `script_building_repair`（维修己方受损建筑）或 `script_local_deposit`（在唯一可达的近旁指定仓库交货）。两项默认关闭，只接受布尔值，开启任一项均要求 `approximate` 与 `gather` 同为 `true`。这两个开关会改变指令和恢复身份。复跑旧实验时保留原开关、版本与输入。
 - 服务只监听 `127.0.0.1`，默认随机端口，只允许一个控制页面。意外关闭页面会暂停，重新连接同一个地址可以继续。关闭服务前请保存。
 
 ## 回放与验证

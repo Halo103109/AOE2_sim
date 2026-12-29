@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from math import dist
+from types import SimpleNamespace
 
-from ..model import Order
+from ..combat import separation
+from ..dropoff import DELIVERY_REACH, can_deliver_local
+from ..model import Order, Own
 from ..posture import eligible
 from ..rules import producers
 from .host_catalog import RES
@@ -189,6 +192,39 @@ class Orders:
                 target=self.handle(target))
         return True
 
+    def _at_selected_depot(self, u, target):
+        """A generic drop can represent a clicked depot only at unambiguous contact."""
+        if (not isinstance(u, Own) or not isinstance(target, Own)
+                or u.kind != "villager" or not u.cargo or u.inside or not u.finished
+                or target.inside or not target.finished or target.resource_id
+                or self.own.get(u.id) != u or self.own.get(target.id) != target):
+            return False
+        types = self.bank.types
+        worker, building = types[u.kind], types[target.kind]
+        if (worker.medium != "land" or worker.footprint or not worker.gathers
+                or building.medium != worker.medium or not building.footprint
+                or u.cargo_kind not in building.accepts):
+            return False
+
+        def location(obj):
+            return SimpleNamespace(x=obj.pos[0], y=obj.pos[1], pos=obj.pos)
+
+        person, depot = location(u), location(target)
+        if separation(person, depot, worker, building) > DELIVERY_REACH:
+            return False
+        # Use the seat's conservative map. The world still checks real access,
+        # chooses a depot and accounts for the load during its ordinary step.
+        if not can_deliver_local(self._arrival_grids()[2], u.pos, depot, building, worker.medium):
+            return False
+        for other in self.view.own:
+            if other.id == target.id or not other.finished:
+                continue
+            spec = types[other.kind]
+            if (spec.medium == worker.medium and u.cargo_kind in spec.accepts
+                    and separation(person, location(other), worker, spec) <= DELIVERY_REACH):
+                return False
+        return True
+
     def target(self, f, u, target, point, action):
         b = self.bank
         if isinstance(u, Node):
@@ -265,6 +301,26 @@ class Orders:
                     return b.send(u, "finish", target.id)
                 if own and spec.gathers and target.resource_id:
                     return not u.inside and self.field_job(u, target.resource_id)
+                if (own and b.gov.book.get("script_local_deposit", False)
+                        and f.op == "up-target-objects" and self._at_selected_depot(u, target)):
+                    if u.id in b.sent:
+                        return False
+                    f.approximate("order:default-local-deposit")
+                    return b.send(u, "drop")
+                if (own and spec.gathers and b.gov.book.get("script_building_repair", False)
+                        and not spec.footprint and spec.medium == "land"
+                        and u.finished and not u.inside and not u.cargo
+                        and target.id in self.own and not target.inside
+                        and "construction" in getattr(self.view, "modules", ())):
+                    building = b.types[target.kind]
+                    if building.footprint and 0 < target.hp < building.hp - 1e-9:
+                        # A default task on a damaged own building can mean repair.
+                        # Retain the first task. The construction system alone
+                        # handles range, payment, stopping and multiple builders.
+                        if u.id in b.sent:
+                            return False
+                        f.approximate("order:default-building-repair")
+                        return b.send(u, "repair", target.id)
                 if not own:
                     return self.scan.duc.attack(u, target)
             if action == 7:

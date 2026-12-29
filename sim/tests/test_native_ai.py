@@ -185,7 +185,7 @@ class BindingTests(TestCase):
         for bad in ("libaoes_native.so", "", b"/x"):
             with self.subTest(bad), self.assertRaises((TypeError, ValueError)), use_native_ai(bad):
                 pass
-        with self.assertRaises(ValueError), use_native_ai("/x", minimum=0):
+        with self.assertRaises(ValueError), use_native_ai(os.path.abspath("x"), minimum=0):
             pass
         self.assertIsNone(current_ai())
 
@@ -193,11 +193,11 @@ class BindingTests(TestCase):
         def version():
             return 1
         with patch.object(native.ctypes, "CDLL", return_value=SimpleNamespace(aoes_version=version)):
-            with self.assertRaisesRegex(RuntimeError, "no aoes_ai_version"), use_native_ai("/old.so"):
+            with self.assertRaisesRegex(RuntimeError, "no aoes_ai_version"), use_native_ai(os.path.abspath("old.so")):
                 pass
         newer = SimpleNamespace(aoes_version=version, aoes_ai_version=lambda: native.AI_VERSION + 1)
         with patch.object(native.ctypes, "CDLL", return_value=newer):
-            with self.assertRaisesRegex(RuntimeError, "unsupported aoes_ai_version"), use_native_ai("/new.so"):
+            with self.assertRaisesRegex(RuntimeError, "unsupported aoes_ai_version"), use_native_ai(os.path.abspath("new.so")):
                 pass
         self.assertIsNone(current_ai())
 

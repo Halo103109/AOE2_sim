@@ -68,6 +68,10 @@ class HostController:
         config = deepcopy(openings(book))
         if type(config.get("script_board_after_arrival", False)) is not bool:
             raise ValueError("expected boolean script_board_after_arrival")
+        if type(config.get("script_building_repair", False)) is not bool:
+            raise ValueError("expected boolean script_building_repair")
+        if type(config.get("script_local_deposit", False)) is not bool:
+            raise ValueError("expected boolean script_local_deposit")
         self.script_groups = config.get("script_groups", False)
         if type(self.script_groups) is not bool:
             raise ValueError("expected boolean script_groups")
