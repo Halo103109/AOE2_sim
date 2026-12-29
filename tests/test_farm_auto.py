@@ -191,3 +191,106 @@ class FarmAutoTests(unittest.TestCase):
             self.assertEqual(play(), baseline)
             self.assertEqual(cmd.report()["native"]["renew"]["accepted"], 1)
             self.assertGreater(econ.completed["post"], 0)
+
+
+class SettledFarmAutoTests(unittest.TestCase):
+    """Use an isolated world copy to separate receipts from the next simulation step."""
+
+    def final(self, *, count=2, wood=120):
+        game, rules, watch, workers, fields = scene(count=count, wood=wood)
+        before = deliver(game, watch, rules)
+        world = deepcopy(game._world)
+        self.assertEqual(before, world.observe(1))
+        return world, watch, before, workers, fields
+
+    def test_paid_order_and_disjoint_renewal_share_one_post_payment_budget(self):
+        for wood in (60, 120):
+            w, watch, before, workers, fields = self.final(wood=wood)
+            first, second = (Order(worker, "renew", field.id)
+                             for worker, field in zip(workers, fields))
+            self.assertEqual(choose(deepcopy(watch), before, w.rules, orders=(first,)), (first,))
+            receipt, = w.issue({1: (first,)})
+            self.assertFalse(receipt[2])
+            settled = w.observe(1)
+            self.assertEqual(settled.stock[1], wood-60)
+            with self.assertRaises(ValueError):
+                deepcopy(watch).after_orders(before, settled, w.rules, (first,),
+                                             enabled=True, free_stock=before.stock)
+            extra = watch.after_orders(before, settled, w.rules, (first,),
+                                       enabled=True, free_stock=settled.stock)
+            self.assertEqual(extra, (second,) if wood == 120 else ())
+            for _, _, reason in w.issue({1: extra}):
+                self.assertFalse(reason)
+            self.assertEqual(w.observe(1).stock[1], 0)
+            charges = [e["builder"] for e in w.events if e["event"] == "reseeding"]
+            self.assertEqual(charges, workers[:wood//60])
+            self.assertFalse(watch.after_orders(before, settled, w.rules, (first,),
+                                                enabled=True, free_stock=settled.stock))
+
+    def test_multiple_claims_and_refused_orders_still_reserve_all_three_handles(self):
+        w, watch, before, workers, fields = self.final()
+        other = next(u.id for u in before.own if u.kind == "mill")
+        for blocked in (Order(workers[0], "idle"), Order(other, "renew", fields[0].id),
+                        Order(other, "gather", fields[0].resource_id)):
+            copy = deepcopy(w)
+            receipt, = copy.issue({1: (blocked,)})
+            self.assertEqual(bool(receipt[2]), blocked.actor == other)
+            now = copy.observe(1)
+            expected = Order(workers[1], "renew", fields[1].id)
+            extra = deepcopy(watch).after_orders(before, now, w.rules, iter([blocked]),
+                                                  enabled=True, free_stock=now.stock)
+            self.assertEqual(extra, (expected,))
+            self.assertFalse(deepcopy(watch).after_orders(
+                before, now, w.rules, (blocked,), enabled=True, free_stock=now.stock,
+                reserved=[fields[1].resource_id]))
+
+    def test_disjoint_orders_during_the_haul_keep_only_the_unclaimed_worker(self):
+        game, rules, watch, workers, fields = scene(count=2, wood=60)
+        w = deepcopy(game._world)
+        w.step()
+        before = w.observe(1)
+        self.assertEqual(before.stock[0], 0)
+        drop = Order(workers[0], "drop")
+        receipt, = w.issue({1: (drop,)})
+        self.assertFalse(receipt[2])
+        after = w.observe(1)
+        self.assertFalse(watch.after_orders(before, after, rules, (drop,),
+                                            enabled=True, free_stock=after.stock))
+        self.assertNotIn(workers[0], watch.workers)
+        self.assertIn(workers[1], watch.workers)
+        for _ in range(48):
+            w.step()
+            view = w.observe(1)
+            extra = watch.after_orders(view, view, rules, (), enabled=True, free_stock=view.stock)
+            if extra:
+                self.assertEqual(extra, (Order(workers[1], "renew", fields[1].id),))
+                break
+        else:
+            self.fail("unrelated worker lost its final haul")
+
+    def test_unconfirmed_budget_disabled_switch_mismatched_views_or_lost_mill(self):
+        w, watch, before, _, _ = self.final(count=1)
+        for options in (dict(free_stock=before.stock), dict(enabled=True),
+                        dict(enabled=True, free_stock=(0, 59, 0, 0))):
+            self.assertFalse(deepcopy(watch).after_orders(before, before, w.rules, (), **options))
+        for bad in (w.observe(2), amended(before, tick=before.tick+1)):
+            with self.assertRaises(ValueError):
+                deepcopy(watch).after_orders(before, bad, w.rules, (), enabled=True,
+                                             free_stock=before.stock)
+        mill = next(u for u in before.own if u.kind == "mill")
+        remove = Order(mill.id, "retire")
+        receipt, = w.issue({1: (remove,)})
+        self.assertFalse(receipt[2])
+        now = w.observe(1)
+        self.assertFalse(watch.after_orders(before, now, w.rules, (remove,),
+                                            enabled=True, free_stock=now.stock))
+
+    def test_concurrent_spending_cannot_mask_or_fake_a_delivery(self):
+        w, watch, before, workers, fields = self.final(count=1)
+        settled = amended(before, stock=(0, 60, 0, 0))
+        candidate = Order(workers[0], "renew", fields[0].id)
+        self.assertEqual(deepcopy(watch).after_orders(before, settled, w.rules, (),
+                                                      enabled=True, free_stock=settled.stock),
+                         (candidate,))
+        self.assertFalse(watch.after_orders(settled, before, w.rules, (),
+                                            enabled=True, free_stock=before.stock))
