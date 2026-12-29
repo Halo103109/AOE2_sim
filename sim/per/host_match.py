@@ -21,6 +21,7 @@ from .host_controller import for_match, labor
 from .host_restart import machine_digest
 from .host_scenario import load_for_match
 from .language import ScriptError
+from .worker_options import validate_worker_options
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,9 +197,13 @@ class ScriptMatch:
             if not isinstance(pkg, Package) or not isinstance(spec, Schedule):
                 raise TypeError("expected Package and Schedule")
             overrides = {flag: True for flag, seats in enabled.items() if owner in seats and flag not in book}
-            if overrides and (not spec.allow_approximate or spec.auto_gather is not True):
-                raise ValueError("seat options require approximate execution and full gathering")
             seat_book = {**overrides, **book} if overrides else book
+            validate_worker_options(seat_book, allow_approximate=spec.allow_approximate,
+                                    auto_gather=spec.auto_gather)
+            # Boarding retains its separate, pre-existing shared-opening policy.
+            if ("script_board_after_arrival" in overrides
+                    and (not spec.allow_approximate or spec.auto_gather is not True)):
+                raise ValueError("seat options require approximate execution and full gathering")
             scenario = dict(humans=humans, numbers=numbers, civ=pkg.civ)
             try:
                 program = load_for_match(pkg.source, pkg.entry, config, owner, per_root=pkg.per_root,

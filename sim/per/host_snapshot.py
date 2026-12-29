@@ -30,6 +30,7 @@ from .host_restart import _tree, machine_digest, publish
 from .host_trace import Trace
 from .host_vm import Machine, State
 from .language import ScriptError
+from .worker_options import validate_worker_controller
 from .xs_host import XS
 
 SCHEMA = "sim.per.snapshot.v1"
@@ -87,8 +88,9 @@ def named_content(ai):
     return binding
 
 
-def controller_binding(ai):
-    """Named content plus the actual execution policy for one seat."""
+def controller_binding(ai, *, schedule=None):
+    """Named content plus the actual execution policy for one admitted seat."""
+    validate_worker_controller(ai, schedule=schedule)
     return (*named_content(ai), _controller_settings(ai))
 
 
@@ -106,7 +108,8 @@ def _bindings(match):
     result = {"rules": match._game._world.rules.fingerprint}
     for seat in match._scripts:
         policy = match._policy(seat)
-        result[str(seat)] = codec.digest(_tree((policy.schedule, *controller_binding(policy.ai))))
+        binding = controller_binding(policy.ai, schedule=policy.schedule)
+        result[str(seat)] = codec.digest(_tree((policy.schedule, *binding)))
     return result
 
 

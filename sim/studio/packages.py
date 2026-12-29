@@ -6,11 +6,13 @@ import json
 from pathlib import Path
 import re
 
+from ..match import openings
 from ..per.host_catalog import Catalog
 from ..per.host_controller import SHARES, for_match
 from ..per.host_map import SIZES, TYPE_TAGS
 from ..per.host_scenario import civ_name, load_for_match
 from ..per.sources import Archive, Directory
+from ..per.worker_options import WORKER_FLAGS, validate_worker_controller, validate_worker_options
 from .scenes import fields
 
 # Load-time symbols of the six lobby levels. The game's Standard level is named EASY in
@@ -38,11 +40,7 @@ class LocalAI:
     script_local_deposit: bool = False
 
     def __post_init__(self):
-        flags = (self.script_building_repair, self.script_local_deposit)
-        if any(type(value) is not bool for value in flags):
-            raise ValueError("expected boolean worker options")
-        if any(flags) and not (self.approximate is True and self.gather is True):
-            raise ValueError("worker options require approximate execution and full gathering")
+        validate_worker_options(vars(self), allow_approximate=self.approximate, auto_gather=self.gather)
 
     @property
     def required(self):
@@ -98,25 +96,26 @@ class LocalAI:
                               per_root=self.per_root, xs_root=self.xs_root, civ=civ)
 
     def bind(self, cfg, owner, difficulty, rules, **settings):
+        # Resolve a path once. Explicit values in the seat book (including
+        # False for a legacy replay) take precedence over package defaults.
+        source = settings.get("book")
+        defaults = {}
+        if self.approximate and self.gather and isinstance(source, dict):
+            defaults["script_board_after_arrival"] = True
+        defaults.update({flag: True for flag in WORKER_FLAGS if getattr(self, flag)})
+        seat_book = {**defaults, **openings(source)}
+        validate_worker_options(seat_book, allow_approximate=self.approximate, auto_gather=self.gather)
+        settings["book"] = seat_book
         script = self.load(cfg, owner, difficulty)
-        # Keep the shared opening unchanged. Explicit per-seat choices,
-        # including False for a legacy replay, take precedence independently.
-        book = settings.get("book")
-        if self.approximate and self.gather and isinstance(book, dict):
-            defaults = {"script_board_after_arrival": True}
-            if self.script_building_repair:
-                defaults["script_building_repair"] = True
-            if self.script_local_deposit:
-                defaults["script_local_deposit"] = True
-            settings["book"] = {**defaults, **book}
         civ = cfg.civs[owner-1] if cfg.civs else ""
         ai = for_match(script, cfg, owner, catalog=self.catalog or Catalog(rules=rules),
                        allow_approximate=self.approximate, auto_gather=self.labor,
                        civ=civ, **settings)
+        validate_worker_controller(ai)
         identity = dict(label=self.label, civ=civ, digest=script.digest, defines=sorted(script.defines),
                         rules=len(script.rules), approximate=self.approximate, gather=self.gather,
                         labor=self.labor)
-        for flag in ("script_building_repair", "script_local_deposit"):
+        for flag in WORKER_FLAGS:
             if ai.support.book.get(flag, False):
                 identity[flag] = True
         return ai, cfg.hz, identity

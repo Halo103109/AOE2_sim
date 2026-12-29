@@ -18,6 +18,7 @@ from ..rules import integer
 from ..session import codec
 from ..session.codec import ReplayError, keys, require
 from .language import ScriptError
+from .worker_options import validate_worker_controller
 
 SCHEMA = "sim.per.restart.v1"
 
@@ -52,7 +53,14 @@ def machine_digest(controller):
     )))
 
 
+def _validate_workers(match):
+    for seat in match._scripts:
+        policy = match._policy(seat)
+        validate_worker_controller(policy.ai, schedule=policy.schedule)
+
+
 def payload(match):
+    _validate_workers(match)
     game = match._game
     manual = {str(seat) for seat in game.manual}
     frames = [{"ticks": f["ticks"],
@@ -115,6 +123,8 @@ def _restore(template, envelope, expected):
                 {str(k) for k in template._scripts}, "wrong machines")
         frames = body["frames"]
         require(type(frames) is list and len(frames) <= template._limits.frames, "frame budget exceeded")
+        # The original input digest cannot detect a template mutated after construction.
+        _validate_workers(template)
         live = template.fork()
         for index, row in enumerate(frames):
             where = f"frame {index}"
