@@ -111,3 +111,37 @@ class PointInputs(TestCase):
                 after = branch.freeze(src)
                 self.assertNotEqual(before.state, after.state)
                 self.unchanged_on_error(after, dst)
+
+    def test_worker_prefix_reuse_rejects_another_binding_and_corrupt_bytes(self):
+        from os import environ
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from sim.tests.worker_boundary import at_prefix
+
+        baseline = self.make()
+        baseline.advance(4)
+        self.assertFalse(baseline.error)
+        expected = baseline.world.checksum()
+        with TemporaryDirectory() as tmp, patch.dict(environ, AOE2_WORKER_POINTS=tmp):
+            source = self.make()
+            at_prefix(source, "C", 4, expected)
+            fresh = self.make()
+            with patch.object(fresh, "advance", side_effect=AssertionError("reran prefix")):
+                at_prefix(fresh, "C", 4, expected)
+            self.assertEqual(branch.freeze(fresh), branch.freeze(source))
+            checkpoint = Path(tmp, "seed10-C-4.point")
+            original = checkpoint.read_bytes()
+            Path(tmp, "seed10-B-4.point").write_bytes(original)
+            for dst, arm in ((self.make(second=43), "C"), (self.make(), "B")):
+                before = branch.freeze(dst)
+                with self.assertRaisesRegex(ReplayError, "binding"):
+                    at_prefix(dst, arm, 4, expected)
+                self.assertEqual(branch.freeze(dst), before)
+            self.assertEqual(checkpoint.read_bytes(), original)
+            checkpoint.write_bytes(original[:-1])
+            dst = self.make()
+            with self.assertRaisesRegex(ReplayError, "contents"):
+                at_prefix(dst, "C", 4, expected)
+            self.assertEqual(dst.world.tick, 0)
+            self.assertEqual(checkpoint.read_bytes(), original[:-1])

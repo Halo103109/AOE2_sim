@@ -11,9 +11,8 @@ from pathlib import Path
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-from sim import converted
+from sim import construction, converted
 from sim.combat import separation
-from sim.construction import Construction
 from sim.dropoff import DELIVERY_REACH, can_deliver_local
 from sim.economy import audit
 from sim.per.host_orders import Orders
@@ -25,6 +24,7 @@ from sim.studio.branch import freeze, restore
 from sim.studio.packages import LocalAI, registry
 from sim.studio.scenes import build
 from sim.tests.history_immortal_building_tasks_65f8d33 import Legacy
+from sim.tests.worker_boundary import at_prefix, observe_plans
 
 WORKER, CENTER = (2 << 32) + 32, (2 << 32) + 1
 REPAIR = "order:default-building-repair"
@@ -89,10 +89,11 @@ class LiveBuildingOrders(TestCase):
         self.assertIsNone(game.world.outcome, f"coverage missing: ended on tick {game.world.tick}")
         self.assertEqual(game.failed[2], 0, f"rejected order through tick {game.world.tick}")
 
-    def prefix(self, game):
-        self.advance(game, START)
+    def prefix(self, game, arm):
+        at_prefix(game, arm, START, BEFORE)
         w, ai = game.world, game.s.controllers[2]
         self.assertEqual(w.checksum(), BEFORE)
+        self.assertEqual(game.failed[2], 0)
         self.assertFalse({REPAIR, DEPOSIT} & ai.state.approximations)
         self.assertEqual(tuple(w.players[2].stock), (22, 287, 529, 240))
         worker, tc = w.units[WORKER], w.units[CENTER]
@@ -101,46 +102,74 @@ class LiveBuildingOrders(TestCase):
         self.assertEqual((tc.owner, tc.pos, tc.hp, tc.builders_needed), (2, (52, 34), 1650, 0))
         self.assertNotIn(str(CENTER), w.construction.state()["repair"])
         worker_spec, building = w.players[2].types[worker.kind], w.players[2].types[tc.kind]
-        self.assertLessEqual(separation(worker, tc, worker_spec, building), 0.9 + 1e-8)
+        gap = separation(worker, tc, worker_spec, building)
+        reach = w.construction.state()["config"]["repair_range"]
+        print(f"arm={arm} tick={START} worker={WORKER} pre_gap={gap} repair_range={reach}", flush=True)
+        # The first changed order concerns worker 32. Range is checked separately
+        # for every worker at Construction.plan, before World commits any moves.
+        self.assertAlmostEqual(gap, 1.6391588628292084, delta=1e-8)
+        settings = w.systems.settings.get("construction") or {}
+        self.assertEqual(reach, settings.get("repair_range", construction.DEFAULT_CONFIG["repair_range"]))
         audit(w)
         w.trace = True
 
-    def boundary(self, game, enabled):
+    def boundary(self, game, enabled, *, start=None):
         w, ai = game.world, game.s.controllers[2]
         player = w.players[2]
         spent = tuple(player.totals.get("spent", ZERO))
+        prior = dict(w.commanded)
         offset = len(w.events)
         self.advance(game, 1)
+        events = w.events[offset:]
+        orders = [(o.verb, o.target, o.point) for o in ai.orders if o.actor == WORKER]
+        repairs = [o.actor for o in ai.orders if o.verb == "repair" and o.target == CENTER]
+        accepted = [e["actor"] for e in events if e["event"] == "accepted" and e["tick"] == START
+                    and e["verb"] == "repair" and e["target"] == CENTER and e["owner"] == 2]
+        charges = [(e["tick"], e["owner"], e["worker"], tuple(e["cost"])) for e in events
+                   if e["event"] == "repair_paid" and e["target"] == CENTER]
+        entry = w.construction.state()["repair"].get(str(CENTER))
+        print(f"tick={w.tick} first_order={orders} accepted_repairs={accepted} payments={charges} "
+              f"ledger={entry} hp={w.units[CENTER].hp} stock={tuple(player.stock)} "
+              f"spent_delta={delta(player.totals.get('spent', ZERO), spent)} world={w.checksum()}", flush=True)
+        # Gather the full C observation before checking any inference about the payer.
+        paid = freeze(game) if start is not None else None
+        plans = self.replay_repair(start, paid) if paid is not None else []
         self.assertEqual(w.checksum(), REPAIRED if enabled else MOVED)
         self.assertEqual(ai.last_view.tick, START)
         self.assertNotIn(WORKER, ai.assisted)
         self.assertNotIn(DEPOSIT, ai.first_approximation)
-        orders = [(o.verb, o.target, o.point) for o in ai.orders if o.actor == WORKER]
         self.assertEqual(orders, [("repair", CENTER, None)] if enabled else [("move", 0, (52, 34))])
         self.assertEqual(w.commanded[WORKER], (59, START))
-        events = w.events[offset:]
         self.assertEqual([(e["tick"], e["verb"]) for e in events
                           if e["event"] == "accepted" and e["actor"] == WORKER],
                          [(START, "repair" if enabled else "move")])
-        charges = [(e["tick"], e["owner"], e["worker"], tuple(e["cost"])) for e in events
-                   if e["event"] == "repair_paid" and e["target"] == CENTER]
-        self.assertEqual(charges, [(3451, 2, WORKER, COST)] if enabled else [])
+        self.assertCountEqual(accepted, repairs)
+        for event in events:
+            if event["event"] == "repair_paid" and event["target"] == CENTER:
+                self.assertEqual(event["actor"], event["worker"])
+        for uid in accepted:
+            self.assertNotIn(uid, ai.assisted)
+            self.assertEqual(w.commanded[uid], (prior.get(uid, (0, 0))[0] + 1, START))
         self.assertEqual(w.units[CENTER].hp, 1656.25 if enabled else 1650)
         self.assertEqual(tuple(player.stock), (22, 286, 529, 239) if enabled else (22, 287, 529, 240))
         if enabled:
             self.assertEqual(ai.first_approximation[REPAIR], 5213)
-            entry = w.construction.state()["repair"][str(CENTER)]
-            self.assertEqual((entry["tick"], entry["workers"], tuple(entry["paid"])), (3451, [WORKER], COST))
+            self.assertEqual(len(charges), 1)
+            payer = charges[0][2]
+            self.assertIn(payer, accepted)
+            self.assertEqual(charges, [(3451, 2, payer, COST)])
+            self.assertIsNotNone(entry)
+            self.assertEqual((entry["tick"], entry["workers"], tuple(entry["paid"])), (3451, [payer], COST))
             self.assertEqual(Fraction(*entry["hp_exact"]), Fraction(6625, 4))
             spec = player.types[w.units[CENTER].kind]
-            self.assertEqual(spec.hp, 2400)
-            # One worker, 12.5 HP/s at 2 Hz, half cost at 2400 HP: price / 768.
-            self.assertEqual([Fraction(*x) for x in entry["acc"]], [Fraction(c, 768) for c in spec.cost])
+            # One 6.25 HP contribution at half cost. Use the effective building price and max HP.
+            self.assertEqual([Fraction(*x) for x in entry["acc"]],
+                             [Fraction(25, 8) * c / Fraction(spec.hp) for c in spec.cost])
         else:
             self.assertNotIn(REPAIR, ai.first_approximation)
-            self.assertNotIn(str(CENTER), w.construction.state()["repair"])
+            self.assertEqual((repairs, charges, entry), ([], [], None))
         audit(w)
-        return delta(player.totals.get("spent", ZERO), spent)
+        return delta(player.totals.get("spent", ZERO), spent), paid, plans
 
     def step(self, game):
         """World.checksum omits the event stream and accepted command serials."""
@@ -151,69 +180,104 @@ class LiveBuildingOrders(TestCase):
         return (w.checksum(), digest(w.events[offset:]), digest(w.commanded),
                 machine_digest(ai) if fresh else None, ai.orders if fresh else ())
 
+    def verify_plans(self, plans):
+        """Derive every debit from that worker's HP delta, including zero-cost ticks."""
+        accrued = [Fraction(0)] * 4
+        payments = []
+        workers = set()
+        last_tick = None
+        for row in plans:
+            if row.tick != last_tick:
+                workers.clear()
+                last_tick = row.tick
+            who = (row.tick, row.worker)
+            self.assertEqual(row.owner, 2, who)
+            self.assertEqual(row.planned_at, row.pos, who)
+            gain = Fraction(str(round(row.after - row.hp, 6)))
+            self.assertGreaterEqual(gain, 0, who)
+            if row.gap > row.reach + 1e-8:
+                self.assertEqual(gain, 0, who)
+            if gain:
+                self.assertLessEqual(row.gap, row.reach + 1e-8, who)
+                self.assertIsNone(row.proposed, who)
+                self.assertNotIn(row.worker, workers, who)
+                self.assertEqual(gain, min(Fraction(str(round(row.maximum - row.hp, 6))),
+                                           Fraction(25, 8) if workers else Fraction(25, 4)), who)
+                workers.add(row.worker)
+            before = tuple(map(ceil, accrued))
+            for i, price in enumerate(row.price):
+                accrued[i] += price * gain / (2 * Fraction(row.maximum))
+            due = delta(map(ceil, accrued), before)
+            self.assertEqual(delta(row.stock, row.balance), due, who)
+            self.assertEqual(delta(row.total, row.spent), due, who)
+            self.assertEqual(row.charges, [(row.tick, row.worker, CENTER, due)] if any(due) else [], who)
+            payments.extend(row.charges)
+            if row.after == row.maximum:
+                accrued[:] = [Fraction(0)] * 4
+        return payments
+
     def replay_repair(self, start, paid):
-        """Replay a short suffix only. Observe each plan between other workers' transactions."""
-        original = Construction.plan
+        """Observe all selected workers on the restored tick, not only the first changed order."""
         target_order = Orders.target
-        requests = []
+        requests, plans = [], []
 
         def request(service, f, u, target, point, action):
             reserved = u.id in service.bank.sent
             ok = target_order(service, f, u, target, point, action)
             order = service.bank.sent.get(u.id)
-            if u.id == WORKER and ok and not reserved and order and order.verb == "repair":
-                requests.append((service.view.tick, f._rule, f.op, action, target.id, u.cargo))
+            if ok and not reserved and order and order.verb == "repair" and order.target == CENTER:
+                requests.append((u.id, service.view.tick, f._rule, f.op, action, target.id, u.cargo))
             return ok
 
-        accrued = [Fraction(0)] * 4
-        payments = []
-        workers = set()
-        last_tick = None
-
-        def observe(module, w, u, moves):
-            nonlocal last_tick
-            if u.order.verb != "repair" or u.order.target != CENTER or CENTER not in w.units:
-                return original(module, w, u, moves)
-            if last_tick != w.tick:
-                workers.clear()
-                last_tick = w.tick
-            p, tc = w.players[2], w.units[CENTER]
-            spec = p.types[tc.kind]
-            hp, stock = tc.hp, tuple(p.stock)
-            spent, offset = tuple(p.totals.get("spent", ZERO)), len(w.events)
-            original(module, w, u, moves)
-            # Independently derive each charge from HP actually restored, including
-            # zero-cost ticks and the cumulative ceiling across interruptions.
-            gain = Fraction(str(round(tc.hp - hp, 6)))
-            self.assertGreaterEqual(gain, 0)
-            if gain:
-                self.assertNotIn(u.id, workers)
-                self.assertEqual(gain, min(Fraction(str(round(spec.hp - hp, 6))),
-                                           Fraction(25, 8) if workers else Fraction(25, 4)))
-                workers.add(u.id)
-            before = tuple(map(ceil, accrued))
-            for i, price in enumerate(spec.cost):
-                accrued[i] += price * gain / (2 * Fraction(spec.hp))
-            due = delta(map(ceil, accrued), before)
-            self.assertEqual(delta(stock, p.stock), due)
-            self.assertEqual(delta(p.totals.get("spent", ZERO), spent), due)
-            rows = [(e["tick"], e["worker"], e["target"], tuple(e["cost"]))
-                    for e in w.events[offset:] if e["event"] == "repair_paid"]
-            self.assertEqual(rows, [(w.tick, u.id, CENTER, due)] if any(due) else [])
-            payments.extend(rows)
-            if tc.hp == spec.hp:
-                accrued[:] = [Fraction(0)] * 4
-
         replay = restore(start, self.scene(LocalAI))
-        with patch.object(Construction, "plan", observe), patch.object(Orders, "target", request):
-            self.boundary(replay, True)
-            self.assertEqual(freeze(replay).state, paid.state)
-        self.assertEqual(requests, [(START, 5213, "up-target-objects", 0, CENTER, 0)])
-        self.assertTrue(payments)
-        self.assertEqual(payments[0], (3451, WORKER, CENTER, COST))
-        return observe, payments
+        with observe_plans(CENTER, plans), patch.object(Orders, "target", request), \
+                patch.object(construction, "travel", wraps=construction.travel) as travel:
+            self.advance(replay, 1)
+        w, ai = replay.world, replay.s.controllers[2]
+        walked = [call.args[1].id for call in travel.call_args_list]
+        print(f"requests={requests} travel_calls={walked}", flush=True)
+        for row in plans:
+            print(f"plan={row.tick} worker={row.worker} gap={row.gap} range={row.reach} "
+                  f"at_plan={row.pos} proposed={row.proposed} after_move={w.units[row.worker].pos} "
+                  f"hp={row.hp}->{row.after} max_hp={row.maximum} price={row.price} "
+                  f"debit={delta(row.stock, row.balance)} spent={delta(row.total, row.spent)} "
+                  f"repair_paid={row.charges}", flush=True)
+        self.assertEqual(freeze(replay).state, paid.state)
+        self.assertIn((WORKER, START, 5213, "up-target-objects", 0, CENTER, 0), requests)
+        ordered = [o.actor for o in ai.orders if o.verb == "repair" and o.target == CENTER]
+        self.assertCountEqual([request[0] for request in requests], ordered)
+        self.assertCountEqual([row.worker for row in plans], ordered)
+        for uid, tick, rule, op, action, site, cargo in requests:
+            self.assertEqual((tick, op, action, site, cargo), (START, "up-target-objects", 0, CENTER, 0), uid)
+            self.assertIsInstance(rule, int)
+        for row in plans:
+            self.assertEqual(walked.count(row.worker), int(row.gap > row.reach + 1e-8), row.worker)
+            if row.proposed is None:
+                self.assertEqual(w.units[row.worker].pos, row.pos)
+        payments = self.verify_plans(plans)
+        paid_by = [row.worker for row in plans if row.after > row.hp]
+        self.assertEqual(len(paid_by), 1)
+        self.assertEqual(payments, [(3451, paid_by[0], CENTER, COST)])
+        self.assertEqual(w.construction.state()["repair"][str(CENTER)]["workers"], paid_by)
+        self.assertEqual(w.checksum(), REPAIRED)
+        audit(w)
+        print(f"before={BEFORE} repaired={w.checksum()} first_worker={WORKER} rule=5213 "
+              f"serial={w.commanded[WORKER]} payment={payments[0]} hp={w.units[CENTER].hp} "
+              f"stock={tuple(w.players[2].stock)}", flush=True)
+        return plans
 
-    def verify_delivery(self, point, control, combined, last, observe, payments):
+    def combined_boundary(self):
+        combined = self.scene(LocalAI)
+        self.prefix(combined, "C")
+        start = freeze(combined)
+        spent, paid, plans = self.boundary(combined, True, start=start)
+        return combined, paid, plans, spent
+
+    def check_combined_boundary(self):
+        """Explicit one-arm diagnostic. Full discovery runs the complete comparison below."""
+        self.combined_boundary()
+
+    def verify_delivery(self, point, control, combined, last, plans):
         """The drop order has no target. Capture the script's selection on replay only."""
         replay = restore(point, self.scene(LocalAI))
         w, tick = replay.world, point.tick
@@ -249,7 +313,7 @@ class LiveBuildingOrders(TestCase):
         offset = len(control.world.events)
         self.step(control)
         control_rows = control.world.events[offset:]
-        with patch.object(Orders, "target", selection), patch.object(Construction, "plan", observe):
+        with patch.object(Orders, "target", selection), observe_plans(CENTER, plans):
             self.assertEqual(self.step(replay), last)
         self.assertEqual(freeze(replay).state, freeze(combined).state)
         self.assertNotIn(DEPOSIT, control.s.controllers[2].state.approximations)
@@ -286,28 +350,20 @@ class LiveBuildingOrders(TestCase):
             print(f"rule={rule} decision={tick} worker={uid} depot={site} {kind}={amount} credited={tick+1}")
         audit(w)
         audit(control.world)
+        payments = self.verify_plans(plans)
         print(f"center_payments={len(payments)} payments_sha256={digest(payments)} "
               f"restored_from={START},3451,{tick} final={w.checksum()}", flush=True)
 
     def test_workers_repair_or_deliver_at_a_damaged_center(self):
+        combined, paid, plans, spent = self.combined_boundary()
         legacy = self.scene(Legacy)
         control = self.scene(LocalAI, deposit=False)
         self.reject(freeze(control), legacy)  # repair setting alone differs
-        self.prefix(legacy)
-        baseline = self.boundary(legacy, False)
-        del legacy
-
-        combined = self.scene(LocalAI)
-        self.prefix(combined)
-        start = freeze(combined)
-        self.assertEqual(delta(self.boundary(combined, True), baseline), COST)
-        paid = freeze(combined)
         self.reject(paid, control)  # deposit setting alone differs
-        observe, payments = self.replay_repair(start, paid)
-        w = combined.world
-        print(f"before={BEFORE} moved={MOVED} repaired={w.checksum()} rule=5213 "
-              f"serial={w.commanded[WORKER]} payment={payments[0]} hp={w.units[CENTER].hp} "
-              f"stock={tuple(w.players[2].stock)}", flush=True)
+        self.prefix(legacy, "A")
+        baseline, _, _ = self.boundary(legacy, False)
+        self.assertEqual(delta(spent, baseline), COST)
+        del legacy
 
         # Resolve the first real deposit on C before spending another prefix on B.
         history = []
@@ -325,13 +381,15 @@ class LiveBuildingOrders(TestCase):
                          "coverage missing: first local deposit did not come from the registered rule")
         # Resume with a nonzero repair balance, then take a real pre-deposit point.
         replay = restore(paid, self.scene(LocalAI))
-        with patch.object(Construction, "plan", observe):
+        with observe_plans(CENTER, plans):
             for expected in history:
                 self.assertEqual(self.step(replay), expected, f"restore diverged at {replay.world.tick}")
         point = freeze(replay)
         del replay
-        self.prefix(control)
-        self.assertEqual(delta(self.boundary(control, True), baseline), COST)
+        self.verify_plans(plans)
+        self.prefix(control, "B")
+        control_spent, _, _ = self.boundary(control, True)
+        self.assertEqual(delta(control_spent, baseline), COST)
         for expected in history:
             self.assertEqual(self.step(control), expected, f"deposit-only comparison diverged at {control.world.tick}")
-        self.verify_delivery(point, control, combined, last, observe, payments)
+        self.verify_delivery(point, control, combined, last, plans)

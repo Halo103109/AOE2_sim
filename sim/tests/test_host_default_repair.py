@@ -191,3 +191,52 @@ class RepairOrders(TestCase):
         self.assertEqual(w.counts["repaired"], 1)
         self.assertEqual([a-b for a, b in zip(initial, w.players[1].stock)],
                          [ceil(c * 240 / (2 * spec.hp)) for c in spec.cost])
+
+    def test_two_selected_workers_separate_approach_from_payment(self):
+        from sim.combat import separation
+        from sim.tests.worker_boundary import observe_plans
+
+        # Recorded pre-order gap of the first changed actor, then a worker
+        # crossing into range during the movement barrier of this same tick.
+        for gap in (1.6391588628292084, 1.0):
+            with self.subTest(start_gap=gap):
+                w = World(Grid.plain(46, 30), [Slot(1, stock=(0, 500, 0, 500)), Slot(2)],
+                          hz=2, systems={"construction": {}}, trace=True)
+                tc = w.spawn(1, "town_center", (10, 10), hp=1650)
+                w.spawn(2, "town_center", (39, 18))
+                worker, building = w.rules.types["villager"], w.rules.types["town_center"]
+                x = 10 - building.footprint / 2 - worker.radius - gap
+                far = w.spawn(1, "villager", (x, 10))
+                near = w.spawn(1, "villager", (12.5, 10.5))
+                w.step()
+                ai = self.host(w)
+                orders = ai(w.observe(1))
+                self.assertCountEqual(orders, [Order(uid, "repair", tc) for uid in (far, near)])
+                receipts = w.issue({1: orders})
+                self.assertCountEqual(receipts, [(1, far, ""), (1, near, "")])
+                ai.acknowledge(w.tick, receipts)
+                self.assertEqual((w.units[far].pos, w.units[tc].hp), ((x, 10), 1650))
+                self.assertEqual(w.players[1].stock, [0, 500, 0, 500])
+                plans = []
+                with observe_plans(tc, plans):
+                    w.step()
+                self.assertEqual([row.worker for row in plans], [far, near])
+                walk, work = plans
+                self.assertAlmostEqual(walk.gap, gap)
+                self.assertGreater(walk.gap, walk.reach)
+                self.assertEqual(walk.planned_at, walk.pos)
+                self.assertIsNotNone(walk.proposed)
+                self.assertLessEqual(work.gap, work.reach)
+                self.assertEqual((walk.hp, walk.after, walk.charges), (1650, 1650, []))
+                self.assertEqual((walk.stock, walk.spent), (walk.balance, walk.total))
+                self.assertEqual((work.hp, work.after), (1650, 1656.25))
+                self.assertEqual(work.charges, [(w.tick, near, tc, (0, 1, 0, 1))])
+                self.assertEqual(w.construction.state()["repair"][str(tc)]["workers"], [near])
+                self.assertEqual(w.players[1].stock, [0, 499, 0, 499])
+                after = separation(w.units[far], w.units[tc], worker, building)
+                self.assertLess(after, gap)
+                if gap == 1.0:
+                    self.assertLessEqual(after, walk.reach)
+                    w.step()
+                    self.assertEqual(w.construction.state()["repair"][str(tc)]["workers"], [far, near])
+                audit(w)
