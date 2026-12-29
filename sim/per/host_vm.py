@@ -15,7 +15,7 @@ from .host_trace import Trace
 from .host_loops import advance, probe_loops, run_probes
 from .host_predicates import decode, matches, next_match, tables
 from .language import ScriptError, public_operation
-from .register_ops import _MATH, compare, flag32, flag_test, math32, signed
+from .register_ops import _MATH, _TESTS, compare, flag32, flag_test, math32, signed
 from .xs_host import XS
 from .xs_syntax import compile_xs
 
@@ -24,6 +24,18 @@ _LITERAL = re.compile(r"[+-]?\d{1,11}")
 # and invalid addresses still run through the ordinary interpreter.
 _UPDATES = {mode + ":" + op: (mode == "g", fn)
             for mode in ("c", "g") for op, fn in _MATH.items()}
+
+# Classify syntax only. Unlike _UPDATES, this never performs an operation.
+# Division, flags, diagnostics and writes still use the ordinary interpreter.
+_REGISTER_OPS = {
+    op: (op.endswith("-sn") or op == "strategic-number",
+         op.startswith("up-modify"), op.endswith("-flag"))
+    for op in ("up-compare-goal", "up-compare-flag", "up-compare-sn", "up-compare-const",
+               "strategic-number", "up-modify-goal", "up-modify-sn", "up-modify-flag")
+}
+_OPERANDS = {mode + ":" + sign: (mode == "g", sign)
+             for mode in ("c", "g")
+             for sign in (*_MATH, *_TESTS, "/", "z/", "%/", "mod", "%*")}
 
 _CORE = {"yes": 1, "no": 0, "true": 1, "false": 0, "timer-disabled": 0,
          "timer-triggered": 1, "timer-running": 2, "dark-age": 0, "feudal-age": 1,
@@ -356,7 +368,10 @@ class Frame:
         return self.goals.get(address(goal), -1)
 
     def put(self, goal, value):
-        self.goals[address(goal)] = signed(int(value))
+        # Keep conversion before address validation, including on invalid input.
+        if type(value) is not int or value < -2147483648 or value > 2147483647:
+            value = signed(int(value))
+        self.goals[address(goal)] = value
 
     def value(self, spec, token):
         mode = spec.partition(":")[0] if ":" in spec else "c"
@@ -417,18 +432,33 @@ class Frame:
             if op == "disable-self":
                 self.state.disabled.add(self.pc)
             return op != "false"
-        if op in ("up-compare-goal", "up-compare-flag", "up-compare-sn", "up-compare-const",
-                  "strategic-number", "up-modify-goal", "up-modify-sn", "up-modify-flag"):
+        register = _REGISTER_OPS.get(op)
+        if register is not None:
             left, spec, target = a
-            rhs = self.value(spec, target)
-            sign = spec.split(":")[-1]
+            strategic, modifies, flag = register
+            # The right operand can fail or report an approximation before the
+            # destination is read. Only reuse plain integers parsed by num().
+            rhs = self._literals.get(target) if self._fast else None
+            operand = _OPERANDS.get(spec) if rhs is not None else None
+            if operand is None:
+                rhs = self.value(spec, target)
+                sign = spec.split(":")[-1]
+            else:
+                indirect, sign = operand
+                if indirect:
+                    rhs = self.get(rhs)
             if op == "up-compare-const":
                 return compare(self.num(left), sign, rhs)
-            strategic = op.endswith("-sn") or op == "strategic-number"
-            bank = self.sn if strategic else self.goals
-            key = self.strategic_key(left) if strategic else self.key(left)
-            old = bank.get(key, 0 if strategic else -1)
-            if op.startswith("up-modify"):
+            if strategic:
+                bank = self.sn
+                key = self.strategic_key(left)
+                old = bank.get(key, 0)
+            else:
+                bank = self.goals
+                cached = self._literals.get(left) if self._fast else None
+                key = self.key(left) if cached is None else address(cached)
+                old = bank.get(key, -1)
+            if modifies:
                 if op == "up-modify-goal" and sign == "/" and rhs == 0:
                     # AIREF's fe-break-point example treats this one command
                     # as a failed write. Do not materialize unset goals, abort
@@ -438,12 +468,12 @@ class Frame:
                 elif sign in ("/", "z/", "%/", "mod") and rhs == 0 and self.service is not None:
                     self.approximate("math:zero-divisor-preserve")
                 else:
-                    bank[key] = (flag32 if op.endswith("-flag") else math32)(old, sign, rhs)
+                    bank[key] = (flag32 if flag else math32)(old, sign, rhs)
             else:
-                if op.endswith("-flag") and sign in ("<", ">", "<=", ">="):
+                if flag and sign in ("<", ">", "<=", ">="):
                     self.approximate("flag:ordered-bitmask")
                     return compare(signed(old & rhs), sign, rhs)
-                return (flag_test if op.endswith("-flag") else compare)(old, sign, rhs)
+                return (flag_test if flag else compare)(old, sign, rhs)
         elif op == "goal":
             key, target = a
             return self.get(self.key(key)) == self.num(target)
