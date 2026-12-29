@@ -294,3 +294,31 @@ class SettledFarmAutoTests(unittest.TestCase):
                          (candidate,))
         self.assertFalse(watch.after_orders(settled, before, w.rules, (),
                                             enabled=True, free_stock=before.stock))
+
+    def test_later_reassignment_allows_another_builder_without_a_second_charge(self):
+        w, watch, before, workers, fields = self.final()
+        first, other = workers
+        site = fields[0].id
+        extra = watch.after_orders(before, before, w.rules, (), enabled=True,
+                                   free_stock=before.stock, reserved=(other,))
+        self.assertEqual(extra, (Order(first, "renew", site),))
+        paid, = w.issue({1: extra})
+        self.assertFalse(paid[2])
+        w.step()
+        pause, retry = w.issue({1: (Order(first, "idle"), Order(other, "renew", site))})
+        self.assertFalse(pause[2])
+        self.assertTrue(retry[2])
+        w.step()
+        self.assertEqual(next(u.order.verb for u in w.observe(1).own if u.id == first), "idle")
+        resume, = w.issue({1: (Order(other, "finish", site),)})
+        self.assertFalse(resume[2])
+        for _ in range(240):
+            w.step()
+            if next(u.finished for u in w.observe(1).own if u.id == site):
+                break
+        field_events = [e["event"] for e in w.events if e["actor"] == site
+                        and e["event"] in ("reseeding", "renewed")]
+        self.assertEqual(field_events, ["reseeding", "renewed"])
+        self.assertEqual(w.observe(1).stock[1], 60)
+        gather = next(u.order for u in w.observe(1).own if u.id == other)
+        self.assertEqual((gather.verb, gather.target), ("gather", fields[0].resource_id))
