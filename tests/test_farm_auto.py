@@ -203,6 +203,35 @@ class SettledFarmAutoTests(unittest.TestCase):
         self.assertEqual(before, world.observe(1))
         return world, watch, before, workers, fields
 
+    def test_recomputing_the_delivery_tick_requires_the_paired_observer(self):
+        game, rules, watch, workers, fields = scene(count=2, wood=120)
+        before = deliver(game, watch, rules)
+        restored = Session.loads(game.dumps(), expected=game.checksum)
+        primary, expected = (Order(w, "renew", f.id) for w, f in zip(workers, fields))
+        snapshots = []
+        for branch in (game, game.fork(), restored):
+            w = deepcopy(branch._world)
+            self.assertEqual(before, w.observe(1))
+            receipt, = w.issue({1: (primary,)})
+            self.assertFalse(receipt[2])
+            settled = w.observe(1)
+            self.assertEqual(settled.stock[1], 60)
+
+            def decide(observer):
+                return observer.after_orders(before, settled, rules, (primary,),
+                                             enabled=True, free_stock=settled.stock)
+
+            # World state alone cannot identify the previous haul on this tick.
+            self.assertEqual(decide(FarmAuto(1)), ())
+            extra = decide(deepcopy(watch))
+            self.assertEqual(extra, (expected,))
+            receipt, = w.issue({1: extra})
+            self.assertFalse(receipt[2])
+            self.assertEqual(w.observe(1).stock[1], 0)
+            snapshots.append((w.checksum(), w.events))
+        self.assertEqual(snapshots[0], snapshots[1])
+        self.assertEqual(snapshots[0], snapshots[2])
+
     def test_paid_order_and_disjoint_renewal_share_one_post_payment_budget(self):
         for wood in (60, 120):
             w, watch, before, workers, fields = self.final(wood=wood)
