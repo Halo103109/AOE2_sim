@@ -52,7 +52,9 @@ def sections(*, story=True, xs=True, ai=True):
         if n == 0:
             row[1] = 1
         field(f"diplomacy{n}", pack("<16I", *row))
-    body += bytes(11520) + separator + bytes(64) + bytes([0, 1, 0, 4])
+    body += bytes(11520) + separator
+    field("allied", bytes(64))
+    field("teams", bytes([0, 1, 0, 4]))
     field("tech", pack("<16I", 2, 0, *([0] * 14)) + pack("<II", 41, 0))
     body += pack("<16I", 0, 1, *([0] * 14)) + pack("<I", 8)
     body += pack("<16I", 0, 1, *([0] * 14)) + pack("<I", 109)
@@ -80,8 +82,10 @@ def sections(*, story=True, xs=True, ai=True):
         interaction[n + 1], system[n + 1] = 0, 1
         if n == 0:
             interaction[2], system[2] = 1, 3
-        body += short(b"fixture\0") + pack("<ffhhBH", 2, 1, 2, 1, 0, 9)
-        body += bytes(interaction) + pack("<9I", *system)
+        body += short(b"fixture\0") + pack("<ffhh", 2, 1, 2, 1)
+        field(f"allied_copy{n}", pack("<BH", 0, 9))
+        field(f"interaction{n}", bytes(interaction))
+        field(f"system{n}", pack("<9I", *system))
         body += pack("<IfH", n, 2, 0) + bytes(15) + pack("<i", -1)
 
     # Gaia, forward garrison ref to source ID 0, even and odd footprint centers.
@@ -89,8 +93,8 @@ def sections(*, story=True, xs=True, ai=True):
     field("p1", pack("<I", 2))
     field("rider", pack("<fff iHBfHi", 1.25, 2.75, 1.5, 91, 64000, 3, pi / 2, 0, 0))
     field("fort", pack("<fff iHBfHi", 4., 2., 0, 0, 109, 2, -pi / 4, 0, -1))
-    body += pack("<I", 1) + pack("<fff iHBfHi", 5.5, 1.5, 0, 92, 12, 2, pi, 0, -1)
-    body += bytes(6 * 4)
+    field("p2", pack("<I", 1) + pack("<fff iHBfHi", 5.5, 1.5, 0, 92, 12, 2, pi, 0, -1))
+    field("empty_slots", bytes(6 * 4))
     field("triggers", pack("<dBi", 2.6, 0, triggers))
     if story:
         body += pack("<IBiBIBiB5xB", 1, 0, -1, 0, 0, 0, -1, 0, 0)

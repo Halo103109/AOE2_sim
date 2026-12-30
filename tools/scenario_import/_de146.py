@@ -1,4 +1,5 @@
 """DE 1.46 single-scenario conversion to the public Rev.2 contract."""
+from dataclasses import dataclass
 import math
 import struct
 
@@ -86,18 +87,28 @@ def _map(r: Reader, evidence: Evidence):
     return grid, views, caps, secondary
 
 
+@dataclass(frozen=True, slots=True)
+class _PlayerCopies:
+    stock_and_cap: tuple[float, ...]
+    allied_victory: int
+    interaction: bytes
+    ai: tuple[int, ...]
+
+
 def _units(r: Reader, evidence: Evidence):
     r.expect(9)
-    copies = [r.unpack("7f") for _ in range(8)]
-    if not all(math.isfinite(value) for row in copies for value in row):
+    stocks = [r.unpack("7f") for _ in range(8)]
+    if not all(math.isfinite(value) for row in stocks for value in row):
         raise ScenarioImportError("NONFINITE")
     r.expect(9)
-    interactions = []
-    for _ in range(8):
+    copies = []
+    for stock in stocks:
         r.string()
-        r.take(13)  # camera and allied victory copy
-        interactions.append(r.take(r.count(9, "H")))
-        r.take(9 * 4 + 4)  # AI stance copy and color
+        r.take(12)  # camera
+        allied_victory = r.one("B")
+        interaction = r.take(r.count(9, "H"))
+        copies.append(_PlayerCopies(stock, allied_victory, interaction, r.unpack("9I")))
+        r.take(4)  # color
         version, extra = r.unpack("fH")
         if version not in (0, 2) or extra:
             raise ScenarioImportError("PLAYER_EXTENSION")
@@ -126,7 +137,48 @@ def _units(r: Reader, evidence: Evidence):
                       status="NOT_CHECKED")
         evidence.note("FACING_BASIS", "/entities", "DE angular origin retained; runtime heading unverified",
                       status="NOT_CHECKED")
-    return tuple(entities), copies, interactions
+    return tuple(entities), copies
+
+
+# Main and interaction codes map to (IR stance, AI code) for distinct player slots.
+_STANCES = {0: ("ally", 2), 1: ("neutral", 3), 3: ("enemy", 4)}
+
+
+def _relations(players, stances, copies, evidence):
+    relations = []
+    ids = [p.id for p in players]
+    for source in ids:
+        row = copies[source - 1]
+        # Both copies put Gaia first and use the original slot ID even for sparse seats.
+        for target, interaction, ai in ((0, 3, 0), (source, 0, 1)):
+            if target >= len(row.interaction) or row.interaction[target] != interaction:
+                evidence.note("DIPLOMACY_INTERACTION_INVALID", "/relations",
+                              f"Invalid or missing interaction marker for slot {source} to {target}")
+            if row.ai[target] != ai:
+                evidence.note("DIPLOMACY_AI_INVALID", "/relations",
+                              f"Invalid AI marker for slot {source} to {target}")
+        for target in ids:
+            if source == target:
+                continue
+            pair = f"slot {source} to {target}"
+            main = stances[source - 1][target - 1]
+            stance, expected_ai = _STANCES.get(main, (None, None))
+            if stance is None:
+                evidence.note("DIPLOMACY", "/relations", f"Unresolved directed stance for {pair}")
+            else:
+                relations.append(ir.RelationSpec(source, target, stance, False))
+            if target >= len(row.interaction):
+                evidence.note("DIPLOMACY_COPIES", "/relations", f"Missing interaction stance for {pair}")
+            elif row.interaction[target] not in _STANCES:
+                evidence.note("DIPLOMACY_INTERACTION_INVALID", "/relations",
+                              f"Invalid interaction stance for {pair}")
+            elif stance is not None and row.interaction[target] != main:
+                evidence.note("DIPLOMACY_COPIES", "/relations", f"Interaction stance disagrees for {pair}")
+            if row.ai[target] not in (2, 3, 4):
+                evidence.note("DIPLOMACY_AI_INVALID", "/relations", f"Invalid AI stance for {pair}")
+            elif expected_ai is not None and row.ai[target] != expected_ai:
+                evidence.note("DIPLOMACY_AI_COPIES", "/relations", f"AI stance disagrees for {pair}")
+    return relations
 
 
 def _types(namespace, ids):
@@ -152,10 +204,10 @@ def decode(data, digest, limits, evidence):
     r.take(28)
     r.expect(trigger_count)
     grid, views, caps, secondary = _map(r, evidence)
-    entities, copies, interactions = _units(r, evidence)
+    entities, copies = _units(r, evidence)
     story, meta = read_story(r, trigger_count, grid, evidence)
 
-    players, options, relations = [], [], []
+    players, options = [], []
     owners = {e.owner for e in entities}
     for i, (active, human, civ, architecture, _) in enumerate(slots[:8]):
         pid = i + 1
@@ -171,8 +223,15 @@ def decode(data, digest, limits, evidence):
         gold, wood, food, stone, ore, goods, color = resources[i]
         if ore or goods:
             evidence.note("EXTRA_STOCK", path + "/stock", "Additional resource fields are nonzero")
-        if copies[i] != (food, wood, gold, stone, ore, goods, caps[i]):
+        if copies[i].stock_and_cap != (food, wood, gold, stone, ore, goods, caps[i]):
             evidence.note("PLAYER_COPIES", path, "Stock or population copies disagree")
+        allied_copy = copies[i].allied_victory
+        if allied[i] not in (0, 1):
+            evidence.note("ALLIED_VICTORY_INVALID", path, f"Non-binary allied victory for slot {pid}")
+        if allied_copy not in (0, 1):
+            evidence.note("ALLIED_VICTORY_INVALID", path, f"Non-binary allied victory copy for slot {pid}")
+        elif allied[i] in (0, 1) and allied_copy != allied[i]:
+            evidence.note("ALLIED_VICTORY_COPIES", path, f"Allied victory copy disagrees for slot {pid}")
         if not human and ai_types[i] not in range(4):
             evidence.note("CONTROL", path + "/control", "Unknown AI setting")
         control = "human" if human else {0: "ai", 1: "ai", 2: "idle", 3: "ai"}.get(
@@ -185,19 +244,7 @@ def decode(data, digest, limits, evidence):
             disabled_techs=_types("aoe2de.tech", techs[i])))
         options.append(PlayerOptions(pid, architecture, locks[i], ai_types[i], color,
                                      ages[i], allied[i], views[pid], buildings[i], ore, goods))
-    for source in players:
-        for target in players:
-            if source.id == target.id:
-                continue
-            value = stances[source.id - 1][target.id - 1]
-            stance = {0: "ally", 1: "neutral", 3: "enemy"}.get(value)
-            if stance is None:
-                evidence.note("DIPLOMACY", "/relations", "Unresolved directed stance")
-                continue
-            copy = interactions[source.id - 1]
-            if target.id >= len(copy) or copy[target.id] != value:
-                evidence.note("DIPLOMACY_COPIES", "/relations", "Interaction stance copy disagrees")
-            relations.append(ir.RelationSpec(source.id, target.id, stance, False))
+    relations = _relations(players, stances, copies, evidence)
     if relations:
         evidence.note("VISION_UNKNOWN", "/relations", "Shared vision not established by stance",
                       status="NOT_CHECKED")

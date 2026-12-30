@@ -59,6 +59,20 @@ assert result.report.blocked_for("playable_initial")
 
 **Rev.2 表达缺口。** 复现本夹具可见 `details.victory.tenths_of_year == 125`、`details.timers_s == ((0, 0, 43),)`，两者都无法可靠填入单个秒数。另有 shared_vision 缺少未知态，facing 未定义引擎零向。当前用空时限、视野占位 false、来源角度基准并附带受影响范围的诊断。建议后续契约为开局和剧情消费者提供带单位的时限、可空视野与明确的朝向约定。当前不改变公共接口。
 
+### 外交与同盟胜利副本
+
+按[公开写入器的编码](https://github.com/KSneijders/AoE2ScenarioParser/blob/130823ddb471e42a4d868e1278a8d4be13e557ba/AoE2ScenarioParser/objects/managers/player_manager.py#L288-L319)核对保留的活动与休眠席位。主外交矩阵按原席位号减一索引。互动副本按声明长度读取，AI 副本固定为 9 个 u32。两者下标 0 表示 Gaia，其他下标直接用原席位号。即使只保留 1 和 8，也分别检查 1→8、8→1。
+
+| 目标 | 主记录 | 互动副本 | AI 副本 |
+|---|---|---|---|
+| Gaia | 不生成关系 | 3 | 0 |
+| 自身 | 不生成关系 | 0 | 1 |
+| 其他席位的盟友、中立、敌对 | 0、1、3 | 0、1、3 | 2、3、4 |
+
+每席的同盟胜利主记录 `per_player_allied_victory` 为 u32，副本 `aok_allied_victory` 为 u8。按[布尔语义](https://github.com/KSneijders/AoE2ScenarioParser/blob/130823ddb471e42a4d868e1278a8d4be13e557ba/AoE2ScenarioParser/objects/data_objects/player/player.py#L113)仅接受 0、1，比较原值。两处同为 1 只证明记录一致，实际胜利规则仍需通过 `GAME_OPTIONS` 核验。
+
+互动、AI、同盟胜利的冲突分别报告 `DIPLOMACY_COPIES`、`DIPLOMACY_AI_COPIES`、`ALLIED_VICTORY_COPIES`。无效编码分别报告 `DIPLOMACY_INTERACTION_INVALID`、`DIPLOMACY_AI_INVALID`、`ALLIED_VICTORY_INVALID`。主外交未知时保留 `DIPLOMACY` 并跳过该方向。冲突、无效编码或所需副本缺项均阻断解析器的 `static_import`、可玩开局和动态剧情。保留可识别的主记录供审计，不推断游戏会优先采用哪份记录。
+
 ## 二进制复验
 
 [生成器](../tests/fixtures/scenario_import/de146.py)与其生成的字节为从零构造、可公开的 CC0-1.0 测试数据。无需模板。使用固定的 DEFLATE 存储块保证来源摘要可复算，另测压缩块和超限展开。[离线测试](../tests/test_scenario_import.py)固定来源与转换摘要、字段偏移、非对称矩阵、锚点、方向和引用等预期。

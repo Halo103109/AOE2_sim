@@ -243,6 +243,100 @@ class ImportTests(unittest.TestCase):
                 self.assertEqual(result.report.checks[0].status, "BLOCKED")
         self.assertEqual(len(result.spec.relations), 1)
 
+    def assert_copy_blocked(self, data, *codes):
+        result = self.variant(data)
+        report = result.report
+        self.assertEqual(report.checks, (ir.CompatibilityCheck("parser", "static_import", "BLOCKED"),))
+        self.assertEqual([report.status_for(s) for s in ir.SCOPES], ["BLOCKED"] * 3)
+        self.assertEqual({i.code for i in report.issues if i.status == "BLOCKED"
+                          and i.scopes == ir.SCOPES and i.component == "parser"}, set(codes))
+        return result
+
+    def test_diplomacy_copies_independent_conflicts(self):
+        original = self.read()
+        header, body, offsets = sections()
+        # Fixed offsets in the original expanded fixture, independent of reader layout.
+        for offset, fmt, old, new, code in [
+                (19140, "I", 3, 4, "DIPLOMACY_AI_COPIES"),
+                (19120, "B", 0, 1, "ALLIED_VICTORY_COPIES"),
+                (19125, "B", 1, 3, "DIPLOMACY_COPIES")]:
+            with self.subTest(offset=offset):
+                self.assertEqual(struct.unpack_from("<" + fmt, body, offset), (old,))
+                changed = bytearray(body)
+                struct.pack_into("<" + fmt, changed, offset, new)
+                result = self.assert_copy_blocked(encode(header, changed), code)
+                self.assertEqual(result.spec.relations, original.spec.relations)
+                self.assertEqual(result.details.players, original.details.players)
+        changed = bytearray(body)
+        changed[offsets["interaction0"] + 2] = 3
+        struct.pack_into("<I", changed, offsets["system0"] + 8, 4)
+        self.assert_copy_blocked(encode(header, changed), "DIPLOMACY_COPIES", "DIPLOMACY_AI_COPIES")
+
+    def test_diplomacy_invalid_values_and_reserved_positions(self):
+        for field, delta, fmt, value, code in [
+                ("system0", 0, "I", 4, "DIPLOMACY_AI_INVALID"),  # Gaia
+                ("system1", 8, "I", 2, "DIPLOMACY_AI_INVALID"),  # self
+                ("system0", 8, "I", 1, "DIPLOMACY_AI_INVALID"),  # not self
+                ("system1", 4, "I", 0x104, "DIPLOMACY_AI_INVALID"),
+                ("interaction0", 0, "B", 0, "DIPLOMACY_INTERACTION_INVALID"),
+                ("interaction1", 2, "B", 3, "DIPLOMACY_INTERACTION_INVALID"),
+                ("interaction0", 2, "B", 2, "DIPLOMACY_INTERACTION_INVALID"),
+                ("allied", 4, "I", 256, "ALLIED_VICTORY_INVALID"),
+                ("allied_copy1", 0, "B", 2, "ALLIED_VICTORY_INVALID")]:
+            with self.subTest(field=field, delta=delta):
+                self.assert_copy_blocked(change(field, delta, fmt, value), code)
+        result = self.assert_copy_blocked(change("diplomacy0", 4, "I", 2), "DIPLOMACY")
+        self.assertEqual(result.spec.relations, (ir.RelationSpec(2, 1, "enemy", False),))
+
+    def test_allied_victory_main_and_copy(self):
+        header, body, offsets = sections()
+        changed = bytearray(body)
+        changed[offsets["teams"] + 1] = 0  # remove unrelated GAME_OPTIONS trigger
+        baseline = self.variant(encode(header, changed))
+        self.assertNotIn("GAME_OPTIONS", {i.code for i in baseline.report.issues})
+        struct.pack_into("<I", changed, offsets["allied"] + 4, 1)
+        result = self.assert_copy_blocked(encode(header, changed), "ALLIED_VICTORY_COPIES")
+        self.assertEqual(result.details.players[1].allied_victory, 1)
+        changed[offsets["allied_copy1"]] = 1
+        result = self.variant(encode(header, changed))
+        self.assertEqual(result.report.checks[0].status, "SUPPORTED")
+        self.assertTrue(any(i.code == "GAME_OPTIONS" and i.scopes == ir.SCOPES[1:]
+                            for i in result.report.issues))
+        struct.pack_into("<I", changed, offsets["allied"] + 4, 2)
+        changed[offsets["allied_copy1"]] = 2
+        self.assert_copy_blocked(encode(header, changed), "ALLIED_VICTORY_INVALID")
+
+    def test_sparse_diplomacy_copies_use_source_slots(self):
+        header, body, offsets = sections()
+        changed = bytearray(body)
+        # Move player 2's object to slot 8, leaving only 1 and 8 in the IR.
+        struct.pack_into("<I", changed, offsets["player1"], 0)
+        struct.pack_into("<I", changed, offsets["player7"], 1)
+        p2, empty, end = offsets["p2"], offsets["empty_slots"], offsets["triggers"]
+        changed[p2:end] = body[empty:end] + body[p2:empty]
+        struct.pack_into("<I", changed, offsets["diplomacy7"], 0)
+        changed[offsets["interaction7"] + 1] = 0
+        struct.pack_into("<I", changed, offsets["system7"] + 4, 2)
+        result = self.variant(encode(header, changed))
+        self.assertEqual(result.report.checks[0].status, "SUPPORTED")
+        self.assertEqual(result.spec.relations, (ir.RelationSpec(1, 8, "enemy", False),
+                                                 ir.RelationSpec(8, 1, "ally", False)))
+        changed[offsets["allied_copy7"]] = 1
+        self.assert_copy_blocked(encode(header, changed), "ALLIED_VICTORY_COPIES")
+        struct.pack_into("<I", changed, offsets["allied"] + 7 * 4, 1)
+        self.assertEqual(self.variant(encode(header, changed)).report.checks[0].status, "SUPPORTED")
+        struct.pack_into("<I", changed, offsets["system0"] + 32, 2)
+        self.assert_copy_blocked(encode(header, changed), "DIPLOMACY_AI_COPIES")
+
+    def test_short_interaction_row_keeps_ai_aligned(self):
+        header, body, offsets = sections()
+        changed = bytearray(body)
+        start = offsets["interaction0"]
+        struct.pack_into("<H", changed, start - 2, 2)
+        del changed[start + 2:start + 9]
+        self.assert_copy_blocked(encode(header, changed), "DIPLOMACY_COPIES")
+        self.refused("COUNT_LIMIT", change("interaction0", -2, "H", 10))
+
     def test_before_any_file_access(self):
         # Neither the file name nor its content can supply authorization.
         class Forbidden:
