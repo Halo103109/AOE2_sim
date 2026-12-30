@@ -1,0 +1,19 @@
+{
+  "schema": "sim.scenario_source.v1",
+  "source_kind": "synthetic",
+  "source_format": "scenario_ir",
+  "source_version": "1",
+  "source_digest": "8426ab5bbd962a5d8fe257cc41765fe1409eb1b9014f910e5355c2a0def06f68",
+  "scenario_digest": "8426ab5bbd962a5d8fe257cc41765fe1409eb1b9014f910e5355c2a0def06f68",
+  "parser_id": "fixture",
+  "parser_version": "1",
+  "mapping_version": "unmapped",
+  "coordinate_transform_id": "xy_top_left_v1",
+  "rights": {
+    "basis": "project_original",
+    "evidence_id": "fixture.original.001",
+    "local_simulation": true,
+    "redistribution": true,
+    "training": false
+  }
+}

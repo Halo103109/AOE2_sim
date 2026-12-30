@@ -1,0 +1,388 @@
+{
+  "schema": "sim.scenario_ir.v1",
+  "identity": {
+    "family_id": "fixture.f12",
+    "scenario_id": "fixture.f12.base",
+    "variant_id": "base",
+    "parent_digest": null,
+    "initial_state": "synthetic"
+  },
+  "seed": 17,
+  "hz": 4,
+  "settings": {
+    "victory": "sandbox",
+    "source_limit_s": null
+  },
+  "map": {
+    "width": 12,
+    "height": 8,
+    "coordinate_system": "xy_top_left_v1",
+    "terrain_namespace": "sim.grid.v1",
+    "terrain": [
+      [
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        "."
+      ],
+      [
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        "."
+      ],
+      [
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        "."
+      ],
+      [
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        "."
+      ],
+      [
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        "."
+      ],
+      [
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        "."
+      ],
+      [
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        "."
+      ],
+      [
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        ".",
+        "."
+      ]
+    ],
+    "heights": [
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    ]
+  },
+  "players": [
+    {
+      "id": 1,
+      "team": null,
+      "civ": null,
+      "age": 1,
+      "stock": {
+        "food": 100,
+        "wood": 100,
+        "gold": 0,
+        "stone": 0
+      },
+      "pop_cap": 20,
+      "techs": [],
+      "control": "unspecified",
+      "lifecycle": "active",
+      "facing": 0
+    },
+    {
+      "id": 2,
+      "team": null,
+      "civ": null,
+      "age": 1,
+      "stock": {
+        "food": 100,
+        "wood": 100,
+        "gold": 0,
+        "stone": 0
+      },
+      "pop_cap": 20,
+      "techs": [],
+      "control": "unspecified",
+      "lifecycle": "active",
+      "facing": 0
+    }
+  ],
+  "entities": [
+    {
+      "ref": "unit.blue",
+      "source_object_id": 101,
+      "category": "unit",
+      "owner": 1,
+      "type": {
+        "namespace": "sim.unit",
+        "value": "fixture_scout"
+      },
+      "pos": [
+        1.25,
+        2.75
+      ],
+      "hp": null,
+      "facing": null,
+      "construction": "complete",
+      "garrisoned_in": null
+    },
+    {
+      "ref": "building.201",
+      "source_object_id": 201,
+      "category": "building",
+      "owner": 1,
+      "type": {
+        "namespace": "sim.building",
+        "value": "fixture_building"
+      },
+      "pos": [
+        2.5,
+        2.5
+      ],
+      "hp": null,
+      "facing": null,
+      "construction": "complete",
+      "garrisoned_in": null
+    },
+    {
+      "ref": "building.202",
+      "source_object_id": 202,
+      "category": "building",
+      "owner": 1,
+      "type": {
+        "namespace": "sim.building",
+        "value": "fixture_building"
+      },
+      "pos": [
+        5.0,
+        3.0
+      ],
+      "hp": null,
+      "facing": null,
+      "construction": "complete",
+      "garrisoned_in": null
+    },
+    {
+      "ref": "building.203",
+      "source_object_id": 203,
+      "category": "building",
+      "owner": 1,
+      "type": {
+        "namespace": "sim.building",
+        "value": "fixture_building"
+      },
+      "pos": [
+        8.5,
+        4.5
+      ],
+      "hp": null,
+      "facing": null,
+      "construction": "complete",
+      "garrisoned_in": null
+    }
+  ],
+  "resources": [],
+  "relations": [],
+  "areas": [
+    {
+      "ref": "area.center",
+      "shape": "rect",
+      "bounds": [
+        2,
+        1,
+        4,
+        3
+      ]
+    }
+  ],
+  "initial_orders": [
+    {
+      "owner": 1,
+      "actor": "unit.blue",
+      "verb": "move",
+      "target": null,
+      "point": [
+        2.5,
+        1.5
+      ],
+      "item": ""
+    }
+  ],
+  "story": null
+}
