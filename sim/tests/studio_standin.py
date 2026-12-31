@@ -318,20 +318,22 @@ def write_wildlife_release(
 
 
 @contextmanager
-def pinned(wildlife_pin=None):
+def pinned(wildlife_pin=None, *, opening_book=None):
     """Temporarily pin the five public documents in this test process alone.
 
     Pass ``wildlife_pin`` (a ``WildlifePin`` or ``{rules_sha256: WildlifePin}``) to pin a
-    public stand-in wildlife release in-process only.
+    public stand-in wildlife release in-process only. ``opening_book`` selects the
+    expected public base opening independently of the wildlife release and files on disk.
     """
     pins = {}
     if isinstance(wildlife_pin, converted.WildlifePin):
         pins = {wildlife_pin.rules_sha256: wildlife_pin}
     elif isinstance(wildlife_pin, dict):
         pins = dict(wildlife_pin)
-    row = converted.ProfilePin(converted.DEFAULT_BUILD, RULES.fingerprint, digest(BOOK),
+    opening_sha = digest(BOOK if opening_book is None else opening_book)
+    row = converted.ProfilePin(converted.DEFAULT_BUILD, RULES.fingerprint, opening_sha,
                                digest(SYSTEMS), digest(INDEX), digest(CIVS), "live-v1", TITLE)
-    with (patch.multiple(converted, LIVE=RULES.fingerprint, BOOK=digest(BOOK),
+    with (patch.multiple(converted, LIVE=RULES.fingerprint, BOOK=opening_sha,
                          WEAPONS=digest(SYSTEMS), INDEX=digest(INDEX), CIVS=digest(CIVS),
                          PROFILE_PINS=converted._registry(row)),
           patch.dict(converted.TITLES, {RULES.fingerprint: TITLE}),
