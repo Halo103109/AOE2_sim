@@ -31,6 +31,7 @@ DEFAULT_CONFIG = {
     "repair_water_units": True,
     "rally_verb": "move",
     "independent_rally": False,
+    "require_wall_access": False,
 }
 
 
@@ -162,6 +163,9 @@ class Construction:
         if type(merged["independent_rally"]) is not bool:
             raise ValueError("independent_rally must be a boolean")
         self.independent_rally = merged["independent_rally"]
+        if type(merged["require_wall_access"]) is not bool:
+            raise ValueError("require_wall_access must be a boolean")
+        self.require_wall_access = merged["require_wall_access"]
 
         self._sites: dict[int, _Site] = {}
         self._progress: dict[int, _BuildProgress] = {}
@@ -620,6 +624,7 @@ class Construction:
                 "repair_water_units": self._repair_water_units,
                 "rally_verb": self._rally_verb,
                 **({"independent_rally": True} if self.independent_rally else {}),
+                **({"require_wall_access": True} if self.require_wall_access else {}),
             },
             "sites": {
                 str(uid): {

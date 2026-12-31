@@ -126,6 +126,36 @@ def regions(rows, closed, medium):
     return Regions(rows, closed, medium)
 
 
+def wall_accessible(rows, rules, own, point, *, gates=("gate",), actor=None, types=None):
+    """Can any field worker approach a proposed one-cell wall or work now?
+
+    Use public terrain and own fixed footprints only. Ignore gates, trees,
+    mobile occupants and all foreign structures. A positive result cannot
+    guarantee a path. A menu may pass view.own and an actor to test one
+    assignment. A foundation can also be finished by a different worker.
+    """
+    types = rules.types if types is None else types
+    point = tuple(point)
+    closed = set(Grid.footprint(point, (1, 1)))
+    workers = []
+    for u in own:
+        spec = types[u.kind]
+        if spec.footprint:
+            if u.kind not in rules.supplies and u.kind not in gates:
+                closed.update(Grid.footprint(u.pos, spec.dimensions))
+        elif (not u.inside and spec.medium == "land" and spec.gathers
+              and (actor is None or u.id == actor)):
+            # economy.plan checks separation *before* asking for a route.
+            dx = max(0., abs(u.pos[0] - point[0]) - .5)
+            dy = max(0., abs(u.pos[1] - point[1]) - .5)
+            if hypot(dx, dy) - spec.radius <= .9:
+                return True
+            workers.append((u.pos, .8 + spec.radius + .5))
+    areas = regions(tuple(rows), frozenset(closed), "land")
+    return any(not areas.start(pos).isdisjoint(areas.near(point, stop))
+               for pos, stop in workers)
+
+
 class Ways:
     """The best way that is known from a place to a site: ``(suspects, steps)``.
 

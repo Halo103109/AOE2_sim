@@ -29,6 +29,7 @@ _SCRIPT_FEATURES = {
     "script_groups": "prepare_groups",
     "script_priority_defaults": "target_priority",
     "script_gaia_counts": "gaia_comparison",
+    "script_explored_counts": "explored_count",
 }
 
 
@@ -130,7 +131,7 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
                    script_focus_zero_valid=False, posture=False, building_guard=False, reactions=False,
                    script_idle_farm_counts=False, script_spent_farm_search=False, script_farm_site_renewal=False,
                    script_lumber_builders=False, script_groups=False, script_priority_defaults=False,
-                   script_gaia_counts=False):
+                   script_gaia_counts=False, script_explored_counts=False, require_wall_access=False):
     """Return a fresh diagnostic Battle with a separately identified experimental opening.
 
     Validate the original config and original pair through Studio. Bind each
@@ -146,7 +147,7 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
                    script_idle_farm_counts=script_idle_farm_counts, script_spent_farm_search=script_spent_farm_search,
                    script_farm_site_renewal=script_farm_site_renewal, script_lumber_builders=script_lumber_builders,
                    script_groups=script_groups, script_priority_defaults=script_priority_defaults,
-                   script_gaia_counts=script_gaia_counts)
+                   script_gaia_counts=script_gaia_counts, script_explored_counts=script_explored_counts)
     for name, enabled in options.items():
         if type(enabled) is not bool:
             raise ValueError(f"{name} must be boolean")
@@ -159,6 +160,13 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
             book[name] = identity[name] = True
     if script_priority_defaults and not script_groups:
         raise ValueError("script_priority_defaults requires script_groups")
+    if type(require_wall_access) is not bool:
+        raise ValueError("require_wall_access must be boolean")
+    if require_wall_access:
+        construction = book["systems"]["construction"]
+        if "require_wall_access" in construction:
+            raise ValueError("expected the unmodified wall behavior")
+        construction["require_wall_access"] = identity["require_wall_access"] = True
     if type(independent_rally) is not bool:
         raise ValueError("independent_rally must be boolean")
     if independent_rally:
@@ -248,6 +256,8 @@ def validate_research(battle):
     # A raw world checksum cannot distinguish the two gather policies. Verify
     # that snapshots also carry the controller switches claimed in the identity.
     expected = access_settings(book["economy"])
+    if getattr(battle.world.construction, "require_wall_access", False) is not name.get("require_wall_access", False):
+        raise ValueError("research wall access setting changed")
     exits = name.get("script_release_intent", False)
     if getattr(battle.world.construction, "passenger_exits", False) is not exits:
         raise ValueError("research world settings changed")

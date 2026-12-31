@@ -177,6 +177,20 @@ def _can_build(w, u, item, site=None):
     return worker.medium == "land"
 
 
+def _wall_access(w, u, item, point):
+    if not (w.construction and w.construction.require_wall_access
+            and item.medium == "land" and item.dimensions == (1, 1)
+            and item.name in ("palisade", "wall") and item.name not in w.rules.supplies):
+        return True
+    from .reach import wall_accessible
+
+    relations = w.systems.relations
+    gates = relations.gates if relations else ()
+    own = (v for v in w.units.values() if v.owner == u.owner)
+    return wall_accessible(w.grid.rows, w.rules, own, point, gates=gates,
+                           types=w.players[u.owner].types)
+
+
 def _foundation(w, p, u, order):
     from .map import CARDINAL
 
@@ -190,6 +204,10 @@ def _foundation(w, p, u, order):
         cells = set(w.grid.footprint(order.point, item.dimensions))
     except ValueError:
         return "bad_alignment"
+    # Report only a failure the issuing seat can establish on its own.
+    # Test before consulting physical occupancy or spending any resources.
+    if not _wall_access(w, u, item, order.point):
+        return "wall_unreachable"
     fort = _system(w, "fortifications")
     segments = fort.replacement(w, u.owner, item, cells) if fort else ()
     # Existing, paid wall cells have already passed the terrain test.
@@ -308,6 +326,8 @@ def command(w, u, order):
             shelter.remember(w, u, other)
     elif not other.builders_needed or not _can_build(w, u, w.spec(other), other):
         return "not_building"
+    elif not _wall_access(w, u, w.spec(other), other.pos):
+        return "wall_unreachable"
     u.assign(order)
     return ""
 

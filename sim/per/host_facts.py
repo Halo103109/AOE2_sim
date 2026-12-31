@@ -1,6 +1,7 @@
 """Player-relative facts. Foreign queries are restricted to observable evidence."""
 from __future__ import annotations
 
+from collections import Counter
 from math import dist
 
 from .host_catalog import RES, STOCK
@@ -360,9 +361,49 @@ class Facts:
             f.approximate("farm:idle-spent-v1")
         return count
 
+    def explored_count(self, f, owner, key, param):
+        """Approximate the enemy explored list using only the current seat's contacts.
+
+        Limit this to unit/building totals and concrete types or lines.
+        Class queries, worker roles, special IDs, herd ownership and cc- facts
+        retain their own semantics. Never expose a remembered handle as live.
+        """
+        typed = key in (25, 28)
+        if typed and (param in (594, 621, 958) or 973 <= param <= 984
+                      or param not in self.catalog.objects and param not in self.catalog.lines):
+            return None
+        building = key in (27, 28)
+        names = self._type_names(param) if typed else ()
+        if typed and (not names or any(name not in self.bank.public_types
+                                       or bool(self.bank.public_types[name].footprint) != building
+                                       for name in names)):
+            return None
+        f.approximate("count:explored-contacts")
+        if owner not in self._explored_counts:
+            # AIREF describes periodic clearing at roughly five minutes.
+            # The epoch and retention of destroyed objects are uncalibrated.
+            v = self.view
+            start = v.tick - v.tick % (300 * v.hz)
+            seen = {u.id: u for u in v.memory if start <= u.tick < v.tick}
+            seen.update((u.id, u) for u in v.visible)
+            counts = (Counter(), Counter())
+            for u in seen.values():
+                if u.owner == owner:
+                    structure = bool(self.bank.public_types[u.kind].footprint)
+                    if structure or u.finished:
+                        counts[structure][u.kind] += 1
+            self._explored_counts[owner] = counts
+        row = self._explored_counts[owner][building]
+        return sum(row[name] for name in names) if typed else sum(row.values())
+
     def fact_value(self, f, owner, key, param):
         v, b = self.view, self.bank
         local = owner == v.owner
+        if (self._explored_counts is not None and not local and key in (24, 25, 27, 28)
+                and (f.op.startswith("players-") or f.op in _GET) and self.stance(owner) == 3):
+            count = self.explored_count(f, owner, key, param)
+            if count is not None:
+                return count
         if key in (52, 53):
             return self.tribute_value(f, owner, param, key == 53)
         if key == 22:

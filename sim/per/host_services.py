@@ -46,6 +46,13 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.focus_zero_valid = controller.support.book.get("script_focus_zero_valid") is True
         self.taunts = controller.taunts
         self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
+        # PER checks line availability before numeric lookup. Let those checks
+        # see the same registered line as Frame.num, for this seat only.
+        local = self.catalog.unique.get(civ_name(scan.civ), {})
+        line = local.get("my-unique-unit-line")
+        ranks = self.catalog.lines.get(line, ())
+        if ranks and ranks[0] == local.get("my-unique-unit"):
+            self.constants.setdefault("my-unique-unit-line", line)
         self.allow_approximate = controller.allow_approximate
         self.auto_gather = controller.auto_gather
         self.shares_only = controller.shares_only
@@ -62,6 +69,8 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self._relations_known = isinstance(systems, dict) and "relations" in systems
         relations_cfg = (systems.get("relations") or {}) if self._relations_known else {}
         self._gate_kinds = frozenset(relations_cfg.get("gates", ("gate",)))
+        # Rebuilt per scan, never shared with current-sight searches or orders.
+        self._explored_counts = {} if self.bank.book.get("script_explored_counts") else None
         self._wood_nodes_cache = None
         self._arrival_grids_cache = None
         self.own = {u.id: u for u in self.view.own}

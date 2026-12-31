@@ -540,6 +540,9 @@ class CommandAPI:
                 return "livestock"
             if o.verb in modules.verbs:
                 return "module"
+            if (modules.construction and modules.construction.require_wall_access
+                    and o.verb in ("build", "finish")):
+                return "wall_access"
             if modules.fortifications and o.verb == "build":
                 return "fortifications"
         if o.verb == "unload":

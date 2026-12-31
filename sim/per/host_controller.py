@@ -76,9 +76,11 @@ class HostController:
             raise ValueError("expected boolean script_focus_zero_valid")
         for key in ("script_farm_counts", "script_idle_farm_counts",
                     "script_spent_farm_search", "script_farm_site_renewal", "script_lumber_builders",
-                    "script_priority_defaults", "script_gaia_counts"):
+                    "script_priority_defaults", "script_gaia_counts", "script_explored_counts"):
             if type(config.get(key, False)) is not bool:
                 raise ValueError(f"expected boolean {key}")
+        if config.get("script_explored_counts") and not allow_approximate:
+            raise ValueError("script_explored_counts requires approximate mode")
         if config.get("script_gaia_counts"):
             # Unbound controllers and scenarios have no generation contract.
             self.gaia_limits = ()

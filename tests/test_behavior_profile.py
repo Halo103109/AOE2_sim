@@ -386,6 +386,29 @@ class BehaviorProfile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "controller settings"):
             freeze_research(other)
 
+    def test_explored_counts_and_wall_access_are_independent_research_settings(self):
+        for key in ("script_explored_counts", "require_wall_access"):
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                self.make(**{key: 1})
+            game = self.make(**{key: True})
+            self.assertTrue(game.identity[key])
+            game.advance(8)
+            point = freeze_research(game)
+            other = self.make()
+            with self.assertRaisesRegex(ValueError, "do not agree"):
+                restore_research(point, other)
+            self.assertEqual(other.world.tick, 0)
+            copy = restore_research(point, self.make(**{key: True}))
+            game.advance(8)
+            copy.advance(8)
+            self.assertEqual(freeze_research(game), freeze_research(copy))
+            if key == "require_wall_access":
+                copy.world.construction.require_wall_access = False
+            else:
+                copy.s.controllers[1].support.book[key] = False
+            with self.assertRaisesRegex(ValueError, "settings? changed"):
+                freeze_research(copy)
+
     def test_worker_switches_need_a_real_implementation_and_exact_boolean(self):
         for key, method in (("script_water_move", "_worker_water_move"),
                             ("script_release_intent", "release_selected"),
