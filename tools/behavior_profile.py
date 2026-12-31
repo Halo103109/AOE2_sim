@@ -89,7 +89,7 @@ class _ResearchBattle(Battle):
 
 def build_research(config, pair, *, variant, scripts=None, trace=True, independent_rally=False,
                    script_water_move=False, script_farm_counts=False, script_release_intent=False,
-                   script_focus_zero_valid=False, posture=False, building_guard=False,
+                   script_focus_zero_valid=False, posture=False, building_guard=False, reactions=False,
                    script_idle_farm_counts=False, script_spent_farm_search=False, script_farm_site_renewal=False):
     """Return a fresh diagnostic Battle with a separately identified experimental opening.
 
@@ -133,7 +133,7 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
             raise ValueError("expected the unmodified passenger exit behavior")
         construction["passenger_exits"] = True
         identity["script_release_intent"] = True
-    if any(type(x) is not bool for x in (script_focus_zero_valid, posture, building_guard)):
+    if any(type(x) is not bool for x in (script_focus_zero_valid, posture, building_guard, reactions)):
         raise ValueError("combat experiments require boolean switches")
     if "script_focus_zero_valid" in book or {"posture", "building_guard"} & book["systems"].keys():
         raise ValueError("expected a baseline without the combat experiments")
@@ -143,9 +143,16 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
         if enabled:
             book["systems"][name] = {}
             identity[name] = True
+    if reactions:
+        if not posture or "projectiles" not in book["systems"] or "incoming" in book["systems"]:
+            raise ValueError("reactions require explicit posture, existing projectiles and no incoming override")
+        book["systems"]["incoming"] = dict(threats="damage", reactions=True)
+        identity["reactions"] = True
     identity.update(opening=digest(book))
     packages = {key: _Package(package, book) for key, package in (scripts or {}).items()}
     scenario = scenes.build(config, pair, scripts=packages)
+    if reactions and not scenario.scripts:
+        raise ValueError("reactions require a script seat")
     if script_focus_zero_valid and not scenario.scripts:
         raise ValueError("focus experiment requires a script seat")
     if (any(options.values()) or script_release_intent) and not scenario.scripts:
@@ -202,6 +209,12 @@ def validate_research(battle):
         raise ValueError("research world settings changed")
     if any(book.get(key, False) is not name.get(key, False) for key in _SCRIPT_FEATURES):
         raise ValueError("research worker settings changed")
+    incoming = book["systems"].get("incoming")
+    module = battle.world.systems.incoming
+    if name.get("reactions") is True and (
+            incoming != dict(threats="damage", reactions=True) or not name.get("posture")
+            or module is None or module.reactions is not True or module.threat_mode != "damage"):
+        raise ValueError("research world reaction settings changed")
     systems = ("posture", "building_guard")
     focus = name.get("script_focus_zero_valid", False)
     if (any((key in battle.world.systems.modules) is not name.get(key, False) for key in systems)
@@ -211,6 +224,7 @@ def validate_research(battle):
         scripted = seat in battle.s.scripts
         governor = policy.support if scripted else policy
         if (governor.gather_access != expected
+                or scripted and digest(governor.book["systems"].get("incoming")) != digest(incoming)
                 or scripted and governor.book.get("script_focus_zero_valid", False) is not focus
                 or scripted and any((key in governor.book["systems"]) is not name.get(key, False)
                                     for key in systems)

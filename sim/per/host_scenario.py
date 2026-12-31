@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 import re
 
+from .host_catalog import CONSTANTS
 from .host_loader import load
 from .host_map import declared
 from .language import ScriptError
@@ -23,6 +24,21 @@ _MANAGED = re.compile(
     r"population-cap-(?:\d+|extended)|"
     r"(?:dark|feudal|castle|imperial|post-imperial)-age-start")
 _MONO = (r"difficulty-.+", r".+-resources-start", r"(?:standard-victory|conquest)")
+
+
+# Only these tokens are levels. In particular, 'standard' by itself is a
+# game-mode constant. The Standard lobby level is DIFFICULTY-EASY.
+LEVELS = {name: CONSTANTS[name] for name in ("extreme", "hardest", "hard", "moderate", "easy", "easiest")}
+
+
+def difficulty(defines):
+    """Read the same seat-local load symbol from either PER or XS."""
+    selected = [key[11:] for key in defines if key.startswith("difficulty-")]
+    if not selected:
+        raise ScriptError("missing difficulty define")
+    if len(selected) != 1 or selected[0] not in LEVELS:
+        raise ScriptError("invalid or ambiguous difficulty define")
+    return LEVELS[selected[0]]
 
 
 def civ_name(name):
@@ -92,6 +108,8 @@ def symbols(config, owner, *, humans=(), numbers=None, civ="", defines=()):
     if any(sum(bool(re.fullmatch(pattern, s)) for s in result) > 1 for pattern in _MONO):
         raise ScriptError("conflicting scenario defines")
     frozen = frozenset(result)
+    if any(name.startswith("difficulty-") for name in frozen):
+        difficulty(frozen)
     declared(frozen)
     return frozen
 

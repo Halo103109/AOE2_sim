@@ -82,6 +82,68 @@ class BehaviorProfile(unittest.TestCase):
         self.assertEqual(len(inputs), 8)
         self.assertEqual((old, cfg), (self.profile.options, self.cfg))
 
+    def test_reactions_are_opt_in_and_bound_to_the_difficulty_and_each_seat(self):
+        source = b"""
+#load-if-defined DIFFICULTY-EASY
+(defrule (difficulty == easy) =>
+  (set-difficulty-parameter ability-to-maintain-distance 100)
+  (set-difficulty-parameter ability-to-dodge-missiles 100)
+  (set-goal 1 3) (disable-self))
+#end-if
+#load-if-defined DIFFICULTY-MODERATE
+(defrule (difficulty == moderate) => (set-goal 1 2) (disable-self))
+#end-if
+"""
+        self.scripts["p"] = LocalAI("Settings", MappingSource({"p": source}), "p")
+        self.cfg.update(seats=[dict(ai="p", difficulty="standard"), dict(ai="p", difficulty="moderate")])
+        with self.assertRaisesRegex(ValueError, "projectiles"):
+            self.make(posture=True, reactions=True)
+        base = deepcopy(self.profile.options)
+        base["systems"]["projectiles"] = {}
+        self.profile = replace(self.profile, options=base)
+        self.enterContext(patch.object(converted, "BOOK", digest(base)))
+        with self.assertRaisesRegex(ValueError, "posture"):
+            self.make(reactions=True)
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            self.make(posture=True, reactions=1)
+        plain = self.make(posture=True)
+        plain.advance(1)
+        self.assertIn("manager:set-difficulty-parameter", plain.error)
+        self.assertNotIn("incoming", base["systems"])
+
+        def fresh():
+            return self.make(posture=True, reactions=True)
+
+        battle = fresh()
+        self.assertFalse(battle.identity["training_eligible"])
+        self.assertFalse(battle.identity["calibrated"])
+        self.assertIs(battle.identity["reactions"], True)
+        self.assertNotEqual(battle.identity["opening"], plain.identity["opening"])
+        battle.advance(4)
+        self.assertFalse(battle.error)
+        one, two = battle.s.controllers.values()
+        self.assertEqual((one.goals[1], two.goals[1]), (3, 2))
+        self.assertEqual(one.state.memory["difficulty"], {0: 100, 1: 100})
+        self.assertNotIn("difficulty", two.state.memory)
+        self.assertFalse(one.approximation_counts)
+        self.assertFalse(one.reaction_orders)
+        point = freeze_research(battle)
+        for target in (self.make(), self.make(posture=True)):
+            with self.assertRaisesRegex(ValueError, "do not agree"):
+                restore_research(point, target)
+            self.assertEqual(target.world.tick, 0)
+        restored = restore_research(point, fresh())
+        battle.advance(2)
+        restored.advance(2)
+        self.assertEqual(freeze_research(battle), freeze_research(restored))
+        for flag in (False, 1):
+            restored.s.controllers[1].support.book["systems"]["incoming"]["reactions"] = flag
+            with self.assertRaisesRegex(ValueError, "controller"):
+                freeze_research(restored)
+        battle.world.systems.incoming.reactions = False
+        with self.assertRaisesRegex(ValueError, "world"):
+            freeze_research(battle)
+
     def test_refuse_altered_inputs_and_config_switches(self):
         for name in ("", "custom", None, [], True):
             with self.assertRaises(ValueError):

@@ -164,6 +164,54 @@ class Discover(unittest.TestCase):
             per_root="ai", per_roots=["ai", ""], xs_root="xs", xs_roots=["xs"], missing=[]))
         self.assertEqual(self.find(found.files).entry, "ai/Demo.per")
 
+    def test_packaged_entry_and_per_tree_can_be_siblings(self):
+        entry = "data/lobby/Main.per2"
+        files = {entry: b'(load "Logic/start") (load "finish")',
+                 "Ai/logic/START.per": b'(load "logic/step")', "Ai/logic/step.per": SIMPLE,
+                 "ai/finish.per": b'(include "helper.xs")', "xs/helper.xs": b"",
+                 "unrelated/start.per": SIMPLE}
+        found = self.find(files, "data/lobby/main")
+        root = found.roots(entry)
+        self.assertEqual(found.entry, entry)
+        self.assertEqual(root, dict(per_root="Ai", per_roots=["data/lobby", "data", "", "Ai"],
+                                    xs_root="xs", xs_roots=["xs"], missing=[]))
+        self.assertNotIn("unrelated", root["per_roots"])
+        self.assertIn("unrelated/start.per", found.others)
+        del files["unrelated/start.per"]
+        self.assertEqual(self.find(files).entry, entry)
+
+    def test_sibling_prefix_never_merges_trees_or_shadows_a_local_load(self):
+        entry = "data/main.per2"
+        files = {entry: b'(load "sub/start") (load "other")',
+                 "one/sub/start.per": SIMPLE, "two/other.per": SIMPLE}
+        self.assertEqual(self.find(files).roots(entry)["per_roots"], ["data", ""])
+        files.update({"two/sub/start.per": SIMPLE, "one/other.per": SIMPLE})
+        both = self.find(files)
+        self.assertIsNone(both.entry)
+        self.assertEqual(both.roots(entry)["per_root"], "data")
+        self.assertEqual(set(both.roots(entry)["per_roots"]), {"data", "", "one", "two"})
+        for root in ("one", "two"):
+            self.assertEqual(both.roots(entry, root)["missing"], [])
+        files["data/other.per"] = SIMPLE
+        result = self.find(files).roots(entry)
+        self.assertEqual(result["per_roots"], ["data", ""])
+        self.assertEqual(result["missing"], ["sub/start.per"])
+
+    def test_no_sibling_guess_for_unsafe_or_incomplete_loads(self):
+        entry = "entry/main.per"
+        files = {entry: b'(load "sub/start") (load "../other")',
+                 "ai/sub/start.per": SIMPLE, "ai/other.per": SIMPLE}
+        self.assertEqual(self.find(files).roots(entry)["per_roots"], ["entry", ""])
+        files[entry] = b'(load "sub/start")'
+        files["ai/sub/start.per"] = b'(load "missing")'
+        result = self.find(files).roots(entry)
+        self.assertEqual(result["per_root"], "entry")
+        self.assertEqual(result["missing"], ["sub/start.per"])
+
+    def test_a_cyclic_local_load_cannot_be_redirected_to_a_different_script(self):
+        files = {"a.per": b'(load "a")', "other/a.per": SIMPLE}
+        self.assertEqual(self.find(files).roots("a.per")["per_roots"], [""])
+
     def test_several_entries_are_left_to_the_user(self):
         result = self.find({"a.per": SIMPLE, "b.per": SIMPLE})
         self.assertEqual((result.entry, result.likely), (None, ["a.per", "b.per"]))
@@ -239,6 +287,27 @@ class Standin(unittest.TestCase):
 class Preflight(Standin):
     def report(self, files, **changes):
         return self.library.check(self.options(self.library, folder(files), **changes))
+
+    def test_explicit_sibling_root_survives_validation_and_restart(self):
+        files = {"data/lobby/start.per2": DEMO["ai/Demo.per"],
+                 "ai/Demo/econ.per": DEMO["ai/Demo/econ.per"], "xs/demo.xs": DEMO["xs/demo.xs"]}
+        body = folder(files)
+        options = self.options(self.library, body, approximate=True, gather=True)
+        self.assertEqual((options["entry"], options["per_root"], options["xs_root"]),
+                         ("data/lobby/start.per2", "ai", "xs"))
+        for root in ("../ai", "/ai", "ai/Demo", "xs", "else", None):
+            with self.subTest(root=root), self.assertRaises(ValueError):
+                self.library.check(dict(options, per_root=root))
+        key = self.bring(body, "Sibling", "1", approximate=True, gather=True)
+        scripts = Library(self.base, self.pair).scripts()
+        self.assertEqual(scripts[key].per_root, "ai")
+        scene = build(dict(mode="match", limit_s=6, seats=[dict(ai=key, difficulty="standard"), {}]),
+                      self.pair, scripts=scripts)
+        battle = Battle(scene)
+        battle.advance(1)
+        self.assertFalse(battle.error)
+        self.assertEqual(scene.controllers[1].goals[7], 3)
+        self.assertEqual(scene.controllers[1].xs_calls, 1)
 
     def test_registered_package_survives_restart_and_runs_in_a_match(self):
         body = folder(DEMO)

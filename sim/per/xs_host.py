@@ -12,6 +12,7 @@ import operator
 from random import Random
 from struct import pack, unpack
 
+from .host_scenario import LEVELS, difficulty
 from .language import ScriptError
 from .xs_syntax import Library
 
@@ -21,7 +22,9 @@ _TEST = {"==": operator.eq, "!=": operator.ne, ">": operator.gt, "<": operator.l
 _CALC = {"+": operator.add, "-": operator.sub, "*": operator.mul,
          "/": operator.truediv, "%": operator.mod}
 _MATH = {"sin": sin, "cos": cos, "acos": acos, "sqrt": sqrt, "abs": abs}
+_DIFFICULTIES = {"cDifficulty" + name.capitalize(): value for name, value in LEVELS.items()}
 _ARITY = {
+    "xsGetDifficulty": 0,
     "xsGetGoal": 1, "xsSetGoal": 2, "xsGetStrategicNumber": 1, "xsSetStrategicNumber": 2,
     "xsGetRandomNumberMax": 1, "xsArrayCreateInt": 3, "xsArrayResizeInt": 2,
     "xsArrayGetSize": 1, "xsArrayGetInt": 2, "xsArraySetInt": 3,
@@ -154,9 +157,9 @@ class XS:
                 pending.extend(child for child in term[1:] if isinstance(child, tuple))
             call.execute(row, self.values)
 
-    def call(self, name, goals, strategic, *, limit=100_000):
+    def call(self, name, goals, strategic, *, limit=100_000, defines=()):
         """Synchronous PER call. Time and memory limits are independent per seat."""
-        call = _Call(self, goals, strategic, limit)
+        call = _Call(self, goals, strategic, limit, defines)
         try:
             value = call.function(name, ())
         except (ArithmeticError, TypeError, ValueError, RecursionError) as error:
@@ -171,7 +174,8 @@ class _Return(Exception):
 
 
 class _Call:
-    def __init__(self, state, goals, strategic, limit):
+    def __init__(self, state, goals, strategic, limit, defines=()):
+        self.defines = defines
         self.state = state
         self.goals = goals
         self.strategic = strategic
@@ -192,6 +196,8 @@ class _Call:
             return _convert(name, args[0])
         if _builtin_arity(name) != len(args):
             raise ScriptError(f"unsupported XS function or arity: {name}", kind="missing-xs")
+        if name == "xsGetDifficulty":
+            return difficulty(self.defines)
         s = self.state
         if name in ("xsGetGoal", "xsSetGoal", "xsGetStrategicNumber", "xsSetStrategicNumber"):
             goal = name.endswith("Goal")
@@ -291,6 +297,8 @@ class _Call:
         if tag == "get":
             item = local.get(a, self.state.values.get(a))
             if item is None:
+                if a in _DIFFICULTIES:
+                    return _DIFFICULTIES[a]
                 raise ScriptError(f"unknown XS variable {a}")
             return item[1]
         if tag == "call":

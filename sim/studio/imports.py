@@ -227,12 +227,33 @@ class Discovery:
         self.names = {k.casefold(): k for k in files}
         self.refs = {k: references(v.decode("utf-8", "replace")) for k, v in files.items()
                      if k.lower().endswith(ENTRIES)}
-        loaded = set()
+        loaded, detached = set(), {}
         for path, refs in self.refs.items():
-            for xs, key in refs:
-                if not xs and key:
-                    hits = (self.names.get(_join(f, key).casefold()) for f in _folders(path))
-                    loaded.add(next((h for h in hits if h and h != path), None))
+            direct = {key.casefold() if key else None for xs, key in refs if not xs}
+            local = False
+            for key in direct - {None}:
+                for folder in _folders(path):
+                    target = self.names.get(_join(folder, key).casefold())
+                    if target:
+                        local = True
+                        if target != path:
+                            loaded.add(target)
+                            break
+            if direct and None not in direct and not local:
+                detached[path] = direct
+
+        # Some .per2 entries live outside their entire load tree. Offer only
+        # package prefixes that cover every direct load as written. Never mix
+        # prefixes, shadow a local resolution, or pick between competing trees.
+        self.siblings = {}
+        if detached:
+            prefixes = self.fits(set().union(*detached.values()))
+            for path, direct in detached.items():
+                choices = [root for root, keys in prefixes.items() if direct <= keys]
+                if choices:
+                    self.siblings[path] = sorted(choices)
+                if len(choices) == 1 and not self.walk(path, choices[0])[0]:
+                    loaded.update(self.names[_join(choices[0], key).casefold()] for key in direct)
         marked = [k for k in self.refs if k.rsplit(".", 1)[0].casefold() in markers]
         likely = marked or [k for k in self.refs if k not in loaded]
         self.likely = sorted(likely)
@@ -258,16 +279,22 @@ class Discovery:
                     missing[key or "不安全的依赖路径"] = path
         return missing, includes
 
+    def per_roots(self, entry):
+        return _folders(entry) + self.siblings.get(entry, [])
+
     def roots(self, entry, per_root=None):
         """Lookup roots for one entry, best guess first. The loader decides which one works.
 
         Only the loader knows the active branch, so every XS root that fits any include can
         be chosen. xs_root is the one to preselect, or None when the files point to several.
         """
-        choices = _folders(entry)
+        choices = self.per_roots(entry)
         walks = {root: self.walk(entry, root) for root in choices}
         if per_root is None:
-            per_root = min(choices, key=lambda r: (len(walks[r][0]), choices.index(r)))
+            per_root = min(_folders(entry), key=lambda r: len(walks[r][0]))
+            extra = self.siblings.get(entry, ())
+            if len(extra) == 1 and not walks[extra[0]][0]:
+                per_root = extra[0]
         missing, includes = walks[per_root]
         fits = self.fits({key for _, found in walks.values() for key in found})
         hits = {root: keys & includes.keys() for root, keys in fits.items()}
@@ -286,7 +313,9 @@ class Discovery:
                     missing=sorted([*missing, *(absent if root is not None else ())])[:MAX_ROWS])
 
     def fits(self, includes):
-        """Existing folders that hold at least one of these XS files, with the files they hold."""
+        """Match full relative load or include paths against files in the selected package."""
+        if not includes:
+            return {}
         roots = {}
         for name in sorted(self.names.values()):
             parts = name.split("/")
@@ -582,8 +611,8 @@ class Library:
         entry, per_root, xs_root = (options.get(k) for k in ("entry", "per_root", "xs_root"))
         if not isinstance(entry, str) or entry not in found.refs:
             raise ValueError("请选择入口脚本")
-        if per_root not in _folders(entry):
-            raise ValueError("PER 根目录应为入口所在目录或其上级")
+        if per_root not in found.per_roots(entry):
+            raise ValueError("请选择入口所在目录、其上级或包内匹配全部直接依赖的 PER 根目录")
         for name, label in (("approximate", "是否允许近似"), ("gather", "是否启用辅助派工"),
                             ("require_civ", "适用文明")):
             if type(options.get(name)) is not bool:
