@@ -263,6 +263,16 @@ class Economy(Placement, Walls):
             return "producer_already_reserved"
         return "producer_queue_busy"
 
+    def local_wood_builders(self, f, point):
+        """An empty-handed worker elsewhere must not hide all workers near the wood."""
+        b = self.bank
+        candidates = [u for u in b.workers if u.finished and u.id not in b.sent
+                      and u.cargo and u.cargo_kind == "wood" and u.order.verb in ("gather", "idle")
+                      and dist(u.pos, point) <= b.types[u.kind].sight]
+        if candidates:
+            f.approximate("placement:local-wood-builder")
+        return candidates
+
     def request(self, f, verb, code, *, use=False, actor=None, point=None, check=False, mode=0):
         """One reservation for one actual site. Never redirect a named actor."""
         b = self.bank
@@ -281,7 +291,12 @@ class Economy(Placement, Walls):
                         b.failures.append((verb, name, "no_managed_site"))
                         f.event("order", verb=verb, item=code, reserved=False, actor=-1)
                         return False
-                site = b.build_site(name, carrying=True) if point is None else self.placement(f, item, point)
+                if point is not None:
+                    site = self.placement(f, item, point)
+                elif actor is None and not check and b.book.get("script_lumber_builders", False):
+                    site = b.build_site(name, carrying=True, local_wood=lambda pos: self.local_wood_builders(f, pos))
+                else:
+                    site = b.build_site(name, carrying=True)
                 if site and (actor is None or site[0].id == actor):
                     who = site[0]
                     if not check:
@@ -306,6 +321,11 @@ class Economy(Placement, Walls):
         if not check:
             if not success:
                 reason = self.denied(item, name, verb, actor, point, affordable)
+                # This only refines the failed request's diagnostic. Preserve
+                # item_name's strict refusal and approximation accounting.
+                if (verb == "train" and item is None and self.catalog.inventory is not None
+                        and self.catalog.inventory.classify(code, self.view) == "off-tree"):
+                    reason = "unit_off_tree"
                 b.failures.append((verb, name or str(code), reason))
             else:
                 self.book_purchase(who.id, item, use)

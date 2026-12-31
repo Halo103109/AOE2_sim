@@ -306,13 +306,31 @@ class BehaviorProfile(unittest.TestCase):
                     freeze_research(copy)
                 self.assertEqual(self.profile.options, original)
 
+    def test_lumber_site_selection_has_its_own_bound_point(self):
+        enabled = dict(script_lumber_builders=True)
+        game = self.make(**enabled)
+        self.assertTrue(game.identity["script_lumber_builders"])
+        self.assertNotIn("script_lumber_builders", self.profile.options)
+        game.advance(4)
+        point = freeze_research(game)
+        with self.assertRaisesRegex(ValueError, "do not agree"):
+            restore_research(point, self.make())
+        other = restore_research(point, self.make(**enabled))
+        for battle in (game, other):
+            battle.advance(2)
+        self.assertEqual(freeze_research(game), freeze_research(other))
+        other.s.controllers[1].support.book["script_lumber_builders"] = False
+        with self.assertRaisesRegex(ValueError, "controller"):
+            freeze_research(other)
+
     def test_worker_switches_need_a_real_implementation_and_exact_boolean(self):
         for key, method in (("script_water_move", "_worker_water_move"),
                             ("script_release_intent", "release_selected"),
                             ("script_farm_counts", "visible_spent_farms"),
                             ("script_idle_farm_counts", "idle_farm_count"),
                             ("script_spent_farm_search", "find_spent_farms"),
-                            ("script_farm_site_renewal", "exact_farm_site")):
+                            ("script_farm_site_renewal", "exact_farm_site"),
+                            ("script_lumber_builders", "local_wood_builders")):
             with self.subTest(key=key):
                 with self.assertRaisesRegex(ValueError, "boolean"):
                     self.make(**{key: 1})

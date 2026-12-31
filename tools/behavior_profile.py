@@ -25,6 +25,7 @@ _SCRIPT_FEATURES = {
     "script_idle_farm_counts": "idle_farm_count",
     "script_spent_farm_search": "find_spent_farms",
     "script_farm_site_renewal": "exact_farm_site",
+    "script_lumber_builders": "local_wood_builders",
 }
 
 
@@ -90,7 +91,8 @@ class _ResearchBattle(Battle):
 def build_research(config, pair, *, variant, scripts=None, trace=True, independent_rally=False,
                    script_water_move=False, script_farm_counts=False, script_release_intent=False,
                    script_focus_zero_valid=False, posture=False, building_guard=False, reactions=False,
-                   script_idle_farm_counts=False, script_spent_farm_search=False, script_farm_site_renewal=False):
+                   script_idle_farm_counts=False, script_spent_farm_search=False, script_farm_site_renewal=False,
+                   script_lumber_builders=False):
     """Return a fresh diagnostic Battle with a separately identified experimental opening.
 
     Validate the original config and original pair through Studio. Bind each
@@ -104,7 +106,7 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
     book, identity = _opening(pair, variant)
     options = dict(script_water_move=script_water_move, script_farm_counts=script_farm_counts,
                    script_idle_farm_counts=script_idle_farm_counts, script_spent_farm_search=script_spent_farm_search,
-                   script_farm_site_renewal=script_farm_site_renewal)
+                   script_farm_site_renewal=script_farm_site_renewal, script_lumber_builders=script_lumber_builders)
     for name, enabled in options.items():
         if type(enabled) is not bool:
             raise ValueError(f"{name} must be boolean")

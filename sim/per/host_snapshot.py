@@ -88,7 +88,7 @@ def named_content(ai):
     if ai.support.book.get("script_focus_zero_valid") is True:
         binding = (*binding, "script_focus_zero_valid")
     for key in ("script_farm_counts", "script_idle_farm_counts",
-                "script_spent_farm_search", "script_farm_site_renewal"):
+                "script_spent_farm_search", "script_farm_site_renewal", "script_lumber_builders"):
         if ai.support.book.get(key, False):
             binding = (*binding, key)
     return binding

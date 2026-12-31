@@ -80,6 +80,25 @@ class InventoryTests(TestCase):
             self.run_ai("(up-find-local c: 1808 c: 10)", catalog=Catalog(self.w.rules))
         self.assertFalse(self.cat.object_ids(1808))
 
+    def test_off_tree_training_is_diagnosed_without_reserving_the_next_order(self):
+        request = "(train 1132)"
+        for changes, reason in (
+                ({}, "unit_off_tree"), ({"civ": "burmese", "age": 3}, "unknown_profile_item"),
+                ({"civ": ""}, "unknown_profile_item"), ({"allies": (1, 2)}, "unknown_profile_item"),
+                ({"catalog": Catalog(self.w.rules)}, "unknown_profile_item")):
+            with self.subTest(reason=reason, options=list(changes)):
+                ai = self.run_ai(request, loose=True, **changes)
+                self.assertIn(("train", "1132", reason), ai.blocked)
+                self.assertIn("unavailable:object:1132", ai.approximation_counts)
+        with self.assertRaisesRegex(ScriptError, "unavailable:object:1132"):
+            self.run_ai(request)
+        body = """(defrule (true) => (train 1132))
+                  (defrule (can-train villager) => (train villager))"""
+        ai = HostController(script(body), self.seat, catalog=self.cat, allow_approximate=True)
+        order, = ai(replace(self.view, stock=(50, 0, 0, 0), limit=5))
+        self.assertEqual((order.verb, order.item), ("train", "villager"))
+        self.assertEqual(ai.blocked, (("train", "1132", "unit_off_tree"),))
+
     def test_rejects_bad_tables_and_distinguishes_digests(self):
         plain = index()
         del plain["inventory_classes"]
