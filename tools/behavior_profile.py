@@ -26,6 +26,9 @@ _SCRIPT_FEATURES = {
     "script_spent_farm_search": "find_spent_farms",
     "script_farm_site_renewal": "exact_farm_site",
     "script_lumber_builders": "local_wood_builders",
+    "script_groups": "prepare_groups",
+    "script_priority_defaults": "target_priority",
+    "script_gaia_counts": "gaia_comparison",
 }
 
 
@@ -49,6 +52,37 @@ def _opening(pair, variant):
     return book, identity
 
 
+def _gaia_limits(book, cfg):
+    """Ceilings for a regular match, without a seed, layout, or live world.
+
+    Only the registered skirmish generator has this contract. setup() emits
+    each starting group once per seat. Extra forests and deposits may fail
+    placement or be trimmed, never enlarged. New fields are player-owned.
+    """
+    from sim.landscape import _parse_config
+
+    if book.get("wildlife") is not None or "wildlife" in book["systems"]:
+        return ()
+    seats = len(cfg.teams)
+    caps = dict(wood=0, gold=0, stone=0)
+    for row, group in zip(book["sites"], match.site_groups(book, book["sites"])):
+        if row[0] in caps:
+            caps[row[0]] += seats * len(group)
+    if book.get("landscape"):
+        gen = _parse_config(book["landscape"], seats)
+        if gen.enabled:
+            caps["wood"] += gen.forests.groves * gen.forests.max_size
+            caps["gold"] += gen.minerals.gold * gen.minerals.cluster_size
+            caps["stone"] += gen.minerals.stone * gen.minerals.cluster_size
+    limits = {66: caps["gold"], 932: caps["gold"], 102: caps["stone"], 908: caps["stone"],
+              349: caps["wood"], 915: caps["wood"]}
+    # match.setup omits water sites on open maps even when a river
+    # is carved. No generated landscape node is a fish.
+    if cfg.terrain == "open":
+        limits.update({53: 0, 905: 0, 933: 0})
+    return tuple(sorted(limits.items()))
+
+
 @dataclass(frozen=True)
 class _Package:
     """Use the normal Studio seat validation, difficulty, timing and package loader."""
@@ -64,7 +98,10 @@ class _Package:
         if catalog is not None and catalog.rules is not rules and (
                 catalog.rules.fingerprint != rules.fingerprint or digest(catalog.rules.export()) != rules.fingerprint):
             raise ValueError("script catalog and match rules differ")
-        return self.package.bind(cfg, seat, difficulty, rules, book=self.opening, **kw)
+        policy, period, identity = self.package.bind(cfg, seat, difficulty, rules, book=self.opening, **kw)
+        if self.opening.get("script_gaia_counts"):
+            policy.gaia_limits = _gaia_limits(self.opening, cfg)
+        return policy, period, identity
 
 
 class _ResearchControllers(dict):
@@ -92,7 +129,8 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
                    script_water_move=False, script_farm_counts=False, script_release_intent=False,
                    script_focus_zero_valid=False, posture=False, building_guard=False, reactions=False,
                    script_idle_farm_counts=False, script_spent_farm_search=False, script_farm_site_renewal=False,
-                   script_lumber_builders=False):
+                   script_lumber_builders=False, script_groups=False, script_priority_defaults=False,
+                   script_gaia_counts=False):
     """Return a fresh diagnostic Battle with a separately identified experimental opening.
 
     Validate the original config and original pair through Studio. Bind each
@@ -106,7 +144,9 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
     book, identity = _opening(pair, variant)
     options = dict(script_water_move=script_water_move, script_farm_counts=script_farm_counts,
                    script_idle_farm_counts=script_idle_farm_counts, script_spent_farm_search=script_spent_farm_search,
-                   script_farm_site_renewal=script_farm_site_renewal, script_lumber_builders=script_lumber_builders)
+                   script_farm_site_renewal=script_farm_site_renewal, script_lumber_builders=script_lumber_builders,
+                   script_groups=script_groups, script_priority_defaults=script_priority_defaults,
+                   script_gaia_counts=script_gaia_counts)
     for name, enabled in options.items():
         if type(enabled) is not bool:
             raise ValueError(f"{name} must be boolean")
@@ -117,6 +157,8 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
             if not callable(getattr(Services, _SCRIPT_FEATURES[name], None)):
                 raise ValueError(f"this host does not implement {name}")
             book[name] = identity[name] = True
+    if script_priority_defaults and not script_groups:
+        raise ValueError("script_priority_defaults requires script_groups")
     if type(independent_rally) is not bool:
         raise ValueError("independent_rally must be boolean")
     if independent_rally:
@@ -158,7 +200,7 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
     if script_focus_zero_valid and not scenario.scripts:
         raise ValueError("focus experiment requires a script seat")
     if (any(options.values()) or script_release_intent) and not scenario.scripts:
-        raise ValueError("worker script options require at least one script seat")
+        raise ValueError("script options require at least one script seat")
     world, policies = match.setup(scenario.configuration, seed=scenario.seed, rules=pair.rules,
                                   book=book, reverse=scenario.reverse, trace=trace)
     scenes.BUDGET.grid(world.grid.width, world.grid.height)
@@ -233,6 +275,9 @@ def validate_research(battle):
                 or scripted and governor.book["systems"]["construction"].get("passenger_exits", False) is not exits
                 or scripted and any(governor.book.get(key, False) is not name.get(key, False)
                                     for key in _SCRIPT_FEATURES)
+                or scripted and policy.script_groups is not name.get("script_groups", False)
+                or scripted and name.get("script_gaia_counts")
+                and policy.gaia_limits != _gaia_limits(book, battle.s.configuration)
                 or scripted and policy.independent_rally is not name.get("independent_rally", False)):
             raise ValueError("research controller settings changed")
     # The production binding also includes controller options. Keep the more

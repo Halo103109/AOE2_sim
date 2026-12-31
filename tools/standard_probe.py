@@ -26,6 +26,7 @@ from sim.per.host_vm import Frame
 from sim.per.language import ScriptError
 from sim.per.sources import Archive, MappingSource
 from sim.rules import digest
+from sim.session import codec
 from sim.studio.imports import Discovery
 from sim.studio.packages import LocalAI
 from tools.behavior_profile import build_research, freeze_research, restore_research, validate_research
@@ -68,7 +69,7 @@ def inputs():
     return pair, ai, tree
 
 
-def opening(pair, ai, *, diagnostic, reactions, control=False, age=1):
+def opening(pair, ai, *, diagnostic, reactions, control=False, age=1, priorities=False, gaia_counts=False):
     seat = dict(ai="p", civ="franks", age=age, difficulty="moderate" if control else "standard")
     cfg = dict(mode="match", limit_s=5400, seed=771, terrain="open", spacing=36, cap=100,
                wildlife=False, seats=[seat.copy(), seat.copy()])
@@ -77,7 +78,8 @@ def opening(pair, ai, *, diagnostic, reactions, control=False, age=1):
     package = replace(ai, approximate=diagnostic, gather=False)
     require(package.labor == (SHARES if diagnostic else False), "labor policy")
     return build_research(cfg, pair, scripts={"p": package}, variant="baseline", trace=True,
-                          posture=reactions, reactions=reactions)
+                          posture=reactions, reactions=reactions, script_groups=priorities,
+                          script_priority_defaults=priorities, script_gaia_counts=gaia_counts)
 
 
 def identity(target, control, tree):
@@ -125,6 +127,33 @@ def query(game, seat, expected):
     return dict(value=expected, tests=sum(actual.values()), true=actual[expected, True], xs=c.xs_calls)
 
 
+def _attempted_setup(policy, view, failure):
+    """Replay a rejected scan on a disposable policy. Never commit these writes."""
+    dispatch = Frame.dispatch
+    result = {}
+    held = machine_digest(policy)
+
+    def observe(frame, row, fact):
+        value = dispatch(frame, row, fact)
+        if row[0] in ("set-difficulty-parameter", "up-set-defense-priority", "up-set-offense-priority"):
+            memory = frame.state.memory
+            result["difficulty"] = dict(memory.get("difficulty", {}))
+            result["priority_sizes"] = [len(memory.get("priorities", {}).get(i, {})) for i in (0, 1)]
+        return value
+
+    with patch.object(Frame, "dispatch", observe):
+        try:
+            policy(view)
+        except ScriptError as exc:
+            def key(e):
+                return e.rule, e.operation, e.kind, e.reason
+            require(key(exc) == key(failure) and held == machine_digest(policy)
+                    and policy.last_view is None, "instrumented refusal changed")
+        else:
+            raise CheckFailed("unreproduced strict refusal")
+    return result
+
+
 def refusals(game):
     """Try both seats separately, leaving the original match at tick zero."""
     refused = []
@@ -141,8 +170,15 @@ def refusals(game):
             operation = exc.operation if exc.operation in (
                 "set-difficulty-parameter", "up-set-defense-priority", "set-strategic-number",
                 "up-assign-builders", "xs-script-call") else "other"
-            refused.append(dict(seat=k, tick=0, pc=exc.rule, operation=operation,
-                                approximate=exc.kind == "approximate", rollback=True))
+            row = dict(seat=k, tick=0, pc=exc.rule, operation=operation,
+                       approximate=exc.kind == "approximate", rollback=True)
+            if game.identity.get("script_priority_defaults"):
+                row["before_rollback"] = _attempted_setup(deepcopy(game.s.controllers[k]), w.observe(k), exc)
+                require(w.checksum() == before, "diagnostic mutated world")
+                match = re.fullmatch(r"register:extended-strategic:([0-9]{3,5})", exc.reason)
+                if match:
+                    row["out_of_range_sn"] = int(match[1])
+            refused.append(row)
     return refused
 
 class Purchases:
@@ -221,9 +257,9 @@ def short_run(target, control, fresh):
     queries = [dict(seat=k, standard=query(target, k, 3), moderate=query(control, k, 2)) for k in SEATS]
     w = target.world
     purchases = Purchases(w)
-    sequence = sha256()
+    sequence, observations, commands, machines = sha256(), sha256(), sha256(), sha256()
     resumed = None
-    reaction_orders = Counter()
+    reaction_orders, group_orders, uncertain = Counter(), Counter(), Counter()
     assisted = Counter()
     for tick in range(TICKS):
         if tick == 294:
@@ -243,13 +279,23 @@ def short_run(target, control, fresh):
         sequence.update(w.checksum().encode())
         if tick % 2 == 0:
             for k, c in target.s.controllers.items():
+                require(c.last_view.owner == k and c.last_view.tick == tick, "observation clock")
+                observations.update(codec.digest(asdict(c.last_view)).encode())
+                commands.update(codec.digest([asdict(o) for o in c.orders]).encode())
+                machines.update(machine_digest(c).encode())
                 reaction_orders[k] += len(c.reaction_orders)
+                group_orders[k] += len(c.group_orders)
+                uncertain[k] += c.approximation_counts.get("count:gaia-incomplete", 0)
                 assisted[k] += len(c.assisted)
         if resumed is not None:
             resumed.advance(1)
-            require(not resumed.error and w.checksum() == resumed.world.checksum()
-                    and all(machine_digest(target.s.controllers[k]) == machine_digest(resumed.s.controllers[k])
-                            for k in SEATS), f"divergent continuation at tick {tick+1}")
+            require(not resumed.error and w.checksum() == resumed.world.checksum(),
+                    f"divergent world at tick {tick+1}")
+            for k in SEATS:
+                c, other = target.s.controllers[k], resumed.s.controllers[k]
+                require((machine_digest(c), c.last_view, c.orders) ==
+                        (machine_digest(other), other.last_view, other.orders),
+                        f"divergent seat {k} at tick {tick+1}")
             if w.tick == 306:
                 require(freeze_research(target) == freeze_research(resumed), "full state")
                 resumed = None
@@ -259,10 +305,37 @@ def short_run(target, control, fresh):
         settings = c.state.memory.get("difficulty")
         require(settings == ({0: 100, 1: 100} if target.identity.get("reactions") else None),
                 "unexpected reaction parameters")
+        if target.identity.get("script_priority_defaults"):
+            banks = c.state.memory.get("priorities", {})
+            sizes = [len(banks.get(i, {})) for i in (0, 1)]
+            require(all(sizes) and all(code >= 0 for bank in banks.values() for code in bank),
+                    "priority coverage")
+        else:
+            sizes = None
+        gaia = dict(exact=c.state.counters["gaia/exact"], lower_bound=c.state.counters["gaia/lower-bound"],
+                    upper_bound=c.state.counters["gaia/upper-bound"], unresolved=uncertain[k])
+        if target.identity.get("script_gaia_counts"):
+            require(gaia["lower_bound"] and gaia["unresolved"], "Gaia coverage")
         players.append(dict(seat=k, **purchases.summary(target, k), reaction_parameters=settings,
-                            reaction_orders=reaction_orders[k], assisted=assisted[k]))
+                            reaction_orders=reaction_orders[k], group_orders=group_orders[k],
+                            priority_sizes=sizes, gaia=gaia, assisted=assisted[k]))
     return dict(queries=queries, players=players, world=w.checksum(), sequence=sequence.hexdigest(),
+                observations=observations.hexdigest(), commands=commands.hexdigest(),
+                machines=machines.hexdigest(), events=codec.digest(w.events),
                 checkpoint=294, restored_ticks=12, moderate_restore_refused=True)
+
+
+def _missing_site(controller, pc):
+    """Classify a direct unresolved site without publishing identifiers or paths."""
+    functions = controller.state.xs.library.functions
+    sites = [(side, controller.script.resolve(row[1]).strip('"'))
+             for number, side, row in controller.script.operations()
+             if number == pc and row[0] == "xs-script-call" and len(row) == 2]
+    missing = [(side, name) for side, name in sites if name not in functions]
+    require(len(missing) == 1, "ambiguous unresolved site")
+    side, name = missing[0]
+    return dict(position=side, includes=len(controller.script.includes), functions=len(functions),
+                case_variants=sum(key.casefold() == name.casefold() for key in functions))
 
 
 def late_entry(game, fresh):
@@ -286,6 +359,8 @@ def late_entry(game, fresh):
                 require(machine_digest(c) == held and c.last_view is None, "late scan rollback")
                 row.update(cold_refused=True, pc=exc.rule, xs_calls=exc.xs_calls,
                            missing_xs=exc.kind == "missing-xs", rollback=True)
+                if row["missing_xs"]:
+                    row["site"] = _missing_site(c, exc.rule)
             require(before == game.world.checksum(), "probe altered world")
             rows.append(row)
     other = restore_research(freeze_research(game), fresh())
@@ -303,7 +378,7 @@ def run(args):
 
     def fresh(control=False):
         return opening(pair, ai, diagnostic=args.diagnostic, reactions=args.reactions, control=control,
-                       age=2 if args.late_entry else 1)
+                       age=2 if args.late_entry else 1, priorities=args.priorities, gaia_counts=args.gaia_counts)
 
     target, control = fresh(), fresh(True)
     spec = identity(target, control, tree)
@@ -340,6 +415,8 @@ def main(argv=None):
     mode.add_argument("--diagnostic", action="store_true", help="explicit approximations and SHARES only")
     parser.add_argument("--identify", action="store_true", help="no scans, print the proposed input identity")
     parser.add_argument("--reactions", action="store_true", help="derive a separate posture + reaction experiment")
+    parser.add_argument("--priorities", action="store_true", help="enable script groups and default priorities")
+    parser.add_argument("--gaia-counts", action="store_true", help="prove Gaia predicates from the seat view")
     parser.add_argument("--late-entry", action="store_true", help="test a new controller during a Feudal start")
     args = parser.parse_args(argv)
     if args.late_entry and not args.diagnostic:

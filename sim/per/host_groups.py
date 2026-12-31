@@ -27,6 +27,24 @@ _DOMAINS = (("land", 36, 16, 26, 227), ("water", 58, 59, 60, 228))
 _SET = {"up-set-offense-priority": 0, "up-set-defense-priority": 1}
 
 
+# AIRef, up-set-defense-priority and up-set-offense-priority. The
+# distinction between an object ID and a class matters for upgraded units.
+_DEFENSE_BY_TYPE = {
+    598: 5, 50: 10, 199: 10, 103: 20, 209: 20, 562: 30, 68: 40, 584: 50,
+    84: 100, 70: 250, 12: 500, 87: 500, 101: 500, 104: 500, 49: 500, 45: 500,
+    109: 1000, 621: 1000, 79: 2000, 234: 3000, 235: 4000, 236: 5000,
+    82: 10000, 276: 20000,
+}
+_OFFENSE_BY_TYPE = {6: 4, 7: 4, 35: 5, 422: 5, 548: 5}
+_OFFENSE_BY_CLASS = {
+    903: 0, 927: 0, 939: 0, 949: 0, 951: 0, 952: 0, 954: 0,
+    906: 1, 912: 1, 924: 1, 935: 1, 945: 1, 947: 1, 950: 1, 956: 1, 957: 1,
+    928: 2, 946: 2, 900: 3, 923: 3, 926: 3, 936: 3, 944: 3,
+    913: 6, 955: 6, 904: 7, 919: 7, 958: 7, 959: 7, 917: 8, 918: 8, 943: 8,
+    922: 9, 953: 9, 920: 10, 902: 11, 921: 11,
+}
+
+
 class Groups:
     actions = {**dict.fromkeys(_SET, 4), "up-reset-target-priorities": 2,
                "attack-now": 0, "up-reset-attack-now": 0}
@@ -39,6 +57,30 @@ class Groups:
             for key, default in _DEFAULTS.items():
                 f.sn.setdefault(key, default)
             self.mobilize = False
+
+    def target_priority(self, contact, defense):
+        """Resolve a visible type, its base rank and class in this seat's bank."""
+        side = int(defense)
+        settings = self.mem.get("priorities", {}).get(side, {})
+        code = self.catalog.ids.get(contact.kind)
+        group = self.catalog.classes.get(code)
+        base = self.catalog.base.get(code, code)
+        cleared = self.mem.get("cleared", {}).get(side)
+        if not self.bank.book.get("script_priority_defaults", False):
+            return settings.get(base, settings.get(group, -1 if defense and cleared else 0))
+
+        if defense and code == 109 and not contact.finished:
+            code = 621
+        # Positive base types apply to upgraded ranks. A negative line token
+        # is ignored at write time. Reset-to-default and clear are distinct.
+        for key in (code, base, group):
+            if key in settings:
+                return settings[key]
+        if cleared:
+            return -1 if defense else 0
+        if defense:
+            return _DEFENSE_BY_TYPE.get(code, 500 if group == 939 else -1)
+        return _OFFENSE_BY_TYPE.get(code, _OFFENSE_BY_CLASS.get(group, -1))
 
     def execute(self, f, op, a):
         if not self.script_groups:
@@ -70,17 +112,6 @@ class Groups:
         return True
 
 
-def _priority(service, contact, defense):
-    side = int(defense)
-    settings = service.mem.get("priorities", {}).get(side, {})
-    code = service.catalog.ids.get(contact.kind)
-    group = service.catalog.classes.get(code)
-    base = service.catalog.base.get(code, code)
-    # A reset clears overrides. Built-in default weights are not known.
-    default = -1 if defense and service.mem.get("cleared", {}).get(side) else 0
-    return settings.get(base, settings.get(group, default))
-
-
 def _candidates(service, f, defense):
     view, catalog = service.view, service.catalog
     target = 0 if defense else f.sn.get(249, 0)
@@ -103,7 +134,7 @@ def _candidates(service, f, defense):
             cls = catalog.classes.get(catalog.ids.get(contact.kind))
             if cls in (927, 939) and not f.sn[262]:
                 continue
-            score = _priority(service, contact, defense) if defense or f.sn[254] == 1 else 0
+            score = service.target_priority(contact, defense) if defense or f.sn[254] == 1 else 0
             if defense and score < 0:
                 continue
             rows.append((contact, spec, visible, score))

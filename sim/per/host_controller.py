@@ -75,12 +75,18 @@ class HostController:
         if type(config.get("script_focus_zero_valid", False)) is not bool:
             raise ValueError("expected boolean script_focus_zero_valid")
         for key in ("script_farm_counts", "script_idle_farm_counts",
-                    "script_spent_farm_search", "script_farm_site_renewal", "script_lumber_builders"):
+                    "script_spent_farm_search", "script_farm_site_renewal", "script_lumber_builders",
+                    "script_priority_defaults", "script_gaia_counts"):
             if type(config.get(key, False)) is not bool:
                 raise ValueError(f"expected boolean {key}")
+        if config.get("script_gaia_counts"):
+            # Unbound controllers and scenarios have no generation contract.
+            self.gaia_limits = ()
         self.script_groups = config.get("script_groups", False)
         if type(self.script_groups) is not bool:
             raise ValueError("expected boolean script_groups")
+        if config.get("script_priority_defaults") and not self.script_groups:
+            raise ValueError("script_priority_defaults requires script_groups")
         if self.script_groups:
             self.constants = GROUP_CONSTANTS | self.constants
         construction = (config.get("systems") or {}).get("construction") or {}

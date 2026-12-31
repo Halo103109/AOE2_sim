@@ -8,6 +8,12 @@ from .host_points import rounded
 from .host_scenario import civ_name
 from .host_search import _POOL_LIMIT
 from .language import ScriptError
+from .register_ops import compare
+
+# Only node shapes represented by the host. Resource selectors 0..3 in
+# up-gaia-type-count are not object IDs for cc-players-unit-type-count.
+_GAIA_LAND = frozenset((66, 932, 102, 908, 349, 915, 59, 907, 65, 909, 48, 910, 594, 958))
+_GAIA_FISH = frozenset((53, 905, 933))
 
 _KEYS = (
     "game-time population-cap population-headroom housing-headroom idle-farm-count "
@@ -200,6 +206,62 @@ class Facts:
         actors = list(self.units(player)) if code == -1 else []
         actors.extend(n for n in self.nodes if n.live and n.owner == player)
         return actors
+
+    def gaia_comparison(self, f, code, spec, operand):
+        """Prove a fog-independent comparison from the acting seat alone.
+
+        A live, currently visible resource gives a lower bound. A remembered
+        resource may have been depleted or captured. Never treat an unknown
+        total as the count discovered so far. Water and shallows are public.
+        """
+        if not hasattr(self, "_gaia_bounds"):
+            self._gaia_bounds = {}
+        if code not in self._gaia_bounds:
+            if code in _GAIA_FISH:
+                # Generic fish nodes do not distinguish the two native classes.
+                # On dry terrain even one such node is physically impossible.
+                minimum = 0
+                exact = not any("~" in row or "=" in row for row in self.grid.rows)
+            else:
+                # A generic food tile is not evidence of berries. In a
+                # wildlife view even prey can share the livestock transport
+                # representation. Do not infer a sheep ID or species from it.
+                wild = {row[0] for row in getattr(self.view, "wildlife", ())}
+                minimum = sum(not n.owner and n.live is not False and code in n.shape
+                              and n.id not in wild and (n.kind != "food" or n.source in (
+                                  "berry", "sheep", "herd", "deer", "boar"))
+                              and (code != 594 or n.source == "sheep")
+                              for n in self.nodes)
+                # A sufficient (not necessary) certificate. The sight disc of
+                # one finished unit contains the entire public map rectangle.
+                # Omit mobile/food species whose identity may be ambiguous.
+                exact = code in (66, 932, 102, 908, 349, 915) and any(
+                    u.finished and not u.inside and
+                    max(u.pos[0], self.grid.width-u.pos[0])**2
+                    + max(u.pos[1], self.grid.height-u.pos[1])**2 < self.bank.types[u.kind].sight**2
+                    for u in self.view.own)
+            maximum = self.gaia_limits.get(code)
+            if maximum is not None and minimum > maximum:
+                raise ScriptError("visible Gaia count exceeds opening bound")
+            self._gaia_bounds[code] = minimum, minimum if exact else maximum
+        minimum, maximum = self._gaia_bounds[code]
+        op, rhs = spec.split(":")[-1], f.value(spec, operand)
+        result = compare(minimum, op, rhs)
+        # Equal results at the endpoints are insufficient for == and !=
+        # when the operand lies inside a non-singleton interval.
+        if minimum == maximum:
+            f.state.counters["gaia/exact"] += 1
+            return result
+        if minimum > rhs or minimum == rhs and op in ("<", ">="):
+            f.state.counters["gaia/lower-bound"] += 1
+            return result
+        if maximum is not None and (maximum < rhs or maximum == rhs and op in (">", "<=")):
+            f.state.counters["gaia/upper-bound"] += 1
+            return result
+        # No hidden-map callback or inferred absence. Retain the old false
+        # answer only as an explicit diagnostic when the result is unknown.
+        f.approximate("count:gaia-incomplete")
+        return False
 
     def visible_spent_farms(self):
         """Join only this seat's current observation by its own resource handles."""
@@ -523,6 +585,9 @@ class Facts:
         elif op.startswith(("players-", "cc-players-")):
             key = KEYS[op.split("players-")[1]]
             param = f.num(a[1]) if len(a) == 4 else 0
+            if (op == "cc-players-unit-type-count" and self.bank.book.get("script_gaia_counts", False)
+                    and (param in _GAIA_LAND or param in _GAIA_FISH) and f.num(a[0]) == 0):
+                return self.gaia_comparison(f, param, *a[-2:])
             if op.startswith("cc-"):
                 f.approximate("count:visible-only")
             return self.owners(f, f.num(a[0]),

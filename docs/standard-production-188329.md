@@ -42,7 +42,7 @@ Dot 云，Linux，CPython 3.12，Python 后端。登记的 Build 188329 五份�
 
 ### 另一个缺口
 
-`cc-players-unit-type-count` 对玩家 0 的中立资源计数仍未得到完整支持。[命令说明](https://airef.github.io/commands/commands-details.html#cc-players-unit-type-count)允许针对 Gaia 的计数。原宿主把 0 作为空玩家集，比较直接返回假。第 2520 拍对两席单次扫描另作诊断，分别给出地图上的 10 个金矿节点、40 个木材节点或两项计数，仍无新增军令。这只排除了这个瞬间的直接影响。普通视图不暴露隐藏地图信息，不能把本席已知的 3 个金矿当成全图总数。
+`cc-players-unit-type-count` 对玩家 0 的中立资源计数仍未得到完整支持。[命令说明](https://airef.github.io/commands/commands-details.html#cc-players-unit-type-count)允许针对 Gaia 的计数。原宿主把 0 作为空玩家集，比较直接返回假。第 2520 拍对两席单次扫描另作诊断，分别给出地图上的 10 个金矿节点、40 个木材节点或两项计数，仍无新增军令。这只排除了这个瞬间的直接影响。普通视图不暴露隐藏地图信息，不能把本席已知的 3 个金矿当成全图总数。后续[中立资源比较实验](standard-compatibility-188329.md#中立资源比较与迷雾边界)只在本席视野和公开生成界限足够时判定。
 
 ## 伐木场选址实验
 

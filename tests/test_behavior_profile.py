@@ -323,6 +323,69 @@ class BehaviorProfile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "controller"):
             freeze_research(other)
 
+    def test_ceiling_uses_only_recipe_maxima_and_is_bound_to_the_opening(self):
+        from sim.match import Match
+        from tools.behavior_profile import _gaia_limits
+
+        cfg = Match(teams=(1, 2), terrain="open")
+        book = dict(systems={}, sites=[["wood", 1, 2, 100], ["gold", 2, 3, 600],
+                                       ["food", 3, 4, 100, "water"]],
+                    site_groups=[[(0, 0), (1, 1)], None, None],
+                    landscape=dict(forests=dict(groves_per_seat=2, min_size=3, max_size=7),
+                                   minerals=dict(gold_clusters=3, stone_per_seat=1, cluster_size=4)))
+        caps = dict(_gaia_limits(book, cfg))
+        self.assertEqual(caps, {349: 32, 915: 32, 66: 14, 932: 14, 102: 8, 908: 8, 53: 0, 905: 0, 933: 0})
+        self.assertNotIn(65, caps)
+        self.assertNotIn(905, dict(_gaia_limits(book, replace(cfg, terrain="coast"))))
+        self.assertEqual(dict(_gaia_limits(dict(book, landscape={"enabled": False}), cfg))[66], 2)
+        self.assertEqual(_gaia_limits(dict(book, systems={"wildlife": {}}), cfg), ())
+        self.assertEqual(_gaia_limits(dict(book, wildlife={}), cfg), ())
+        game = self.make(script_gaia_counts=True)
+        caps = game.s.controllers[1].gaia_limits
+        self.assertTrue(caps)
+        self.assertEqual(caps, _gaia_limits(game.book, game.s.configuration))
+        other = build_research(dict(self.cfg, seed=772), self.profile, variant="baseline",
+                               scripts=self.scripts, script_gaia_counts=True)
+        self.assertEqual(other.s.controllers[1].gaia_limits, caps)
+        self.assertNotEqual(other.world.checksum(), game.world.checksum())
+        other.s.controllers[1].gaia_limits = ()
+        with self.assertRaisesRegex(ValueError, "controller settings"):
+            freeze_research(other)
+
+    def test_group_priority_and_neutral_checks_bind_each_controller_and_point(self):
+        opts = dict(script_groups=True, script_priority_defaults=True, script_gaia_counts=True)
+        with self.assertRaisesRegex(ValueError, "requires script_groups"):
+            self.make(script_priority_defaults=True)
+        with self.assertRaisesRegex(ValueError, "script seat"):
+            build_research(dict(mode="match", seed=1, seats=[{}, {}]), self.profile, variant="baseline", **opts)
+        game = self.make(**opts)
+        game.advance(6)
+        point = freeze_research(game)
+        for key in opts:
+            self.assertTrue(game.identity[key])
+            self.assertTrue(game.book[key])
+            self.assertNotIn(key, self.profile.options)
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                self.make(**dict(opts, **{key: 1}))
+            bad = dict(opts, **{key: False})
+            if key == "script_groups":
+                bad["script_priority_defaults"] = False
+            different = self.make(**bad)
+            with self.assertRaisesRegex(ValueError, "do not agree"):
+                restore_research(point, different)
+            self.assertEqual(different.world.tick, 0)
+            modified = self.make(**opts)
+            modified.s.controllers[1].support.book[key] = False
+            with self.assertRaisesRegex(ValueError, "controller settings"):
+                freeze_research(modified)
+        other = restore_research(point, self.make(**opts))
+        for b in (game, other):
+            b.advance(4)
+        self.assertEqual(freeze_research(game), freeze_research(other))
+        other.s.controllers[1].script_groups = False
+        with self.assertRaisesRegex(ValueError, "controller settings"):
+            freeze_research(other)
+
     def test_worker_switches_need_a_real_implementation_and_exact_boolean(self):
         for key, method in (("script_water_move", "_worker_water_move"),
                             ("script_release_intent", "release_selected"),
@@ -330,7 +393,10 @@ class BehaviorProfile(unittest.TestCase):
                             ("script_idle_farm_counts", "idle_farm_count"),
                             ("script_spent_farm_search", "find_spent_farms"),
                             ("script_farm_site_renewal", "exact_farm_site"),
-                            ("script_lumber_builders", "local_wood_builders")):
+                            ("script_lumber_builders", "local_wood_builders"),
+                            ("script_groups", "prepare_groups"),
+                            ("script_priority_defaults", "target_priority"),
+                            ("script_gaia_counts", "gaia_comparison")):
             with self.subTest(key=key):
                 with self.assertRaisesRegex(ValueError, "boolean"):
                     self.make(**{key: 1})
