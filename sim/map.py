@@ -33,6 +33,18 @@ DIAGONAL = ((1, 1), (-1, 1), (-1, -1), (1, -1))
 SYMBOL = {"land": ".", "water": "~"}
 TILES = frozenset(".~#=")
 
+# Keep final waypoints strictly inside their walkable cell. A projection onto
+# the inset cell can move a boundary point by at most one inset per axis.
+CELL_INSET = .000001
+CELL_MAX = 1 - CELL_INSET
+
+
+def square_gap(point, center, half_side):
+    """Distance from a unit center to the nearest point of a square."""
+    dx = max(0., abs(point[0] - center[0]) - half_side)
+    dy = max(0., abs(point[1] - center[1]) - half_side)
+    return hypot(dx, dy)
+
 
 # Build both terrain masks with one byte translation per cell. Keep the
 # overlay sparse when a new structure changes only a few tiles.
@@ -156,6 +168,20 @@ class Grid:
     def allows(self, point, medium):
         return self.open(floor(point[0]), floor(point[1]), medium)
 
+    def approach_endpoint(self, start, end, medium):
+        """Keep a straight approach on its incoming side of a blocked edge."""
+        x, y = end
+        left, right = floor(x - CELL_INSET), floor(x + CELL_INSET)
+        top, bottom = floor(y - CELL_INSET), floor(y + CELL_INSET)
+        if left == right and top == bottom:
+            return end
+        if all(self.open(i, j, medium) for i in (left, right) for j in (top, bottom)):
+            return end
+        i = left if start[0] < x else right
+        j = top if start[1] < y else bottom
+        return (min(i + CELL_MAX, max(i + CELL_INSET, x)),
+                min(j + CELL_MAX, max(j + CELL_INSET, y)))
+
     @staticmethod
     def footprint(point, width):
         """A square width or explicit (width, height), centered on tile edges."""
@@ -207,21 +233,27 @@ class Grid:
                 return False
         return True
 
-    def route(self, start, end, medium, radius, facing=1):
-        """A* to any valid cell within reach, including the shore of a water tile."""
+    def route(self, start, end, medium, radius, facing=1, *, half_side=0.):
+        """A* to within radius of a point or the edge of a square centered on it."""
         if (api := accelerator()) is not None:
-            if self.contains(start):
+            if half_side:
+                _fell_back(api, "route_square_contact")
+            elif self.contains(start):
                 path = api.route(self, start, end, medium, radius, facing)
                 # A path reaching the goal cell ends in the original order's
                 # point. In particular, preserve integer coordinates in replays.
                 if path and path[-1] == tuple(end):
                     path[-1] = end
                 return path
-            _fell_back(api, "route_outside")
+            else:
+                _fell_back(api, "route_outside")
         sx, sy = floor(start[0]), floor(start[1])
         ex, ey = floor(end[0]), floor(end[1])
+        # The bounding circle only prunes the search. A terminal cell must
+        # have an interior point within reach of the actual footprint.
+        bound = radius + hypot(half_side, half_side) if half_side else radius
         if not self.open(ex, ey, medium):
-            if not radius or not self.around(end, radius+.708, medium):
+            if not bound or not self.around(end, bound+.708, medium):
                 return []
         frontier = [(0., 0., sx*facing, sy)]
         via = {(sx, sy): None}
@@ -233,9 +265,13 @@ class Grid:
                 continue
             # A short melee reach can extend into a free tile without touching
             # its center. Approach the nearest interior point on that tile.
-            final = (min(x+.999999, max(x+.000001, end[0])),
-                     min(y+.999999, max(y+.000001, end[1])))
-            if (x == ex and y == ey) or hypot(end[0]-final[0], end[1]-final[1]) <= radius:
+            final = (min(x + CELL_MAX, max(x + CELL_INSET, end[0])),
+                     min(y + CELL_MAX, max(y + CELL_INSET, end[1])))
+            if half_side:
+                reached = self.open(x, y, medium) and square_gap(final, end, half_side) <= radius
+            else:
+                reached = (x == ex and y == ey) or hypot(end[0]-final[0], end[1]-final[1]) <= radius
+            if reached:
                 cell = (x, y)
                 path = []
                 while via[cell] is not None:
@@ -244,7 +280,7 @@ class Grid:
                 path.reverse()
                 if (x, y) == (ex, ey):
                     path.append(end)
-                elif hypot(end[0] - x - .5, end[1] - y - .5) > radius:
+                elif half_side or hypot(end[0] - x - .5, end[1] - y - .5) > radius:
                     path.append(final)
                 elif not path:
                     # The center of our current tile is within reach but the actor
@@ -262,7 +298,7 @@ class Grid:
                     continue
                 costs[nx, ny] = next_cost
                 via[nx, ny] = (x, y)
-                h = max(0., hypot(end[0] - nx - .5, end[1] - ny - .5) - radius)
+                h = max(0., hypot(end[0] - nx - .5, end[1] - ny - .5) - bound)
                 heapq.heappush(frontier, (next_cost + h, next_cost, nx*facing, ny))
         return []
 

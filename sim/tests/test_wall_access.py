@@ -1,13 +1,16 @@
 """Own-wall isolation, admission and payment. These worlds use the public rules."""
+from math import dist, floor
 from unittest import TestCase
 
 from sim import Grid, Order, Slot, World
+from sim.combat import separation
 from sim.economy import audit
 from sim.native.command import CommandAPI
 from sim.reach import wall_accessible
 
 
-def enclosed(*, enabled=True, opening=False, mirror=False, hidden=False, position=(8.25, 9.25)):
+def enclosed(*, enabled=True, opening=False, mirror=False, hidden=False, position=(8.25, 9.25),
+             beyond=False):
     config = {} if enabled is None else {"require_wall_access": enabled}
     world = World(Grid.plain(24, 22), [Slot(1, stock=(100, 100, 100, 10), age=2,
                                            facing=-1 if mirror else 1), Slot(2)],
@@ -23,7 +26,9 @@ def enclosed(*, enabled=True, opening=False, mirror=False, hidden=False, positio
     world.spawn(2, "villager", pos(21.5, 18.5))
     if hidden:
         world.spawn(2, "wall", pos(20.5, 19.5))
-    return world, worker, Order(worker, "build", point=pos(7.5, 7.5), item="wall")
+    # The original target is reachable within the isolated tile. One tile
+    # farther west even the nearest corner is sqrt(2) - .25 away (> .9).
+    return world, worker, Order(worker, "build", point=pos(6.5 if beyond else 7.5, 7.5), item="wall")
 
 
 class WallAccess(TestCase):
@@ -33,7 +38,7 @@ class WallAccess(TestCase):
 
     def test_old_behavior_reproduces_payment_then_block(self):
         def trace(flag):
-            w, actor, order = enclosed(enabled=flag)
+            w, actor, order = enclosed(enabled=flag, beyond=True)
             self.assertFalse(self.admission(w, order))
             self.assertFalse(CommandAPI._outside(w, order))
             self.assertEqual(w.issue({1: [order]})[0][2], "")
@@ -57,7 +62,7 @@ class WallAccess(TestCase):
 
     def test_known_enclosure_cannot_spend_or_replace_previous_order(self):
         for mirror in (False, True):
-            w, worker, build = enclosed(mirror=mirror)
+            w, worker, build = enclosed(mirror=mirror, beyond=True)
             self.assertFalse(self.admission(w, build))
             prior = Order(worker, "guard")
             self.assertEqual(w.issue({1: [prior]})[0][2], "")
@@ -73,7 +78,7 @@ class WallAccess(TestCase):
             audit(w)
 
     def test_trapped_issuer_can_place_if_a_helper_can_build(self):
-        w, worker, build = enclosed()
+        w, worker, build = enclosed(beyond=True)
         helper = w.spawn(1, "villager", (7.5, 6.5))
         self.assertFalse(self.admission(w, build))
         self.assertTrue(wall_accessible(w.grid.rows, w.rules, w.observe(1).own, build.point))
@@ -87,7 +92,7 @@ class WallAccess(TestCase):
         audit(w)
 
     def test_no_remaining_worker_can_finish_keeps_site_and_prior_order(self):
-        w, worker, build = enclosed()
+        w, worker, build = enclosed(beyond=True)
         helper = w.spawn(1, "villager", (7.5, 6.5))
         self.assertEqual(w.issue({1: [Order(helper, "build", point=build.point, item="wall")]})[0][2], "")
         target = w.units[helper].order.target
@@ -103,6 +108,48 @@ class WallAccess(TestCase):
         self.assertEqual(w.players[1].stock[3], 5)
         self.assertGreater(w.units[target].builders_needed, 0)
         audit(w)
+
+    def test_isolated_tile_has_a_reachable_corner_for_build_and_finish(self):
+        # In the original enclosure, a manual move inside the very same
+        # tile and a finish order work even with the old routing algorithm.
+        for mirror in (False, True):
+            for enabled in (False, True):
+                for mode in ("manual", "build", "finish"):
+                    with self.subTest(mirror=mirror, guard=enabled, mode=mode):
+                        w, worker, order = enclosed(enabled=enabled, mirror=mirror)
+                        self.assertTrue(self.admission(w, order))
+                        u = w.units[worker]
+                        start = u.pos
+                        spec = w.spec(u)
+                        self.assertEqual(w.issue({1: [order]})[0][2], "")
+                        site = w.units[u.order.target]
+                        self.assertFalse(w.grid.route(start, site.pos, "land", 1.3 + spec.radius))
+                        self.assertGreater(separation(u, site, spec, w.spec(site)), .9)
+                        finish = Order(worker, "finish", site.id)
+                        if mode == "manual":
+                            point = (15.95 if mirror else 8.05, 9.05)
+                            move = Order(worker, "move", point=point)
+                            self.assertEqual(w.issue({1: [move]})[0][2], "")
+                        elif mode == "finish":
+                            self.assertEqual(w.issue({1: [finish]})[0][2], "")
+                        w.step()
+                        self.assertEqual(site.builders_needed, 16)
+                        self.assertEqual(tuple(map(floor, start)), tuple(map(floor, u.pos)))
+                        self.assertTrue(w.grid.straight(start, u.pos, "land"))
+                        self.assertLessEqual(dist(start, u.pos), spec.speed / w.hz)
+                        self.assertLessEqual(separation(u, site, spec, w.spec(site)), .9)
+                        if mode == "manual":
+                            self.assertEqual(w.issue({1: [finish]})[0][2], "")
+                        resume = w.fork()
+                        for _ in range(16):
+                            w.step()
+                            resume.step()
+                            self.assertEqual(w.checksum(), resume.checksum())
+                        self.assertEqual([e["tick"] for e in w.events if e["event"] == "constructed"],
+                                         [17])
+                        self.assertEqual(tuple(w.players[1].totals["spent"]), (0, 0, 0, 5))
+                        self.assertFalse(w.counts["blocked"])
+                        audit(w)
 
     def test_worker_in_contact_needs_no_route_to_center(self):
         # The closest point in this isolated tile is outside the route's
@@ -135,9 +182,9 @@ class WallAccess(TestCase):
             audit(w)
 
     def test_hidden_structure_cannot_change_the_precheck(self):
-        for opening in (False, True):
-            left, _, a = enclosed(opening=opening)
-            right, _, b = enclosed(opening=opening, hidden=True)
+        for opening, beyond in ((False, False), (False, True), (True, False)):
+            left, _, a = enclosed(opening=opening, beyond=beyond)
+            right, _, b = enclosed(opening=opening, beyond=beyond, hidden=True)
             self.assertEqual(left.observe(1), right.observe(1))
             self.assertEqual(self.admission(left, a), self.admission(right, b))
             self.assertEqual(left.issue({1: [a]}), right.issue({1: [b]}))

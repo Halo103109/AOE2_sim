@@ -17,10 +17,10 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from functools import lru_cache
 from heapq import heappop, heappush
-from math import floor, hypot
+from math import floor, hypot, ulp
 import re
 
-from .map import CARDINAL, Grid
+from .map import CARDINAL, CELL_INSET, CELL_MAX, Grid, square_gap
 from .rules import number
 
 DEFAULTS = {"stall_s": 9, "retry_s": 60, "cooldown_s": 9}
@@ -38,10 +38,13 @@ def settings(economy):
     return {k: number(raw.get(k, v), .001) for k, v in DEFAULTS.items()}
 
 
-def _gap(x, y, point):
-    """Distance from a point to the inside of a cell, as in ``Grid.route``."""
-    return hypot(point[0] - min(x + .999999, max(x + .000001, point[0])),
-                 point[1] - min(y + .999999, max(y + .000001, point[1])))
+def _gap(x, y, point, half_side=0.):
+    """Distance from the goal to the inside of a cell, as in ``Grid.route``."""
+    px = min(x + CELL_MAX, max(x + CELL_INSET, point[0]))
+    py = min(y + CELL_MAX, max(y + CELL_INSET, point[1]))
+    if half_side:
+        return square_gap((px, py), point, half_side)
+    return hypot(point[0] - px, point[1] - py)
 
 
 class Regions:
@@ -99,15 +102,16 @@ class Regions:
         return (frozenset((here,)) if here is not None
                 else self.around((x + dx, y + dy) for dx, dy in CARDINAL))
 
-    def near(self, point, radius):
-        """Areas with a point within ``radius``: the arrival rule of ``Grid.route``."""
-        key = point, radius
+    def near(self, point, radius, *, half_side=0.):
+        """Areas containing a possible terminal point for ``Grid.route``."""
+        key = point, radius, half_side
         if key not in self._near:
             px, py = point
+            extent = radius + half_side
             cells = []
-            for y in range(floor(py - radius), floor(py + radius) + 1):
-                for x in range(floor(px - radius), floor(px + radius) + 1):
-                    if _gap(x, y, point) <= radius:
+            for y in range(floor(py - extent), floor(py + extent) + 1):
+                for x in range(floor(px - extent), floor(px + extent) + 1):
+                    if _gap(x, y, point, half_side) <= radius:
                         cells.append((x, y))
             self._near[key] = self.around(cells)
         return self._near[key]
@@ -126,34 +130,76 @@ def regions(rows, closed, medium):
     return Regions(rows, closed, medium)
 
 
+def one_cell_wall(spec, rules):
+    return (spec.name in ("palisade", "wall") and spec.medium == "land"
+            and spec.dimensions == (1, 1) and spec.name not in rules.supplies)
+
+
+def wall_work_limit(rows):
+    # An exact .9 separation can land just above or below .9 when the
+    # reflected position is rounded. Use one coordinate ULP for both sides
+    # of the map, never the much larger pathfinding inset.
+    return .9 + ulp(float(max(len(rows), len(rows[0]))))
+
+
+def _can_work(areas, workers, point, limit, actor=None):
+    for uid, pos, radius in workers:
+        if actor is not None and uid != actor:
+            continue
+        # economy.plan checks separation *before* asking for a route.
+        if square_gap(pos, point, .5) - radius <= limit:
+            return True
+        # The regular stop circle can miss a legal corner of the square.
+        if not areas.start(pos).isdisjoint(areas.near(point, limit + radius, half_side=.5)):
+            return True
+    return False
+
+
+def wall_access_reason(rows, rules, own, point, *, gates=("gate",), actor=None, types=None,
+                       placing=False):
+    """Return a known obstruction, or "" if this seat cannot rule out access.
+
+    Only a new placement can seal a previously reachable unfinished wall.
+    The actor filter applies to the proposed job, never to the existing crew.
+    Both Unit and the seat's Own represent the same local footprints.
+    """
+    types = rules.types if types is None else types
+    rows, point = tuple(rows), tuple(point)
+    site = Grid.footprint(point, (1, 1))
+    closed, workers, pending = set(), [], []
+    for u in own:
+        spec = types[u.kind]
+        if spec.footprint:
+            if u.kind not in rules.supplies and u.kind not in gates:
+                closed.update(Grid.footprint(u.pos, spec.dimensions))
+                if (placing and one_cell_wall(spec, rules)
+                        and (getattr(u, "builders_needed", 0) or not getattr(u, "finished", True))):
+                    pending.append(tuple(u.pos))
+        elif not u.inside and spec.medium == "land" and spec.gathers:
+            workers.append((u.id, u.pos, spec.radius))
+
+    after = regions(rows, frozenset(closed.union(site)), "land")
+    limit = wall_work_limit(rows)
+    if not _can_work(after, workers, point, limit, actor):
+        return "wall_unreachable"
+    if pending:
+        before = regions(rows, frozenset(closed), "land")
+        # Do not turn an unrelated, already inaccessible site into a veto.
+        for prior in pending:
+            if not _can_work(after, workers, prior, limit) and _can_work(before, workers, prior, limit):
+                return "wall_blocks_site"
+    return ""
+
+
 def wall_accessible(rows, rules, own, point, *, gates=("gate",), actor=None, types=None):
     """Can any field worker approach a proposed one-cell wall or work now?
 
     Use public terrain and own fixed footprints only. Ignore gates, trees,
     mobile occupants and all foreign structures. A positive result cannot
     guarantee a path. A menu may pass view.own and an actor to test one
-    assignment. A foundation can also be finished by a different worker.
+    assignment. For placement also check wall_access_reason(..., placing=True).
     """
-    types = rules.types if types is None else types
-    point = tuple(point)
-    closed = set(Grid.footprint(point, (1, 1)))
-    workers = []
-    for u in own:
-        spec = types[u.kind]
-        if spec.footprint:
-            if u.kind not in rules.supplies and u.kind not in gates:
-                closed.update(Grid.footprint(u.pos, spec.dimensions))
-        elif (not u.inside and spec.medium == "land" and spec.gathers
-              and (actor is None or u.id == actor)):
-            # economy.plan checks separation *before* asking for a route.
-            dx = max(0., abs(u.pos[0] - point[0]) - .5)
-            dy = max(0., abs(u.pos[1] - point[1]) - .5)
-            if hypot(dx, dy) - spec.radius <= .9:
-                return True
-            workers.append((u.pos, .8 + spec.radius + .5))
-    areas = regions(tuple(rows), frozenset(closed), "land")
-    return any(not areas.start(pos).isdisjoint(areas.near(point, stop))
-               for pos, stop in workers)
+    return not wall_access_reason(rows, rules, own, point, gates=gates, actor=actor, types=types)
 
 
 class Ways:

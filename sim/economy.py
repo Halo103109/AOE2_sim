@@ -10,6 +10,7 @@ from math import floor, hypot
 from .combat import contact_goal, separation, travel
 from .dropoff import adjacent_berths, path_length, select_dropoff
 from .model import Job, Order
+from .reach import one_cell_wall, wall_access_reason, wall_work_limit
 from .rules import RESOURCES, prerequisites, producers, research_kernel
 
 try:
@@ -177,18 +178,14 @@ def _can_build(w, u, item, site=None):
     return worker.medium == "land"
 
 
-def _wall_access(w, u, item, point):
-    if not (w.construction and w.construction.require_wall_access
-            and item.medium == "land" and item.dimensions == (1, 1)
-            and item.name in ("palisade", "wall") and item.name not in w.rules.supplies):
-        return True
-    from .reach import wall_accessible
-
+def _wall_access_error(w, u, item, point, *, placing=False):
+    if not (w.construction and w.construction.require_wall_access and one_cell_wall(item, w.rules)):
+        return ""
     relations = w.systems.relations
     gates = relations.gates if relations else ()
     own = (v for v in w.units.values() if v.owner == u.owner)
-    return wall_accessible(w.grid.rows, w.rules, own, point, gates=gates,
-                           types=w.players[u.owner].types)
+    return wall_access_reason(w.grid.rows, w.rules, own, point, gates=gates, placing=placing,
+                              types=w.players[u.owner].types)
 
 
 def _foundation(w, p, u, order):
@@ -206,8 +203,8 @@ def _foundation(w, p, u, order):
         return "bad_alignment"
     # Report only a failure the issuing seat can establish on its own.
     # Test before consulting physical occupancy or spending any resources.
-    if not _wall_access(w, u, item, order.point):
-        return "wall_unreachable"
+    if reason := _wall_access_error(w, u, item, order.point, placing=True):
+        return reason
     fort = _system(w, "fortifications")
     segments = fort.replacement(w, u.owner, item, cells) if fort else ()
     # Existing, paid wall cells have already passed the terrain test.
@@ -326,8 +323,8 @@ def command(w, u, order):
             shelter.remember(w, u, other)
     elif not other.builders_needed or not _can_build(w, u, w.spec(other), other):
         return "not_building"
-    elif not _wall_access(w, u, w.spec(other), other.pos):
-        return "wall_unreachable"
+    elif reason := _wall_access_error(w, u, w.spec(other), other.pos):
+        return reason
     u.assign(order)
     return ""
 
@@ -691,15 +688,18 @@ def plan(w, u, moves):
         u.assign(Order(u.id, "idle"))
         return
     target = w.spec(host)
+    wall = not boarding and one_cell_wall(target, w.rules)
+    limit = wall_work_limit(w.grid.rows) if wall else .9
     if boarding and target.transport:
         _board_transport(w, u, host, moves)
         return
     if boarding and not target.transport and w.spec(u).medium == "water" and target.medium == "water":
         if select_dropoff(w, u, [host], moves, reach=0.9) is None:
             return
-    elif separation(u, host, w.spec(u), target) > .9:
+    elif separation(u, host, w.spec(u), target) > limit:
         goal, radius = contact_goal(u, host, target)
-        travel(w, u, goal, .8 + w.spec(u).radius + radius, moves)
+        travel(w, u, goal, .8 + w.spec(u).radius + radius, moves,
+               wall_reach=limit + w.spec(u).radius if wall else 0.)
         return
     if boarding:
         if host.capacity_used < (target.transport or target.garrison):

@@ -311,7 +311,7 @@ def plan(w, u, moves, committed):
             _pursue(w, u, target, spec, them, previous, d, moves)
 
 
-def travel(w, u, dest, stop, moves, *, post=False):
+def travel(w, u, dest, stop, moves, *, post=False, wall_reach=0.):
     """Plan movement, applying no state change to other units until the barrier."""
     spec = w.spec(u)
     routes = w.routes[u.owner]
@@ -354,10 +354,18 @@ def travel(w, u, dest, stop, moves, *, post=False):
         u.path_goal = key
         ratio = max(0, 1 - stop/distance)
         end = (u.x + (dest[0]-u.x)*ratio, u.y + (dest[1]-u.y)*ratio)
+        # The one-cell wall approach stops short of its actual work limit.
+        # Preserve ordinary straight lines and all successful A* detours.
+        if wall_reach:
+            end = routes.approach_endpoint(u.pos, end, spec.medium)
         if routes.straight(u.pos, end, spec.medium):
             u.path = [end]
         else:
             u.path = routes.route(u.pos, dest, spec.medium, stop, facing)
+            if not u.path and wall_reach:
+                # A worker can stand near the square's corner even when
+                # the usual stop circle misses every open tile interior.
+                u.path = routes.route(u.pos, dest, spec.medium, wall_reach, facing, half_side=.5)
         if not u.path:
             if not u.blocked:
                 w.event("blocked", u.id, pos=u.pos, destination=dest)
