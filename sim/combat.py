@@ -263,7 +263,11 @@ def plan(w, u, moves, committed):
             if order.target in w.players[u.owner].memory and spec.speed and u.last_target:
                 travel(w, u, u.last_target, .1, moves)
             else:
-                u.assign(Order(u.id, "idle"))
+                guard = systems.modules.get("building_guard") if systems else None
+                resume = guard is not None and guard.resumes(u, spec)
+                u.assign(Order(u.id, "guard" if resume else "idle"))
+                if resume:
+                    w.event("guard_resumed", u.id)
         return
     previous = u.last_target if u.focus == target.id else None
     if u.focus != target.id and getattr(w, "systems", None) and w.systems.incoming:

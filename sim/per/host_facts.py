@@ -201,6 +201,22 @@ class Facts:
         actors.extend(n for n in self.nodes if n.live and n.owner == player)
         return actors
 
+    def visible_spent_farms(self):
+        """Join only this seat's current observation by its own resource handles."""
+        return frozenset(
+            u.id for u in self.bank.by_type.get("farm", ())
+            if u.finished and u.resource_id and (node := self.bank.known.get(u.resource_id))
+            and node[1] == "food" and node[3] == 0 and node[5] == self.view.tick
+        )
+
+    def unreserved_farm(self, site):
+        # A final load still in transit was excluded when the scan began.
+        b = self.bank
+        if site.id in b.renewing or site.id in b.sent:
+            return False
+        return not any(o and o.target == site.id and o.verb in ("finish", "repair", "renew")
+                       for o in b.sent.values())
+
     def count(self, f, code, owner, total=False, town=False):
         if self.absent_local(f, code, owner):
             return 0
@@ -208,7 +224,15 @@ class Facts:
             return sum(not town or self.in_town(f, u) for u in self.search_objects(f, code, owner))
         b = self.bank
         if owner == self.view.owner and not town and code != 621 and not 973 <= code <= 984:
-            return sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
+            n = sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
+            if self.spent_farms and self.catalog.objects.get(code) == "farm":
+                # Only direct farm counts change. Keep the buildings, searches, classes and
+                # idle-farm fact intact. A reserved renewal is pending until the next View.
+                f.approximate("farm:spent-counts-v1")
+                n -= len(self.spent_farms)
+                if total and b.renewing:
+                    n += len(self.spent_farms.intersection(b.renewing))
+            return n
         return sum(self.matches(f, u, code) and (total or u.finished) and (
                    not town or self.in_town(f, u)) for u in self._candidates(f, code, owner))
 
@@ -257,6 +281,22 @@ class Facts:
             return sum(bool(u.queue) for u in self.view.own)
         f.approximate(f"resource:unavailable:{code}")
         return 0
+
+    def idle_farm_count(self, f):
+        """Only a current, seat-local zero can change the experimental idle answer."""
+        assigned = {u.order.target for u in self.view.own if u.order.verb == "gather"}
+        count = 0
+        excluded = False
+        for field in self.view.own:
+            if field.kind != "farm" or not field.finished or field.resource_id in assigned:
+                continue
+            if field.id in self.idle_spent_farms:
+                excluded = True
+                continue
+            count += 1
+        if excluded:
+            f.approximate("farm:idle-spent-v1")
+        return count
 
     def fact_value(self, f, owner, key, param):
         v, b = self.view, self.bank
@@ -329,8 +369,7 @@ class Facts:
         if key == 3:
             return v.limit - b.used
         if key == 4:
-            assigned = {u.order.target for u in v.own if u.order.verb == "gather"}
-            return sum(u.kind == "farm" and u.finished and u.resource_id not in assigned for u in v.own)
+            return self.idle_farm_count(f)
         if 5 <= key <= 8:
             return self.free()[STOCK[key-5]]
         if key == 9 and 0 <= param < 4:
@@ -442,6 +481,14 @@ class Facts:
             return self.fact_value(f, self.view.owner, 21, 0) == f.num(a[0])
         if op in ("player-valid", "player-in-game", "player-resigned", "player-human",
                   "player-computer", "players-civ", "players-stance", "stance-toward"):
+            code = f.num(a[0])
+            # Some scripts test focus *before* advancing its zero-based cursor.
+            # Keep zero out of the roster, diplomacy, search and direct queries.
+            if (op == "player-valid" and code == -206 and self.focus_zero_valid
+                    and f.sn.get(251) == 0 and 0 not in self.seat.players):
+                f.approximate("player:focus-zero-valid")
+                return True
+
             def matches(p):
                 if op == "player-valid":
                     return True
@@ -452,7 +499,7 @@ class Facts:
                 if op == "players-civ":
                     return self.fact_value(f, p, 21, 0) == f.num(a[1])
                 return self.stance(p) == f.num(a[1])
-            return self.owners(f, f.num(a[0]), matches)
+            return self.owners(f, code, matches)
         if op == "up-remaining-boar-amount":
             # No strategic-number boar lure in this host. The native unknown
             # sentinel must not be replaced with the total visible food supply.

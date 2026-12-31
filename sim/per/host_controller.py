@@ -72,6 +72,12 @@ class HostController:
             raise ValueError("expected boolean script_building_repair")
         if type(config.get("script_local_deposit", False)) is not bool:
             raise ValueError("expected boolean script_local_deposit")
+        if type(config.get("script_focus_zero_valid", False)) is not bool:
+            raise ValueError("expected boolean script_focus_zero_valid")
+        for key in ("script_farm_counts", "script_idle_farm_counts",
+                    "script_spent_farm_search", "script_farm_site_renewal"):
+            if type(config.get(key, False)) is not bool:
+                raise ValueError(f"expected boolean {key}")
         self.script_groups = config.get("script_groups", False)
         if type(self.script_groups) is not bool:
             raise ValueError("expected boolean script_groups")

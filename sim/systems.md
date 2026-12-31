@@ -18,6 +18,7 @@
 | `incoming` | `sim.incoming.Incoming` | 空字典。记录本席可见发射者向本席发射的弹道，见[来袭观测](../docs/script-host.md#来袭观测) | `w.systems.incoming` |
 | `objectives` | `sim.objectives.Objectives` | [objectives.md](objectives.md) 中的 JSON | `w.objectives` |
 | `battlefield` | `sim.battlefield.Battlefield` | [battlefield.md](battlefield.md) 中的 JSON | `w.battlefield` |
+| `building_guard` | `sim.posture.BuildingGuard` | 空对象，默认关闭。已完工的固定火力建筑失去指定目标时恢复警戒，记录 `guard_resumed`。详见[同局面复核](../docs/stable-endgame-188329.md) | `w.systems.modules["building_guard"]` |
 | `timing` | `sim.attack_clock.AttackClock` | 空对象，累计装填小数拍 | `w.systems.timing` |
 | `projectiles` | `sim.projectiles.Projectiles` | `default`、`weapons` | `w.systems.projectiles` |
 | `auras` | `sim.auras.Auras` | `effects` | `w.systems.auras` |

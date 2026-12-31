@@ -5,13 +5,14 @@ from sim import Grid, Order, Slot, World
 from sim.economy import audit
 from sim.match import openings
 from sim.per import Seat
+from sim.per.controller import Scan
 from sim.per.host_controller import HostController
 from sim.per.language import ScriptError
 from sim.tests.test_host_vm import script
 
 
 class RallyTests(TestCase):
-    def scene(self, body, *, approx=False, system=True, parallel=False):
+    def scene(self, body, *, approx=False, system=True, parallel=False, assist=False):
         grid = Grid.plain(36, 27)
         systems = {"construction": {"independent_rally": True} if parallel else {}} if system else {}
         w = World(grid, [Slot(1, stock=(250, 150, 0, 0)), Slot(2)], hz=2,
@@ -22,7 +23,7 @@ class RallyTests(TestCase):
         self.addCleanup(audit, w)
         p = script("(defrule (true) => (up-full-reset-search)"
                    " (up-find-local c: town-center c: 1) " + body + " (disable-self))")
-        return w, tc, HostController(p, seat, rules=w.rules, allow_approximate=approx,
+        return w, tc, HostController(p, seat, rules=w.rules, allow_approximate=approx, auto_gather=assist,
                                      book=dict(openings(), systems=systems))
 
     def test_new_villager_moves_only_when_rally_still_active(self):
@@ -163,6 +164,88 @@ class RallyTests(TestCase):
             w.advance(until=180)
             self.assertEqual(bool(w.players[1].totals.get("delivered", [0, 0])[1]), not block)
             self.assertNotIn(tc, w.systems.construction._rally)
+
+    def field_scene(self, *, split=True, passengers=1, second=False):
+        w, tc, ai = self.scene("""
+            (set-strategic-number sn-food-gatherer-percentage 100)
+            (set-strategic-number sn-focus-player-number my-player-number)
+            (up-find-remote c: farm c: 1)
+            (up-target-objects 0 action-gather -1 -1)
+            (up-full-reset-search) (fe-filter-garrisoned c: 2)
+            (up-find-local c: villager c: 1)
+            (up-target-point 0 action-ungarrison -1 -1)""", approx=True, parallel=split, assist=True)
+        farm = w.spawn(1, "farm", (11, 7))
+        if second:
+            w.spawn(1, "farm", (11, 12))
+        inside = [w.spawn(1, "villager", (8.5, 6.5 + i * 2)) for i in range(passengers)]
+        other = w.spawn(1, "villager", (9.5, 8.5))
+        w.step({1: [Order(i, "board", tc) for i in inside]})
+        w.advance(until=14)
+        self.assertEqual(w.units[tc].capacity_used, passengers)
+        view = w.observe(1)
+        supply = next(u.resource_id for u in view.own if u.id == farm)
+        self.assertNotEqual(supply, w.units[farm].resource_id)
+        return w, tc, ai, inside, other, supply
+
+    def test_pending_exit_reserves_a_single_worker_field_before_helper_allocation(self):
+        for count in (1, 2):
+            for second in (False, True):
+                with self.subTest(passengers=count, second=second):
+                    w, tc, ai, inside, other, supply = self.field_scene(passengers=count, second=second)
+                    orders = ai(w.observe(1))
+                    passenger = orders[1].actor
+                    self.assertIn(passenger, inside)
+                    self.assertEqual(orders[0], Order(tc, "unload", passenger if count > 1 else 0))
+                    self.assertEqual(orders[1], Order(passenger, "gather", supply))
+                    self.assertEqual(orders[-1], Order(tc, "rally", point=(11, 7)))
+                    claims = [o for o in orders if o.verb == "gather"]
+                    self.assertEqual(len(claims), 1 + int(second))
+                    self.assertEqual(len(set(o.target for o in claims)), len(claims))
+                    self.assertEqual(set(ai.assisted), {other} if second else set())
+                    rows = w.issue({1: orders})
+                    self.assertEqual([r[2] for r in rows], [""] * len(orders))
+                    ai.acknowledge(w.tick, rows)
+                    self.assertFalse(w.units[passenger].inside)
+                    self.assertEqual(w.units[tc].capacity_used, count - 1)
+                    self.assertEqual(w.units[other].order.verb, "gather" if second else "idle")
+                    w.advance(until=130)
+                    credited = {e["actor"] for e in w.events if e["event"] == "delivery"
+                                and e["resource"] == "food" and e["amount"] > 0}
+                    self.assertEqual(credited, {passenger, other} if second else {passenger})
+                    self.assertEqual(w.counts["rejected"], 0)
+
+    def test_unsplit_rally_and_failed_exit_leave_no_phantom_claim(self):
+        w, tc, ai, inside, other, supply = self.field_scene(split=False)
+        orders = ai(w.observe(1))
+        self.assertEqual(orders, (Order(tc, "rally", point=(11, 7)), Order(other, "gather", supply)))
+        self.assertTrue(all(not r[2] for r in w.issue({1: orders})))
+        self.assertEqual(w.units[inside[0]].inside, tc)
+
+        w, tc, ai, inside, other, supply = self.field_scene()
+        orders = ai(w.observe(1))
+        # A conflicting order prevents the release. The world still reports
+        # both failures. A fresh scan can assign the field to the outside worker.
+        rows = w.issue({1: orders + (Order(tc, "idle"),)})
+        self.assertEqual([r[2] for r in rows], ["conflict", "unavailable", "", "conflict"])
+        self.assertEqual(w.units[inside[0]].inside, tc)
+        ai.acknowledge(w.tick, rows[:len(orders)])
+        w.step()
+        self.assertEqual(ai(w.observe(1)), (Order(other, "gather", supply),))
+
+    def test_a_field_claim_from_inside_requires_a_prior_matching_unload(self):
+        w, tc, ai, inside, other, supply = self.field_scene(passengers=2)
+        x, y = inside
+        claim = Order(x, "gather", supply)
+        release = Order(tc, "unload", x)
+        for planned in ((claim,), (claim, release), (Order(tc, "unload", y), claim),
+                        (Order(tc, "rally", point=(11, 7)), claim)):
+            with self.subTest(planned=planned):
+                bank = Scan(ai, w.observe(1)).frame
+                bank.sn["sn-food-gatherer-percentage"] = 100
+                bank.sent.update((o.actor, o) for o in planned)
+                bank.gather_unassigned()
+                self.assertEqual(bank.sent[other], Order(other, "gather", supply))
+                self.assertEqual(bank.slots[supply], 1)
 
     def test_split_setting_is_explicit_and_has_stable_default_state(self):
         from sim.construction import Construction

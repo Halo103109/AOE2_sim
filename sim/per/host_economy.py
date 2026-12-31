@@ -195,8 +195,21 @@ class Economy(Placement, Walls):
             return None
         return point
 
+    def exact_farm_site(self, f, spec, point):
+        """A line request can reuse only the footprint it actually names."""
+        if (not self.site_renewal or spec.name != "farm" or not self.spent_sites
+                or not self.grid.contains(point) or not self.bank.affordable(spec)):
+            return None
+        center = tuple(floor(v) + .5*(n%2) for v, n in zip(point, spec.dimensions))
+        for site in self.spent_sites:
+            if site.pos == center and self.unreserved_farm(site):
+                f.approximate("farm:renew-exact-site-v1")
+                return site
+        return None
+
     def placement(self, f, spec, point):
-        point = self.buildable_tile(spec, point)
+        site = self.exact_farm_site(f, spec, point) if f.op == "up-build-line" else None
+        point = site.pos if site is not None else self.buildable_tile(spec, point)
         if point is None:
             return None
         b = self.bank
@@ -205,7 +218,10 @@ class Economy(Placement, Walls):
                    and dist(u.pos, point) <= b.types[u.kind].sight]
         if not workers:
             return None
-        return b.builder([u for u in workers if not u.cargo] or workers, point), "build", point
+        worker = b.builder([u for u in workers if not u.cargo] or workers, point)
+        if site is not None:
+            return worker, "renew", site.id
+        return worker, "build", point
 
     def denied(self, item, name, verb, actor, point, affordable):
         """First failing constraint on an actual request, not a speculative fact."""
@@ -396,6 +412,7 @@ class Economy(Placement, Walls):
             stock = self.bank.budget if use else self.free()
             return bool(spec.footprint and self.available(spec)
                         and all(v >= cost for v, cost in zip(stock, spec.cost))
-                        and (point is None or self.buildable_tile(spec, point) is not None))
+                        and (point is None or self.exact_farm_site(f, spec, point) is not None
+                             or self.buildable_tile(spec, point) is not None))
         ok = self.request(f, verb, code, use=use, point=point, check=op in Economy.facts, mode=mode)
         return ok if op in Economy.facts else True

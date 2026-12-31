@@ -85,6 +85,12 @@ def named_content(ai):
         binding = (*binding, "script_building_repair")
     if ai.support.book.get("script_local_deposit", False):
         binding = (*binding, "script_local_deposit")
+    if ai.support.book.get("script_focus_zero_valid") is True:
+        binding = (*binding, "script_focus_zero_valid")
+    for key in ("script_farm_counts", "script_idle_farm_counts",
+                "script_spent_farm_search", "script_farm_site_renewal"):
+        if ai.support.book.get(key, False):
+            binding = (*binding, key)
     return binding
 
 

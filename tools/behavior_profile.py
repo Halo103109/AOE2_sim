@@ -1,4 +1,4 @@
-"""Offline-only navigation and gathering experiments on a pinned Studio match.
+"""Offline-only behavior experiments on a pinned Studio match.
 
 Run from a source checkout. No production loader, HTTP route or replay format
 accepts these experiments. Even the unmodified control is a diagnostic run.
@@ -19,7 +19,13 @@ from sim.studio.battle import Battle
 
 VARIANTS = ("baseline", "navigation", "gather_access", "combined")
 SCHEMA = "sim.research.behavior.v1"
-_SCRIPT_FEATURES = {"script_water_move": "_worker_water_move", "script_farm_counts": "visible_spent_farms"}
+_SCRIPT_FEATURES = {
+    "script_water_move": "_worker_water_move",
+    "script_farm_counts": "visible_spent_farms",
+    "script_idle_farm_counts": "idle_farm_count",
+    "script_spent_farm_search": "find_spent_farms",
+    "script_farm_site_renewal": "exact_farm_site",
+}
 
 
 def _opening(pair, variant):
@@ -82,8 +88,10 @@ class _ResearchBattle(Battle):
 
 
 def build_research(config, pair, *, variant, scripts=None, trace=True, independent_rally=False,
-                   script_water_move=False, script_farm_counts=False, script_release_intent=False):
-    """Return a fresh diagnostic Battle, optionally testing worker and rally behavior.
+                   script_water_move=False, script_farm_counts=False, script_release_intent=False,
+                   script_focus_zero_valid=False, posture=False, building_guard=False,
+                   script_idle_farm_counts=False, script_spent_farm_search=False, script_farm_site_renewal=False):
+    """Return a fresh diagnostic Battle with a separately identified experimental opening.
 
     Validate the original config and original pair through Studio. Bind each
     external script once, to the derived opening. Rebuild the physical world
@@ -94,7 +102,10 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
     if type(trace) is not bool:
         raise ValueError("trace must be boolean")
     book, identity = _opening(pair, variant)
-    for name, enabled in (("script_water_move", script_water_move), ("script_farm_counts", script_farm_counts)):
+    options = dict(script_water_move=script_water_move, script_farm_counts=script_farm_counts,
+                   script_idle_farm_counts=script_idle_farm_counts, script_spent_farm_search=script_spent_farm_search,
+                   script_farm_site_renewal=script_farm_site_renewal)
+    for name, enabled in options.items():
         if type(enabled) is not bool:
             raise ValueError(f"{name} must be boolean")
         if name in book:
@@ -122,10 +133,22 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
             raise ValueError("expected the unmodified passenger exit behavior")
         construction["passenger_exits"] = True
         identity["script_release_intent"] = True
+    if any(type(x) is not bool for x in (script_focus_zero_valid, posture, building_guard)):
+        raise ValueError("combat experiments require boolean switches")
+    if "script_focus_zero_valid" in book or {"posture", "building_guard"} & book["systems"].keys():
+        raise ValueError("expected a baseline without the combat experiments")
+    if script_focus_zero_valid:
+        book["script_focus_zero_valid"] = identity["script_focus_zero_valid"] = True
+    for name, enabled in (("posture", posture), ("building_guard", building_guard)):
+        if enabled:
+            book["systems"][name] = {}
+            identity[name] = True
     identity.update(opening=digest(book))
     packages = {key: _Package(package, book) for key, package in (scripts or {}).items()}
     scenario = scenes.build(config, pair, scripts=packages)
-    if (script_water_move or script_farm_counts or script_release_intent) and not scenario.scripts:
+    if script_focus_zero_valid and not scenario.scripts:
+        raise ValueError("focus experiment requires a script seat")
+    if (any(options.values()) or script_release_intent) and not scenario.scripts:
         raise ValueError("worker script options require at least one script seat")
     world, policies = match.setup(scenario.configuration, seed=scenario.seed, rules=pair.rules,
                                   book=book, reverse=scenario.reverse, trace=trace)
@@ -177,10 +200,20 @@ def validate_research(battle):
     exits = name.get("script_release_intent", False)
     if getattr(battle.world.construction, "passenger_exits", False) is not exits:
         raise ValueError("research world settings changed")
+    if any(book.get(key, False) is not name.get(key, False) for key in _SCRIPT_FEATURES):
+        raise ValueError("research worker settings changed")
+    systems = ("posture", "building_guard")
+    focus = name.get("script_focus_zero_valid", False)
+    if (any((key in battle.world.systems.modules) is not name.get(key, False) for key in systems)
+            or book.get("script_focus_zero_valid", False) is not focus):
+        raise ValueError("research combat settings changed")
     for seat, policy in battle.s.controllers.items():
         scripted = seat in battle.s.scripts
         governor = policy.support if scripted else policy
         if (governor.gather_access != expected
+                or scripted and governor.book.get("script_focus_zero_valid", False) is not focus
+                or scripted and any((key in governor.book["systems"]) is not name.get(key, False)
+                                    for key in systems)
                 or scripted and governor.book["systems"]["construction"].get("passenger_exits", False) is not exits
                 or scripted and any(governor.book.get(key, False) is not name.get(key, False)
                                     for key in _SCRIPT_FEATURES)

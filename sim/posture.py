@@ -17,6 +17,27 @@ def eligible(spec):
                 and not spec.gathers and spec.group != "worker")
 
 
+class BuildingGuard:
+    """Return fixed defenses to guard on loss of a designated player object.
+
+    The caller already lost sight of the target. This check must not learn why.
+    The next normal guard scan still checks crew, visibility, range and timing.
+    """
+
+    def __init__(self, settings):
+        if settings:
+            raise ValueError("building_guard takes no settings")
+
+    @staticmethod
+    def resumes(u, spec):
+        target = u.order.target
+        return bool(u.order.verb == "attack" and type(target) is int and target > 0
+                    and spec.footprint and not spec.speed and spec.attack and not u.builders_needed)
+
+    def state(self):
+        return {}
+
+
 class Posture:
     def __init__(self, settings):
         if set(settings) - {"defensive_radius"}:

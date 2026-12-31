@@ -41,6 +41,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.catalog = controller.catalog
         self.seed = controller.seed
         self.script_groups = controller.script_groups
+        self.focus_zero_valid = controller.support.book.get("script_focus_zero_valid") is True
         self.taunts = controller.taunts
         self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
         self.allow_approximate = controller.allow_approximate
@@ -74,6 +75,21 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.rally_updates = {}
         self.rally_targets = {}
         self._names = {}
+        direct = controller.support.book.get("script_farm_counts", False)
+        idle = controller.support.book.get("script_idle_farm_counts", False)
+        self.spent_search = controller.support.book.get("script_spent_farm_search", False)
+        self.site_renewal = controller.support.book.get("script_farm_site_renewal", False)
+        sites = self.spent_search or self.site_renewal
+        spent = self.visible_spent_farms() if direct or idle or sites else ()
+        self.spent_farms = spent if direct else ()
+        self.idle_spent_farms = spent if idle else ()
+        self.spent_sites = ()
+        if sites and spent:
+            busy = {u.order.target for u in self.view.own if u.order.verb in ("finish", "repair")}
+            self.spent_sites = tuple(
+                u for u in self.bank.by_type["farm"] if u.id in spent and u.id not in busy
+                and u.resource_id not in self.bank.claims and self.bank.known[u.resource_id][4] == "land"
+            )
 
     @classmethod
     def supports(cls, side, row):

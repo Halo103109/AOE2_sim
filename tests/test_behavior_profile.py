@@ -161,6 +161,54 @@ class BehaviorProfile(unittest.TestCase):
         with self.assertRaises(ValueError):
             freeze_research(restored)
 
+    def test_focus_and_posture_have_distinct_bindings_and_do_not_change_the_profile(self):
+        original = deepcopy(self.profile.options)
+        points = {}
+        for focus in (False, True):
+            for posture in (False, True):
+                options = dict(script_focus_zero_valid=focus, posture=posture)
+                b = self.make(**options)
+                self.assertEqual(b.s.controllers[1].support.book.get("script_focus_zero_valid", False), focus)
+                self.assertEqual(b.world.systems.posture is not None, posture)
+                b.advance(2)
+                self.assertFalse(b.error)
+                point = freeze_research(b)
+                points[focus, posture] = point
+                restored = restore_research(point, self.make(**options))
+                b.advance(3)
+                restored.advance(3)
+                self.assertEqual(_snapshot(b), _snapshot(restored))
+        self.assertEqual(len({p.binding for p in points.values()}), 4)
+        for (focus, posture), point in points.items():
+            for f, p in ((not focus, posture), (focus, not posture)):
+                other = self.make(script_focus_zero_valid=f, posture=p)
+                before = _snapshot(other)
+                with self.assertRaises(ValueError):
+                    restore_research(point, other)
+                self.assertEqual(_snapshot(other), before)
+        for name in ("posture", "script_focus_zero_valid"):
+            with self.assertRaises(ValueError):
+                self.make(**{name: 1})
+        self.assertEqual(self.profile.options, original)
+
+    def test_building_guard_is_independent_and_bound_at_restore(self):
+        for guard in (False, True):
+            options = dict(script_focus_zero_valid=True, building_guard=guard)
+            battle = self.make(**options)
+            self.assertIsNone(battle.world.systems.posture)
+            self.assertEqual("building_guard" in battle.world.systems.modules, guard)
+            battle.advance(2)
+            point = freeze_research(battle)
+            restored = restore_research(point, self.make(**options))
+            self.assertEqual(_snapshot(restored), _snapshot(battle))
+            other = self.make(script_focus_zero_valid=True, building_guard=not guard)
+            before = _snapshot(other)
+            with self.assertRaises(ValueError):
+                restore_research(point, other)
+            self.assertEqual(_snapshot(other), before)
+        with self.assertRaises(ValueError):
+            self.make(building_guard=1)
+
     def test_changed_controller_cannot_be_frozen_under_the_old_identity(self):
         battle = self.make("combined")
         battle.s.controllers[1].independent_rally = True
@@ -171,10 +219,38 @@ class BehaviorProfile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "controller"):
             freeze_research(battle)
 
+    def test_spent_farm_experiments_are_independent_and_bound_to_the_scripted_seat(self):
+        keys = ("script_idle_farm_counts", "script_spent_farm_search", "script_farm_site_renewal")
+        original = deepcopy(self.profile.options)
+        for key in keys:
+            with self.subTest(key=key):
+                flags = {key: True, "script_focus_zero_valid": True, "independent_rally": True}
+                b = self.make(**flags)
+                for setting in (*keys, "script_farm_counts"):
+                    for book in (b.identity, b.book, b.s.controllers[1].support.book):
+                        self.assertIs(book.get(setting, False), setting == key)
+                b.advance(12)
+                point = freeze_research(b)
+                other = self.make(**{**flags, key: False})
+                with self.assertRaisesRegex(ValueError, "do not agree"):
+                    restore_research(point, other)
+                self.assertEqual(other.world.tick, 0)
+                copy = restore_research(point, self.make(**flags))
+                b.advance(6)
+                copy.advance(6)
+                self.assertEqual(freeze_research(copy), freeze_research(b))
+                copy.s.controllers[1].support.book[key] = False
+                with self.assertRaisesRegex(ValueError, "controller"):
+                    freeze_research(copy)
+                self.assertEqual(self.profile.options, original)
+
     def test_worker_switches_need_a_real_implementation_and_exact_boolean(self):
         for key, method in (("script_water_move", "_worker_water_move"),
                             ("script_release_intent", "release_selected"),
-                            ("script_farm_counts", "visible_spent_farms")):
+                            ("script_farm_counts", "visible_spent_farms"),
+                            ("script_idle_farm_counts", "idle_farm_count"),
+                            ("script_spent_farm_search", "find_spent_farms"),
+                            ("script_farm_site_renewal", "exact_farm_site")):
             with self.subTest(key=key):
                 with self.assertRaisesRegex(ValueError, "boolean"):
                     self.make(**{key: 1})

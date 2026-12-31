@@ -25,6 +25,23 @@ class SerialProbe(TestCase):
         self.assertEqual(r["termination"], "observation_limit")
         self.assertTrue(r["reconciliation"])
         self.assertEqual(r["failed_gates"], [])
+        self.assertIsNone(r["research"])
+        self.assertEqual([s["passenger_conflicts"]["scans"] for s in r["combat"]["seats"]], [0, 0])
+        self.assertTrue(r["combat"]["farm_receipts_match"])
+        self.assertEqual(sum(sum(s["damage_by_source"].values()) for s in r["combat"]["seats"]), r["damage_events"])
+        self.assertEqual([s["focus_zero"]["uses"] for s in r["combat"]["seats"]], [0, 0])
+        self.assertEqual([s["recent_population"]["scans"] for s in r["combat"]["seats"]], [4, 4])
+        self.assertEqual([v["tick"] for v in r["combat"]["samples"]], [8])
+
+    def test_experiments_and_outcome_gates_refuse_fixture_and_strict_modes_before_loading(self):
+        for flag in ("--research-focus-zero", "--research-posture", "--research-building-guard",
+                     "--research-independent-rally", "--research-idle-farms", "--research-spent-search",
+                     "--research-site-renewal", "--require-army-damage", "--require-no-rejections"):
+            for mode in (["--fixture"], ["--live", "--strict-boundary"]):
+                with self.subTest(mode=mode, flag=flag), patch.object(probe, "inputs") as inputs:
+                    with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                        probe.main([*mode, flag])
+                    inputs.assert_not_called()
 
     def test_live_requires_independent_inputs_before_building(self):
         with patch.dict(probe.os.environ, {}, clear=True), redirect_stderr(StringIO()) as error:
