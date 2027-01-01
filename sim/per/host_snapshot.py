@@ -89,7 +89,8 @@ def named_content(ai):
         binding = (*binding, "script_focus_zero_valid")
     for key in ("script_farm_counts", "script_idle_farm_counts",
                 "script_spent_farm_search", "script_farm_site_renewal", "script_lumber_builders",
-                "script_priority_defaults", "script_gaia_counts", "script_explored_counts"):
+                "script_priority_defaults", "script_gaia_counts", "script_explored_counts",
+                "script_focus_zero_status", "script_enemy_population", "script_seen_unit_count"):
         if ai.support.book.get(key, False):
             binding = (*binding, key)
     if ai.support.book.get("script_gaia_counts"):

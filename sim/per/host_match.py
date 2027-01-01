@@ -180,6 +180,8 @@ class ScriptMatch:
             raise TypeError("taunts must map recipients to inbound events")
         seat_list(taunts, scripts)
         book = openings(book)
+        if book.get("script_enemy_population"):
+            raise ValueError("script_enemy_population requires the offline research driver")
         # Each override belongs to one scripted seat. Never modify the shared opening.
         enabled = {
             "script_board_after_arrival": seat_list(board_after_arrival, scripts),

@@ -76,11 +76,16 @@ class HostController:
             raise ValueError("expected boolean script_focus_zero_valid")
         for key in ("script_farm_counts", "script_idle_farm_counts",
                     "script_spent_farm_search", "script_farm_site_renewal", "script_lumber_builders",
-                    "script_priority_defaults", "script_gaia_counts", "script_explored_counts"):
+                    "script_priority_defaults", "script_gaia_counts", "script_explored_counts",
+                    "script_focus_zero_status", "script_enemy_population", "script_seen_unit_count"):
             if type(config.get(key, False)) is not bool:
                 raise ValueError(f"expected boolean {key}")
-        if config.get("script_explored_counts") and not allow_approximate:
-            raise ValueError("script_explored_counts requires approximate mode")
+        for key in ("script_explored_counts", "script_focus_zero_status", "script_enemy_population",
+                    "script_seen_unit_count"):
+            if config.get(key) and not allow_approximate:
+                raise ValueError(f"{key} requires approximate mode")
+        if config.get("script_focus_zero_status") and config.get("script_focus_zero_valid"):
+            raise ValueError("script_focus_zero_status conflicts with script_focus_zero_valid")
         if config.get("script_gaia_counts"):
             # Unbound controllers and scenarios have no generation contract.
             self.gaia_limits = ()
@@ -115,6 +120,8 @@ class HostController:
         return other
 
     def reset(self):
+        if self.support.book.get("script_enemy_population"):
+            self._last_population = None
         self.machine = Machine(self.script, seat=self.seat.ids[self.seat.owner], seed=self.seed,
                                budget=self.budget, trace=self.trace)
         self._profile, self.last_view = None, None
@@ -244,10 +251,32 @@ class HostController:
             self.state.memory.setdefault("helper_orders", {}).update({o.actor: o for o in orders})
         return orders
 
-    def __call__(self, view: View):
+    def _population_input(self, view, population):
+        """A research-only scalar per active opponent, never another seat's View."""
+        if not self.support.book.get("script_enemy_population"):
+            if population is not None:
+                raise ValueError("unexpected enemy population input")
+            return
+        if (not self.allow_approximate or type(population) is not tuple or len(population) != 3
+                or type(population[0]) is not int or type(population[1]) is not int
+                or population[:2] != (view.owner, view.tick) or type(population[2]) is not tuple):
+            raise ValueError("expected enemy population for this seat and tick")
+        seats = tuple(p for p in view.active_players if p != view.owner and p not in view.allies)
+        rows = population[2]
+        if (len(rows) != len(seats)
+                or any(type(row) is not tuple or len(row) != 2 or type(row[0]) is not int
+                       or row[0] != p or type(row[1]) is not int or not 0 <= row[1] < 2**31
+                       for row, p in zip(rows, seats))):
+            raise ValueError("invalid enemy population rows")
+        if (self.last_view is not None and view.tick == self.last_view.tick
+                and population != self._last_population):
+            raise ValueError("different enemy population at one tick")
+
+    def __call__(self, view: View, *, population=None):
         if not isinstance(view, View):
             raise TypeError("only a seat View is accepted")
         self.seat.check(view)
+        self._population_input(view, population)
         if self.last_view is not None:
             if view.hz != self.last_view.hz or view.tick < self.last_view.tick:
                 raise ValueError("clock changed discontinuously")
@@ -257,7 +286,11 @@ class HostController:
                 return self.orders
         scan = Scan(self, view)
         service = Services(scan, self)
+        if population is not None:
+            service.enemy_population = dict(population[2])
         result = self.machine.scan(view.tick * 1000 // view.hz, service, detail=self.detail)
+        if population is not None:
+            self._last_population = population
         self._profile, self.last_view = scan.profile, view
         scan.frame.commit(self.support)
         self.steps, self.xs_calls = result.steps, result.xs_calls

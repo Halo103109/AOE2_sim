@@ -253,6 +253,91 @@ class BehaviorProfile(unittest.TestCase):
                 self.make(**{name: 1})
         self.assertEqual(self.profile.options, original)
 
+    def test_measured_focus_is_separate_from_the_valid_only_experiment(self):
+        key = "script_focus_zero_status"
+        game = self.make(**{key: True})
+        self.assertIs(game.identity[key], True)
+        self.assertIs(game.s.scripts[1][key], True)
+        self.assertNotIn(key, self.profile.options)
+        self.assertFalse(game.identity["training_eligible"])
+        game.advance(2)
+        point = freeze_research(game)
+        for other in (self.make(), self.make(script_focus_zero_valid=True)):
+            with self.assertRaisesRegex(ValueError, "do not agree"):
+                restore_research(point, other)
+            self.assertEqual(other.world.tick, 0)
+        fresh = restore_research(point, self.make(**{key: True}))
+        for branch in (game, fresh):
+            branch.advance(2)
+        self.assertEqual(freeze_research(game), freeze_research(fresh))
+        with self.assertRaisesRegex(ValueError, "one zero-focus"):
+            self.make(script_focus_zero_valid=True, script_focus_zero_status=True)
+        fresh.s.controllers[1].support.book[key] = False
+        with self.assertRaisesRegex(ValueError, "controller"):
+            freeze_research(fresh)
+
+    def test_population_projection_is_per_script_and_bound_to_this_research_case(self):
+        flags = {"script_enemy_population": True, "script_seen_unit_count": True}
+        source = b"""
+        (defrule (true) => (up-get-player-fact 2 30 0 80))
+        (defrule (players-population 2 > 0) (players-unit-count 2 == 0) => (set-goal 81 1))
+        """
+        self.scripts = {"p": replace(self.ai, source=MappingSource({"p": source}))}
+        self.cfg["seats"][0]["difficulty"] = "standard"
+        game, base = self.make(**flags), self.make()
+        for k in (1, 2):
+            self.assertEqual(game.world.observe(k), base.world.observe(k))
+            self.assertFalse(hasattr(game.world.observe(k), "enemy_population"))
+        self.assertFalse(game.identity["training_eligible"])
+        self.assertFalse(game.world.observe(1).visible)
+        total = game.world.observe(2).pop
+        self.assertGreater(total, 0)
+        for b in (game, base):
+            b.advance(1)
+            self.assertFalse(b.error)
+        self.assertEqual(base.s.controllers[1].goals[80], 0)
+        policy = game.s.controllers[1]
+        self.assertEqual((policy.goals[80], policy.goals[81]), (total, 1))
+        self.assertEqual(policy._last_population, (1, 0, ((2, total),)))
+        self.assertFalse(hasattr(game.s.controllers[2], "_last_population"))
+        self.assertEqual(game.world.checksum(), base.world.checksum())
+        point = freeze_research(game)
+        for key in flags:
+            other = self.make(**(flags | {key: False}))
+            with self.assertRaisesRegex(ValueError, "do not agree"):
+                restore_research(point, other)
+            self.assertEqual(other.world.tick, 0)
+        fresh = restore_research(point, self.make(**flags))
+        for branch in (game, fresh):
+            branch.advance(4)
+            self.assertFalse(branch.error)
+        self.assertEqual(freeze_research(game), freeze_research(fresh))
+        policy.support.book["script_enemy_population"] = False
+        with self.assertRaisesRegex(ValueError, "controller"):
+            freeze_research(game)
+
+    def test_each_script_reads_the_other_seats_total_in_both_directions(self):
+        for seat in (1, 2):
+            name = f"seat{seat}"
+            source = f"(defrule (true) => (up-get-player-fact {3-seat} 30 0 80))".encode()
+            self.scripts[name] = replace(self.ai, source=MappingSource({"p": source}))
+        self.cfg["seats"] = [dict(ai=f"seat{s}", difficulty="standard") for s in (1, 2)]
+        for reverse in (False, True):
+            self.cfg["reverse"] = reverse
+            game = self.make(script_enemy_population=True)
+            # Make the two public fixture populations distinguishable.
+            u = next(u for u in game.world.observe(1).own if u.kind == "villager")
+            game.world.spawn(1, "villager", u.pos)
+            totals = {seat: game.world.observe(seat).pop for seat in (1, 2)}
+            self.assertNotEqual(totals[1], totals[2])
+            game.advance(1)
+            self.assertFalse(game.error)
+            for seat, enemy in ((1, 2), (2, 1)):
+                ai = game.s.controllers[seat]
+                self.assertTrue(game.s.scripts[seat]["script_enemy_population"])
+                self.assertEqual(ai._last_population, (seat, 0, ((enemy, totals[enemy]),)))
+                self.assertEqual(ai.goals[80], totals[enemy])
+
     def test_building_guard_is_independent_and_bound_at_restore(self):
         for guard in (False, True):
             options = dict(script_focus_zero_valid=True, building_guard=guard)

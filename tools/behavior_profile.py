@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from sim import converted, match
+from sim.per.host_controller import HostController
 from sim.per.host_services import Services
 from sim.reach import settings as access_settings
 from sim.rules import digest
@@ -30,6 +31,9 @@ _SCRIPT_FEATURES = {
     "script_priority_defaults": "target_priority",
     "script_gaia_counts": "gaia_comparison",
     "script_explored_counts": "explored_count",
+    "script_focus_zero_status": "focus_zero_status",
+    "script_enemy_population": "direct_population",
+    "script_seen_unit_count": "remember_unit_handles",
 }
 
 
@@ -110,6 +114,19 @@ class _ResearchControllers(dict):
 
 
 class _ResearchBattle(Battle):
+    def _decide(self, policy, view):
+        if not self._identity.get("script_enemy_population") or view.owner not in self.s.scripts:
+            return super()._decide(policy, view)
+        # The referee projects only population. Keep World.observe, Studio,
+        # non-scripted seats, private stock, unit types and fog unchanged.
+        if (type(policy) is not HostController or not policy.allow_approximate
+                or policy is not self.s.controllers[view.owner]
+                or policy.support.book.get("script_enemy_population") is not True):
+            raise ValueError("enemy population requires a bound research script")
+        rows = tuple((p, self.world.players[p].pop) for p in view.active_players
+                     if p != view.owner and p not in view.allies)
+        return policy(view, population=(view.owner, view.tick, rows))
+
     @property
     def identity(self):
         return deepcopy(self._identity)
@@ -131,7 +148,8 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
                    script_focus_zero_valid=False, posture=False, building_guard=False, reactions=False,
                    script_idle_farm_counts=False, script_spent_farm_search=False, script_farm_site_renewal=False,
                    script_lumber_builders=False, script_groups=False, script_priority_defaults=False,
-                   script_gaia_counts=False, script_explored_counts=False, require_wall_access=False):
+                   script_gaia_counts=False, script_explored_counts=False, require_wall_access=False,
+                   script_focus_zero_status=False, script_enemy_population=False, script_seen_unit_count=False):
     """Return a fresh diagnostic Battle with a separately identified experimental opening.
 
     Validate the original config and original pair through Studio. Bind each
@@ -147,7 +165,9 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
                    script_idle_farm_counts=script_idle_farm_counts, script_spent_farm_search=script_spent_farm_search,
                    script_farm_site_renewal=script_farm_site_renewal, script_lumber_builders=script_lumber_builders,
                    script_groups=script_groups, script_priority_defaults=script_priority_defaults,
-                   script_gaia_counts=script_gaia_counts, script_explored_counts=script_explored_counts)
+                   script_gaia_counts=script_gaia_counts, script_explored_counts=script_explored_counts,
+                   script_focus_zero_status=script_focus_zero_status, script_enemy_population=script_enemy_population,
+                   script_seen_unit_count=script_seen_unit_count)
     for name, enabled in options.items():
         if type(enabled) is not bool:
             raise ValueError(f"{name} must be boolean")
@@ -189,6 +209,8 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
         raise ValueError("combat experiments require boolean switches")
     if "script_focus_zero_valid" in book or {"posture", "building_guard"} & book["systems"].keys():
         raise ValueError("expected a baseline without the combat experiments")
+    if script_focus_zero_valid and script_focus_zero_status:
+        raise ValueError("select one zero-focus experiment")
     if script_focus_zero_valid:
         book["script_focus_zero_valid"] = identity["script_focus_zero_valid"] = True
     for name, enabled in (("posture", posture), ("building_guard", building_guard)):

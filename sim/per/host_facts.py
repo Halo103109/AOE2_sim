@@ -65,6 +65,17 @@ class Facts:
         r = getattr(self.view, "relations", None)
         return 1 if r and who in dict(r.truces) else 0
 
+    def focus_zero_status(self, f, op):
+        # Build 188329, measured only for an explicitly written focus.
+        # No player record, target, Gaia identity or group is supplied here.
+        if op in ("player-valid", "player-in-game") and self.bank.book.get("script_focus_zero_status"):
+            f.approximate("player:focus-zero-status")
+            return True
+        if op == "player-valid" and self.focus_zero_valid:
+            f.approximate("player:focus-zero-valid")
+            return True
+        return False
+
     def players(self, f, code):
         """Return simulation owner IDs. A number can name a seat, a group or a reference."""
         if code in (-206, -207):
@@ -361,6 +372,28 @@ class Facts:
             f.approximate("farm:idle-spent-v1")
         return count
 
+    def remember_unit_handles(self):
+        # This is count evidence, not a targeting list. No coordinates, unit
+        # kinds or referee IDs. The legacy 300 s epoch is still an estimate.
+        v = self.view
+        epoch = v.tick // (300 * v.hz)
+        if self.mem.get("unit_count_epoch") != epoch:
+            self.mem.update(unit_count_epoch=epoch, unit_count_handles={})
+        seen = self.mem["unit_count_handles"]
+        for u in v.visible:
+            if (u.owner not in v.allies and u.finished
+                    and not self.bank.public_types[u.kind].footprint):
+                seen.setdefault(u.owner, set()).add(u.id)
+
+    def direct_population(self, f, code):
+        # Only the two measured direct-seat forms. No new semantics for
+        # target, focus, groups, fact sums, classes or military/civilian splits.
+        owner = self.seat.players.get(code)
+        if self.enemy_population is not None and owner in self.enemy_population:
+            f.approximate("population:enemy-total")
+            return self.enemy_population[owner]
+        return None
+
     def explored_count(self, f, owner, key, param):
         """Approximate the enemy explored list using only the current seat's contacts.
 
@@ -536,12 +569,14 @@ class Facts:
         key = KEYS.get(f.resolve(raw))
         if key is None:
             key = f.num(raw)
+        code = None
         if op == "up-get-fact":
             ids = (self.view.owner,)
         elif "focus" in op or "target" in op:
             ids = self.players(f, -206 if "focus" in op else -207)
         else:
-            ids = self.players(f, f.num(a[0]))
+            code = f.num(a[0])
+            ids = self.players(f, code)
         unavailable = False
         if key in (25, 26, 28, 29, 44, 45, 46):
             word = f.resolve(param)
@@ -553,7 +588,10 @@ class Facts:
         elif unavailable:
             result = 0
         elif len(ids) == 1:
-            result = self.fact_value(f, ids[0], key, f.num(param))
+            argument = f.num(param)
+            value = (self.direct_population(f, code)
+                     if op == "up-get-player-fact" and key == 30 and argument == 0 else None)
+            result = self.fact_value(f, ids[0], key, argument) if value is None else value
         else:
             values = [self.fact_value(f, p, key, f.num(param)) for p in ids]
             reduce = {"up-get-fact-max": max, "up-get-fact-min": min, "up-get-fact-sum": sum}.get(op)
@@ -587,10 +625,8 @@ class Facts:
             code = f.num(a[0])
             # Some scripts test focus *before* advancing its zero-based cursor.
             # Keep zero out of the roster, diplomacy, search and direct queries.
-            if (op == "player-valid" and code == -206 and self.focus_zero_valid
-                    and f.sn.get(251) == 0 and 0 not in self.seat.players):
-                f.approximate("player:focus-zero-valid")
-                return True
+            if code == -206 and f.sn.get(251) == 0 and 0 not in self.seat.players:
+                return self.focus_zero_status(f, op)
 
             def matches(p):
                 if op == "player-valid":
@@ -631,7 +667,17 @@ class Facts:
                 return self.gaia_comparison(f, param, *a[-2:])
             if op.startswith("cc-"):
                 f.approximate("count:visible-only")
-            return self.owners(f, f.num(a[0]),
+            code = f.num(a[0])
+            if op == "players-population" and self.enemy_population is not None:
+                value = self.direct_population(f, code)
+                if value is not None:
+                    return f.test(value, *a[-2:])
+            if op == "players-unit-count" and self.bank.book.get("script_seen_unit_count"):
+                owner = self.seat.players.get(code)
+                if owner in self.scan.active and owner != self.view.owner and owner not in self.view.allies:
+                    f.approximate("count:seen-unit-handles")
+                    return f.test(len(self.mem["unit_count_handles"].get(owner, ())), *a[-2:])
+            return self.owners(f, code,
                                lambda p: f.test(self.fact_value(f, p, key, param), *a[-2:]))
         else:
             key = KEYS[op.removeprefix("up-")]

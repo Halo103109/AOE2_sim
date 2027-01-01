@@ -115,7 +115,8 @@ class LocalAI:
         identity = dict(label=self.label, civ=civ, digest=script.digest, defines=sorted(script.defines),
                         rules=len(script.rules), approximate=self.approximate, gather=self.gather,
                         labor=self.labor)
-        for flag in (*WORKER_FLAGS, "script_explored_counts"):
+        for flag in (*WORKER_FLAGS, "script_explored_counts", "script_focus_zero_status",
+                     "script_enemy_population", "script_seen_unit_count"):
             if ai.support.book.get(flag, False):
                 identity[flag] = True
         return ai, cfg.hz, identity

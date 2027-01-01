@@ -1,4 +1,4 @@
-"""Transactional world operations. Only observe one player's View and public terrain."""
+"""Seat-local operations. The offline population experiment adds only per-enemy totals."""
 from __future__ import annotations
 
 from math import dist, floor, hypot, isclose
@@ -71,6 +71,7 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self._gate_kinds = frozenset(relations_cfg.get("gates", ("gate",)))
         # Rebuilt per scan, never shared with current-sight searches or orders.
         self._explored_counts = {} if self.bank.book.get("script_explored_counts") else None
+        self.enemy_population = None
         self._wood_nodes_cache = None
         self._arrival_grids_cache = None
         self.own = {u.id: u for u in self.view.own}
@@ -114,6 +115,8 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
 
     def begin(self, f):
         self.mem = f.state.memory
+        if self.bank.book.get("script_seen_unit_count"):
+            self.remember_unit_handles()
         self.mem.setdefault("point", tuple(self.seat.home))
         if self.mem.get("age") != self.view.age:
             self.mem.update(age=self.view.age, age_since=f.seconds)
