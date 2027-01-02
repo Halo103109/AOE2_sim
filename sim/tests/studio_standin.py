@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 from sim import converted, wildlife
 from sim.rules import Rules, digest
+from sim.tests.test_host_civs import toy
 
 SIM = Path(__file__).resolve().parents[1]
 TITLE = "公开替身 · 非 Build 188329"
@@ -27,10 +28,12 @@ STANDIN_WILDLIFE_BUILD = 999113
 RULES = Rules.load(SIM / "standard.json")
 BOOK = json.loads((SIM / "combined.json").read_text(encoding="utf8"))
 SYSTEMS = json.loads((SIM / "examples" / "crossfire.json").read_text(encoding="utf8"))["systems"]
-INDEX = dict(schema="sim.catalog.index.v1", rules_sha256=RULES.fingerprint,
-             units={}, research={}, types={}, techs={}, lines={})
+# Exercise the same five-document gate as production with synthetic bindings.
+_TABLES = toy()
+INDEX = dict(_TABLES["index"], rules_sha256=RULES.fingerprint, units={})
+CIVS = dict(_TABLES["civilizations"], labels=_TABLES["labels"])
 FILES = {"rules.json": SIM / "standard.json", "openings.json": BOOK, "systems.json": SYSTEMS,
-         "lookup.json": INDEX}
+         "lookup.json": INDEX, "civilizations.json": CIVS}
 
 
 def _encode_release_json(doc) -> bytes:
@@ -315,19 +318,24 @@ def write_wildlife_release(
 
 
 @contextmanager
-def pinned(wildlife_pin=None):
-    """Pin the public digests. CIVS stays real, so any civilizations.json is still refused.
+def pinned(wildlife_pin=None, *, opening_book=None):
+    """Temporarily pin the five public documents in this test process alone.
 
     Pass ``wildlife_pin`` (a ``WildlifePin`` or ``{rules_sha256: WildlifePin}``) to pin a
-    public stand-in wildlife release in-process only.
+    public stand-in wildlife release in-process only. ``opening_book`` selects the
+    expected public base opening independently of the wildlife release and files on disk.
     """
     pins = {}
     if isinstance(wildlife_pin, converted.WildlifePin):
         pins = {wildlife_pin.rules_sha256: wildlife_pin}
     elif isinstance(wildlife_pin, dict):
         pins = dict(wildlife_pin)
-    with (patch.multiple(converted, LIVE=RULES.fingerprint, BOOK=digest(BOOK),
-                         WEAPONS=digest(SYSTEMS), INDEX=digest(INDEX)),
+    opening_sha = digest(BOOK if opening_book is None else opening_book)
+    row = converted.ProfilePin(converted.DEFAULT_BUILD, RULES.fingerprint, opening_sha,
+                               digest(SYSTEMS), digest(INDEX), digest(CIVS), "live-v1", TITLE)
+    with (patch.multiple(converted, LIVE=RULES.fingerprint, BOOK=opening_sha,
+                         WEAPONS=digest(SYSTEMS), INDEX=digest(INDEX), CIVS=digest(CIVS),
+                         PROFILE_PINS=converted._registry(row)),
           patch.dict(converted.TITLES, {RULES.fingerprint: TITLE}),
           patch.dict(converted.WILDLIFE_DIGESTS, pins, clear=False)):
         yield

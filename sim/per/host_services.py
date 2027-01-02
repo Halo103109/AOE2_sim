@@ -1,4 +1,4 @@
-"""Transactional world operations. Only observe one player's View and public terrain."""
+"""Seat-local operations. The offline population experiment adds only per-enemy totals."""
 from __future__ import annotations
 
 from math import dist, floor, hypot, isclose
@@ -41,8 +41,18 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.catalog = controller.catalog
         self.seed = controller.seed
         self.script_groups = controller.script_groups
+        if self.bank.book.get("script_gaia_counts"):
+            self.gaia_limits = dict(controller.gaia_limits)
+        self.focus_zero_valid = controller.support.book.get("script_focus_zero_valid") is True
         self.taunts = controller.taunts
         self.constants = self.catalog.constants | {"max-players": max(self.seat.players)} | controller.constants
+        # PER checks line availability before numeric lookup. Let those checks
+        # see the same registered line as Frame.num, for this seat only.
+        local = self.catalog.unique.get(civ_name(scan.civ), {})
+        line = local.get("my-unique-unit-line")
+        ranks = self.catalog.lines.get(line, ())
+        if ranks and ranks[0] == local.get("my-unique-unit"):
+            self.constants.setdefault("my-unique-unit-line", line)
         self.allow_approximate = controller.allow_approximate
         self.auto_gather = controller.auto_gather
         self.shares_only = controller.shares_only
@@ -59,6 +69,9 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self._relations_known = isinstance(systems, dict) and "relations" in systems
         relations_cfg = (systems.get("relations") or {}) if self._relations_known else {}
         self._gate_kinds = frozenset(relations_cfg.get("gates", ("gate",)))
+        # Rebuilt per scan, never shared with current-sight searches or orders.
+        self._explored_counts = {} if self.bank.book.get("script_explored_counts") else None
+        self.enemy_population = None
         self._wood_nodes_cache = None
         self._arrival_grids_cache = None
         self.own = {u.id: u for u in self.view.own}
@@ -74,6 +87,21 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
         self.rally_updates = {}
         self.rally_targets = {}
         self._names = {}
+        direct = controller.support.book.get("script_farm_counts", False)
+        idle = controller.support.book.get("script_idle_farm_counts", False)
+        self.spent_search = controller.support.book.get("script_spent_farm_search", False)
+        self.site_renewal = controller.support.book.get("script_farm_site_renewal", False)
+        sites = self.spent_search or self.site_renewal
+        spent = self.visible_spent_farms() if direct or idle or sites else ()
+        self.spent_farms = spent if direct else ()
+        self.idle_spent_farms = spent if idle else ()
+        self.spent_sites = ()
+        if sites and spent:
+            busy = {u.order.target for u in self.view.own if u.order.verb in ("finish", "repair")}
+            self.spent_sites = tuple(
+                u for u in self.bank.by_type["farm"] if u.id in spent and u.id not in busy
+                and u.resource_id not in self.bank.claims and self.bank.known[u.resource_id][4] == "land"
+            )
 
     @classmethod
     def supports(cls, side, row):
@@ -87,6 +115,8 @@ class Services(Points, Economy, Facts, Events, Objects, Search, Orders, Scouts, 
 
     def begin(self, f):
         self.mem = f.state.memory
+        if self.bank.book.get("script_seen_unit_count"):
+            self.remember_unit_handles()
         self.mem.setdefault("point", tuple(self.seat.home))
         if self.mem.get("age") != self.view.age:
             self.mem.update(age=self.view.age, age_since=f.seconds)

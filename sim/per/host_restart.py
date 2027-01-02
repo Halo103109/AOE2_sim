@@ -18,12 +18,17 @@ from ..rules import integer
 from ..session import codec
 from ..session.codec import ReplayError, keys, require
 from .language import ScriptError
+from .worker_options import validate_worker_controller
 
 SCHEMA = "sim.per.restart.v1"
 
 
 def _tree(value):
     """Preserve key types, including seat-local (player, handle) pairs."""
+    # Resolved script symbols alone can have tens of thousands of string leaves.
+    # Built-in scalars already have the exact representation the codec requires.
+    if value is None or type(value) in (str, int, float, bool):
+        return value
     if isinstance(value, Mapping):
         return ["dict", [[_tree(k), _tree(v)] for k, v in value.items()]]
     if isinstance(value, (set, frozenset)):
@@ -48,7 +53,14 @@ def machine_digest(controller):
     )))
 
 
+def _validate_workers(match):
+    for seat in match._scripts:
+        policy = match._policy(seat)
+        validate_worker_controller(policy.ai, schedule=policy.schedule)
+
+
 def payload(match):
+    _validate_workers(match)
     game = match._game
     manual = {str(seat) for seat in game.manual}
     frames = [{"ticks": f["ticks"],
@@ -111,6 +123,8 @@ def _restore(template, envelope, expected):
                 {str(k) for k in template._scripts}, "wrong machines")
         frames = body["frames"]
         require(type(frames) is list and len(frames) <= template._limits.frames, "frame budget exceeded")
+        # The original input digest cannot detect a template mutated after construction.
+        _validate_workers(template)
         live = template.fork()
         for index, row in enumerate(frames):
             where = f"frame {index}"

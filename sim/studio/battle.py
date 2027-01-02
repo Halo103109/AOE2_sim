@@ -84,6 +84,9 @@ class Battle:
         self.interventions.append(dict(tick=fresh.tick, change=change, details=details))
         return details
 
+    def _decide(self, policy, view):
+        return policy(view)
+
     def _step(self):
         w = self.world
         active = {k: w.observe(k) for k in sorted(w.players)
@@ -93,7 +96,7 @@ class Battle:
         for k, view in active.items():
             policy = self.s.controllers[k]
             try:
-                batch = tuple(policy(view))
+                batch = tuple(self._decide(policy, view))
             except Exception as error:
                 raise ValueError(f"席位 {k} · 第 {w.tick} 拍 · {error}") from error
             batches[k] = batch

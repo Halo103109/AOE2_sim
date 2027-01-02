@@ -490,7 +490,7 @@ class Frame:
             self.xs_calls += 1
             if self.xs_calls > 1024:
                 raise ScriptError("too many XS calls")
-            result = self.state.xs.call(name, self.goals, self.sn)
+            result = self.state.xs.call(name, self.goals, self.sn, defines=self.script.defines)
             self.event("xs", function=name)
             if fact:
                 if result is None:

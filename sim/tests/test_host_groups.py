@@ -31,11 +31,11 @@ class NativeGroups(TestCase):
         uid = w.spawn(1, "archer", (14.5, 13.5))
         return w, uid
 
-    def ai(self, w, body, *, approx=True, enabled=True, numbers=None, extra=""):
+    def ai(self, w, body, *, approx=True, enabled=True, numbers=None, extra="", defaults=False):
         source = script("(defrule (true) => "+body+" (disable-self)) "+extra)
         seat = Seat(1, w.grid.rows, self.starts, numbers=numbers)
-        return HostController(source, seat, rules=w.rules, book=dict(openings(), script_groups=enabled),
-                              allow_approximate=approx)
+        book = dict(openings(), script_groups=enabled, script_priority_defaults=defaults)
+        return HostController(source, seat, rules=w.rules, book=book, allow_approximate=approx)
 
     def target(self, w, body, **kwargs):
         ai = self.ai(w, body, **kwargs)
@@ -157,6 +157,46 @@ class NativeGroups(TestCase):
         for control in ("(set-strategic-number 74 5)", "(up-reset-target-priorities priority-defense 1)"):
             self.assertEqual(self.ai(w, high+control)(w.observe(1)), ())
         self.assertEqual(self.target(w, high+"(up-reset-target-priorities priority-defense 0)"), "house")
+
+    def test_documented_defense_defaults_override_clear_and_reset(self):
+        w, _ = self.scene()
+        w.spawn(2, "militia", (15.5, 13.5))
+        w.spawn(2, "tower", (13, 10))
+        w.spawn(2, "house", (16, 11))
+        reset = "(up-reset-target-priorities priority-defense 0)"
+        clear = "(up-reset-target-priorities priority-defense 1)"
+        override = "(up-set-defense-priority c: house c: 3200)"
+        ignored = "(up-set-defense-priority c: militia c: 9500)"
+        self.assertEqual(self.target(w, reset), "house")
+        with self.assertRaisesRegex(ValueError, "requires script_groups"):
+            self.ai(w, reset, enabled=False, defaults=True)
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            self.ai(w, reset, defaults=1)
+        for body, kind in ((reset, "tower"), (ignored, "tower"), (override, "house"),
+                           (override+reset, "tower"), (clear+override, "house"),
+                           (ignored+"(up-set-defense-priority c: -398 c: 0)", "tower")):
+            with self.subTest(body=body):
+                self.assertEqual(self.target(w, body, defaults=True), kind)
+        self.assertFalse(self.ai(w, override+clear, defaults=True)(w.observe(1)))
+        strict = self.ai(w, reset, defaults=True, approx=False)
+        held = host_restart.machine_digest(strict)
+        with self.assertRaisesRegex(ScriptError, "groups:town"):
+            strict(w.observe(1))
+        self.assertEqual(host_restart.machine_digest(strict), held)
+
+    def test_offense_defaults_still_require_enable_and_explicit_mobilization(self):
+        w, _ = self.scene()
+        w.spawn(2, "villager", (18.5, 13.5))
+        w.spawn(2, "militia", (15.5, 13.5))
+        self.assertEqual(self.target(w, SEND, defaults=True), "militia")
+        self.assertFalse(self.ai(w, ENABLE, defaults=True)(w.observe(1)))
+        self.assertEqual(self.target(w, ENABLE+SEND, defaults=True), "villager")
+        clear = "(up-reset-target-priorities priority-offense 1)"
+        reset = "(up-reset-target-priorities priority-offense 0)"
+        self.assertEqual(self.target(w, ENABLE+clear+SEND, defaults=True), "militia")
+        self.assertEqual(self.target(w, ENABLE+clear+reset+SEND, defaults=True), "villager")
+        tag = "(up-set-offense-priority c: class-infantry c: 11)"
+        self.assertEqual(self.target(w, ENABLE+tag+SEND, defaults=True), "militia")
 
     def test_wall_gate_and_disabled_automatic_offense(self):
         w, uid = self.scene()

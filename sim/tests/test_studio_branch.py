@@ -86,23 +86,86 @@ class Case(unittest.TestCase):
 
 
 class State(Case):
-    def test_script_board_policy_is_per_seat_and_bound_before_installing_a_point(self):
-        original = self.fresh(SCRIPTED)
-        self.assertNotIn("script_board_after_arrival", self.profiles["match"].options)
-        for seat in (1, 2):
-            self.assertIs(original.s.controllers[seat].support.book["script_board_after_arrival"], True)
-        for old in (False, True):
-            with self.subTest(legacy=old):
-                saved, fresh = self.fresh(SCRIPTED), self.fresh(SCRIPTED)
-                (saved if old else fresh).s.controllers[2].support.book["script_board_after_arrival"] = False
+    def test_restore_rejects_a_different_placement_memory_for_one_seat(self):
+        class CautiousSeat(LocalAI):
+            def bind(self, cfg, owner, difficulty, rules, **settings):
+                if owner == 2:
+                    book = settings["book"]
+                    siting = dict(book.get("siting", {}), remember_structures=remember,
+                                  mobile_memory_s=seconds)
+                    settings["book"] = dict(book, siting=siting)
+                return super().bind(cfg, owner, difficulty, rules, **settings)
+
+        self.scripts["p"] = CautiousSeat(**vars(self.scripts["p"]))
+        remember, seconds = True, 0
+        saved = self.fresh(SCRIPTED)
+        saved.advance(2)
+        self.assertFalse(saved.error)
+        point = freeze(saved)
+        self.assertEqual(freeze(restore(point, self.fresh(SCRIPTED))), point)
+        for remember, seconds in ((False, 0), (True, 10)):
+            with self.subTest(buildings=remember, mobile=seconds):
+                fresh = self.fresh(SCRIPTED)
                 self.assertEqual(bindings(saved)["scripts"]["1"], bindings(fresh)["scripts"]["1"])
                 self.assertNotEqual(bindings(saved)["scripts"]["2"], bindings(fresh)["scripts"]["2"])
-                saved.advance(2)
-                self.assertFalse(saved.error)
                 before = freeze(fresh)
                 with self.assertRaisesRegex(ReplayError, "PER"):
-                    restore(freeze(saved), fresh)
+                    restore(point, fresh)
                 self.assertEqual(freeze(fresh), before)
+
+    def test_script_worker_policies_are_per_seat_and_bound_before_installing_a_point(self):
+        default = self.fresh(SCRIPTED)
+        for ai in (default.s.controllers[1], default.s.controllers[2]):
+            self.assertTrue(ai.support.book["script_board_after_arrival"])
+            self.assertNotIn("script_building_repair", ai.support.book)
+            self.assertNotIn("script_local_deposit", ai.support.book)
+        self.scripts["p"] = LocalAI(**dict(vars(script()), script_building_repair=True,
+                                           script_local_deposit=True))
+        original = self.fresh(SCRIPTED)
+        for option in ("script_board_after_arrival", "script_building_repair", "script_local_deposit"):
+            self.assertNotIn(option, self.profiles["match"].options)
+            for seat in (1, 2):
+                self.assertIs(original.s.controllers[seat].support.book[option], True)
+            for old in (False, True):
+                with self.subTest(option=option, legacy=old):
+                    saved, fresh = self.fresh(SCRIPTED), self.fresh(SCRIPTED)
+                    (saved if old else fresh).s.controllers[2].support.book[option] = False
+                    self.assertEqual(bindings(saved)["scripts"]["1"], bindings(fresh)["scripts"]["1"])
+                    self.assertNotEqual(bindings(saved)["scripts"]["2"], bindings(fresh)["scripts"]["2"])
+                    saved.advance(2)
+                    self.assertFalse(saved.error)
+                    before = freeze(fresh)
+                    with self.assertRaisesRegex(ReplayError, "PER"):
+                        restore(freeze(saved), fresh)
+                    self.assertEqual(freeze(fresh), before)
+
+    def test_explicit_worker_policies_leave_the_other_setting_and_shared_book_alone(self):
+        choices = ("script_board_after_arrival", "script_building_repair", "script_local_deposit")
+        shared = self.profiles["match"].options
+
+        class LegacySeat(LocalAI):
+            def bind(self, cfg, owner, difficulty, rules, **settings):
+                if owner == 2:
+                    settings["book"] = {**settings["book"], disabled: False}
+                return super().bind(cfg, owner, difficulty, rules, **settings)
+
+        self.scripts["p"] = LegacySeat(**dict(vars(script()), script_building_repair=True,
+                                              script_local_deposit=True))
+        for disabled in choices:
+            with self.subTest(disabled=disabled):
+                seats = self.fresh(SCRIPTED).s.controllers
+                for option in choices:
+                    self.assertIs(seats[1].support.book[option], True)
+                    self.assertIs(seats[2].support.book[option], option != disabled)
+                    self.assertNotIn(option, shared)
+
+    def test_strict_and_unassisted_packages_do_not_opt_in_to_building_tasks(self):
+        for approx, gather in ((False, False), (True, False), (False, True)):
+            with self.subTest(approximate=approx, gather=gather):
+                self.scripts["p"] = LocalAI(**dict(vars(script()), approximate=approx, gather=gather))
+                ai = self.fresh(SCRIPTED).s.controllers[1]
+                self.assertFalse(ai.support.book.get("script_building_repair", False))
+                self.assertFalse(ai.support.book.get("script_local_deposit", False))
 
     def test_restored_battle_equals_the_original_now_and_after_every_later_tick(self):
         for name, config, ticks, more in (("arena", ARENA, 34, 40), ("match", MATCH, 61, 24),
@@ -180,9 +243,14 @@ class State(Case):
         original.advance(8)
         good = freeze(original)
         for bad in (Point(8, good.state, good.blob[:-9]), Point(8, "0" * 64, good.blob),
-                    Point(9, good.state, good.blob), Point(8, good.state, b"")):
+                    Point(9, good.state, good.blob), Point(8, good.state, b""),
+                    Point(8.0, good.state, good.blob), Point(8, good.state, good.blob + b"extra"),
+                    Point(8, good.state, good.blob + good.blob)):
+            target = self.fresh(ARENA)
+            before = freeze(target)
             with self.assertRaisesRegex(ReplayError, "恢复点无法使用"):
-                restore(bad, self.fresh(ARENA))
+                restore(bad, target)
+            self.assertEqual(freeze(target), before)
         with self.assertRaises(ValueError):
             restore(good, original)
 
@@ -207,6 +275,47 @@ class State(Case):
 
 
 class Rooms(Case):
+    def test_seat_branch_metadata_is_independent_of_hidden_enemy_orders(self):
+        def branch_from_match(quiet):
+            room = self.new_room()
+            self.send("load", room, config=MATCH)
+            self.assertNotIn("meta", self.send("view", room, seat=1))
+            original = room.battle
+            self.assertEqual(original.world.observe(1).visible, ())
+            # Keep the opening identical. Only the unseen opponent's orders change.
+            with patch.dict(original.s.controllers, {2: lambda view: ()} if quiet else {}):
+                original.advance(6, sampled=room.sample)
+            self.assertFalse(original.error)
+            self.assertEqual(original.orders[2] == 0, quiet)
+            self.assertEqual(original.world.observe(1).visible, ())
+            state = self.send("branch", room, tick=6)
+            seat_run = state["meta"]["run"]
+            self.assertEqual(seat_run, self.send("sync", room)["meta"]["run"])
+            self.assertEqual(seat_run, room.message(meta=True)["meta"]["run"])  # reconnect
+            full = self.send("view", room, seat=None)["meta"]["run"]
+            self.assertEqual(full, room.battle.run)
+            self.assertEqual(full["parent"]["checksum"], original.world.checksum())
+            self.assertEqual(full["parent"]["state"], freeze(original).state)
+            self.assertEqual(seat_run, self.send("view", room, seat=1)["meta"]["run"])
+            self.assertEqual(seat_run, self.send("view", room, seat=2)["meta"]["run"])
+            self.assertEqual(full, self.send("view", room, seat=None)["meta"]["run"])
+            # Compare the entire seat response, except for independent request and run identities.
+            wire = json.loads(json.dumps(state))
+            del wire["ack"], wire["meta"]["run"]["id"]
+            parent = wire["meta"]["run"]["parent"]
+            self.assertEqual(parent.pop("run"), original.run["id"])
+            self.assertEqual(parent.pop("replay"), full["parent"]["replay"])
+            for key in ("state", "checksum"):
+                self.assertEqual(parent[key], "席位视角已隐藏")
+                self.assertNotIn(full["parent"][key], json.dumps(state))
+            return wire, full["parent"]
+
+        quiet, first = branch_from_match(True)
+        busy, second = branch_from_match(False)
+        self.assertNotEqual(first["state"], second["state"])
+        self.assertNotEqual(first["checksum"], second["checksum"])
+        self.assertEqual(quiet, busy)
+
     def test_branch_from_the_past_keeps_the_original_run_and_its_files(self):
         original = self.load(ARENA, 40)
         self.send("view", seat=2)
@@ -215,7 +324,10 @@ class Rooms(Case):
         reference = restore(self.room.points.at(32), self.fresh(ARENA))
         at_front = signature(original)
         state = self.send("branch", tick=32)
-        run = state["meta"]["run"]
+        seat_run = state["meta"]["run"]
+        run = self.send("view", seat=None)["meta"]["run"]
+        self.assertEqual((seat_run["id"], seat_run["parent"]["tick"]), (run["id"], 32))
+        self.assertEqual(seat_run, self.send("view", seat=2)["meta"]["run"])
         self.assertEqual((state["status"]["tick"], state["seat"], state["status"]["speed"],
                           state["status"]["running"]), (32, 2, 4, False))
         self.assertNotEqual(run["id"], original.run["id"])
@@ -531,6 +643,14 @@ class Service(unittest.IsolatedAsyncioTestCase):
                     branch = await send(ws, "branch", tick=12)
                     parent = branch["meta"]["run"]["parent"]
                     self.assertEqual((parent["run"], branch["frame"]), (again["meta"]["run"]["id"], front["frame"]))
+                    seat = await send(ws, "view", seat=1)
+                    redacted = dict(parent, state="席位视角已隐藏", checksum="席位视角已隐藏")
+                    self.assertEqual(seat["meta"]["run"]["parent"], redacted)
+                async with http.ws_connect(url + "/control", origin=url) as ws:
+                    reconnect = await ws.receive_json()
+                    self.assertEqual((reconnect["seat"], reconnect["meta"]["run"]["parent"]), (1, redacted))
+                    referee = await send(ws, "view", seat=None)
+                    self.assertEqual(referee["meta"]["run"], branch["meta"]["run"])
                     kept = await get("/api/replays/" + parent["replay"])
                     for _ in range(6):
                         later = await send(ws, "tick")

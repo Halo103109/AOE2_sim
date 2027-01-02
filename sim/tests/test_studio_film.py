@@ -244,11 +244,31 @@ class Between(Pinned):
             battle.advance(60, sampled=log.note)
         whole = log.news(whole=True)
         self.assertGreater(whole["from"], 0)
+        # A noisy referee can lose rows before a seat does. Compare each view
+        # with the unabridged recording at its own boundary.
+        every = recording("recall", 60)["replay"]["actions"]
+        starts = []
         for seat in (1, 2):
             own = log.news(seat, whole=True)
-            self.assertFalse({"aims", "shots", "hits"} & own.keys())
+            start = own["from"]
+            starts.append(start)
+            self.assertFalse({"aims", "shots", "hits", "shot"} & own.keys())
             for name in ("acts", "base", "loads", "orders"):
-                self.assertEqual(own[name], [row for row in whole[name] if row[2] == seat])
+                self.assertTrue(all(row[2] == seat for row in own[name]))
+            for name in ("acts", "loads", "orders"):
+                self.assertEqual([r for r in own[name] if not start or r[0] > start],
+                                 [r for r in every[name] if r[2] == seat and (not start or r[0] > start)])
+            for tick in range(start, 61):
+                expected = {k: r for k, r in told(every, tick).items() if r[2] == seat}
+                current = told(own, tick)
+                self.assertEqual({k: (r[3:6], r[8:]) for k, r in current.items()},
+                                 {k: (r[3:6], r[8:]) for k, r in expected.items()})
+                for uid in expected:
+                    self.assertEqual(self.load(own, uid, tick), self.load(every, uid, tick))
+                    self.assertEqual(self.latest(own, "orders", uid, tick)[3],
+                                     self.latest(every, "orders", uid, tick)[3])
+        self.assertGreater(max(starts), 0)
+        self.assertLess(min(starts), whole["from"])
 
     def test_a_short_memory_knows_loads_orders_and_targets_from_the_start(self):
         logs = []
@@ -267,6 +287,46 @@ class Between(Pinned):
 
 
 class Live(Pinned):
+    def test_sparse_batches_keep_the_exact_budget_and_release_their_input_lists(self):
+        window = film._Recent(0, film.OWN)
+        initial = [0, 1, 1, "idle"]
+        first = dict(acts=[initial], loads=[], orders=[[0, 1, 1, "idle"]])
+        window.add(0, first)
+        # The queue owns only references to the rows. The caller can recycle
+        # the large number of tiny per-seat batch containers immediately.
+        first["acts"].clear()
+        first["orders"].clear()
+        for tick in range(1, 7999):
+            window.add(tick, dict(acts=[[tick, 1, 1, "idle", tick % 8]], loads=[], orders=[]))
+        self.assertEqual((window.held, window.lost), (8000, 0))
+        start = window.news(7998, False)
+        self.assertNotIn("from", start)
+        self.assertIs(start["acts"][0], initial)
+        self.assertEqual([r[0] for r in start["acts"]], list(range(7999)))
+        self.assertEqual(start["orders"], [[0, 1, 1, "idle"]])
+        window.add(7999, dict(acts=[[7999, 1, 1, "idle", 7]], loads=[], orders=[]))
+        self.assertEqual((window.held, window.lost), (7999, 1))  # two-row batch evicted together
+        self.assertEqual(window.news(7999, False),
+                         dict(to=7999, acts=[[7999, 1, 1, "idle", 7]], loads=[], orders=[]))
+        self.assertEqual(window.news(7999, False), dict(to=7999, acts=[], loads=[], orders=[]))
+
+    def test_a_missed_load_alone_resets_all_streams_and_same_tick_edits_are_ordered(self):
+        window = film._Recent(0, film.OWN)
+        with patch.object(film, "RECENT", 3):
+            window.add(0, dict(acts=[[0, 1, 1, "idle"]], loads=[], orders=[[0, 1, 1, "idle"]]))
+            window.news(0, True)
+            window.add(1, dict(acts=[], loads=[[1, 1, 1, 2]], orders=[]))
+            for amount in (3, 4, 5):
+                window.add(2, dict(acts=[], loads=[[2, 1, 1, amount]], orders=[]))
+            result = window.news(2, False)
+            self.assertEqual(result["from"], 1)
+            self.assertEqual(result["base"], [[1, 1, 1, "idle"]])
+            self.assertEqual(result["orders"], [[1, 1, 1, "idle"]])
+            self.assertEqual(result["loads"], [[1, 1, 1, 2], *[[2, 1, 1, i] for i in (3, 4, 5)]])
+            window.add(2, dict(acts=[], loads=[], orders=[[2, 1, 1, "move"]]))
+            self.assertEqual(window.news(2, False),
+                             dict(to=2, acts=[], loads=[], orders=[[2, 1, 1, "move"]]))
+
     def test_messages_join_up_and_a_seat_hears_of_its_own_units_only(self):
         room = Room(standin.profiles(), None)
         form, ids = SCENES["fight"]().open()

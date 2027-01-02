@@ -45,6 +45,7 @@ SYSTEM_MODULE_VERBS = {
     "incoming": frozenset(),
     "fortifications": frozenset(),
     "posture": frozenset(("stance", "patrol")),
+    "building_guard": frozenset(),
     "shelter": frozenset(("hold_inside", "return_work")),
     "aid": frozenset(),
     "timing": frozenset(),

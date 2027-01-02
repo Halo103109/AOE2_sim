@@ -659,7 +659,14 @@ class CertificationMatrix(Case):
             alt_folder, opening_book=standin.BOOK, relative_path="releases/999113/matrix-full"
         )
         self.assertEqual(alt_pin_canonical, pin_full)
+        # A mode-specific override alone must not bypass the joint five-document check.
         with standin.pinned(wildlife_pin=pin_full), patch.object(converted, "BOOK", digest(alt_book)):
+            with self.assertRaisesRegex(ValueError, "开局与已核验的 Build"):
+                converted.load("match", alt_folder)
+        # Pin the alternate synthetic base in both checks. Keep wildlife bound to the canonical base.
+        with standin.pinned(wildlife_pin=pin_full, opening_book=alt_book):
+            self.assertEqual(converted.load_build(converted.DEFAULT_BUILD, alt_folder).pin.opening_sha256,
+                             digest(alt_book))
             pair_alt = converted.load("match", alt_folder)
             cat_alt = wildlife_choice(pair_alt)
             self.assertTrue(cat_alt["available"])
@@ -698,6 +705,10 @@ class CertificationMatrix(Case):
             self.assertFalse(br_alt["meta"]["wildlife"]["opening_verified"])
             self.assertFalse(br_alt["meta"]["wildlife"]["verified"])
             self.assertEqual(signature(room_alt.battle), sig_alt)
+
+        self.assertEqual(converted.profile_pin(converted.DEFAULT_BUILD).opening_sha256, digest(standin.BOOK))
+        with self.assertRaisesRegex(ValueError, "配套机制配置指纹不符"):
+            converted.load("match", alt_folder)
 
         # 6. Unavailable converted / missing materials / report_only / stray live-v1.
         # 6a. Pin points to missing relative_path on disk (no explicit wildlife_dir): falls back to illustrative.

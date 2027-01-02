@@ -29,7 +29,7 @@ from .wildlife import Wildlife
 from .navigation import Navigation
 from .fortifications import Fortifications
 from .incoming import Incoming
-from .posture import Posture, VERBS as POSTURE_VERBS
+from .posture import BuildingGuard, Posture, VERBS as POSTURE_VERBS
 from .shelter import Shelter, VERBS as SHELTER_VERBS
 from .objectives import OBJECTIVE_VERBS, Objectives
 from .relations import Relations, VERBS as RELATION_VERBS
@@ -60,6 +60,7 @@ SYSTEMS = {"endgame": Endgame, "exchange": Exchange, "relations": Relations,
            "incoming": _json_dict("incoming", Incoming),
            "fortifications": _json_dict("fortifications", Fortifications),
            "posture": _json_dict("posture", Posture),
+           "building_guard": _json_dict("building_guard", BuildingGuard),
            "shelter": _json_dict("shelter", Shelter),
            "aid": _json_dict("aid", Aid),
            "objectives": _json_dict("objectives", Objectives),

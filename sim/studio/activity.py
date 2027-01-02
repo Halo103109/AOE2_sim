@@ -32,6 +32,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from math import atan2, hypot, pi
 import re
+from types import SimpleNamespace
 
 from ..combat import separation
 from ..economy import _can_build
@@ -334,7 +335,10 @@ def _burden(w, u):
 def _held_up(w, u):
     """One authority for gatherers. Any other task only knows that it found no way."""
     if u.order.verb in ("gather", "drop"):
-        return held_up(w, u)
+        # Drop-off medium and accepted resources are independent of auras. A
+        # call to World.spec here would populate the world's lazy aura cache.
+        types = w.players[u.owner].types
+        return held_up(SimpleNamespace(units=w.units, spec=lambda v: types[v.kind]), u)
     return "blocked" if u.blocked else ""
 
 

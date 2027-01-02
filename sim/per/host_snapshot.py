@@ -30,6 +30,7 @@ from .host_restart import _tree, machine_digest, publish
 from .host_trace import Trace
 from .host_vm import Machine, State
 from .language import ScriptError
+from .worker_options import validate_worker_controller
 from .xs_host import XS
 
 SCHEMA = "sim.per.snapshot.v1"
@@ -59,6 +60,16 @@ def named_inputs(seat, ai):
             f"{seat}/rules": ai.catalog.rules}
 
 
+def _controller_settings(ai):
+    """Inputs to future scans. Observations, pending orders and counters belong to the point."""
+    return codec.digest(_tree((
+        ai.seat.owner, ai.seat.ids, ai.seat.civ, ai.seed, sorted(ai.constants.items()), ai.taunts,
+        ai.allow_approximate, ai.auto_gather, ai.shares_only, ai.batch_misses,
+        ai.independent_rally, ai.script_groups, ai.detail, ai.trace, ai.budget, ai.machine.budget,
+        ai.support.gather_access, ai.support.receipts, ai.support.book.get("script_board_after_arrival", False),
+    )))
+
+
 def named_content(ai):
     """What those names stand for. Catalog tables can be edited on a manual fork."""
     tables = dict(vars(ai.catalog))
@@ -66,9 +77,31 @@ def named_content(ai):
     tables.pop("inventory")
     tables["rules"] = tables["rules"].fingerprint
     binding = ai.script.digest, ai.machine.resolved, tables
+    if ai.support.remember_structures or ai.support.mobile_memory_s:
+        binding = (*binding, ("siting", ai.support.remember_structures, ai.support.mobile_memory_s))
     if ai.support.book.get("script_board_after_arrival", False):
         binding = (*binding, "script_board_after_arrival")
+    if ai.support.book.get("script_building_repair", False):
+        binding = (*binding, "script_building_repair")
+    if ai.support.book.get("script_local_deposit", False):
+        binding = (*binding, "script_local_deposit")
+    if ai.support.book.get("script_focus_zero_valid") is True:
+        binding = (*binding, "script_focus_zero_valid")
+    for key in ("script_farm_counts", "script_idle_farm_counts",
+                "script_spent_farm_search", "script_farm_site_renewal", "script_lumber_builders",
+                "script_priority_defaults", "script_gaia_counts", "script_explored_counts",
+                "script_focus_zero_status", "script_enemy_population", "script_seen_unit_count"):
+        if ai.support.book.get(key, False):
+            binding = (*binding, key)
+    if ai.support.book.get("script_gaia_counts"):
+        binding = (*binding, ("gaia_limits", ai.gaia_limits))
     return binding
+
+
+def controller_binding(ai, *, schedule=None):
+    """Named content plus the actual execution policy for one admitted seat."""
+    validate_worker_controller(ai, schedule=schedule)
+    return (*named_content(ai), _controller_settings(ai))
 
 
 def _inputs(match):
@@ -85,7 +118,8 @@ def _bindings(match):
     result = {"rules": match._game._world.rules.fingerprint}
     for seat in match._scripts:
         policy = match._policy(seat)
-        result[str(seat)] = codec.digest(_tree((policy.schedule, *named_content(policy.ai))))
+        binding = controller_binding(policy.ai, schedule=policy.schedule)
+        result[str(seat)] = codec.digest(_tree((policy.schedule, *binding)))
     return result
 
 
@@ -151,6 +185,9 @@ def _restore(template, envelope, expected):
             setattr(game, field, state[name])
         _budget(game, live._limits)
         where = "result"
+        # The header already matches the template. Check the decoded seats
+        # against that same contract, including the schedule used for future scans.
+        require(_bindings(live) == body["bindings"], "snapshot controller settings differ from template")
         # Recompute digests from the rebuilt objects. The recorded log is not executed.
         world = game._world
         fresh_w = template._game._world.systems.wildlife if template._game._world.systems is not None else None

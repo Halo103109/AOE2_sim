@@ -6,11 +6,13 @@ import json
 from pathlib import Path
 import re
 
+from ..match import openings
 from ..per.host_catalog import Catalog
 from ..per.host_controller import SHARES, for_match
 from ..per.host_map import SIZES, TYPE_TAGS
 from ..per.host_scenario import civ_name, load_for_match
 from ..per.sources import Archive, Directory
+from ..per.worker_options import WORKER_FLAGS, validate_worker_controller, validate_worker_options
 from .scenes import fields
 
 # Load-time symbols of the six lobby levels. The game's Standard level is named EASY in
@@ -34,6 +36,11 @@ class LocalAI:
     catalog: object = None
     civ: str = ""
     playable: tuple = ()
+    script_building_repair: bool = False
+    script_local_deposit: bool = False
+
+    def __post_init__(self):
+        validate_worker_options(vars(self), allow_approximate=self.approximate, auto_gather=self.gather)
 
     @property
     def required(self):
@@ -89,26 +96,36 @@ class LocalAI:
                               per_root=self.per_root, xs_root=self.xs_root, civ=civ)
 
     def bind(self, cfg, owner, difficulty, rules, **settings):
+        # Resolve a path once. Explicit values in the seat book (including
+        # False for a legacy replay) take precedence over package defaults.
+        source = settings.get("book")
+        defaults = {}
+        if self.approximate and self.gather and isinstance(source, dict):
+            defaults["script_board_after_arrival"] = True
+        defaults.update({flag: True for flag in WORKER_FLAGS if getattr(self, flag)})
+        seat_book = {**defaults, **openings(source)}
+        validate_worker_options(seat_book, allow_approximate=self.approximate, auto_gather=self.gather)
+        settings["book"] = seat_book
         script = self.load(cfg, owner, difficulty)
-        # Studio supplies a shared opening. Only opt this seat into arbitration,
-        # preserving an explicit legacy setting and the original profile.
-        book = settings.get("book")
-        if (self.approximate and self.gather and isinstance(book, dict)
-                and "script_board_after_arrival" not in book):
-            settings["book"] = dict(book, script_board_after_arrival=True)
         civ = cfg.civs[owner-1] if cfg.civs else ""
         ai = for_match(script, cfg, owner, catalog=self.catalog or Catalog(rules=rules),
                        allow_approximate=self.approximate, auto_gather=self.labor,
                        civ=civ, **settings)
+        validate_worker_controller(ai)
         identity = dict(label=self.label, civ=civ, digest=script.digest, defines=sorted(script.defines),
                         rules=len(script.rules), approximate=self.approximate, gather=self.gather,
                         labor=self.labor)
+        for flag in (*WORKER_FLAGS, "script_explored_counts", "script_focus_zero_status",
+                     "script_enemy_population", "script_seen_unit_count"):
+            if ai.support.book.get(flag, False):
+                identity[flag] = True
         return ai, cfg.hz, identity
 
 
 def package(data, folder, catalog, labels=(), *, source=None):
     """One manifest entry, with its root relative to folder. A given source replaces the root."""
-    fields(data, "label root entry per_root xs_root defines approximate gather sha256 civ require_civ")
+    fields(data, "label root entry per_root xs_root defines approximate gather sha256 civ require_civ "
+                 "script_building_repair script_local_deposit")
     if not all(isinstance(data.get(k), str) and data[k] for k in ("root", "label", "entry")):
         raise ValueError("a package requires root, label and entry")
     if any(type(data.get(k, False)) is not bool for k in ("approximate", "gather", "require_civ")):
@@ -118,7 +135,7 @@ def package(data, folder, catalog, labels=(), *, source=None):
     spec = data.copy()
     if spec.pop("require_civ", False):
         if not labels:
-            raise ValueError("该脚本需转换档的 civilizations.json，请补齐文明编号或使用 --builtin-only")
+            raise ValueError("该脚本需转换档的 civilizations.json，请补齐与当前转换档匹配的文明编号")
         spec["playable"] = tuple(labels)
     base = folder / spec.pop("root")
     sha = spec.pop("sha256", None)

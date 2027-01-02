@@ -5,7 +5,7 @@ from collections import defaultdict
 from math import cos, floor, hypot, sin, ulp
 
 from .map import accelerator
-from .posture import PASSIVE, STAND
+from .posture import PASSIVE, STAND, advancing, can_reply
 from .model import Order, Shot
 
 try:
@@ -147,6 +147,10 @@ def _launch(w, u, target, spec, them):
         shots = volley.count(w, u, spec) if volley else spec.shots + u.capacity_used // 2
         if not shots or not shoot(w, u, target, spec, them, shots):
             return
+    if systems and systems.posture and systems.posture.return_fire:
+        systems.posture.launch(w, u, target, spec)
+        if u.order.verb == "move":
+            w.event("move_return_fire", u.id, target=target.id)
     if systems and systems.incoming:
         systems.incoming.strike(w, u, target)
         if spec.projectile:
@@ -241,15 +245,51 @@ def _pursue(w, u, target, spec, them, previous, d, moves):
         travel(w, u, goal, stop, moves)
 
 
+def _reply(w, u, spec, posture):
+    """Select a visible, in-range shooter without replacing or chasing off the route."""
+    handles = posture.replies.pop(u.id, None)
+    if (not handles or posture.stance(u) == PASSIVE or not can_reply(spec)
+            or u.ready > w.tick + w.ticks(spec.windup)):
+        return None
+    p = w.players[u.owner]
+    choices = []
+    for handle in handles:
+        uid = p.identities.get(handle)
+        if uid not in p.visible:
+            continue
+        other = w.units.get(uid)
+        if other is None or other.inside or w.allied(u.owner, other.owner):
+            continue
+        # A retreat, side-step or completed move never becomes an attack-move.
+        if not advancing(u, other.pos):
+            continue
+        them = w.spec(other)
+        if can_fire(u, other, spec, them):
+            choices.append((uid != u.aiming, separation(u, other, spec, them), handle, other))
+    if not choices:
+        return None
+    _, _, handle, target = min(choices)
+    # Hold only through the normal wind-up. All simultaneous threats are
+    # coalesced into this one response. A later release can start a new one.
+    posture.replies[u.id] = {handle}
+    return target
+
+
 def plan(w, u, moves, committed):
     spec = w.spec(u)
     order = u.order
-    if order.verb == "move":
-        travel(w, u, order.point, 0., moves)
-        return
     systems = getattr(w, "systems", None)
     reactions = systems.posture if systems and order.verb != "attack" else None
-    target = _target(w, u, spec, reactions)
+    if order.verb == "move":
+        target = _reply(w, u, spec, reactions) if reactions and reactions.return_fire else None
+        if target is None:
+            if reactions and reactions.return_fire and u.focus:
+                u.windup = u.aiming = u.focus = 0
+                u.last_target = None
+            travel(w, u, order.point, 0., moves)
+            return
+    else:
+        target = _target(w, u, spec, reactions)
     if not target:
         u.windup = u.aiming = u.focus = 0
         if reactions and u.id in reactions.anchors:
@@ -263,7 +303,11 @@ def plan(w, u, moves, committed):
             if order.target in w.players[u.owner].memory and spec.speed and u.last_target:
                 travel(w, u, u.last_target, .1, moves)
             else:
-                u.assign(Order(u.id, "idle"))
+                guard = systems.modules.get("building_guard") if systems else None
+                resume = guard is not None and guard.resumes(u, spec)
+                u.assign(Order(u.id, "guard" if resume else "idle"))
+                if resume:
+                    w.event("guard_resumed", u.id)
         return
     previous = u.last_target if u.focus == target.id else None
     if u.focus != target.id and getattr(w, "systems", None) and w.systems.incoming:
@@ -274,10 +318,15 @@ def plan(w, u, moves, committed):
     if not armed(u, spec):
         u.aiming = u.windup = 0
         return
-    mobile = spec.speed and order.verb != "guard" and not (
+    mobile = spec.speed and order.verb not in ("guard", "move") and not (
         reactions and reactions.stance(u) == STAND)
     d = separation(u, target, spec, them)
     if d < spec.minimum - 1e-8 or d > spec.reach + 1e-8:
+        guard = systems.modules.get("building_guard") if systems and order.verb == "attack" else None
+        if guard and guard.departed(u, target, spec, d):
+            u.assign(Order(u.id, "guard"))
+            w.event("guard_resumed", u.id, reason="castle_range_exit")
+            return
         u.aiming = u.windup = 0
         if mobile:
             if reactions:
@@ -297,6 +346,8 @@ def plan(w, u, moves, committed):
         u.aiming = target.id
         u.windup = w.tick + w.ticks(spec.windup)
     if w.tick >= max(u.ready, u.windup):
+        if order.verb == "move":
+            reactions.replies.pop(u.id)
         committed.append((u, target, spec, them))
     elif mobile and previous is not None:
         # No sliding through the actual wind-up. Tracking during reload is allowed.
@@ -307,7 +358,7 @@ def plan(w, u, moves, committed):
             _pursue(w, u, target, spec, them, previous, d, moves)
 
 
-def travel(w, u, dest, stop, moves, *, post=False):
+def travel(w, u, dest, stop, moves, *, post=False, wall_reach=0.):
     """Plan movement, applying no state change to other units until the barrier."""
     spec = w.spec(u)
     routes = w.routes[u.owner]
@@ -350,10 +401,18 @@ def travel(w, u, dest, stop, moves, *, post=False):
         u.path_goal = key
         ratio = max(0, 1 - stop/distance)
         end = (u.x + (dest[0]-u.x)*ratio, u.y + (dest[1]-u.y)*ratio)
+        # The one-cell wall approach stops short of its actual work limit.
+        # Preserve ordinary straight lines and all successful A* detours.
+        if wall_reach:
+            end = routes.approach_endpoint(u.pos, end, spec.medium)
         if routes.straight(u.pos, end, spec.medium):
             u.path = [end]
         else:
             u.path = routes.route(u.pos, dest, spec.medium, stop, facing)
+            if not u.path and wall_reach:
+                # A worker can stand near the square's corner even when
+                # the usual stop circle misses every open tile interior.
+                u.path = routes.route(u.pos, dest, spec.medium, wall_reach, facing, half_side=.5)
         if not u.path:
             if not u.blocked:
                 w.event("blocked", u.id, pos=u.pos, destination=dest)

@@ -439,7 +439,9 @@ class World:
             info = (u.id, u.kind, self._carried_pos(u), u.hp, public_order(u), u.ready, u.inside,
                     u.capacity_used, not u.builders_needed, tuple(j.item for j in u.queue),
                     u.cargo, u.cargo_kind, sites.get(u.resource_id, 0))
-            if weapons and self.spec(u).projectile:
+            # Projectile speed includes this seat's upgrades. Auras cannot
+            # change it, and spec() would prime their cache just by observing.
+            if weapons and p.types[u.kind].projectile:
                 weapon = weapons.weapon(u.kind)
                 if weapon:
                     if reactions:
@@ -543,6 +545,17 @@ class World:
         """
         if order.actor not in self.units or isinstance(order, Tribute) or self._setting(order):
             return None
+        # Both command executors arrive here after accepting an order. A
+        # repeated designation beyond range overrides the previous firing
+        # solution. A production or rally receipt must not do that.
+        if order.verb == "attack" and self.systems:
+            guard = self.systems.modules.get("building_guard")
+            u = self.units[order.actor]
+            if guard and guard.castle_retarget and u.aiming == order.target:
+                target, spec = self.units[order.target], self.spec(u)
+                distance = combat.separation(u, target, spec, self.spec(target))
+                if guard.departed(u, target, spec, distance):
+                    u.aiming = u.windup = 0
         count, _ = self.commanded.get(order.actor, (0, 0))
         self.commanded[order.actor] = serial = count + 1, self.tick
         return serial

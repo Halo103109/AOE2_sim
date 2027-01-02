@@ -12,6 +12,9 @@ from .combat import separation, travel
 from .map import CARDINAL
 
 
+DELIVERY_REACH = 0.85
+
+
 def _direct_stop(spec, building):
     return 0.8 + spec.radius + building.footprint / 2
 
@@ -132,7 +135,7 @@ def _berth_groups(grid, depot, building, medium):
     return groups, berths
 
 
-def _direct_approach(routes, u, depot, spec, building, reach=0.85):
+def _direct_approach(routes, u, depot, spec, building, reach=DELIVERY_REACH):
     """Return ``(cost, stop)`` if ``u`` has a direct unobstructed straight delivery path."""
     if separation(u, depot, spec, building) <= reach:
         return None
@@ -189,7 +192,7 @@ def _blocked_key(drops, version, u):
     return ("dropoff_blocked", drop_ids, version, floor(u.x), floor(u.y))
 
 
-def select_dropoff(w, u, drops, moves, *, reach=0.85):
+def select_dropoff(w, u, drops, moves, *, reach=DELIVERY_REACH):
     """Deliver immediately if locally unobstructed, else steer toward the best reachable depot.
 
     Returns the ``depot`` unit when immediate delivery is permitted, or ``None``

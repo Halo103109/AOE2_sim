@@ -5,6 +5,7 @@ from math import dist
 
 from .host_map import test_map
 from .host_reactions import configure
+from .host_scenario import difficulty
 from .language import ScriptError
 
 
@@ -38,11 +39,7 @@ class Events:
         if op in ("map-type", "map-size"):
             return test_map(f, op, a[0])
         if op == "difficulty":
-            n = next((self.constants[k[11:]] for k in defines
-                      if k.startswith("difficulty-") and k[11:] in self.constants), None)
-            if n is None:
-                raise ScriptError("missing difficulty define")
-            return f.test(n, *a)
+            return f.test(difficulty(defines), *a)
         if op == "starting-resources":
             resource = next((self.constants[k[:-6]] for k in defines
                              if k.endswith("-resources-start") and k[:-6] in self.constants), None)

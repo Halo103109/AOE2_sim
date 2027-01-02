@@ -352,7 +352,16 @@ def interrupted(make, ticks, at):
     return dict(pause_holds_time=steady, paused=_states(paused), restored=_states(restored))
 
 
-def headless(battle, ticks, scripts, book):
+def _seat_inputs(ai):
+    """Compare the live policy before a short run can mask a configuration difference."""
+    from ..per.host_snapshot import controller_binding
+
+    book = {"script_board_after_arrival": False, "script_building_repair": False,
+            "script_local_deposit": False, **ai.support.book}
+    return controller_binding(ai), book
+
+
+def _headless_match(battle, scripts, book):
     """The same match without Studio, through ScriptMatch. Every seat must be a script."""
     from ..per.host_match import Package, Schedule, ScriptMatch
 
@@ -363,8 +372,24 @@ def headless(battle, ticks, scripts, book):
         packages[k] = Package(ai.source, ai.entry, ai.per_root, ai.xs_root,
                               tuple(s.scripts[k]["defines"]), s.scripts[k]["civ"])
         schedules[k] = Schedule(every=s.periods[k], allow_approximate=ai.approximate, auto_gather=ai.labor)
+
+    def seats_with(flag):
+        return tuple(k for k in packages if s.controllers[k].support.book.get(flag))
+
     game = ScriptMatch(s.configuration, packages, schedules=schedules, seed=s.seed, reverse=s.reverse,
-                       catalog=s.controllers[1].catalog, book=book)
+                       catalog=s.controllers[1].catalog, book=book,
+                       board_after_arrival=seats_with("script_board_after_arrival"),
+                       building_repair=seats_with("script_building_repair"),
+                       local_deposit=seats_with("script_local_deposit"))
+    for k in packages:
+        policy = game._policy(k)
+        if policy.schedule.every != s.periods[k] or _seat_inputs(policy.ai) != _seat_inputs(s.controllers[k]):
+            raise ValueError(f"席位 {k} 的脚本或执行设置与 Studio 不一致，无法复验")
+    return game
+
+
+def headless(battle, ticks, scripts, book):
+    game = _headless_match(battle, scripts, book)
     game.run(ticks)
     return dict(world=game._game._world.checksum(),
                 scripts={str(k): machine_digest(game._policy(k).ai) for k in game._scripts})

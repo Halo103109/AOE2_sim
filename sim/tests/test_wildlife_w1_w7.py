@@ -649,20 +649,20 @@ class W1VersionedRelease(unittest.TestCase):
 
             # 1. CLI empty string --wildlife "" is explicitly rejected (no silent demo fallback).
             empty_proc = subprocess.run(
-                [sys.executable, "-E", "-S", "-B", "-m", "sim", "match",
+                [sys.executable, "-E", "-S", "-B", "-X", "utf8", "-m", "sim", "match",
                  "--rules", str(SIM / "standard.json"), "--openings", str(base_book_path),
                  "--wildlife", "", "--seconds", "2", "--stdout-only"],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertNotEqual(empty_proc.returncode, 0)
             self.assertTrue(empty_proc.stderr.strip())
 
             # Unverified release dir rejected by unmodified CLI process.
             unver_proc = subprocess.run(
-                [sys.executable, "-E", "-S", "-B", "-m", "sim", "match",
+                [sys.executable, "-E", "-S", "-B", "-X", "utf8", "-m", "sim", "match",
                  "--rules", str(SIM / "standard.json"), "--openings", str(base_book_path),
                  "--wildlife", str(rel_dir), "--seconds", "2", "--stdout-only"],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertNotEqual(unver_proc.returncode, 0)
             self.assertIn("未核验", unver_proc.stderr)
@@ -2348,9 +2348,9 @@ class W1VersionedRelease(unittest.TestCase):
             for flag_val in ("", str(rel_dir), str(root / "missing")):
                 with self.subTest(wildlife=flag_val):
                     proc = subprocess.run(
-                        [sys.executable, "-B", "-m", "sim.studio", "--profiles", str(root),
+                        [sys.executable, "-B", "-X", "utf8", "-m", "sim.studio", "--profiles", str(root),
                          "--wildlife", flag_val, "--no-browser", "--builtin-only"],
-                        capture_output=True, text=True, check=False, timeout=30,
+                        capture_output=True, text=True, encoding="utf-8", check=False, timeout=30,
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertNotIn("http://", proc.stdout)

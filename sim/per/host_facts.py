@@ -1,6 +1,7 @@
 """Player-relative facts. Foreign queries are restricted to observable evidence."""
 from __future__ import annotations
 
+from collections import Counter
 from math import dist
 
 from .host_catalog import RES, STOCK
@@ -8,6 +9,12 @@ from .host_points import rounded
 from .host_scenario import civ_name
 from .host_search import _POOL_LIMIT
 from .language import ScriptError
+from .register_ops import compare
+
+# Only node shapes represented by the host. Resource selectors 0..3 in
+# up-gaia-type-count are not object IDs for cc-players-unit-type-count.
+_GAIA_LAND = frozenset((66, 932, 102, 908, 349, 915, 59, 907, 65, 909, 48, 910, 594, 958))
+_GAIA_FISH = frozenset((53, 905, 933))
 
 _KEYS = (
     "game-time population-cap population-headroom housing-headroom idle-farm-count "
@@ -57,6 +64,17 @@ class Facts:
             return 3
         r = getattr(self.view, "relations", None)
         return 1 if r and who in dict(r.truces) else 0
+
+    def focus_zero_status(self, f, op):
+        # Build 188329, measured only for an explicitly written focus.
+        # No player record, target, Gaia identity or group is supplied here.
+        if op in ("player-valid", "player-in-game") and self.bank.book.get("script_focus_zero_status"):
+            f.approximate("player:focus-zero-status")
+            return True
+        if op == "player-valid" and self.focus_zero_valid:
+            f.approximate("player:focus-zero-valid")
+            return True
+        return False
 
     def players(self, f, code):
         """Return simulation owner IDs. A number can name a seat, a group or a reference."""
@@ -201,6 +219,78 @@ class Facts:
         actors.extend(n for n in self.nodes if n.live and n.owner == player)
         return actors
 
+    def gaia_comparison(self, f, code, spec, operand):
+        """Prove a fog-independent comparison from the acting seat alone.
+
+        A live, currently visible resource gives a lower bound. A remembered
+        resource may have been depleted or captured. Never treat an unknown
+        total as the count discovered so far. Water and shallows are public.
+        """
+        if not hasattr(self, "_gaia_bounds"):
+            self._gaia_bounds = {}
+        if code not in self._gaia_bounds:
+            if code in _GAIA_FISH:
+                # Generic fish nodes do not distinguish the two native classes.
+                # On dry terrain even one such node is physically impossible.
+                minimum = 0
+                exact = not any("~" in row or "=" in row for row in self.grid.rows)
+            else:
+                # A generic food tile is not evidence of berries. In a
+                # wildlife view even prey can share the livestock transport
+                # representation. Do not infer a sheep ID or species from it.
+                wild = {row[0] for row in getattr(self.view, "wildlife", ())}
+                minimum = sum(not n.owner and n.live is not False and code in n.shape
+                              and n.id not in wild and (n.kind != "food" or n.source in (
+                                  "berry", "sheep", "herd", "deer", "boar"))
+                              and (code != 594 or n.source == "sheep")
+                              for n in self.nodes)
+                # A sufficient (not necessary) certificate. The sight disc of
+                # one finished unit contains the entire public map rectangle.
+                # Omit mobile/food species whose identity may be ambiguous.
+                exact = code in (66, 932, 102, 908, 349, 915) and any(
+                    u.finished and not u.inside and
+                    max(u.pos[0], self.grid.width-u.pos[0])**2
+                    + max(u.pos[1], self.grid.height-u.pos[1])**2 < self.bank.types[u.kind].sight**2
+                    for u in self.view.own)
+            maximum = self.gaia_limits.get(code)
+            if maximum is not None and minimum > maximum:
+                raise ScriptError("visible Gaia count exceeds opening bound")
+            self._gaia_bounds[code] = minimum, minimum if exact else maximum
+        minimum, maximum = self._gaia_bounds[code]
+        op, rhs = spec.split(":")[-1], f.value(spec, operand)
+        result = compare(minimum, op, rhs)
+        # Equal results at the endpoints are insufficient for == and !=
+        # when the operand lies inside a non-singleton interval.
+        if minimum == maximum:
+            f.state.counters["gaia/exact"] += 1
+            return result
+        if minimum > rhs or minimum == rhs and op in ("<", ">="):
+            f.state.counters["gaia/lower-bound"] += 1
+            return result
+        if maximum is not None and (maximum < rhs or maximum == rhs and op in (">", "<=")):
+            f.state.counters["gaia/upper-bound"] += 1
+            return result
+        # No hidden-map callback or inferred absence. Retain the old false
+        # answer only as an explicit diagnostic when the result is unknown.
+        f.approximate("count:gaia-incomplete")
+        return False
+
+    def visible_spent_farms(self):
+        """Join only this seat's current observation by its own resource handles."""
+        return frozenset(
+            u.id for u in self.bank.by_type.get("farm", ())
+            if u.finished and u.resource_id and (node := self.bank.known.get(u.resource_id))
+            and node[1] == "food" and node[3] == 0 and node[5] == self.view.tick
+        )
+
+    def unreserved_farm(self, site):
+        # A final load still in transit was excluded when the scan began.
+        b = self.bank
+        if site.id in b.renewing or site.id in b.sent:
+            return False
+        return not any(o and o.target == site.id and o.verb in ("finish", "repair", "renew")
+                       for o in b.sent.values())
+
     def count(self, f, code, owner, total=False, town=False):
         if self.absent_local(f, code, owner):
             return 0
@@ -208,7 +298,15 @@ class Facts:
             return sum(not town or self.in_town(f, u) for u in self.search_objects(f, code, owner))
         b = self.bank
         if owner == self.view.owner and not town and code != 621 and not 973 <= code <= 984:
-            return sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
+            n = sum((b.items if total else b.ready)[name] for name in self.names_for(f, code))
+            if self.spent_farms and self.catalog.objects.get(code) == "farm":
+                # Only direct farm counts change. Keep the buildings, searches, classes and
+                # idle-farm fact intact. A reserved renewal is pending until the next View.
+                f.approximate("farm:spent-counts-v1")
+                n -= len(self.spent_farms)
+                if total and b.renewing:
+                    n += len(self.spent_farms.intersection(b.renewing))
+            return n
         return sum(self.matches(f, u, code) and (total or u.finished) and (
                    not town or self.in_town(f, u)) for u in self._candidates(f, code, owner))
 
@@ -258,9 +356,87 @@ class Facts:
         f.approximate(f"resource:unavailable:{code}")
         return 0
 
+    def idle_farm_count(self, f):
+        """Only a current, seat-local zero can change the experimental idle answer."""
+        assigned = {u.order.target for u in self.view.own if u.order.verb == "gather"}
+        count = 0
+        excluded = False
+        for field in self.view.own:
+            if field.kind != "farm" or not field.finished or field.resource_id in assigned:
+                continue
+            if field.id in self.idle_spent_farms:
+                excluded = True
+                continue
+            count += 1
+        if excluded:
+            f.approximate("farm:idle-spent-v1")
+        return count
+
+    def remember_unit_handles(self):
+        # This is count evidence, not a targeting list. No coordinates, unit
+        # kinds or referee IDs. The legacy 300 s epoch is still an estimate.
+        v = self.view
+        epoch = v.tick // (300 * v.hz)
+        if self.mem.get("unit_count_epoch") != epoch:
+            self.mem.update(unit_count_epoch=epoch, unit_count_handles={})
+        seen = self.mem["unit_count_handles"]
+        for u in v.visible:
+            if (u.owner not in v.allies and u.finished
+                    and not self.bank.public_types[u.kind].footprint):
+                seen.setdefault(u.owner, set()).add(u.id)
+
+    def direct_population(self, f, code):
+        # Only the two measured direct-seat forms. No new semantics for
+        # target, focus, groups, fact sums, classes or military/civilian splits.
+        owner = self.seat.players.get(code)
+        if self.enemy_population is not None and owner in self.enemy_population:
+            f.approximate("population:enemy-total")
+            return self.enemy_population[owner]
+        return None
+
+    def explored_count(self, f, owner, key, param):
+        """Approximate the enemy explored list using only the current seat's contacts.
+
+        Limit this to unit/building totals and concrete types or lines.
+        Class queries, worker roles, special IDs, herd ownership and cc- facts
+        retain their own semantics. Never expose a remembered handle as live.
+        """
+        typed = key in (25, 28)
+        if typed and (param in (594, 621, 958) or 973 <= param <= 984
+                      or param not in self.catalog.objects and param not in self.catalog.lines):
+            return None
+        building = key in (27, 28)
+        names = self._type_names(param) if typed else ()
+        if typed and (not names or any(name not in self.bank.public_types
+                                       or bool(self.bank.public_types[name].footprint) != building
+                                       for name in names)):
+            return None
+        f.approximate("count:explored-contacts")
+        if owner not in self._explored_counts:
+            # AIREF describes periodic clearing at roughly five minutes.
+            # The epoch and retention of destroyed objects are uncalibrated.
+            v = self.view
+            start = v.tick - v.tick % (300 * v.hz)
+            seen = {u.id: u for u in v.memory if start <= u.tick < v.tick}
+            seen.update((u.id, u) for u in v.visible)
+            counts = (Counter(), Counter())
+            for u in seen.values():
+                if u.owner == owner:
+                    structure = bool(self.bank.public_types[u.kind].footprint)
+                    if structure or u.finished:
+                        counts[structure][u.kind] += 1
+            self._explored_counts[owner] = counts
+        row = self._explored_counts[owner][building]
+        return sum(row[name] for name in names) if typed else sum(row.values())
+
     def fact_value(self, f, owner, key, param):
         v, b = self.view, self.bank
         local = owner == v.owner
+        if (self._explored_counts is not None and not local and key in (24, 25, 27, 28)
+                and (f.op.startswith("players-") or f.op in _GET) and self.stance(owner) == 3):
+            count = self.explored_count(f, owner, key, param)
+            if count is not None:
+                return count
         if key in (52, 53):
             return self.tribute_value(f, owner, param, key == 53)
         if key == 22:
@@ -329,8 +505,7 @@ class Facts:
         if key == 3:
             return v.limit - b.used
         if key == 4:
-            assigned = {u.order.target for u in v.own if u.order.verb == "gather"}
-            return sum(u.kind == "farm" and u.finished and u.resource_id not in assigned for u in v.own)
+            return self.idle_farm_count(f)
         if 5 <= key <= 8:
             return self.free()[STOCK[key-5]]
         if key == 9 and 0 <= param < 4:
@@ -394,12 +569,14 @@ class Facts:
         key = KEYS.get(f.resolve(raw))
         if key is None:
             key = f.num(raw)
+        code = None
         if op == "up-get-fact":
             ids = (self.view.owner,)
         elif "focus" in op or "target" in op:
             ids = self.players(f, -206 if "focus" in op else -207)
         else:
-            ids = self.players(f, f.num(a[0]))
+            code = f.num(a[0])
+            ids = self.players(f, code)
         unavailable = False
         if key in (25, 26, 28, 29, 44, 45, 46):
             word = f.resolve(param)
@@ -411,7 +588,10 @@ class Facts:
         elif unavailable:
             result = 0
         elif len(ids) == 1:
-            result = self.fact_value(f, ids[0], key, f.num(param))
+            argument = f.num(param)
+            value = (self.direct_population(f, code)
+                     if op == "up-get-player-fact" and key == 30 and argument == 0 else None)
+            result = self.fact_value(f, ids[0], key, argument) if value is None else value
         else:
             values = [self.fact_value(f, p, key, f.num(param)) for p in ids]
             reduce = {"up-get-fact-max": max, "up-get-fact-min": min, "up-get-fact-sum": sum}.get(op)
@@ -442,6 +622,12 @@ class Facts:
             return self.fact_value(f, self.view.owner, 21, 0) == f.num(a[0])
         if op in ("player-valid", "player-in-game", "player-resigned", "player-human",
                   "player-computer", "players-civ", "players-stance", "stance-toward"):
+            code = f.num(a[0])
+            # Some scripts test focus *before* advancing its zero-based cursor.
+            # Keep zero out of the roster, diplomacy, search and direct queries.
+            if code == -206 and f.sn.get(251) == 0 and 0 not in self.seat.players:
+                return self.focus_zero_status(f, op)
+
             def matches(p):
                 if op == "player-valid":
                     return True
@@ -452,7 +638,7 @@ class Facts:
                 if op == "players-civ":
                     return self.fact_value(f, p, 21, 0) == f.num(a[1])
                 return self.stance(p) == f.num(a[1])
-            return self.owners(f, f.num(a[0]), matches)
+            return self.owners(f, code, matches)
         if op == "up-remaining-boar-amount":
             # No strategic-number boar lure in this host. The native unknown
             # sentinel must not be replaced with the total visible food supply.
@@ -476,9 +662,22 @@ class Facts:
         elif op.startswith(("players-", "cc-players-")):
             key = KEYS[op.split("players-")[1]]
             param = f.num(a[1]) if len(a) == 4 else 0
+            if (op == "cc-players-unit-type-count" and self.bank.book.get("script_gaia_counts", False)
+                    and (param in _GAIA_LAND or param in _GAIA_FISH) and f.num(a[0]) == 0):
+                return self.gaia_comparison(f, param, *a[-2:])
             if op.startswith("cc-"):
                 f.approximate("count:visible-only")
-            return self.owners(f, f.num(a[0]),
+            code = f.num(a[0])
+            if op == "players-population" and self.enemy_population is not None:
+                value = self.direct_population(f, code)
+                if value is not None:
+                    return f.test(value, *a[-2:])
+            if op == "players-unit-count" and self.bank.book.get("script_seen_unit_count"):
+                owner = self.seat.players.get(code)
+                if owner in self.scan.active and owner != self.view.owner and owner not in self.view.allies:
+                    f.approximate("count:seen-unit-handles")
+                    return f.test(len(self.mem["unit_count_handles"].get(owner, ())), *a[-2:])
+            return self.owners(f, code,
                                lambda p: f.test(self.fact_value(f, p, key, param), *a[-2:]))
         else:
             key = KEYS[op.removeprefix("up-")]

@@ -422,7 +422,7 @@ Core 和 K 的开局命令摘要一致。XS 调用次数包含诊断函数，无
 
 在开局配置最外层设 `book["script_groups"] = True`。对已有脚本和基准默认关闭。它与 DUC 搜寻组分开，不能改变另一席的任务。参考 [进攻权重](https://airef.github.io/commands/commands-details.html#up-set-offense-priority)、[防御权重](https://airef.github.io/commands/commands-details.html#up-set-defense-priority) 和 [立即进攻](https://airef.github.io/commands/commands-details.html#attack-now)。
 
-- 读取常量、目标寄存器和战略编号传入的对象与数值。正的基础型号覆盖类别，负的升级线编号无效。进攻权重范围为 -1 到 11，SN 254 为 1 才启用。防御权重只用于城镇周围的可见建筑，允许 3000 等较大值。可分别复位两套设置。内置权重表未知，实验默认权重为零。
+- 读取常量、目标寄存器和战略编号传入的对象与数值。正的基础型号覆盖类别，负的升级线编号无效。进攻权重范围为 -1 到 11，SN 254 为 1 才启用。防御权重只用于城镇周围的可见建筑，允许 3000 等较大值。可分别复位两套设置。只开编组时沿用零权重基线。另开 `script_priority_defaults=True` 可按公开表区分初始权重、清空和恢复默认。两项设置都需要绑定各自的恢复点。参见[Standard 优先级与中立资源实验](standard-compatibility-188329.md)。
 - `attack-now` 按陆海各自比例调出当前预备队，后续补出的单位不自动加入。重置指令停止循环选敌。常规编组按陆海组数和人数上下限调度，SN 271 可禁用主动派出。启用防御优先级时允许空闲兵力处理城镇内建筑。保持独立的姿态、斥候和已有显式命令。优先级为 -1 的目标在有更好选项时让位。
 - 只点杀可见敌人，已知但消失的建筑只能对旧位置附近下达进攻移动。敌方移动单位的一次历史观测不能变成全图追踪。未发现敌人时不读敌人出生点。对战回执分别用 `groups/now`、`groups/group` 和 `groups/town` 标识来源。士兵分工读取上次已提交的分配，不把脚本直接点杀当作原生攻击编组。
 - 设置可以严格写入，实际派兵、选敌和部分分工时序需要 `allow_approximate`。分组仅处理人数与任务分配，未复刻实体阵形。攻击份额取整、困难度修正、城镇范围、目标黏着、协助盟友和复杂地形仍有偏差。用 `python -m unittest sim.tests.test_host_groups` 验证。

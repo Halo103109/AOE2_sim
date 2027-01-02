@@ -51,6 +51,15 @@ class Budget(Decisions):
         self.renewing = set()
         self.failures = []
 
+    def _released_before_task(self, worker):
+        """The seat submits sent.values() in insertion order."""
+        for actor, order in self.sent.items():
+            if actor == worker.id:
+                break
+            if actor == worker.inside:
+                return order is not None and order.verb == "unload" and order.target in (0, worker.id)
+        return False
+
     def gather_unassigned(self):
         """Count protected workers and their claims without re-tasking them.
 
@@ -63,12 +72,18 @@ class Budget(Decisions):
         self.slots = original.copy()
         try:
             for u in self.view.own:
-                if u.id not in self.sent or u.inside:
+                if u.id not in self.sent:
                     continue
                 order = self.sent[u.id] or u.order
                 if order.verb != "gather" or order.target not in self.slots:
                     continue
                 target = order.target
+                # The pre-command view still has the departing worker inside.
+                # Hold its exclusive field for this scan only. The world checks
+                # the exit and task separately, and may reject either one.
+                if u.inside and (self.sent[u.id] is None or target not in self.fields
+                                 or not self._released_before_task(u)):
+                    continue
                 self.slots[target] = max(0, self.slots[target]-1)
                 node = self.known[target]
                 if node[4] == "land":
@@ -113,7 +128,7 @@ class Budget(Decisions):
                  and u.id not in self.sent and len(u.queue) < limit]
         return min(sites, key=lambda u: (len(u.queue), u.id), default=None)
 
-    def build_site(self, name, *, carrying=False):
+    def build_site(self, name, *, carrying=False, local_wood=None):
         spec = self.types.get(name)
         if not spec or not spec.footprint or not self.affordable(spec):
             return None
@@ -132,6 +147,7 @@ class Budget(Decisions):
                         and field.id not in self.renewing):
                     return self.builder(candidates, field.pos), "renew", field.id
         center = self.gov.home
+        wood_site = False
         if spec.medium == "water":
             if self.gov.shore is None:
                 return None
@@ -139,15 +155,21 @@ class Budget(Decisions):
         elif name in self.book["depots"].values():
             nodes = [n for r in spec.accepts for n in self.worksites(r) if n[0] not in self.fields]
             if nodes:
-                center = min(nodes, key=lambda n: dist(n[2], center))[2]
+                node = min(nodes, key=lambda n: dist(n[2], center))
+                center = node[2]
+                wood_site = node[1] == "wood" and name == self.book["depots"].get("wood")
         nearby = min(candidates, key=lambda u: dist(u.pos, center))
         result = None
-        for origin in (center, nearby.pos):
+        for attempt, origin in enumerate((center, nearby.pos)):
             point, _ = self.site(name, origin)
-            if point is None:
+            if point is None or self.gov.survey_building and self.survey(point, spec.dimensions):
                 continue
             builders = [w for w in candidates if dist(w.pos, point) <= self.types[w.kind].sight]
-            if builders and not (self.gov.survey_building and self.survey(point, spec.dimensions)):
+            # Only a real, automatic, wood-side placement may ask the PER
+            # host for a carrier. An empty worker in sight always wins.
+            if not builders and not attempt and wood_site and carrying and local_wood is not None:
+                builders = local_wood(point)
+            if builders:
                 result = self.builder(builders, point), "build", point
                 break
         self.ranked_sites[name] = result

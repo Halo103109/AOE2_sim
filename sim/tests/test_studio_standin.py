@@ -150,6 +150,8 @@ class Startup(unittest.TestCase):
             ("truncated", truncated, "error:"),
             ("no index", remove("lookup.json"), "缺少转换档的对象索引"),
             ("index", alter("lookup.json", changed=1), "对象索引与联合转换档版本不符"),
+            ("no civilizations", remove("civilizations.json"), "缺少转换档的文明脚本编号"),
+            ("builtin civilizations", civilizations, "文明脚本编号与联合转换档版本不符"),
             ("civilizations", scripted(civilizations), "文明脚本编号与联合转换档版本不符"))])
 
 
