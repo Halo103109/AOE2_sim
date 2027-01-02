@@ -545,6 +545,17 @@ class World:
         """
         if order.actor not in self.units or isinstance(order, Tribute) or self._setting(order):
             return None
+        # Both command executors arrive here after accepting an order. A
+        # repeated designation beyond range overrides the previous firing
+        # solution. A production or rally receipt must not do that.
+        if order.verb == "attack" and self.systems:
+            guard = self.systems.modules.get("building_guard")
+            u = self.units[order.actor]
+            if guard and guard.castle_retarget and u.aiming == order.target:
+                target, spec = self.units[order.target], self.spec(u)
+                distance = combat.separation(u, target, spec, self.spec(target))
+                if guard.departed(u, target, spec, distance):
+                    u.aiming = u.windup = 0
         count, _ = self.commanded.get(order.actor, (0, 0))
         self.commanded[order.actor] = serial = count + 1, self.tick
         return serial

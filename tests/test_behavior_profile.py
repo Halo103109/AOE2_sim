@@ -356,6 +356,97 @@ class BehaviorProfile(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.make(building_guard=1)
 
+    def test_march_and_castle_settings_bind_each_module_controller_and_restore(self):
+        basic = dict(posture=True, building_guard=True)
+        full = dict(**basic, return_fire=True, castle_retarget=True)
+        game = self.make(**full)
+        self.assertFalse(game.identity["training_eligible"])
+        self.assertFalse(game.identity["calibrated"])
+        game.advance(2)
+        point = freeze_research(game)
+        restored = restore_research(point, self.make(**full))
+        for b in (game, restored):
+            b.advance(4)
+            self.assertFalse(b.error)
+        self.assertEqual(freeze_research(game), freeze_research(restored))
+        for option, module in (("return_fire", "posture"), ("castle_retarget", "building_guard")):
+            self.assertIs(game.identity[option], True)
+            self.assertIs(game.s.controllers[1].support.book["systems"][module][option], True)
+            self.assertNotIn(module, self.profile.options["systems"])
+            with self.assertRaisesRegex(ValueError, "requires"):
+                self.make(**{option: True})
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                self.make(**(full | {option: 1}))
+            other = self.make(**(full | {option: False}))
+            untouched = _snapshot(other)
+            with self.assertRaisesRegex(ValueError, "do not agree"):
+                restore_research(point, other)
+            self.assertEqual(untouched, _snapshot(other))
+            gov = restored.s.controllers[1].support
+            gov.book["systems"][module][option] = False
+            with self.assertRaisesRegex(ValueError, "controller"):
+                freeze_research(restored)
+            gov.book["systems"][module][option] = True
+            obj = restored.world.systems.modules[module]
+            setattr(obj, option, False)
+            with self.assertRaisesRegex(ValueError, "combat module"):
+                freeze_research(restored)
+            setattr(obj, option, True)
+
+    def test_freeze_distinguishes_numeric_and_boolean_combat_settings(self):
+        battle = self.make(posture=True, building_guard=True, return_fire=True, castle_retarget=True)
+        stores = (battle.world.systems.settings, battle.s.controllers[1].support.book["systems"],
+                  battle.s.controllers[2].book["systems"])
+        before = freeze_research(battle)
+        for key, flag in (("posture", "return_fire"), ("building_guard", "castle_retarget")):
+            for index, settings in enumerate(stores):
+                with self.subTest(flag=flag, store=index):
+                    self.assertIs(settings[key][flag], True)
+                    settings[key][flag] = 1
+                    try:
+                        with self.assertRaisesRegex(ValueError, "combat|controller"):
+                            freeze_research(battle)
+                    finally:
+                        settings[key][flag] = True
+        self.assertEqual(freeze_research(battle), before)
+
+    def test_save_during_return_fire_restores_the_observed_handle_and_original_move(self):
+        from sim import Order
+        from sim.posture import STAND
+
+        self.cfg["terrain"] = "open"
+
+        def fresh():
+            return self.make(posture=True, return_fire=True)
+
+        game = fresh()
+        w = game.world
+        actor = w.spawn(1, "archer", (18.5, 4.5))
+        foe = w.spawn(2, "archer", (21.5, 4.5))
+        move = Order(actor, "move", point=(32.5, 4.5))
+        receipts = w.issue({1: [move], 2: [Order(foe, "stance", STAND)]})
+        self.assertEqual([r[2] for r in receipts], ["", ""])
+        game.advance(3)
+        self.assertFalse(game.error)
+        self.assertEqual(w.units[actor].aiming, foe)
+        self.assertGreater(w.units[actor].windup, w.tick)
+        self.assertFalse(w.counts["move_return_fire"])
+        expected = {actor: {w.contact_id(1, foe)}}
+        self.assertEqual(w.systems.posture.replies, expected)
+        point = freeze_research(game)
+        resumed = restore_research(point, fresh())
+        self.assertEqual(resumed.world.systems.posture.replies, expected)
+        for _ in range(6):
+            for b in (game, resumed):
+                b.advance(1)
+                self.assertFalse(b.error)
+                self.assertEqual(b.world.units[actor].order, move)
+                self.assertEqual(b.world.commanded[actor], (1, 0))
+            self.assertEqual(_snapshot(game), _snapshot(resumed))
+        self.assertTrue(any(e["event"] == "move_return_fire" and e["actor"] == actor
+                            and e["target"] == foe for e in w.events))
+        self.assertEqual(freeze_research(game), freeze_research(resumed))
+
     def test_changed_controller_cannot_be_frozen_under_the_old_identity(self):
         battle = self.make("combined")
         battle.s.controllers[1].independent_rally = True

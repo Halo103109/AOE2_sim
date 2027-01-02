@@ -1,21 +1,26 @@
 """Public archer microcases for comparing target acquisition to arrival.
 
-No external script or game data. Report observed ticks without enshrining
-a possible mismatch with DE as a required order of events.
+The default fixture needs no external inputs. A verified local conversion
+can be selected explicitly to repeat the same controls with registered rules.
 """
+from argparse import ArgumentParser
 import json
 
-from sim import Grid, Order, Slot, World
+from sim import Grid, Order, Slot, World, converted
 from sim.economy import audit
 from sim.posture import PASSIVE, STAND
 
 
-def run(task, *, reverse, opponent_fires):
+def run(task, *, reverse, opponent_fires, return_fire=False, pair=None):
     if task not in ("idle", "move", "patrol", "rally"):
         raise ValueError(task)
     face = -1 if reverse else 1
-    w = World(Grid.plain(48, 32), [Slot(1, age=2, facing=face, stock=(0, 25, 45, 0)),
-                                  Slot(2, facing=-face)], hz=2, systems={"construction": {}, "posture": {}})
+    systems = dict(pair.options["systems"]) if pair else {"construction": {}}
+    systems["posture"] = {"return_fire": True} if return_fire else {}
+    civ = "britons" if pair else ""
+    slots = [Slot(1, age=2, facing=face, stock=(0, 25, 45, 0), civ=civ),
+             Slot(2, age=2 if pair else 1, facing=-face, civ=civ)]
+    w = World(Grid.plain(48, 32), slots, hz=2, rules=pair.rules if pair else None, systems=systems)
 
     def pos(x, y=16.5):
         return (48 - x if reverse else x, y)
@@ -25,12 +30,15 @@ def run(task, *, reverse, opponent_fires):
         if tuple(receipt) != (seat, order.actor, ""):
             raise RuntimeError(receipt)
 
-    w.spawn(1, "town_center", pos(5, 6))
-    w.spawn(2, "town_center", pos(43, 24))
+    base = pair.options["base"] if pair else "town_center"
+    w.spawn(1, base, pos(5, 6))
+    w.spawn(2, base, pos(43, 24))
     target = w.spawn(2, "archer", pos(23.5))
     issue(2, Order(target, "stance", STAND if opponent_fires else PASSIVE))
     goal = pos(29.5)
     if task == "rally":
+        if pair:
+            w.spawn(1, "barracks", pos(12.5, 6.5))
         site = w.spawn(1, "range", pos(10.5))
         issue(1, Order(site, "rally", point=goal))
         issue(1, Order(site, "train", item="archer"))
@@ -72,12 +80,20 @@ def run(task, *, reverse, opponent_fires):
                      and (other is None or other == e.get("target")) and e.get("damage", 1) > 0), None)
 
     return dict(task=task, reverse=reverse, opponent_fires=opponent_fires, start=start, lock=lock, sight=first_sight,
+                response=first("move_return_fire", unit, target), fire=first("fire", unit, target),
                 arrive=first("arrive", unit), incoming=first("damage", target, unit),
                 enemy_fired=first("fire", target, unit), outgoing=first("damage", unit, target), end=w.tick)
 
 
 if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--return-fire", action="store_true")
+    parser.add_argument("--profiles", help="verified profiles directory with live-v1")
+    args = parser.parse_args()
+    pair = converted.load("match", args.profiles) if args.profiles else None
     for task in ("idle", "move", "patrol", "rally"):
         for opponent_fires in (False, True):
             for reverse in (False, True):
-                print(json.dumps(run(task, reverse=reverse, opponent_fires=opponent_fires), sort_keys=True))
+                row = run(task, reverse=reverse, opponent_fires=opponent_fires,
+                          return_fire=args.return_fire, pair=pair)
+                print(json.dumps(row, sort_keys=True))

@@ -149,7 +149,8 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
                    script_idle_farm_counts=False, script_spent_farm_search=False, script_farm_site_renewal=False,
                    script_lumber_builders=False, script_groups=False, script_priority_defaults=False,
                    script_gaia_counts=False, script_explored_counts=False, require_wall_access=False,
-                   script_focus_zero_status=False, script_enemy_population=False, script_seen_unit_count=False):
+                   script_focus_zero_status=False, script_enemy_population=False, script_seen_unit_count=False,
+                   return_fire=False, castle_retarget=False):
     """Return a fresh diagnostic Battle with a separately identified experimental opening.
 
     Validate the original config and original pair through Studio. Bind each
@@ -205,8 +206,13 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
             raise ValueError("expected the unmodified passenger exit behavior")
         construction["passenger_exits"] = True
         identity["script_release_intent"] = True
-    if any(type(x) is not bool for x in (script_focus_zero_valid, posture, building_guard, reactions)):
+    if any(type(x) is not bool for x in (script_focus_zero_valid, posture, building_guard, reactions,
+                                         return_fire, castle_retarget)):
         raise ValueError("combat experiments require boolean switches")
+    if return_fire and not posture:
+        raise ValueError("return_fire requires posture")
+    if castle_retarget and not building_guard:
+        raise ValueError("castle_retarget requires building_guard")
     if "script_focus_zero_valid" in book or {"posture", "building_guard"} & book["systems"].keys():
         raise ValueError("expected a baseline without the combat experiments")
     if script_focus_zero_valid and script_focus_zero_status:
@@ -217,6 +223,10 @@ def build_research(config, pair, *, variant, scripts=None, trace=True, independe
         if enabled:
             book["systems"][name] = {}
             identity[name] = True
+    if return_fire:
+        book["systems"]["posture"]["return_fire"] = identity["return_fire"] = True
+    if castle_retarget:
+        book["systems"]["building_guard"]["castle_retarget"] = identity["castle_retarget"] = True
     if reactions:
         if not posture or "projectiles" not in book["systems"] or "incoming" in book["systems"]:
             raise ValueError("reactions require explicit posture, existing projectiles and no incoming override")
@@ -262,6 +272,14 @@ class ResearchPoint:
     binding: str
 
 
+_COMBAT_SYSTEMS = ("posture", "building_guard")
+
+
+def _combat_settings(settings):
+    # Dict equality alone accepts 1 for True. Preserve absent modules as well.
+    return digest({key: settings[key] for key in _COMBAT_SYSTEMS if key in settings})
+
+
 def validate_research(battle):
     """Validate the runtime inputs before using their identity in a diagnostic."""
     if not isinstance(battle, _ResearchBattle) or type(battle.s.controllers) is not _ResearchControllers:
@@ -291,19 +309,24 @@ def validate_research(battle):
             incoming != dict(threats="damage", reactions=True) or not name.get("posture")
             or module is None or module.reactions is not True or module.threat_mode != "damage"):
         raise ValueError("research world reaction settings changed")
-    systems = ("posture", "building_guard")
+    combat = _combat_settings(book["systems"])
     focus = name.get("script_focus_zero_valid", False)
-    if (any((key in battle.world.systems.modules) is not name.get(key, False) for key in systems)
+    if (any((key in battle.world.systems.modules) is not name.get(key, False) for key in _COMBAT_SYSTEMS)
+            or _combat_settings(battle.world.systems.settings) != combat
             or book.get("script_focus_zero_valid", False) is not focus):
         raise ValueError("research combat settings changed")
+    for module, key in (("posture", "return_fire"), ("building_guard", "castle_retarget")):
+        bound = name.get(key, False)
+        if (book["systems"].get(module, {}).get(key, False) is not bound
+                or getattr(battle.world.systems.modules.get(module), key, False) is not bound):
+            raise ValueError("research combat module settings changed")
     for seat, policy in battle.s.controllers.items():
         scripted = seat in battle.s.scripts
         governor = policy.support if scripted else policy
         if (governor.gather_access != expected
                 or scripted and digest(governor.book["systems"].get("incoming")) != digest(incoming)
                 or scripted and governor.book.get("script_focus_zero_valid", False) is not focus
-                or scripted and any((key in governor.book["systems"]) is not name.get(key, False)
-                                    for key in systems)
+                or _combat_settings(governor.book["systems"]) != combat
                 or scripted and governor.book["systems"]["construction"].get("passenger_exits", False) is not exits
                 or scripted and any(governor.book.get(key, False) is not name.get(key, False)
                                     for key in _SCRIPT_FEATURES)

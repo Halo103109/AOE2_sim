@@ -17,16 +17,28 @@ def eligible(spec):
                 and not spec.gathers and spec.group != "worker")
 
 
+def can_reply(spec):
+    return (eligible(spec) and spec.projectile and spec.group in ("archer", "skirmisher", "cavalry_archer"))
+
+
+def advancing(u, point):
+    """The move must still lead toward this contact, both at release and when aiming."""
+    dx, dy = u.order.point[0] - u.x, u.order.point[1] - u.y
+    return dx * (point[0] - u.x) + dy * (point[1] - u.y) > 1e-8
+
+
 class BuildingGuard:
     """Return fixed defenses to guard on loss of a designated player object.
 
-    The caller already lost sight of the target. This check must not learn why.
-    The next normal guard scan still checks crew, visibility, range and timing.
+    The default trigger is loss of sight without learning why. An optional
+    castle check also recognizes an observed exit from maximum range.
+    The next guard scan still checks crew, visibility, range and timing.
     """
 
     def __init__(self, settings):
-        if settings:
-            raise ValueError("building_guard takes no settings")
+        if set(settings) - {"castle_retarget"} or type(settings.get("castle_retarget", False)) is not bool:
+            raise ValueError("invalid building_guard settings")
+        self.castle_retarget = settings.get("castle_retarget", False)
 
     @staticmethod
     def resumes(u, spec):
@@ -34,18 +46,40 @@ class BuildingGuard:
         return bool(u.order.verb == "attack" and type(target) is int and target > 0
                     and spec.footprint and not spec.speed and spec.attack and not u.builders_needed)
 
+    def departed(self, u, target, spec, distance):
+        """A castle had a firing solution and the designated unit just left maximum range."""
+        return (self.castle_retarget and u.kind == "castle" and self.resumes(u, spec)
+                and u.aiming == target.id == u.order.target and distance > spec.reach + 1e-8)
+
     def state(self):
-        return {}
+        return {"castle_retarget": True} if self.castle_retarget else {}
 
 
 class Posture:
     def __init__(self, settings):
-        if set(settings) - {"defensive_radius"}:
+        if set(settings) - {"defensive_radius", "return_fire"}:
             raise ValueError("unknown posture settings")
+        self.return_fire = settings.get("return_fire", False)
+        if type(self.return_fire) is not bool:
+            raise ValueError("return_fire must be boolean")
+        # One outstanding response per mover. Store only its seat's observed handles.
+        self.replies = {}
         self.radius = number(settings.get("defensive_radius", 5), minimum=.01)
         self.stances = {}
         self.anchors = {}
         self.routes = {}
+
+    def launch(self, w, source, victim, spec):
+        """An observed hostile release, independent of the projectile's future hit or miss."""
+        if (not self.return_fire or not spec.projectile or victim.order.verb != "move"
+                or self.stance(victim) == PASSIVE or w.allied(source.owner, victim.owner)):
+            return
+        if not can_reply(w.spec(victim)):
+            return
+        p = w.players[victim.owner]
+        if source.id not in p.visible or not advancing(victim, p.memory[source.id].pos):
+            return
+        self.replies.setdefault(victim.id, set()).add(p.handles[source.id])
 
     def stance(self, u):
         return self.stances.get(u.id, AGGRESSIVE)
@@ -60,6 +94,8 @@ class Posture:
                 return "invalid_stance"
             if self.stance(u) != value:
                 self.anchors.pop(u.id, None)
+                if value == PASSIVE:
+                    self.replies.pop(u.id, None)
                 if value == AGGRESSIVE:
                     self.stances.pop(u.id, None)
                 else:
@@ -75,17 +111,23 @@ class Posture:
 
     def replaced(self, u, before):
         if u.order != before:
+            self.replies.pop(u.id, None)
             self.anchors.pop(u.id, None)
             if u.order.verb != "patrol":
                 self.routes.pop(u.id, None)
 
     def remove(self, uid):
+        self.replies.pop(uid, None)
         self.stances.pop(uid, None)
         self.anchors.pop(uid, None)
         self.routes.pop(uid, None)
 
     def settle(self, w):
         # Other systems may board or convert units without a direct command.
+        for uid in tuple(self.replies):
+            u = w.units.get(uid)
+            if u is None or u.inside or u.order.verb != "move":
+                self.replies.pop(uid)
         for uid in self.routes.keys() | self.anchors.keys():
             u = w.units.get(uid)
             if not u or u.inside:
@@ -126,5 +168,8 @@ class Posture:
             self.anchors.setdefault(u.id, u.pos)
 
     def state(self):
-        return dict(stances=sorted(self.stances.items()), anchors=sorted(self.anchors.items()),
-                    routes=sorted(self.routes.items()))
+        state = dict(stances=sorted(self.stances.items()), anchors=sorted(self.anchors.items()),
+                     routes=sorted(self.routes.items()))
+        if self.return_fire:
+            state["replies"] = [[uid, sorted(row)] for uid, row in sorted(self.replies.items())]
+        return state
