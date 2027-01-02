@@ -139,6 +139,10 @@ def _attempted_setup(policy, view, failure):
             memory = frame.state.memory
             result["difficulty"] = dict(memory.get("difficulty", {}))
             result["priority_sizes"] = [len(memory.get("priorities", {}).get(i, {})) for i in (0, 1)]
+        elif row[0] == "up-assign-builders":
+            quotas = frame.state.memory.get("builder_quota", {})
+            result["builder_quotas"] = len(quotas)
+            result["disabled_builder_quotas"] = sum(n == -1 for n in quotas.values())
         return value
 
     with patch.object(Frame, "dispatch", observe):
@@ -172,7 +176,7 @@ def refusals(game):
                 "up-assign-builders", "xs-script-call") else "other"
             row = dict(seat=k, tick=0, pc=exc.rule, operation=operation,
                        approximate=exc.kind == "approximate", rollback=True)
-            if game.identity.get("script_priority_defaults"):
+            if game.identity.get("reactions") or game.identity.get("script_priority_defaults"):
                 row["before_rollback"] = _attempted_setup(deepcopy(game.s.controllers[k]), w.observe(k), exc)
                 require(w.checksum() == before, "diagnostic mutated world")
                 match = re.fullmatch(r"register:extended-strategic:([0-9]{3,5})", exc.reason)

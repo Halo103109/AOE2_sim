@@ -410,6 +410,38 @@ class BehaviorProfile(unittest.TestCase):
                         settings[key][flag] = True
         self.assertEqual(freeze_research(battle), before)
 
+    def test_reaction_configuration_is_boolean_in_world_controllers_and_source(self):
+        profile = deepcopy(self.profile.options)
+        profile["systems"]["projectiles"] = {}
+        self.profile = replace(self.profile, options=profile)
+        self.enterContext(patch.object(converted, "BOOK", digest(profile)))
+
+        def fresh():
+            return self.make(posture=True, reactions=True)
+
+        game = fresh()
+        game.advance(2)
+        self.assertFalse(game.error)
+        point = freeze_research(game)
+        stores = {"world": game.world.systems.settings["incoming"],
+                  "script": game.s.controllers[1].support.book["systems"]["incoming"],
+                  "builtin": game.s.controllers[2].book["systems"]["incoming"],
+                  "source": game.s.source["research"], "identity": game._identity}
+        for name, settings in stores.items():
+            with self.subTest(store=name):
+                self.assertIs(settings["reactions"], True)
+                settings["reactions"] = 1
+                try:
+                    with self.assertRaises(ValueError):
+                        freeze_research(game)
+                finally:
+                    settings["reactions"] = True
+        self.assertEqual(freeze_research(game), point)
+        restored = restore_research(point, fresh())
+        for trial in (game, restored):
+            trial.advance(4)
+        self.assertEqual(freeze_research(game), freeze_research(restored))
+
     def test_save_during_return_fire_restores_the_observed_handle_and_original_move(self):
         from sim import Order
         from sim.posture import STAND

@@ -277,7 +277,7 @@ _COMBAT_SYSTEMS = ("posture", "building_guard")
 
 def _combat_settings(settings):
     # Dict equality alone accepts 1 for True. Preserve absent modules as well.
-    return digest({key: settings[key] for key in _COMBAT_SYSTEMS if key in settings})
+    return digest({key: settings[key] for key in (*_COMBAT_SYSTEMS, "incoming") if key in settings})
 
 
 def validate_research(battle):
@@ -286,9 +286,10 @@ def validate_research(battle):
         raise ValueError("expected a research battle")
     name = battle.identity
     config = dict(battle.s.source)
+    claim = config.pop("research", None)
     book = battle.book
     if (name.get("schema") != SCHEMA or name.get("training_eligible") is not False
-            or name.get("calibrated") is not False or config.pop("research", None) != name
+            or name.get("calibrated") is not False or claim != name or digest(claim) != digest(name)
             or name["version"] != branch.version()
             or name["config"] != digest(config) or name["opening"] != digest(book)
             or battle.world.systems.settings != book["systems"] or name["trace"] is not battle.world.trace):
@@ -305,9 +306,14 @@ def validate_research(battle):
         raise ValueError("research worker settings changed")
     incoming = book["systems"].get("incoming")
     module = battle.world.systems.incoming
-    if name.get("reactions") is True and (
-            incoming != dict(threats="damage", reactions=True) or not name.get("posture")
-            or module is None or module.reactions is not True or module.threat_mode != "damage"):
+    reactions = (incoming or {}).get("reactions", False)
+    if (name.get("reactions", False) is not reactions
+            or module is not battle.world.systems.modules.get("incoming")
+            or (module is None) != (incoming is None)
+            or module is not None and (module.reactions is not reactions
+                                       or module.threat_mode != incoming.get("threats"))
+            or reactions and (incoming != dict(threats="damage", reactions=True)
+                              or not battle.world.systems.posture or not battle.world.systems.projectiles)):
         raise ValueError("research world reaction settings changed")
     combat = _combat_settings(book["systems"])
     focus = name.get("script_focus_zero_valid", False)
@@ -324,7 +330,6 @@ def validate_research(battle):
         scripted = seat in battle.s.scripts
         governor = policy.support if scripted else policy
         if (governor.gather_access != expected
-                or scripted and digest(governor.book["systems"].get("incoming")) != digest(incoming)
                 or scripted and governor.book.get("script_focus_zero_valid", False) is not focus
                 or _combat_settings(governor.book["systems"]) != combat
                 or scripted and governor.book["systems"]["construction"].get("passenger_exits", False) is not exits

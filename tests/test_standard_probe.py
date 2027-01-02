@@ -114,6 +114,113 @@ class StandardProbe(TestCase):
         valid.s.controllers[1].state.memory["priorities"][1][70] = 999
         self.assertEqual(valid.s.controllers[2].state.memory["priorities"][1][70], 240)
 
+    def test_reaction_setup_and_builder_quota_are_visible_only_before_rollback(self):
+        script = b"""
+(defconst example-slot 7999)
+(defrule (true) => (set-difficulty-parameter ability-to-maintain-distance 100)
+  (set-difficulty-parameter ability-to-dodge-missiles 100))
+(defrule (true) => (up-set-defense-priority c: house c: 42))
+(defrule (true) => (up-assign-builders c: house c: -1))
+(defrule (true) => (set-strategic-number example-slot 1))
+"""
+        for groups in (False, True):
+            game = self.build(diagnostic=False, source=script, reactions=True, script_groups=groups)
+            before = probe.freeze_research(game)
+            expected = dict(difficulty={0: 100, 1: 100}, priority_sizes=[0, int(groups)])
+            if groups:
+                expected.update(builder_quotas=1, disabled_builder_quotas=1)
+            rows = probe.refusals(game)
+            self.assertEqual([row["seat"] for row in rows], [1, 2])
+            for row in rows:
+                self.assertEqual(row["pc"], 3 if groups else 1)
+                self.assertEqual(row["before_rollback"], expected)
+                self.assertEqual(row.get("out_of_range_sn"), 7999 if groups else None)
+                self.assertTrue(row["rollback"])
+            self.assertEqual(probe.freeze_research(game), before)
+            for controller in game.s.controllers.values():
+                self.assertFalse(controller.state.memory)
+                self.assertIsNone(controller.last_view)
+
+    def test_legacy_parameter_records_do_not_turn_into_active_reactions(self):
+        script = b"""
+(defrule (true) => (set-difficulty-parameter 0 100)
+  (set-difficulty-parameter 1 100) (disable-self))
+"""
+        old = self.build(source=script)
+        active = self.build(source=script, reactions=True, diagnostic=False)
+        for game in (old, active):
+            game.advance(1)
+            self.assertFalse(game.error)
+        for k in (1, 2):
+            a, b = old.s.controllers[k], active.s.controllers[k]
+            self.assertFalse(hasattr(a.last_view, "warnings"))
+            self.assertNotIn("difficulty", a.state.memory)
+            self.assertEqual(a.approximation_counts["manager:set-difficulty-parameter"], 2)
+            self.assertEqual(b.last_view.warnings, ())
+            self.assertEqual(b.state.memory["difficulty"], {0: 100, 1: 100})
+            self.assertFalse(b.approximation_counts)
+            self.assertEqual(a.orders, b.orders)
+
+    def test_maximum_dodge_delay_still_encounters_an_unverified_second_volley(self):
+        from sim.tests.test_host_reactions import ReactionTests
+
+        demo = ReactionTests()
+        world, archer, _ = demo.scene()
+        settings = "(set-difficulty-parameter 0 100) (set-difficulty-parameter 1 100)"
+        strict = demo.ai(world, settings, approx=False)
+        diagnostic = demo.ai(world, settings)
+        initial = world.observe(1)
+        first = demo.release(world)
+        for ai in (strict, diagnostic):
+            self.assertEqual(ai(initial), ())
+            self.assertEqual(ai(first), ())
+            self.assertEqual(ai.state.memory["difficulty"], {0: 100, 1: 100})
+        hp = world.units[archer].hp
+        for _ in range(8):
+            world.step()
+        self.assertLess(world.units[archer].hp, hp)
+        second = demo.release(world)
+        self.assertGreater(second.warnings[0][0], first.warnings[0][0])
+        held = probe.machine_digest(strict)
+        with self.assertRaisesRegex(probe.ScriptError, "reaction:dodge"):
+            strict(second)
+        self.assertEqual(probe.machine_digest(strict), held)
+        self.assertEqual(strict.last_view, first)
+        self.assertEqual(diagnostic(second)[0].actor, archer)
+        self.assertEqual(diagnostic.reaction_orders, {archer: "dodge"})
+        self.assertEqual(diagnostic.approximation_counts["reaction:dodge"], 1)
+
+    def test_symbolic_extension_cannot_hide_invalid_literals_or_change_a_legal_slot(self):
+        for number in (511, 512, 7999):
+            for symbolic in (False, True):
+                slot = "example-number" if symbolic else str(number)
+                source = (f"(defconst example-number {number})\n" if symbolic else "") + f"""
+(defrule (true) => (set-strategic-number 510 123)
+  (set-strategic-number {slot} 8) (up-modify-sn {slot} c:+ 3))
+(defrule (strategic-number {slot} == 11) => (set-goal 1 21))
+"""
+                for diagnostic in (False, True):
+                    with self.subTest(number=number, symbolic=symbolic, diagnostic=diagnostic):
+                        game = self.build(diagnostic=diagnostic, source=source.encode())
+                        c = game.s.controllers[1]
+                        view = game.world.observe(1)
+                        if number > 511 and not (symbolic and diagnostic):
+                            held = probe.machine_digest(c)
+                            error = (f"register:extended-strategic:{number}" if symbolic
+                                     else f"register {number} outside 0..511")
+                            with self.assertRaisesRegex(probe.ScriptError, error):
+                                c(view)
+                            self.assertEqual(held, probe.machine_digest(c))
+                            self.assertIsNone(c.last_view)
+                            continue
+                        c(view)
+                        key = ("extended", number) if number > 511 else number
+                        self.assertEqual(c.state.strategic[510], 123)
+                        self.assertEqual(c.state.strategic[key], 11)
+                        self.assertEqual(c.goals[1], 21)
+                        counts = {f"register:extended-strategic:{number}": 3} if number > 511 else {}
+                        self.assertEqual(c.approximation_counts, counts)
+
     def test_generated_gaia_predicates_can_drive_strict_commands_and_resume(self):
         from tools.behavior_profile import freeze_research, restore_research
 
